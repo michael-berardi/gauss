@@ -1,0 +1,327 @@
+import * as http from "node:http";
+import * as https from "node:https";
+import { randomBytes } from "node:crypto";
+import { applyDefaultCacheBreakpoints, capCacheBreakpoints } from "../cache-control.js";
+import { parseAnthropicSseChunk } from "../anthropic.js";
+
+/**
+ * Loopback Anthropic Messages turn-relay for the Claude Code subscription shim.
+ *
+ * - Listens only on 127.0.0.1 with an ephemeral port and a random per-session path prefix.
+ * - Rejects browser Origin headers and denies any second upstream attempt in the same turn
+ *   so Claude Code never runs an unwanted recovery turn after an inert MCP tool_use.
+ * - Rewrites outbound `messages` to Gauss's canonical conversation while preserving Claude Code's
+ *   initial static prefix and enforcing Anthropic's 4-breakpoint cache_control cap.
+ * - Captures exact SSE events (text, thinking+signature, tool_use, usage, stop_reason) directly.
+ */
+
+const STRIPPED_REQ_HEADERS = new Set([
+  "host", "connection", "content-length", "transfer-encoding",
+  "proxy-authorization", "proxy-connection", "accept-encoding",
+]);
+const STRIPPED_RES_HEADERS = new Set(["connection", "transfer-encoding", "server", "date"]);
+const RETRYABLE_STATUS = new Set([500, 502, 503, 504, 529]);
+
+export class ClaudeTurnRelay {
+  constructor({ upstreamBase = "https://api.anthropic.com", idleTimeoutMs = 180_000 } = {}) {
+    this.upstreamBase = new URL(upstreamBase);
+    this.idleTimeoutMs = idleTimeoutMs;
+    this.prefix = `/${randomBytes(12).toString("hex")}`;
+    this.baseUrl = "";
+    this.closed = false;
+    this.turn = null;
+    this.sockets = new Set();
+    this.server = http.createServer((req, res) => {
+      this.handle(req, res).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(502, { "content-type": "application/json" });
+          res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: err.message } }));
+        } else {
+          res.destroy();
+        }
+      });
+    });
+  }
+
+  async start() {
+    await new Promise((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen({ host: "127.0.0.1", port: 0 }, () => {
+        this.server.off("error", reject);
+        resolve();
+      });
+    });
+    const addr = this.server.address();
+    this.baseUrl = `http://127.0.0.1:${addr.port}${this.prefix}`;
+    return this.baseUrl;
+  }
+
+  beginTurn({ transformPayload, unmapToolName = (n) => n, onDelta, signal } = {}) {
+    if (this.closed) throw new Error("Claude Code turn relay is closed");
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(signal?.reason || new Error("Turn cancelled"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    let resolveDone;
+    let rejectDone;
+    const done = new Promise((resolve, reject) => {
+      resolveDone = resolve;
+      rejectDone = reject;
+    });
+
+    this.turn = {
+      used: false,
+      transformPayload,
+      unmapToolName,
+      onDelta,
+      controller,
+      cleanupSignal: () => signal?.removeEventListener("abort", onAbort),
+      state: {
+        buf: "",
+        blocks: [],
+        toolJson: new Map(),
+        stopReason: "end_turn",
+        usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+        error: null,
+      },
+      done,
+      resolveDone,
+      rejectDone,
+      settled: false,
+    };
+    return this.turn;
+  }
+
+  finishTurn() {
+    if (!this.turn) return;
+    const t = this.turn;
+    t.cleanupSignal();
+    t.controller.abort();
+    for (const s of this.sockets) {
+      try { s.destroy(); } catch { /* ignore */ }
+    }
+    this.sockets.clear();
+  }
+
+  async close() {
+    this.closed = true;
+    this.finishTurn();
+    await new Promise((resolve) => {
+      if (!this.server.listening) return resolve();
+      this.server.closeAllConnections?.();
+      this.server.close(() => resolve());
+    });
+  }
+
+  async readBody(req) {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    return Buffer.concat(chunks);
+  }
+
+  async handle(req, res) {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (req.method !== "POST" || url.pathname !== `${this.prefix}/v1/messages` || req.headers.origin) {
+      res.writeHead(404).end();
+      return;
+    }
+
+    const t = this.turn;
+    if (!t || t.used || t.controller.signal.aborted) {
+      const denied = Buffer.from(JSON.stringify({
+        type: "error",
+        error: { type: "invalid_request_error", message: "GAUSS_CLAUDE_TURN_RELAY_CONSUMED" },
+      }));
+      res.writeHead(400, { "content-type": "application/json", "content-length": denied.length }).end(denied);
+      return;
+    }
+    t.used = true;
+    this.sockets.add(req);
+    this.sockets.add(res);
+
+    const rawBody = await this.readBody(req);
+    let bodyBuf = rawBody;
+    try {
+      const payload = JSON.parse(rawBody.toString("utf8"));
+      if (t.transformPayload) {
+        t.transformPayload(payload);
+      } else {
+        capCacheBreakpoints(payload);
+      }
+      bodyBuf = Buffer.from(JSON.stringify(payload), "utf8");
+    } catch (err) {
+      this._failTurn(t, new Error(`Claude Code relay transform failed: ${err.message}`));
+      res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({
+        type: "error",
+        error: { type: "invalid_request_error", message: err.message },
+      }));
+      return;
+    }
+
+    const forwardHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (!v || STRIPPED_REQ_HEADERS.has(k.toLowerCase())) continue;
+      forwardHeaders[k] = v;
+    }
+    forwardHeaders["content-length"] = String(bodyBuf.length);
+    forwardHeaders["accept-encoding"] = "identity";
+
+    const maxAttempts = 3;
+    let lastErr = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const result = await this._forwardOnce(url.search, forwardHeaders, bodyBuf, res, t);
+        if (result.retry && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && !res.headersSent && !t.controller.signal.aborted) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        this._failTurn(t, err);
+        if (!res.headersSent) {
+          res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({
+            type: "error",
+            error: { type: "api_error", message: err.message },
+          }));
+        } else {
+          res.destroy();
+        }
+        return;
+      }
+    }
+
+    if (lastErr) this._failTurn(t, lastErr);
+  }
+
+  _forwardOnce(search, headers, bodyBuf, clientRes, turn) {
+    return new Promise((resolve, reject) => {
+      const isHttps = this.upstreamBase.protocol === "https:";
+      const transport = isHttps ? https : http;
+      const upstreamPath = `${this.upstreamBase.pathname.replace(/\/+$/, "")}/v1/messages${search || ""}`;
+
+      const upReq = transport.request({
+        protocol: this.upstreamBase.protocol,
+        hostname: this.upstreamBase.hostname,
+        port: this.upstreamBase.port || (isHttps ? 443 : 80),
+        path: upstreamPath,
+        method: "POST",
+        headers,
+      }, (upRes) => {
+        const status = upRes.statusCode || 500;
+        if (RETRYABLE_STATUS.has(status) && !clientRes.headersSent) {
+          upRes.resume();
+          resolve({ retry: true });
+          return;
+        }
+
+        const outHeaders = {};
+        for (const [k, v] of Object.entries(upRes.headers)) {
+          if (v !== undefined && !STRIPPED_RES_HEADERS.has(k.toLowerCase())) outHeaders[k] = v;
+        }
+        clientRes.writeHead(status, outHeaders);
+
+        const isSse = String(upRes.headers["content-type"] || "").includes("text/event-stream");
+        const decoder = new TextDecoder();
+        const errChunks = [];
+        let idleTimer = null;
+
+        const armIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            upReq.destroy(new Error(`Claude Code upstream idle timeout (${this.idleTimeoutMs}ms)`));
+          }, this.idleTimeoutMs);
+          idleTimer.unref?.();
+        };
+        armIdle();
+
+        upRes.on("data", (chunk) => {
+          armIdle();
+          if (status >= 200 && status < 300 && isSse) {
+            parseAnthropicSseChunk(turn.state, decoder.decode(chunk, { stream: true }), turn.onDelta, turn.unmapToolName);
+          } else {
+            errChunks.push(chunk);
+          }
+          if (!clientRes.destroyed) clientRes.write(chunk);
+        });
+
+        upRes.on("end", () => {
+          clearTimeout(idleTimer);
+          if (status >= 200 && status < 300 && isSse) {
+            parseAnthropicSseChunk(turn.state, decoder.decode(), turn.onDelta, turn.unmapToolName);
+            if (!clientRes.destroyed) clientRes.end();
+            if (turn.state.error) {
+              this._failTurn(turn, new Error(`Claude Code stream error: ${turn.state.error}`));
+            } else {
+              this._succeedTurn(turn);
+            }
+          } else if (status >= 200 && status < 300) {
+            // Non-SSE JSON response fallback
+            const raw = Buffer.concat(errChunks).toString("utf8");
+            if (!clientRes.destroyed) clientRes.end();
+            try {
+              const msg = JSON.parse(raw);
+              turn.state.blocks = (msg.content || []).map((b) => (
+                b.type === "tool_use" ? { ...b, name: turn.unmapToolName(b.name) } : b
+              ));
+              turn.state.stopReason = msg.stop_reason || "end_turn";
+              if (msg.usage) {
+                turn.state.usage = {
+                  input: msg.usage.input_tokens || 0,
+                  cacheRead: msg.usage.cache_read_input_tokens || 0,
+                  cacheWrite: msg.usage.cache_creation_input_tokens || 0,
+                  output: msg.usage.output_tokens || 0,
+                  reasoning: 0,
+                };
+              }
+              this._succeedTurn(turn);
+            } catch (e) {
+              this._failTurn(turn, new Error(`Claude Code invalid JSON response: ${e.message}`));
+            }
+          } else {
+            const errText = Buffer.concat(errChunks).toString("utf8");
+            if (!clientRes.destroyed) clientRes.end();
+            this._failTurn(turn, new Error(`Claude Code API ${status}: ${errText.slice(0, 500)}`));
+          }
+          resolve({ retry: false });
+        });
+
+        upRes.on("error", (err) => {
+          clearTimeout(idleTimer);
+          reject(err);
+        });
+      });
+
+      const onAbort = () => upReq.destroy(new Error("Turn aborted"));
+      turn.controller.signal.addEventListener("abort", onAbort, { once: true });
+      upReq.once("close", () => turn.controller.signal.removeEventListener("abort", onAbort));
+      upReq.once("error", reject);
+      upReq.end(bodyBuf);
+    });
+  }
+
+  _succeedTurn(turn) {
+    if (turn.settled) return;
+    turn.settled = true;
+    turn.cleanupSignal();
+    turn.resolveDone({
+      content: turn.state.blocks.filter(Boolean),
+      stopReason: turn.state.stopReason,
+      usage: turn.state.usage,
+    });
+  }
+
+  _failTurn(turn, err) {
+    if (turn.settled) return;
+    turn.settled = true;
+    turn.cleanupSignal();
+    turn.rejectDone(err);
+  }
+}
+
+export { applyDefaultCacheBreakpoints, capCacheBreakpoints };

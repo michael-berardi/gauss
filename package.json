@@ -1,0 +1,49 @@
+{
+  "name": "gauss-harness",
+  "version": "0.1.0",
+  "description": "Gauss: a minimal, provider-neutral coding-agent harness with model-managed context, parallel bash execution, deterministic compaction, and compatibility shims for Claude Code and Antigravity.",
+  "license": "MIT",
+  "author": "Pareto Cybernetics",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/michael-berardi/gauss.git"
+  },
+  "homepage": "https://github.com/michael-berardi/gauss#readme",
+  "bugs": {
+    "url": "https://github.com/michael-berardi/gauss/issues"
+  },
+  "keywords": [
+    "ai-agent",
+    "coding-agent",
+    "agent-harness",
+    "minimal-harness",
+    "claude-code",
+    "antigravity",
+    "acp",
+    "mcp"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "gauss": "bin/gauss",
+    "gauss-claude": "bin/gauss-claude",
+    "gauss-agy": "bin/gauss-agy"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "docs/",
+    "scripts/",
+    "README.md",
+    "PRIVACY.md",
+    "SECURITY.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "bench": "node scripts/bench-vs-pi.mjs"
+  }
+}
