@@ -1,0 +1,10 @@
+#!/usr/bin/env node
+import { runCli } from "../src/cli.js";
+
+try {
+  const code = await runCli(process.argv.slice(2), { compatMode: "agy" });
+  process.exit(code);
+} catch (err) {
+  process.stderr.write(`gauss-agy: ${err?.message || err}\n`);
+  process.exit(1);
+}

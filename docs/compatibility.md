@@ -1,0 +1,76 @@
+# Compatibility Shims: Claude Code, Antigravity & Pi
+
+Gauss provides compatibility in **both directions**:
+1. **Provider shims**: Drive Gauss's minimal prompt, single `bash` tool, editable `transcript.json`, and meter using your existing local `claude` or `agy` CLI logins (zero credential reading).
+2. **CLI & output shims**: Accept Claude Code, Antigravity, and Pi/ParetoBench CLI flags and output schemas so existing scripts and benchmarks can drop Gauss in directly.
+
+---
+
+## 1. Claude Code Compatibility Shim (`--provider claude-code` / `gauss-claude`)
+
+### How it works
+
+- Starts a private loopback HTTP turn-relay on `127.0.0.1` (ephemeral port, random per-session path prefix, rejects browser `Origin` headers).
+- Spawns the official `claude` CLI (`--input-format stream-json --output-format stream-json --tools "" --max-turns 1 --setting-sources "" --strict-mcp-config`) with an inert MCP inventory advertising only Gauss's `bash` tool.
+- The relay forwards **exactly one** Anthropic Messages request per harness turn (rejecting any secondary recovery attempt with HTTP `400`), rewrites `messages` to Gauss's canonical conversation while keeping Claude Code's static initial prefix identical for ~95%+ prompt-cache hits, aligns `cache_control` TTLs (preserving `1h` TTL prefixes) and enforces Anthropic's 4-breakpoint limit.
+- Pre-warms the next `claude` process in the background while `bash` runs so multi-turn spawn overhead is hidden behind tool execution.
+
+### Safety & billing guards
+
+- **No credential access**: Gauss never reads `~/.claude` credentials. Set `GAUSS_CLAUDE_CODE_CONFIG_DIR` (or `CLAUDE_CONFIG_DIR`) if you maintain multiple Claude CLI profiles.
+- **Override refusal**: Refuses to run when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, or Bedrock/Vertex/Foundry env overrides are set, preventing accidental API billing (override with `GAUSS_CLAUDE_CODE_ALLOW_OVERRIDES=1`).
+- **Usage-credit overage guard**: If Claude Code emits `rate_limit_event` with `isUsingOverage: true`, Gauss fails closed unless `GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1` is explicitly set.
+
+### Drop-in CLI usage (`gauss-claude`)
+
+```sh
+gauss-claude -p "Fix the failing parser tests" \
+  --model <model-id> \
+  --effort medium \
+  --no-session-persistence \
+  --output-format json
+```
+
+Supported Claude Code flags include `-p/--print`, `--model`, `--effort`, `--output-format text|json|stream-json`, `-c/--continue`, `--resume`, `--no-session-persistence`, `--max-turns`, `--system-prompt`, `--system-prompt-file`, `--append-system-prompt`, `--bare`, and `--add-dir`.
+
+---
+
+## 2. Antigravity Compatibility Shim (`--provider agy` / `gauss-agy`)
+
+### How it works (ACP loopback MCP bridge — primary)
+
+- Creates a minimal ephemeral bridge agent (`tools: []`, `excludeDefaultComponents: true`, `commandExecutionPolicy: off`) removed automatically when the session closes.
+- Starts a per-session loopback HTTP JSON-RPC MCP server on `127.0.0.1` authenticated by a 32-byte random Bearer token compared in constant time (`crypto.timingSafeEqual` over SHA-256 digests), with 15-second keepalive flushes during long `bash` commands.
+- Spawns `agy acp --agent gauss-bridge --process-per-session --disable-telemetry`, negotiates ACP v1 with empty `clientCapabilities` (zero native fs/terminal exposure), sets `model` and `effort` via `session/set_config_option`, and intercepts every `tools/call` so Gauss executes `bash` directly through its own executor, output budgeter, and meter.
+- Auto-denies any `session/request_permission` prompt that does not target Gauss's own `gauss-tools` MCP server.
+
+### Headless fallback
+
+Set `GAUSS_AGY_TRANSPORT=headless` to use `agy -p --input-format stream-json --output-format stream-json` instead of ACP. Gauss never passes `--dangerously-skip-permissions`.
+
+### Drop-in CLI usage (`gauss-agy`)
+
+```sh
+gauss-agy -p "Audit src/ for unhandled rejections" \
+  --model <model-id> \
+  --effort high \
+  --output-format stream-json
+```
+
+Supported Antigravity flags include `-p/--print`, `--model`, `--effort`, `--conversation` / `-r`, `--input-format stream-json`, `--output-format text|json|stream-json`, `--print-timeout`, and `--mode`.
+
+---
+
+## 3. Pi & ParetoBench Compatibility (`--mode json`)
+
+Passing `--mode json` emits a Pi-compatible `agent_end` JSONL event on stdout containing assistant messages, tool calls, and exact token accounting (`input`, `cacheRead`, `cacheWrite`, `output`, `reasoning`), allowing direct A/B benchmarking against Pi and Steak Pi.
+
+---
+
+## 4. Workspace Context Compatibility
+
+In trusted directories (`gauss trust <dir>` or `--trust-cwd`, disabled by `--bare`), Gauss reads:
+- `AGENTS.md`
+- `CLAUDE.md`
+- `.claude/skills/*/SKILL.md`
+- `.gemini/skills/*/SKILL.md`

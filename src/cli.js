@@ -1,0 +1,589 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import {
+  configPath, loadConfig, packageVersion, readJsonSafe,
+  requireRoute, saveConfigPatch, sessionsRoot, trustDir,
+} from "./config.js";
+import { GaussAgent, newSessionId } from "./agent.js";
+import { createProvider, SUPPORTED_PROVIDERS } from "./providers/index.js";
+import { checkClaudeAuth } from "./providers/claude-code/index.js";
+import { listAgyModels } from "./providers/agy/index.js";
+import { loadWorkspaceContext } from "./compat/workspace.js";
+import { emitStreamJsonEvent, formatClaudeJson, formatPiAgentEnd } from "./compat/formats.js";
+import { runContextCli } from "./context-cli.js";
+import { runInteractive } from "./interactive.js";
+import {
+  checkForUpdate, cleanupStaleRollback, defaultInstallDir, formatUpdateNotice, recordNoticeShown,
+  rollbackInstall, setAutoUpdate, setSkippedVersion, shouldCheckAutomatically,
+  shouldShowNotice,
+} from "./updates.js";
+
+/**
+ * Gauss CLI + drop-in compatibility flag parser for Claude Code (`gauss-claude`),
+ * Antigravity (`gauss-agy`), and Pi/ParetoBench (`--mode json`).
+ */
+
+export function parseArgs(argv, { compatMode = "gauss" } = {}) {
+  const opts = {
+    compatMode,
+    subcommand: "",
+    subArgs: [],
+    prompt: "",
+    print: false,
+    provider: "",
+    model: "",
+    effort: "",
+    baseUrl: "",
+    apiKeyEnv: "",
+    cwd: process.cwd(),
+    continueLast: false,
+    resumeId: "",
+    persistSession: true,
+    outputFormat: "text", // text | json | stream-json | pi-json
+    inputFormat: "text",  // text | stream-json
+    maxTurns: null,
+    maxOutputTokens: null,
+    contextWindow: null,
+    bashTimeoutS: null,
+    maxOutputChars: null,
+    autoCompact: null,
+    workspaceSnapshot: null,
+    meter: null,
+    bare: false,
+    trustCwd: false,
+    systemPrompt: "",
+    appendSystemPrompt: "",
+    printTimeoutS: 0,
+    help: false,
+    version: false,
+  };
+
+  if (argv[0] && ["ctx", "config", "trust", "doctor", "update", "sessions"].includes(argv[0])) {
+    opts.subcommand = argv[0];
+    opts.subArgs = argv.slice(1);
+    return opts;
+  }
+
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => argv[++i];
+    switch (a) {
+      case "-h":
+      case "--help":
+        opts.help = true;
+        break;
+      case "-v":
+      case "--version":
+        opts.version = true;
+        break;
+      case "-p":
+      case "--print":
+      case "--prompt":
+        opts.print = true;
+        if (argv[i + 1] && !argv[i + 1].startsWith("-")) {
+          opts.prompt = next();
+        }
+        break;
+      case "--provider":
+        opts.provider = next() || "";
+        break;
+      case "-m":
+      case "--model": {
+        const val = next() || "";
+        // Support `provider/model` shorthand if provider wasn't set explicitly
+        const slash = val.indexOf("/");
+        if (!opts.provider && slash > 0 && SUPPORTED_PROVIDERS.includes(val.slice(0, slash))) {
+          opts.provider = val.slice(0, slash);
+          opts.model = val.slice(slash + 1);
+        } else {
+          opts.model = val;
+        }
+        break;
+      }
+      case "--effort":
+      case "--thinking":
+        opts.effort = next() || "";
+        break;
+      case "--base-url":
+      case "--api-base":
+        opts.baseUrl = next() || "";
+        break;
+      case "--api-key-env":
+        opts.apiKeyEnv = next() || "";
+        break;
+      case "--cwd":
+      case "-C":
+        opts.cwd = resolve(next() || process.cwd());
+        break;
+      case "-c":
+      case "--continue":
+        opts.continueLast = true;
+        break;
+      case "-r":
+      case "--resume":
+      case "--conversation":
+        opts.resumeId = next() || "";
+        break;
+      case "--no-session":
+      case "--no-session-persistence":
+        opts.persistSession = false;
+        break;
+      case "--output-format":
+        opts.outputFormat = next() || "text";
+        break;
+      case "--input-format":
+        opts.inputFormat = next() || "text";
+        break;
+      case "--mode": {
+        const m = next() || "";
+        if (m === "json") opts.outputFormat = "pi-json";
+        // Antigravity execution modes (accept-edits, auto, plan) accepted for drop-in compat
+        break;
+      }
+      case "--max-turns":
+        opts.maxTurns = Number(next());
+        break;
+      case "--max-output-tokens":
+        opts.maxOutputTokens = Number(next());
+        break;
+      case "--context-window":
+        opts.contextWindow = Number(next());
+        break;
+      case "--timeout":
+      case "--bash-timeout":
+        opts.bashTimeoutS = Number(next());
+        break;
+      case "--print-timeout": {
+        const raw = next() || "0";
+        const m = /^(\d+)(s|m)?$/.exec(raw);
+        opts.printTimeoutS = m ? Number(m[1]) * (m[2] === "m" ? 60 : 1) : 0;
+        break;
+      }
+      case "--max-output-chars":
+        opts.maxOutputChars = Number(next());
+        break;
+      case "--auto-compact":
+        opts.autoCompact = true;
+        break;
+      case "--no-snapshot":
+        opts.workspaceSnapshot = false;
+        break;
+      case "--no-meter":
+        opts.meter = false;
+        break;
+      case "--bare":
+      case "--no-context-files":
+        opts.bare = true;
+        break;
+      case "--trust-cwd":
+        opts.trustCwd = true;
+        break;
+      case "--system-prompt":
+        opts.systemPrompt = next() || "";
+        break;
+      case "--system-prompt-file": {
+        const p = next();
+        if (p) opts.systemPrompt = readFileSync(p, "utf8");
+        break;
+      }
+      case "--append-system-prompt":
+        opts.appendSystemPrompt = next() || "";
+        break;
+      case "--append-system-prompt-file": {
+        const p = next();
+        if (p) opts.appendSystemPrompt = readFileSync(p, "utf8");
+        break;
+      }
+      // Drop-in Claude Code / Antigravity / Pi compatibility flags accepted cleanly
+      case "--setting-sources":
+      case "--permission-mode":
+      case "--allowedTools":
+      case "--allowed-tools":
+      case "--tools":
+      case "--add-dir":
+      case "--mcp-config":
+      case "--settings":
+      case "--agent":
+      case "--json-schema":
+        next();
+        break;
+      case "--disable-slash-commands":
+      case "--strict-mcp-config":
+      case "--no-chrome":
+      case "--no-skills":
+      case "--no-mcp":
+      case "--no-prompt-templates":
+      case "--offline":
+      case "--verbose":
+      case "--dangerously-skip-permissions":
+      case "-ne":
+        break;
+      default:
+        if (!a.startsWith("-")) positional.push(a);
+        break;
+    }
+  }
+
+  if (!opts.prompt && positional.length > 0) {
+    opts.prompt = positional.join(" ");
+  }
+
+  // Compatibility shim defaults: `gauss-claude` implies provider=claude-code; `gauss-agy` implies provider=agy
+  if (!opts.provider) {
+    if (compatMode === "claude") opts.provider = "claude-code";
+    else if (compatMode === "agy") opts.provider = "agy";
+  }
+
+  return opts;
+}
+
+function printHelp() {
+  process.stdout.write(`gauss ${packageVersion()} — minimal coding-agent harness
+
+Usage:
+  gauss --provider <provider> --model <model> [options]
+  gauss -p "<prompt>" --provider <provider> --model <model> [options]
+  gauss-claude -p "<prompt>" --model <model> [claude-compatible flags]
+  gauss-agy    -p "<prompt>" --model <model> [agy-compatible flags]
+
+Providers:
+  anthropic     Direct Anthropic Messages API (ANTHROPIC_API_KEY)
+  openai        OpenAI Responses API (OPENAI_API_KEY)
+  openai-chat   Any OpenAI-compatible Chat Completions API (--base-url, --api-key-env)
+  gemini        Direct Google Gemini API (GEMINI_API_KEY)
+  claude-code   Claude Code subscription shim (uses local \`claude\` CLI login)
+  agy           Antigravity CLI shim (uses local \`agy\` ACP MCP bridge or headless)
+
+Options:
+  -p, --print [prompt]        Run non-interactively and print final reply
+  --provider <name>           Model provider (no built-in default)
+  -m, --model <id>            Model id (or <provider>/<id>)
+  --effort <level>            Reasoning effort (low|medium|high|xhigh|max)
+  --base-url <url>            Custom API base URL (for openai-chat/openai/anthropic)
+  --api-key-env <VAR>         Env var holding API key
+  -c, --continue              Continue latest session for current directory
+  -r, --resume <id>           Resume session by ID
+  --no-session                Do not persist session metadata
+  --output-format <fmt>       text | json (Claude) | stream-json | pi-json (--mode json)
+  --max-turns <N>             Maximum agent steps per turn (default 100)
+  --auto-compact              Enable automatic zero-cost deterministic compaction
+  --no-snapshot               Disable turn-1 workspace directory header
+  --no-meter                  Disable per-turn context/cost meter line
+  --bare                      Ignore workspace AGENTS.md / CLAUDE.md / skills
+  --trust-cwd                 Allow workspace context files for this run
+
+Subcommands:
+  gauss ctx stat|prune|drop   Inspect or prune $GAUSS_TRANSCRIPT safely
+  gauss config get|set|path   Manage ~/.config/gauss/config.json
+  gauss trust [dir]           Trust a directory for AGENTS.md / CLAUDE.md / skills
+  gauss doctor                Check local runtime and Claude Code / Antigravity shims
+  gauss update [flags]        Check, install, skip, rollback, or toggle auto-updates
+  gauss sessions              List saved sessions
+`);
+}
+
+function findLatestSessionForCwd(cwd, env = process.env) {
+  const root = sessionsRoot(env);
+  try {
+    const dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory());
+    let best = null;
+    let bestTime = 0;
+    for (const d of dirs) {
+      const meta = readJsonSafe(join(root, d.name, "meta.json"), null);
+      if (meta && resolve(meta.cwd || "") === resolve(cwd)) {
+        const t = Date.parse(meta.updatedAt || 0) || statSync(join(root, d.name)).mtimeMs;
+        if (t > bestTime) {
+          bestTime = t;
+          best = d.name;
+        }
+      }
+    }
+    return best;
+  } catch {
+    return null;
+  }
+}
+
+async function runSubcommand(sub, args, env = process.env) {
+  if (sub === "ctx") {
+    const res = runContextCli(args, env);
+    process.stdout.write(`${res.output}\n`);
+    return res.exitCode;
+  }
+  if (sub === "trust") {
+    const target = resolve(args[0] || process.cwd());
+    trustDir(target, env);
+    process.stdout.write(`trusted: ${target}\n`);
+    return 0;
+  }
+  if (sub === "config") {
+    const action = args[0] || "get";
+    if (action === "path") {
+      process.stdout.write(`${configPath(env)}\n`);
+      return 0;
+    }
+    if (action === "set" && args[1] && args[2] !== undefined) {
+      const key = args[1];
+      let val = args[2];
+      if (val === "true") val = true;
+      else if (val === "false") val = false;
+      else if (/^\d+$/.test(val)) val = Number(val);
+      saveConfigPatch({ [key]: val }, env);
+      process.stdout.write(`set ${key}=${JSON.stringify(val)}\n`);
+      return 0;
+    }
+    process.stdout.write(`${JSON.stringify(loadConfig(env), null, 2)}\n`);
+    return 0;
+  }
+  if (sub === "sessions") {
+    const root = sessionsRoot(env);
+    try {
+      const dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).sort((a, b) => b.name.localeCompare(a.name));
+      for (const d of dirs.slice(0, 30)) {
+        const meta = readJsonSafe(join(root, d.name, "meta.json"), {});
+        process.stdout.write(`${d.name}  ${meta.provider || "-"}/${meta.model || "-"}  ${meta.cwd || "-"}\n`);
+      }
+    } catch { /* none */ }
+    return 0;
+  }
+  if (sub === "doctor") {
+    const cfg = loadConfig(env);
+    const cc = checkClaudeAuth({ command: env.GAUSS_CLAUDE_CODE_COMMAND || "claude", env });
+    let agyStatus = "not found";
+    try {
+      const models = listAgyModels({ command: env.GAUSS_AGY_BIN || "agy", env });
+      agyStatus = `ok (${models.length} model(s))`;
+    } catch (err) {
+      agyStatus = `unavailable (${err.message.split("\n")[0]})`;
+    }
+    process.stdout.write([
+      `gauss ${packageVersion()} (node ${process.version})`,
+      `config:      ${configPath(env)}`,
+      `route:       ${cfg.provider || "(unset)"} / ${cfg.model || "(unset)"}`,
+      `claude-code: ${cc.ok ? "ok" : `unavailable (${cc.detail.split("\n")[0]})`}`,
+      `agy:         ${agyStatus}`,
+    ].join("\n") + "\n");
+    return 0;
+  }
+  if (sub === "update") {
+    if (args.includes("--auto")) {
+      const idx = args.indexOf("--auto");
+      const mode = args[idx + 1] || "status";
+      if (mode === "on") {
+        setAutoUpdate(true, env);
+        process.stdout.write("automatic updates: on\n");
+        return 0;
+      }
+      if (mode === "off") {
+        setAutoUpdate(false, env);
+        process.stdout.write("automatic updates: off\n");
+        return 0;
+      }
+      const cfg = loadConfig(env);
+      process.stdout.write(`automatic updates: ${cfg.updates?.auto ? "on" : "off"}\n`);
+      return 0;
+    }
+    if (args.includes("--rollback")) {
+      rollbackInstall(defaultInstallDir(env), env);
+      process.stdout.write("rolled back to previous version\n");
+      return 0;
+    }
+    const res = await checkForUpdate({ force: true, env });
+    if (args.includes("--skip")) {
+      if (!res.latest) {
+        process.stderr.write("No newer release found to skip.\n");
+        return 1;
+      }
+      setSkippedVersion(res.latest, env);
+      process.stdout.write(`skipped version ${res.latest}\n`);
+      return 0;
+    }
+    if (args.includes("--check")) {
+      if (!res.ok) {
+        process.stderr.write(`update check failed: ${res.error}\n`);
+        return 1;
+      }
+      if (res.available) {
+        process.stdout.write(`update available: ${res.current} -> ${res.latest}\n`);
+        return 10;
+      }
+      process.stdout.write(`up to date (${res.current})\n`);
+      return 0;
+    }
+    if (!res.ok) {
+      process.stderr.write(`update check failed: ${res.error}\n`);
+      return 1;
+    }
+    if (!res.available) {
+      process.stdout.write(`gauss ${res.current} is already up to date.\n`);
+      return 0;
+    }
+    process.stdout.write(`gauss ${res.current} -> ${res.latest}\n`);
+    if (res.notes) process.stdout.write(`${res.notes.split("\n").slice(0, 6).join("\n")}\n`);
+    process.stdout.write("Run `curl -fsSL https://raw.githubusercontent.com/michael-berardi/gauss/main/scripts/install.sh | sh` or `npm install -g gauss-harness@latest` to install.\n");
+    return 0;
+  }
+  return 2;
+}
+
+async function readStdinAll() {
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export async function runCli(argv, { compatMode = "gauss", env = process.env } = {}) {
+  const opts = parseArgs(argv, { compatMode });
+  if (opts.version) {
+    process.stdout.write(`${packageVersion()}\n`);
+    return 0;
+  }
+  if (opts.help) {
+    printHelp();
+    return 0;
+  }
+  if (opts.subcommand) {
+    return await runSubcommand(opts.subcommand, opts.subArgs, env);
+  }
+
+  cleanupStaleRollback(defaultInstallDir(env));
+
+  const cfg = loadConfig(env);
+  const resolved = {
+    provider: opts.provider || cfg.provider,
+    model: opts.model || cfg.model,
+    effort: opts.effort || cfg.effort,
+    baseUrl: opts.baseUrl || cfg.baseUrl,
+    apiKeyEnv: opts.apiKeyEnv || cfg.apiKeyEnv,
+    maxTurns: opts.maxTurns ?? cfg.maxTurns,
+    maxOutputTokens: opts.maxOutputTokens ?? cfg.maxOutputTokens,
+    contextWindow: opts.contextWindow ?? cfg.contextWindow,
+    bashTimeoutS: opts.bashTimeoutS ?? cfg.bashTimeoutS,
+    maxOutputChars: opts.maxOutputChars ?? cfg.maxOutputChars,
+    autoCompact: opts.autoCompact ?? cfg.autoCompact,
+    workspaceSnapshot: opts.workspaceSnapshot ?? cfg.workspaceSnapshot,
+    meter: opts.meter ?? cfg.meter,
+  };
+
+  requireRoute(resolved);
+
+  const providerOpts = { env };
+  if (resolved.baseUrl) providerOpts.baseUrl = resolved.baseUrl;
+  if (resolved.apiKeyEnv) providerOpts.apiKeyEnv = resolved.apiKeyEnv;
+  const provider = createProvider(resolved.provider, providerOpts);
+
+  let sessionId = opts.resumeId || "";
+  if (!sessionId && opts.continueLast) {
+    sessionId = findLatestSessionForCwd(opts.cwd, env) || "";
+  }
+  const resuming = Boolean(sessionId);
+  if (!sessionId) sessionId = newSessionId();
+
+  const extraContext = loadWorkspaceContext(opts.cwd, {
+    allowUntrusted: opts.trustCwd,
+    bare: opts.bare,
+    env,
+  });
+
+  const agent = new GaussAgent({
+    provider,
+    model: resolved.model,
+    effort: resolved.effort,
+    cwd: opts.cwd,
+    sessionId,
+    persistSession: opts.persistSession,
+    systemPrompt: opts.systemPrompt || undefined,
+    appendPrompt: opts.appendSystemPrompt || undefined,
+    extraContext,
+    maxTurns: resolved.maxTurns,
+    maxOutputTokens: resolved.maxOutputTokens,
+    contextWindow: resolved.contextWindow,
+    bashTimeoutS: resolved.bashTimeoutS,
+    maxOutputChars: resolved.maxOutputChars,
+    autoCompact: resolved.autoCompact,
+    workspaceSnapshot: resolved.workspaceSnapshot,
+    meter: resolved.meter,
+    rates: cfg.rates,
+    env,
+    onEvent(ev) {
+      if (opts.outputFormat === "stream-json") {
+        emitStreamJsonEvent((s) => process.stdout.write(s), ev);
+      }
+    },
+  });
+
+  if (resuming) agent.loadSession();
+
+  // Headless print mode
+  if (opts.print || opts.prompt) {
+    let promptText = opts.prompt;
+    if (!promptText && !process.stdin.isTTY) {
+      const stdinText = (await readStdinAll()).trim();
+      if (opts.inputFormat === "stream-json" && stdinText) {
+        // Parse NDJSON user frames (Antigravity / Claude Code stream-json stdin compat)
+        const parts = [];
+        for (const line of stdinText.split(/\r?\n/)) {
+          try {
+            const ev = JSON.parse(line);
+            const content = ev?.message?.content;
+            if (typeof content === "string") parts.push(content);
+            else if (Array.isArray(content)) {
+              for (const b of content) if (b?.type === "text" && b.text) parts.push(b.text);
+            }
+          } catch { /* ignore */ }
+        }
+        promptText = parts.join("\n").trim();
+      } else {
+        promptText = stdinText;
+      }
+    }
+    if (!promptText) {
+      process.stderr.write("error: no prompt provided\n");
+      await agent.close();
+      return 2;
+    }
+
+    const controller = new AbortController();
+    let timer = null;
+    if (opts.printTimeoutS > 0) {
+      timer = setTimeout(() => controller.abort(new Error(`Timed out after ${opts.printTimeoutS}s`)), opts.printTimeoutS * 1000);
+      timer.unref?.();
+    }
+
+    try {
+      const result = await agent.runTurn(promptText, { signal: controller.signal });
+      if (opts.outputFormat === "json") {
+        process.stdout.write(`${formatClaudeJson(result)}\n`);
+      } else if (opts.outputFormat === "pi-json") {
+        process.stdout.write(`${formatPiAgentEnd(result)}\n`);
+      } else if (opts.outputFormat === "stream-json") {
+        process.stdout.write(`${formatClaudeJson(result)}\n`);
+      } else {
+        process.stdout.write(`${result.text}\n`);
+      }
+      return 0;
+    } finally {
+      clearTimeout(timer);
+      await agent.close();
+    }
+  }
+
+  // Interactive REPL + non-blocking background update check
+  const jsonOutput = opts.outputFormat !== "text";
+  let updateNoticePromise = null;
+  if (shouldCheckAutomatically({ env, headless: false, jsonOutput })) {
+    updateNoticePromise = checkForUpdate({ env }).catch(() => null);
+  }
+
+  await runInteractive({ agent, opts: resolved });
+
+  if (updateNoticePromise) {
+    const upd = await Promise.race([updateNoticePromise, new Promise((r) => setTimeout(() => r(null), 500))]);
+    if (upd?.available && shouldShowNotice({ latest: upd.latest, env })) {
+      recordNoticeShown(upd.latest, { env });
+      process.stderr.write(`\n${formatUpdateNotice({ latest: upd.latest, current: upd.current })}\n`);
+    }
+  }
+  return 0;
+}

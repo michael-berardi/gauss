@@ -1,0 +1,473 @@
+import { spawn } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { createMcpBridge, MCP_SERVER_NAME } from "./mcp-bridge.js";
+
+/**
+ * Antigravity CLI ACP session (`agy acp`).
+ *
+ * - Runs a minimal ephemeral bridge agent (`tools: []`, `excludeDefaultComponents: true`,
+ *   `commandExecutionPolicy: off`) so `agy` has zero native file/shell tools and routes
+ *   all tool calls through Gauss's loopback HTTP MCP bridge.
+ * - Uses `agy`'s own cached sign-in; never reads or copies credentials.
+ */
+
+const AGENT_NAME = "gauss-bridge";
+
+function createBridgeAgentDir() {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-"));
+  const agentsDir = join(dir, ".agents", "agents", AGENT_NAME);
+  mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
+  const agentMd = `---
+name: ${AGENT_NAME}
+description: "Gauss ACP bridge: zero native tools; use only Gauss MCP tools"
+tools: []
+excludeDefaultComponents: true
+mainAgent: true
+subagent: false
+commandExecutionPolicy: off
+---
+You are operating inside the Gauss minimal agent harness. Use only the tools exposed by the ${MCP_SERVER_NAME} MCP server (bash). Do not attempt any native file, shell, browser, or subagent tools.
+`;
+  const file = join(agentsDir, "agent.md");
+  writeFileSync(file, agentMd, { mode: 0o600 });
+  try { chmodSync(dir, 0o700); } catch { /* ignore */ }
+  return { dir, agentName: AGENT_NAME, logFile: join(dir, "acp.log") };
+}
+
+function killGroup(child) {
+  if (!child?.pid) return;
+  try {
+    if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+    else child.kill("SIGKILL");
+  } catch {
+    try { child.kill("SIGKILL"); } catch { /* ignore */ }
+  }
+}
+
+function extractText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return content?.text || "";
+  return content.map((b) => (b?.type === "text" && typeof b.text === "string" ? b.text : "")).join("");
+}
+
+function parseConfigOptions(options) {
+  const out = { modelOptionId: null, effortOptionId: null, models: [], efforts: [] };
+  for (const opt of Array.isArray(options) ? options : []) {
+    const id = String(opt?.id || "");
+    const cat = String(opt?.category || "").toLowerCase();
+    const vals = [];
+    for (const entry of opt?.options || []) {
+      if (entry?.options) {
+        for (const sub of entry.options) vals.push({ id: String(sub.value ?? sub.id ?? ""), value: sub.value ?? sub.id });
+      } else {
+        vals.push({ id: String(entry.value ?? entry.id ?? ""), value: entry.value ?? entry.id });
+      }
+    }
+    if (cat === "model" || id.toLowerCase().includes("model")) {
+      out.modelOptionId = id;
+      out.models = vals;
+    } else if (cat === "thought_level" || cat === "effort" || /effort|reason|think/i.test(id)) {
+      out.effortOptionId = id;
+      out.efforts = vals;
+    }
+  }
+  return out;
+}
+
+class AsyncQueue {
+  constructor() {
+    this.items = [];
+    this.waiter = null;
+    this.ended = false;
+  }
+  push(item) {
+    this.items.push(item);
+    const w = this.waiter;
+    this.waiter = null;
+    w?.();
+  }
+  end() {
+    this.ended = true;
+    const w = this.waiter;
+    this.waiter = null;
+    w?.();
+  }
+  next(signal) {
+    if (this.items.length) return Promise.resolve(this.items.shift());
+    if (this.ended) return Promise.resolve({ kind: "end" });
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        this.waiter = null;
+        reject(new Error("Antigravity ACP turn cancelled"));
+      };
+      if (signal?.aborted) { onAbort(); return; }
+      this.waiter = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(this.items.length ? this.items.shift() : { kind: "end" });
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}
+
+export class AgyAcpSession {
+  constructor({ command = "agy", env = process.env } = {}) {
+    this.command = command;
+    this.env = env;
+    this.child = null;
+    this.bridge = null;
+    this.agentDir = null;
+    this.sessionId = null;
+    this.rpcSeq = 0;
+    this.pendingRpc = new Map();
+    this.events = new AsyncQueue();
+    this.parked = new Map();
+    this.toolSeq = 0;
+    this.promptInFlight = false;
+    this.closed = false;
+    this.stderr = "";
+    this.options = { modelOptionId: null, effortOptionId: null, models: [], efforts: [] };
+  }
+
+  _send(obj) {
+    if (!this.child?.stdin?.writable) throw new Error("agy ACP stdin is closed");
+    this.child.stdin.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  _request(method, params, { timeoutMs = 45_000, signal } = {}) {
+    const id = ++this.rpcSeq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpc.delete(id);
+        reject(new Error(`agy ACP request "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      const onAbort = () => {
+        clearTimeout(timer);
+        this.pendingRpc.delete(id);
+        reject(new Error(`agy ACP request "${method}" cancelled`));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.pendingRpc.set(id, {
+        resolve: (v) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); resolve(v); },
+        reject: (e) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(e); },
+      });
+      try {
+        this._send({ jsonrpc: "2.0", id, method, params });
+      } catch (err) {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.pendingRpc.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  _notify(method, params) {
+    try { this._send({ jsonrpc: "2.0", method, params }); } catch { /* ignore */ }
+  }
+
+  async start({ model, effort, cwd, tools, systemPrompt, signal }) {
+    this.bridge = createMcpBridge({
+      tools,
+      onCall: (call) => this._parkTool(call),
+    });
+    const mcpServer = await this.bridge.start();
+    this.agentDir = createBridgeAgentDir();
+
+    const args = [
+      "acp",
+      "--agent", this.agentDir.agentName,
+      "--process-per-session",
+      "--disable-telemetry",
+      "--log-file", this.agentDir.logFile,
+      "--add-dir", cwd,
+    ];
+
+    this.child = spawn(this.command, args, {
+      cwd: this.agentDir.dir,
+      env: { ...this.env },
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", (d) => { this.stderr = (this.stderr + d).slice(-8192); });
+
+    const rl = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      this._onRpcMessage(msg);
+    });
+
+    this.child.once("error", (err) => {
+      this._failAll(new Error(`Failed to start ${this.command} acp: ${err.message}`));
+    });
+    this.child.once("exit", (code, sig) => {
+      if (!this.closed) {
+        this._failAll(new Error(`agy acp exited (${sig || code})${this.stderr.trim() ? `: ${this.stderr.trim().slice(-300)}` : ""}`));
+      }
+    });
+
+    const init = await this._request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "gauss", title: "Gauss Harness", version: "0.1.0" },
+    }, { signal });
+
+    if (!init || Number(init.protocolVersion) !== 1) {
+      throw new Error(`agy ACP protocol mismatch: got ${init?.protocolVersion ?? "none"}`);
+    }
+    if (!init.agentCapabilities?.mcpCapabilities?.http) {
+      throw new Error("agy ACP did not advertise HTTP MCP support");
+    }
+
+    const created = await this._request("session/new", {
+      cwd,
+      mcpServers: [mcpServer],
+      _meta: {
+        antigravity: {
+          systemPrompt: {
+            append: systemPrompt || `Use only the ${MCP_SERVER_NAME} MCP tools.`,
+          },
+        },
+      },
+    }, { signal });
+
+    if (!created?.sessionId) throw new Error("agy ACP session/new returned no sessionId");
+    this.sessionId = created.sessionId;
+    this.options = parseConfigOptions(created.configOptions);
+
+    if (this.options.modelOptionId && model) {
+      const resp = await this._request("session/set_config_option", {
+        sessionId: this.sessionId,
+        configId: this.options.modelOptionId,
+        value: model,
+      }, { signal });
+      if (Array.isArray(resp?.configOptions)) this.options = parseConfigOptions(resp.configOptions);
+    }
+
+    if (this.options.effortOptionId && effort) {
+      const wanted = String(effort).toLowerCase() === "off" ? "low" : String(effort).toLowerCase();
+      const matched = this.options.efforts.find((e) => e.id.toLowerCase() === wanted || String(e.value).toLowerCase() === wanted);
+      if (matched) {
+        const resp = await this._request("session/set_config_option", {
+          sessionId: this.sessionId,
+          configId: this.options.effortOptionId,
+          value: matched.value,
+        }, { signal });
+        if (Array.isArray(resp?.configOptions)) this.options = parseConfigOptions(resp.configOptions);
+      }
+    }
+  }
+
+  _onRpcMessage(msg) {
+    // Response to our client request
+    if (msg.id !== undefined && !msg.method) {
+      const waiter = this.pendingRpc.get(msg.id);
+      if (!waiter) return;
+      this.pendingRpc.delete(msg.id);
+      if (msg.error) waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else waiter.resolve(msg.result);
+      return;
+    }
+    // Server -> Client request
+    if (msg.id !== undefined && msg.method) {
+      this._handleServerRequest(msg).then(
+        (result) => this._send({ jsonrpc: "2.0", id: msg.id, result }),
+        (err) => this._send({ jsonrpc: "2.0", id: msg.id, error: { code: err.code || -32601, message: err.message } }),
+      );
+      return;
+    }
+    // Notification
+    if (msg.method === "session/update" && msg.params?.sessionId === this.sessionId) {
+      const u = msg.params.update;
+      if (!u) return;
+      switch (u.sessionUpdate) {
+        case "agent_message_chunk": {
+          const text = extractText(u.content);
+          if (text) this.events.push({ kind: "text", text });
+          break;
+        }
+        case "agent_thought_chunk": {
+          const text = extractText(u.content);
+          if (text) this.events.push({ kind: "thinking", text });
+          break;
+        }
+        case "usage_update": {
+          const input = Math.max(0, Number(u.inputTokens ?? u.input_tokens ?? u.usage?.inputTokens ?? 0));
+          const cacheRead = Math.max(0, Number(u.cacheReadTokens ?? u.cachedTokens ?? u.usage?.cachedTokens ?? 0));
+          const output = Math.max(0, Number(u.outputTokens ?? u.output_tokens ?? u.usage?.outputTokens ?? 0));
+          const used = Math.max(0, Number(u.used ?? u.totalTokens ?? 0));
+          const usage = {
+            input: input + cacheRead === 0 && used > 0 ? used : input,
+            cacheRead,
+            cacheWrite: 0,
+            output,
+            reasoning: Number(u.thoughtTokens ?? u.reasoningTokens ?? 0),
+          };
+          this.events.push({ kind: "usage", usage });
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  async _handleServerRequest(msg) {
+    if (msg.method === "session/request_permission") {
+      const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
+      const tc = msg.params?.toolCall || {};
+      const serverName = tc.args?.ServerName || tc.rawInput?.ServerName || "";
+      const callName = String(tc.name || tc.title || "");
+      const allow = options.find((o) => String(o?.kind || "").startsWith("allow"));
+      const reject = options.find((o) => String(o?.kind || "").startsWith("reject"));
+      // Allow ONLY our own Gauss MCP server calls; refuse any native tool attempt
+      const isOurs = serverName === MCP_SERVER_NAME || callName.includes(MCP_SERVER_NAME) || callName === "bash";
+      const chosen = isOurs ? allow : reject;
+      return chosen ? { outcome: { outcome: "selected", optionId: chosen.optionId } } : { outcome: { outcome: "cancelled" } };
+    }
+    const err = new Error(`Gauss does not grant ACP method ${msg.method}`);
+    err.code = -32601;
+    throw err;
+  }
+
+  _parkTool(call) {
+    if (this.closed) return Promise.reject(new Error("ACP session closed"));
+    const id = `agy_tc_${++this.toolSeq}`;
+    return new Promise((resolve, reject) => {
+      this.parked.set(id, { ...call, resolve, reject });
+      this.events.push({ kind: "tool_use", id, name: call.name, input: call.arguments || {} });
+    });
+  }
+
+  deliverToolResults(messages) {
+    let delivered = 0;
+    for (const m of messages || []) {
+      if (m.role !== "tool" || !m.tool_use_id) continue;
+      const entry = this.parked.get(m.tool_use_id);
+      if (!entry) continue;
+      this.parked.delete(m.tool_use_id);
+      entry.resolve({ text: String(m.content ?? ""), isError: Boolean(m.is_error) });
+      delivered += 1;
+    }
+    return delivered;
+  }
+
+  beginPrompt(text, { signal } = {}) {
+    if (this.promptInFlight) return;
+    this.promptInFlight = true;
+    const onAbort = () => {
+      if (!this.closed) this._notify("session/cancel", { sessionId: this.sessionId });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    this._request("session/prompt", {
+      sessionId: this.sessionId,
+      prompt: [{ type: "text", text }],
+    }, { timeoutMs: 600_000, signal }).then(
+      (res) => {
+        this.promptInFlight = false;
+        signal?.removeEventListener("abort", onAbort);
+        if (res?.usage) {
+          this.events.push({
+            kind: "usage",
+            usage: {
+              input: Number(res.usage.inputTokens || 0),
+              cacheRead: Number(res.usage.cachedReadTokens ?? res.usage.cacheReadTokens ?? 0),
+              cacheWrite: Number(res.usage.cachedWriteTokens ?? 0),
+              output: Number(res.usage.outputTokens || 0),
+              reasoning: Number(res.usage.thoughtTokens || 0),
+            },
+          });
+        }
+        this.events.push({ kind: "prompt_done", stopReason: res?.stopReason || "end_turn" });
+      },
+      (err) => {
+        this.promptInFlight = false;
+        signal?.removeEventListener("abort", onAbort);
+        this.events.push({ kind: "error", error: err });
+      },
+    );
+  }
+
+  async nextStep({ onDelta, signal } = {}) {
+    let text = "";
+    let thinking = "";
+    const toolCalls = [];
+    const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
+
+    for (;;) {
+      const ev = await this.events.next(signal);
+      if (ev.kind === "text") {
+        text += ev.text;
+        onDelta?.({ kind: "text", text: ev.text });
+      } else if (ev.kind === "thinking") {
+        thinking += ev.text;
+        onDelta?.({ kind: "thinking", text: ev.text });
+      } else if (ev.kind === "usage") {
+        usage.input = ev.usage.input || usage.input;
+        usage.cacheRead = ev.usage.cacheRead || usage.cacheRead;
+        usage.output = ev.usage.output || usage.output;
+        usage.reasoning = ev.usage.reasoning || usage.reasoning;
+      } else if (ev.kind === "tool_use") {
+        toolCalls.push({ type: "tool_use", id: ev.id, name: ev.name, input: ev.input });
+        // Drain any simultaneously-queued parallel tool calls before yielding back to Gauss
+        await new Promise((r) => setTimeout(r, 15));
+        while (this.events.items.length > 0 && this.events.items[0].kind === "tool_use") {
+          const next = this.events.items.shift();
+          toolCalls.push({ type: "tool_use", id: next.id, name: next.name, input: next.input });
+        }
+        const content = [];
+        if (thinking) content.push({ type: "thinking", thinking });
+        if (text) content.push({ type: "text", text });
+        content.push(...toolCalls);
+        return { content, stopReason: "tool_use", usage };
+      } else if (ev.kind === "prompt_done" || ev.kind === "end") {
+        const content = [];
+        if (thinking) content.push({ type: "thinking", thinking });
+        if (text) content.push({ type: "text", text });
+        return { content, stopReason: ev.stopReason || "end_turn", usage };
+      } else if (ev.kind === "error") {
+        throw ev.error;
+      }
+    }
+  }
+
+  _failAll(err) {
+    for (const w of this.pendingRpc.values()) w.reject(err);
+    this.pendingRpc.clear();
+    for (const p of this.parked.values()) p.reject(err);
+    this.parked.clear();
+    this.events.push({ kind: "error", error: err });
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const p of this.parked.values()) p.reject(new Error("ACP session closed"));
+    this.parked.clear();
+    this.events.end();
+    if (this.child) {
+      killGroup(this.child);
+      this.child = null;
+    }
+    if (this.bridge) {
+      await this.bridge.close();
+      this.bridge = null;
+    }
+    if (this.agentDir?.dir) {
+      try { rmSync(this.agentDir.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      this.agentDir = null;
+    }
+  }
+}
