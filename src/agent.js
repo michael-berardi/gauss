@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BASH_TOOL, buildSystemPrompt, buildWorkspaceHeader } from "./prompt.js";
-import { runBashBatch } from "./tool-bash.js";
+import { runBashBatch, runBashTool } from "./tool-bash.js";
 import { TranscriptStore, estimateTokens } from "./transcript.js";
 import { compactDeterministic, compactOverflow } from "./compact.js";
 import { addTurnUsage, emptyUsage, formatMeterLine } from "./meter.js";
@@ -10,10 +10,12 @@ import { sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
 
 /**
  * Core minimal agent loop.
- * - Single `bash` tool with concurrent parallel execution when multiple calls are emitted.
+ * - Lean single `bash` tool by default, with optional custom tools + parallel execution.
  * - Model-editable `transcript.json` with atomic reload & `last_good` crash rollback.
  * - Zero-LLM-cost deterministic overflow compaction.
  * - Compact per-turn meter appended on multi-turn work (never bloats turn 1).
+ * - Optional lifecycle hooks (beforeToolCall, afterToolResult, transformContext, resolveTurn),
+ *   mid-turn steering (`steer`), and cooperative cancellation (`abort`) for embedded hosts.
  */
 
 export function newSessionId() {
@@ -68,6 +70,29 @@ export function extractAssistantText(content) {
     .join("");
 }
 
+function isAbortError(_err, signal) {
+  // Only this turn's own signal means "the host stopped it". A provider error whose text happens to say "aborted" or
+  // "canceled" is a failure: it must reach onProviderError and the caller, never read as a silent stop.
+  return Boolean(signal?.aborted);
+}
+
+/** Retries a host may take after provider errors without spending turns; past it they count, so a turn always ends. */
+const MAX_FREE_RECOVERIES = 16;
+
+async function runPool(items, concurrency, fn) {
+  const results = new Array(items.length);
+  const limit = Math.max(1, Math.min(concurrency || 1, items.length || 1));
+  let cursor = 0;
+  async function worker() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
+}
+
 export class GaussAgent {
   constructor({
     provider,
@@ -83,17 +108,25 @@ export class GaussAgent {
     tools = [BASH_TOOL],
     maxTurns = 100,
     maxOutputTokens = 16384,
-    contextWindow = 200000,
-    explicitContextWindow = false,
+    contextWindow,
+    explicitContextWindow,
     bashTimeoutS = 120,
     maxOutputChars = 12000,
     maxParallelTools = 6,
+    serialTools = false,
     autoCompact = false,
+    workspaceHeader = true,
     workspaceSnapshot = true,
     meter = true,
     rates = null,
     env = process.env,
     onEvent = () => {},
+    executeTool = null,
+    beforeToolCall = null,
+    afterToolResult = null,
+    transformContext = null,
+    resolveTurn = null,
+    onProviderError = null,
   }) {
     this.provider = provider;
     this.model = model;
@@ -108,20 +141,34 @@ export class GaussAgent {
     this.tools = tools;
     this.maxTurns = maxTurns;
     this.maxOutputTokens = maxOutputTokens;
-    this.contextWindow = contextWindow;
-    this.explicitContextWindow = explicitContextWindow;
+    // A window the host passes is its budget: what a provider reports may lower it, never raise it. `explicitContextWindow`
+    // says otherwise: true pins the window, false makes it only a default.
+    const hostWindow = Number(contextWindow) > 0 ? Number(contextWindow) : 0;
+    this.contextWindow = hostWindow || 200000;
+    this.explicitContextWindow = Boolean(explicitContextWindow);
+    this._contextBudget = hostWindow && explicitContextWindow === undefined ? hostWindow : Infinity;
     this.bashTimeoutS = bashTimeoutS;
     this.maxOutputChars = maxOutputChars;
     this.maxParallelTools = maxParallelTools;
+    this.serialTools = serialTools;
     this.autoCompact = autoCompact;
+    this.workspaceHeader = workspaceHeader;
     this.workspaceSnapshot = workspaceSnapshot;
     this.meter = meter;
     this.rates = rates;
     this.env = env;
     this.onEvent = onEvent;
+    this.executeTool = executeTool;
+    this.beforeToolCall = beforeToolCall;
+    this.afterToolResult = afterToolResult;
+    this.transformContext = transformContext;
+    this.resolveTurn = resolveTurn;
+    this.onProviderError = onProviderError;
 
-    mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
-    mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
+    if (this.persistSession) {
+      mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
+      mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
+    }
 
     this.transcript = new TranscriptStore(this.sessionDir);
     this.usage = emptyUsage();
@@ -130,13 +177,15 @@ export class GaussAgent {
     this._lastCompactionTokens = 0;
     this._lastCompactionMsgCount = 0;
     this.pendingNotes = [];
+    this.steeredQueue = [];
+    this.activeAbort = null;
     this.startedAt = Date.now();
   }
 
   _adoptContextWindow(reported) {
     const n = Number(reported || 0);
     if (!Number.isFinite(n) || n <= 0) return;
-    if (!this.explicitContextWindow) this.contextWindow = Math.floor(n);
+    if (!this.explicitContextWindow) this.contextWindow = Math.min(Math.floor(n), this._contextBudget);
   }
 
   _compactionCooledDown(localTokens) {
@@ -147,8 +196,17 @@ export class GaussAgent {
     return grownTokens < minTokenGrowth && grownMsgs < 8;
   }
 
+  _saveTranscript(opts) {
+    if (!this.persistSession) return 0;
+    mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
+    return this.transcript.save(opts);
+  }
+
   loadSession() {
-    const ok = this.transcript.loadExisting();
+    if (!this.persistSession) return false;
+    // An unreadable transcript (a bad edit, then a crash) falls back to the last good copy rather than to nothing.
+    const ok = this.transcript.loadExisting()
+      || (existsSync(this.transcript.file) && this.transcript.rollbackToLastGood());
     const meta = readJsonSafe(this.metaFile, null);
     if (meta && typeof meta === "object") {
       if (meta.usage) this.usage = { ...emptyUsage(), ...meta.usage };
@@ -163,7 +221,7 @@ export class GaussAgent {
     writeJsonAtomic(this.metaFile, {
       sessionId: this.sessionId,
       cwd: this.cwd,
-      provider: this.provider.name,
+      provider: this.provider?.name || "",
       model: this.model,
       effort: this.effort,
       updatedAt: new Date().toISOString(),
@@ -172,28 +230,167 @@ export class GaussAgent {
     });
   }
 
-  compactNow() {
-    const res = compactDeterministic(this.transcript.messages);
+  /** Queue a user message to be injected into the active turn before the next model call. */
+  steer(text, images = []) {
+    const parts = [];
+    if (text) parts.push({ type: "text", text: String(text) });
+    for (const img of images || []) parts.push(img);
+    if (parts.length > 0) this.steeredQueue.push(parts);
+  }
+
+  /** Move queued steered messages into the conversation, in the order they were sent. Returns how many. */
+  _drainSteered() {
+    const queued = this.steeredQueue.splice(0);
+    for (const parts of queued) {
+      this.transcript.messages.push({ role: "user", content: parts, timestamp: Date.now() });
+      this.onEvent({ type: "steered", parts });
+    }
+    return queued.length;
+  }
+
+  /** Cancel the active turn cooperatively. */
+  abort(reason = new Error("Aborted")) {
+    if (this.activeAbort && !this.activeAbort.signal.aborted) {
+      this.activeAbort.abort(reason);
+      return true;
+    }
+    return false;
+  }
+
+  compactNow({ targetTokens } = {}) {
+    const tokensBefore = Math.max(this.lastContextTokens, estimateTokens(this.transcript.messages, this.systemPrompt));
+    const res = targetTokens
+      ? compactOverflow(this.transcript.messages, { targetTokens, systemPrompt: this.systemPrompt })
+      : compactDeterministic(this.transcript.messages);
     if (res.prunedCount > 0) {
       this.transcript.messages = res.messages;
-      this.transcript.save({ good: true });
-      const afterTokens = estimateTokens(this.transcript.messages, this.systemPrompt);
-      if (!this.provider?.stateful) this.lastContextTokens = afterTokens;
-      this._lastCompactionTokens = afterTokens;
+      this._saveTranscript({ good: true });
+      const tokensAfter = estimateTokens(this.transcript.messages, this.systemPrompt);
+      if (!this.provider?.stateful) this.lastContextTokens = tokensAfter;
+      this._lastCompactionTokens = tokensAfter;
       this._lastCompactionMsgCount = this.transcript.messages.length;
-      this.onEvent({ type: "compaction", stage: 1, prunedCount: res.prunedCount, savedChars: res.savedChars });
+      this.onEvent({
+        type: "compaction",
+        stage: res.stage ?? 1,
+        prunedCount: res.prunedCount,
+        savedChars: res.savedChars,
+        tokensBefore,
+        tokensAfter,
+      });
+      return { ...res, tokensBefore, tokensAfter };
     }
-    return res;
+    return { ...res, tokensBefore, tokensAfter: tokensBefore };
+  }
+
+  _bashOptions(signal) {
+    return {
+      cwd: this.cwd,
+      outDir: this.outDir,
+      turn: this.usage.turns,
+      defaultTimeoutS: this.bashTimeoutS,
+      maxOutputChars: this.maxOutputChars,
+      sessionDir: this.sessionDir,
+      transcriptPath: this.transcript.file,
+      env: this.env,
+      signal,
+    };
+  }
+
+  async _executeCustomTool(tc, toolsByName, signal, callIndex = 0) {
+    const t0 = Date.now();
+    const ctx = {
+      agent: this,
+      cwd: this.cwd,
+      sessionId: this.sessionId,
+      sessionDir: this.sessionDir,
+      signal,
+    };
+
+    // A stopped turn runs nothing more: calls still queued behind maxParallelTools (or behind a slow approval in
+    // beforeToolCall) must not take effect after abort().
+    const notRun = () => ({ output: "[not run: the turn was stopped]", isError: true, durationMs: Date.now() - t0, outPath: "" });
+    if (signal?.aborted) return notRun();
+    if (tc.inputError) return badInput(tc);
+
+    let input = tc.input || {};
+    if (this.beforeToolCall) {
+      try {
+        const verdict = await this.beforeToolCall({ id: tc.id, name: tc.name, input }, ctx);
+        if (verdict && verdict.block) {
+          return {
+            output: verdict.reason || `Blocked by guard: ${tc.name}`,
+            isError: true,
+            durationMs: Date.now() - t0,
+            outPath: "",
+          };
+        }
+        if (verdict && verdict.input && typeof verdict.input === "object") {
+          input = verdict.input;
+        }
+      } catch (err) {
+        return {
+          output: err?.message || String(err),
+          isError: true,
+          durationMs: Date.now() - t0,
+          outPath: "",
+        };
+      }
+    }
+    if (signal?.aborted) return notRun();
+
+    this.onEvent({
+      type: "tool_start",
+      id: tc.id,
+      name: tc.name,
+      args: input,
+      command: tc.name === "bash" ? String(input?.command || "") : undefined,
+    });
+
+    let result;
+    try {
+      let rawResult;
+      const def = toolsByName.get(tc.name);
+      if (typeof def?.execute === "function") {
+        rawResult = await def.execute(tc.id, input, signal, ctx);
+      } else if (typeof this.executeTool === "function") {
+        rawResult = await this.executeTool({ id: tc.id, name: tc.name, input }, ctx);
+      } else if (def && tc.name === "bash") {
+        rawResult = await runBashTool(input, { ...this._bashOptions(signal), callIndex });
+      } else {
+        rawResult = {
+          output: `Unknown tool "${tc.name}".`,
+          isError: true,
+        };
+      }
+      result = normalizeToolOutcome(rawResult, Date.now() - t0);
+    } catch (err) {
+      result = normalizeToolOutcome({ output: err?.message || String(err), isError: true }, Date.now() - t0);
+    }
+
+    if (this.afterToolResult) {
+      try {
+        const adjusted = await this.afterToolResult({ id: tc.id, name: tc.name, input }, result, ctx);
+        if (adjusted) {
+          // A hook may return only what it changes ({ isError: true }, say); the rest of the result stands.
+          const whole = typeof adjusted !== "object" || "output" in adjusted || "content" in adjusted;
+          result = normalizeToolOutcome(whole ? adjusted : { ...result, ...adjusted }, result.durationMs);
+        }
+      } catch {
+        // Keep original tool result if post-hook fails
+      }
+    }
+    return result;
   }
 
   async clearSession() {
     this.transcript.messages = [];
-    this.transcript.save({ good: true });
+    this._saveTranscript({ good: true });
     this.lastContextTokens = 0;
     this.lastCachedPct = 0;
     this._lastCompactionTokens = 0;
     this._lastCompactionMsgCount = 0;
     this.pendingNotes = [];
+    this.steeredQueue = [];
     this.saveMeta();
     if (this.provider?.stateful) {
       await this.provider.close?.();
@@ -202,13 +399,21 @@ export class GaussAgent {
 
   async runTurn(userText, { signal, images = [] } = {}) {
     const turnStart = Date.now();
-    const turnStartIdx = this.transcript.messages.length;
-    const isFirstTurn = turnStartIdx === 0;
+    const isFirstTurn = this.transcript.messages.length === 0;
 
-    // On turn 1, attach the 1-line workspace metadata header to the user message
+    const controller = new AbortController();
+    this.activeAbort = controller;
+    const onExternalAbort = () => controller.abort(signal.reason || new Error("Aborted"));
+    if (signal) {
+      if (signal.aborted) controller.abort(signal.reason || new Error("Aborted"));
+      else signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const activeSignal = controller.signal;
+
+    // On turn 1, optionally attach the 1-line workspace metadata header to the user message
     // (never to system prompt, keeping system prompt 100% cache-immutable).
     const parts = [];
-    if (isFirstTurn) {
+    if (isFirstTurn && this.workspaceHeader) {
       const header = buildWorkspaceHeader(this.cwd, this.transcript.file, {
         includeSnapshot: this.workspaceSnapshot,
       });
@@ -218,252 +423,461 @@ export class GaussAgent {
     }
     for (const img of images) parts.push(img);
 
-    this.transcript.messages.push({ role: "user", content: parts });
-    this.transcript.save({ good: true });
+    const userMsg = { role: "user", content: parts, timestamp: Date.now() };
+    this.transcript.messages.push(userMsg);
+    // Steered in while the host was still setting this turn up: they follow its message and reach the first model call.
+    this._drainSteered();
+    this._saveTranscript({ good: true });
 
     let finalText = "";
     let step = 0;
+    let lastModel = this.model;
+    let lastProvider = this.provider?.name || "";
+    let lastStopReason = "end_turn";
+    let answered = false;
+    let recoveries = 0;
 
-    try {
-    while (step < this.maxTurns) {
-      signal?.throwIfAborted();
-      step += 1;
-
-      // Adopt any external/model edit to transcript.json
-      const editCheck = this.transcript.loadIfEdited();
-      if (editCheck.note) {
-        this.pendingNotes.push(editCheck.note);
-        this.onEvent({ type: "transcript_edited", ...editCheck });
+    // A stopped turn that got no reply leaves no trace, so the next prompt never carries out the cancelled request; any
+    // other ending only needs its tool calls paired. The message is found by identity (or its timestamp, once an adopted
+    // edit has re-read the file), never by position: compaction may have folded the messages before it.
+    const settleTranscript = () => {
+      if (activeSignal.aborted && !answered) {
+        const idx = this.transcript.messages.findLastIndex((m) => m === userMsg || (m?.role === "user" && m.timestamp === userMsg.timestamp));
+        if (idx >= 0) this.transcript.messages.splice(idx, 1);
       }
-
-      // Deterministic compaction when autoCompact is on or nearing context window overflow.
-      // For stateful providers (server-managed conversation history), check local transcript size
-      // so server occupancy never triggers an endless compaction loop on every step.
-      const localTokens = estimateTokens(this.transcript.messages, this.systemPrompt);
-      const estTokens = this.provider?.stateful
-        ? localTokens
-        : Math.max(this.lastContextTokens, localTokens);
-      const overflowLimit = Math.floor(this.contextWindow * 0.90);
-      const autoLimit = Math.floor(this.contextWindow * 0.72);
-      const hardCeiling = Math.floor(this.contextWindow * 0.98);
-      const shouldCompact = estTokens > overflowLimit || (this.autoCompact && estTokens > autoLimit);
-      if (shouldCompact && (estTokens > hardCeiling || !this._compactionCooledDown(localTokens))) {
-        const compacted = compactOverflow(this.transcript.messages, {
-          targetTokens: Math.floor(this.contextWindow * 0.65),
-          systemPrompt: this.systemPrompt,
-        });
-        if (compacted.prunedCount > 0 && (compacted.stage > 1 || compacted.savedChars >= 2000)) {
-          this.transcript.messages = compacted.messages;
-          this.transcript.save({ good: true });
-          const afterTokens = estimateTokens(this.transcript.messages, this.systemPrompt);
-          if (!this.provider?.stateful) this.lastContextTokens = afterTokens;
-          this._lastCompactionTokens = afterTokens;
-          this._lastCompactionMsgCount = this.transcript.messages.length;
-          this.onEvent({ type: "compaction", ...compacted });
-        } else {
-          this._lastCompactionTokens = localTokens;
-          this._lastCompactionMsgCount = this.transcript.messages.length;
-        }
-      }
-
-      // Attach any pending harness notes to the latest tool result or user message (never creating dangling roles)
-      if (this.pendingNotes.length > 0) {
-        const noteBlock = this.pendingNotes.splice(0).join("\n");
-        const last = this.transcript.messages.at(-1);
-        if (last?.role === "tool") {
-          last.content = `${last.content}\n${noteBlock}`;
-        } else if (last?.role === "user" && Array.isArray(last.content)) {
-          last.content.push({ type: "text", text: noteBlock });
-        } else {
-          this.transcript.messages.push({ role: "user", content: [{ type: "text", text: noteBlock }] });
-        }
-      }
-
-      const messagesForModel = loadImageParts(this.transcript.messages);
-      this.onEvent({ type: "turn_start", turn: this.usage.turns + 1, step });
-
-      let response;
-      try {
-        response = await this.provider.complete({
-          systemPrompt: this.systemPrompt,
-          messages: messagesForModel,
-          tools: this.tools,
-          model: this.model,
-          effort: this.effort,
-          maxOutputTokens: this.maxOutputTokens,
-          cwd: this.cwd,
-          signal,
-          onDelta: (delta) => this.onEvent({ type: "delta", ...delta }),
-          onNotice: (text) => this.onEvent({ type: "notice", text }),
-        });
-      } catch (err) {
-        // If the model corrupted transcript.json and the API rejected it, roll back cleanly once
-        if (this.transcript.editPending && this.transcript.rollbackToLastGood()) {
-          this.pendingNotes.push(`[harness] API rejected your edited transcript.json (${err.message}); rolled back to last good state.`);
-          this.onEvent({ type: "transcript_rollback", error: err.message });
-          continue;
-        }
-        throw err;
-      }
-
-      this.transcript.markAccepted();
-      this._adoptContextWindow(response.usage?.contextWindow || this.provider?.contextWindow);
-      const accounted = addTurnUsage(this.usage, response.usage || {}, this.rates);
-      if (accounted.contextTokens > 0) {
-        this.lastContextTokens = accounted.contextTokens;
-        this.lastCachedPct = accounted.cachedPct;
-      }
-
-      const content = Array.isArray(response.content) ? response.content : [];
-      const assistantMsg = { role: "assistant", content };
-      this.transcript.messages.push(assistantMsg);
-
-      const text = extractAssistantText(content);
-      if (text) finalText = text;
-
-      const toolCalls = content.filter((b) => b && b.type === "tool_use");
-      this.onEvent({
-        type: "turn_end",
-        turn: this.usage.turns,
-        stopReason: response.stopReason,
-        usage: response.usage,
-        totalUsage: { ...this.usage },
-        toolCount: toolCalls.length,
-        text,
-        content,
-      });
-
-      if (toolCalls.length === 0) {
-        this.transcript.save({ good: true });
-        this.saveMeta();
-        return {
-          text: finalText,
-          usage: { ...this.usage },
-          turns: this.usage.turns,
-          sessionId: this.sessionId,
-          messages: this.transcript.messages,
-        };
-      }
-
-      // Save before executing tools so the model can inspect/edit transcript.json during bash calls
-      this.transcript.save({ good: true });
-
-      // Tell stateful providers (e.g. Claude Code warm pool) they can pre-warm the next worker while bash runs
-      this.provider.prewarm?.({ model: this.model, effort: this.effort, systemPrompt: this.systemPrompt, tools: this.tools });
-
-      const bashCalls = [];
-      const nonBashResults = new Map();
-
-      for (let i = 0; i < toolCalls.length; i++) {
-        const tc = toolCalls[i];
-        this.usage.tools += 1;
-        if (tc.name === "bash") {
-          bashCalls.push({ index: i, tc, args: tc.input || {} });
-        } else {
-          nonBashResults.set(i, {
-            output: `Unknown tool "${tc.name}". Only \`bash\` is available.`,
-            isError: true,
-            outPath: "",
-          });
-        }
-      }
-
-      const batchResults = await runBashBatch(
-        bashCalls.map((b) => ({ args: b.args })),
-        {
-          cwd: this.cwd,
-          outDir: this.outDir,
-          turn: this.usage.turns,
-          defaultTimeoutS: this.bashTimeoutS,
-          maxOutputChars: this.maxOutputChars,
-          maxConcurrency: this.maxParallelTools,
-          sessionDir: this.sessionDir,
-          transcriptPath: this.transcript.file,
-          env: this.env,
-          signal,
-          onStart: (cmd, callIndex) => this.onEvent({ type: "tool_start", name: "bash", command: cmd, id: bashCalls[callIndex]?.tc.id }),
-        },
-      );
-
-      const allResults = new Array(toolCalls.length);
-      bashCalls.forEach((b, j) => { allResults[b.index] = batchResults[j]; });
-      for (const [idx, res] of nonBashResults.entries()) allResults[idx] = res;
-
-      // Append tool results in exact tool_use order; attach the 1-line compact meter to the last result
-      const meterLine = this.meter
-        ? formatMeterLine({
-            turn: this.usage.turns,
-            contextTokens: this.lastContextTokens || estimateTokens(this.transcript.messages, this.systemPrompt),
-            contextWindow: this.contextWindow,
-            cachedPct: this.lastCachedPct,
-            totalCostUsd: this.usage.costUsd,
-            elapsedMs: Date.now() - turnStart,
-          })
-        : "";
-
-      for (let i = 0; i < toolCalls.length; i++) {
-        const tc = toolCalls[i];
-        const r = allResults[i];
-        const isLast = i === toolCalls.length - 1;
-        const contentText = isLast && meterLine ? `${r.output}\n${meterLine}` : r.output;
-        this.transcript.messages.push({
-          role: "tool",
-          tool_use_id: tc.id,
-          name: tc.name,
-          content: contentText,
-          is_error: Boolean(r.isError),
-          out_path: r.outPath || undefined,
-        });
-        this.onEvent({
-          type: "tool_end",
-          id: tc.id,
-          name: tc.name,
-          exitCode: r.exitCode ?? 0,
-          durationMs: r.durationMs ?? 0,
-          isError: Boolean(r.isError),
-          outPath: r.outPath || "",
-          output: r.output,
-        });
-      }
-
-      // Check if any bash call edited transcript.json mid-turn; if not, persist the new tool results
-      const midEdit = this.transcript.loadIfEdited();
-      if (midEdit.note) {
-        this.pendingNotes.push(midEdit.note);
-        this.onEvent({ type: "transcript_edited", ...midEdit });
-      }
-      this.transcript.save({ good: !this.transcript.editPending });
-      this.saveMeta();
-    }
-
-    // Reached maxTurns
-    this.transcript.save({ good: true });
-    this.saveMeta();
-    return {
-      text: finalText || `[stopped after max turns (${this.maxTurns})]`,
+      this.transcript.repairToolPairs();
+    };
+    const abortedResult = () => ({
+      text: finalText,
       usage: { ...this.usage },
       turns: this.usage.turns,
       sessionId: this.sessionId,
       messages: this.transcript.messages,
-      maxTurnsReached: true,
-    };
-    } catch (err) {
-      // Keep transcript clean on Esc/abort or mid-turn error:
-      // - If aborted before any assistant reply was recorded, drop the unanswered user turn
-      //   so a follow-up prompt never merges and executes the cancelled request.
-      // - Otherwise repair any dangling tool_use blocks so the next API request stays valid.
-      if (signal?.aborted && this.transcript.messages.length === turnStartIdx + 1) {
-        this.transcript.messages.length = turnStartIdx;
-      } else {
-        this.transcript.repairToolPairs();
+      aborted: true,
+      stopReason: "aborted",
+      model: lastModel,
+      provider: lastProvider,
+    });
+
+    try {
+      while (step < this.maxTurns || activeSignal.aborted) {
+        if (activeSignal.aborted) {
+          settleTranscript();
+          this._saveTranscript({ good: true });
+          this.saveMeta();
+          if (signal?.aborted) {
+            signal.throwIfAborted();
+          }
+          return abortedResult();
+        }
+        step += 1;
+
+        // Adopt any external/model edit to transcript.json (persisted sessions only)
+        if (this.persistSession) {
+          const editCheck = this.transcript.loadIfEdited();
+          if (editCheck.note) {
+            this.pendingNotes.push(editCheck.note);
+            this.onEvent({ type: "transcript_edited", ...editCheck });
+          }
+        }
+
+        // Resolve per-step provider/model/systemPrompt/tools when host supplies a router hook
+        let stepProvider = this.provider;
+        let stepModel = this.model;
+        let stepEffort = this.effort;
+        let stepSystemPrompt = this.systemPrompt;
+        let stepTools = this.tools;
+        if (this.resolveTurn) {
+          const resolved = await this.resolveTurn({
+            agent: this,
+            step,
+            provider: stepProvider,
+            model: stepModel,
+            effort: stepEffort,
+            systemPrompt: stepSystemPrompt,
+            tools: stepTools,
+          });
+          if (resolved) {
+            if (resolved.provider) stepProvider = resolved.provider;
+            if (resolved.model) stepModel = resolved.model;
+            if (resolved.effort !== undefined) stepEffort = resolved.effort;
+            if (resolved.systemPrompt !== undefined) stepSystemPrompt = resolved.systemPrompt;
+            if (resolved.tools) stepTools = resolved.tools;
+          }
+        }
+        lastModel = stepModel;
+        lastProvider = stepProvider?.name || "";
+
+        // Deterministic compaction when autoCompact is on or nearing context window overflow.
+        // For stateful providers (server-managed conversation history), check local transcript size
+        // so server occupancy never triggers an endless compaction loop on every step.
+        const localTokens = estimateTokens(this.transcript.messages, stepSystemPrompt);
+        const estTokens = stepProvider?.stateful
+          ? localTokens
+          : Math.max(this.lastContextTokens, localTokens);
+        const overflowLimit = Math.floor(this.contextWindow * 0.90);
+        const autoLimit = Math.floor(this.contextWindow * 0.72);
+        const hardCeiling = Math.floor(this.contextWindow * 0.98);
+        const shouldCompact = estTokens > overflowLimit || (this.autoCompact && estTokens > autoLimit);
+        if (shouldCompact && (estTokens > hardCeiling || !this._compactionCooledDown(localTokens))) {
+          const compacted = compactOverflow(this.transcript.messages, {
+            // The local estimate cannot see tool schemas and undercounts dense text. When the provider reported more than it
+            // predicts, shrink the target by the same ratio, or compaction would believe it already fits and never fold.
+            targetTokens: Math.max(1, Math.floor(this.contextWindow * 0.65 * Math.min(1, localTokens / Math.max(1, estTokens)))),
+            systemPrompt: stepSystemPrompt,
+          });
+          if (compacted.prunedCount > 0 && (compacted.stage > 1 || compacted.savedChars >= 2000)) {
+            const tokensAfter = estimateTokens(compacted.messages, stepSystemPrompt);
+            this.transcript.messages = compacted.messages;
+            if (!stepProvider?.stateful) this.lastContextTokens = tokensAfter;
+            this._lastCompactionTokens = tokensAfter;
+            this._lastCompactionMsgCount = this.transcript.messages.length;
+            this._saveTranscript({ good: true });
+            this.onEvent({ type: "compaction", ...compacted, tokensBefore: estTokens, tokensAfter });
+          } else {
+            this._lastCompactionTokens = localTokens;
+            this._lastCompactionMsgCount = this.transcript.messages.length;
+          }
+        }
+
+        // Attach any pending harness notes to the latest tool result or user message (never creating dangling roles)
+        if (this.pendingNotes.length > 0) {
+          const noteBlock = this.pendingNotes.splice(0).join("\n");
+          const last = this.transcript.messages.at(-1);
+          if (last?.role === "tool") {
+            last.content = `${last.content}\n${noteBlock}`;
+          } else if (last?.role === "user" && Array.isArray(last.content)) {
+            last.content.push({ type: "text", text: noteBlock });
+          } else {
+            this.transcript.messages.push({ role: "user", content: [{ type: "text", text: noteBlock }] });
+          }
+        }
+
+        let messagesForModel = loadImageParts(this.transcript.messages);
+        if (this.transformContext) {
+          const transformed = await this.transformContext(messagesForModel);
+          if (Array.isArray(transformed)) messagesForModel = transformed;
+        }
+        // Stopped while a host hook was running: a provider handed a signal that has already fired may never hear it.
+        if (activeSignal.aborted) continue;
+
+        this.onEvent({ type: "turn_start", turn: this.usage.turns + 1, step, model: stepModel, provider: lastProvider });
+
+        const toolSchemas = (stepTools || []).map((t) => ({
+          name: t.name,
+          description: t.description || "",
+          parameters: t.parameters || { type: "object", properties: {} },
+        }));
+
+        let response;
+        try {
+          response = await stepProvider.complete({
+            systemPrompt: stepSystemPrompt,
+            messages: messagesForModel,
+            tools: toolSchemas,
+            model: stepModel,
+            effort: stepEffort,
+            maxOutputTokens: this.maxOutputTokens,
+            cwd: this.cwd,
+            signal: activeSignal,
+            onDelta: (delta) => this.onEvent({ type: "delta", ...delta }),
+            onNotice: (text) => this.onEvent({ type: "notice", text }),
+          });
+        } catch (err) {
+          if (isAbortError(err, activeSignal)) {
+            settleTranscript();
+            this._saveTranscript({ good: true });
+            this.saveMeta();
+            if (signal?.aborted) throw err;
+            return abortedResult();
+          }
+          // Allow host router (e.g. Carl) to handle silent provider errors by switching to a fallback model mid-turn
+          if (this.onProviderError) {
+            const recovery = await this.onProviderError(err, {
+              step,
+              provider: stepProvider,
+              model: stepModel,
+              effort: stepEffort,
+              systemPrompt: stepSystemPrompt,
+            });
+            if (activeSignal.aborted) continue; // stopped while the host was choosing: the loop head settles it as aborted
+            if (recovery && recovery.retry) {
+              if (recovery.provider) this.provider = recovery.provider;
+              if (recovery.model) this.model = recovery.model;
+              if (recovery.systemPrompt !== undefined) this.systemPrompt = recovery.systemPrompt;
+              // The next model has its own limits: keeping the first one's makes the fallback refuse the request.
+              if (recovery.effort !== undefined) this.effort = recovery.effort;
+              if (recovery.maxOutputTokens > 0) this.maxOutputTokens = recovery.maxOutputTokens;
+              if (recovery.contextWindow > 0) {
+                this.contextWindow = recovery.contextWindow;
+                if (this._contextBudget !== Infinity) this._contextBudget = recovery.contextWindow;
+              }
+              // A call that failed is not a turn: with few turns allowed, the recovery would never get to run.
+              recoveries += 1;
+              if (recoveries <= MAX_FREE_RECOVERIES) step -= 1;
+              continue;
+            }
+          }
+          // If the model corrupted transcript.json and the API rejected it, roll back cleanly once
+          if (this.persistSession && this.transcript.editPending && this.transcript.rollbackToLastGood()) {
+            this.pendingNotes.push(`[harness] API rejected your edited transcript.json (${err.message}); rolled back to last good state.`);
+            this.onEvent({ type: "transcript_rollback", error: err.message });
+            step -= 1; // the rejected call was not a turn either
+            continue;
+          }
+          throw err;
+        }
+
+        this.transcript.markAccepted();
+        this._adoptContextWindow(response.usage?.contextWindow || stepProvider?.contextWindow);
+        // A price the provider reports replaces the one computed from `rates`; the two are never added up.
+        const turnUsage = response.usage || {};
+        const accounted = addTurnUsage(
+          this.usage,
+          turnUsage.costUsd == null && turnUsage.cost > 0 ? { ...turnUsage, costUsd: turnUsage.cost } : turnUsage,
+          this.rates,
+        );
+        if (accounted.contextTokens > 0) {
+          this.lastContextTokens = accounted.contextTokens;
+          this.lastCachedPct = accounted.cachedPct;
+        }
+
+        const content = Array.isArray(response.content) ? response.content : [];
+        lastStopReason = response.stopReason || "end_turn";
+        const assistantMsg = {
+          role: "assistant",
+          content,
+          model: response.model || stepModel,
+          provider: response.provider || lastProvider,
+          timestamp: Date.now(),
+        };
+        this.transcript.messages.push(assistantMsg);
+        answered = true;
+
+        const text = extractAssistantText(content);
+        if (text) finalText = text;
+
+        const toolCalls = content.filter((b) => b && b.type === "tool_use");
+        this.onEvent({
+          type: "turn_end",
+          turn: this.usage.turns,
+          stopReason: lastStopReason,
+          usage: response.usage,
+          totalUsage: { ...this.usage },
+          toolCount: toolCalls.length,
+          text,
+          content,
+          model: assistantMsg.model,
+          provider: assistantMsg.provider,
+        });
+
+        if (toolCalls.length === 0) {
+          if (this._drainSteered() > 0) {
+            this._saveTranscript({ good: true });
+            continue;
+          }
+          this._saveTranscript({ good: true });
+          this.saveMeta();
+          return {
+            text: finalText,
+            usage: { ...this.usage },
+            turns: this.usage.turns,
+            sessionId: this.sessionId,
+            messages: this.transcript.messages,
+            aborted: false,
+            stopReason: lastStopReason,
+            model: assistantMsg.model,
+            provider: assistantMsg.provider,
+          };
+        }
+
+        // Save before executing tools so the model can inspect/edit transcript.json during bash calls
+        this._saveTranscript({ good: true });
+
+        // Tell stateful providers (e.g. Claude Code warm pool) they can pre-warm the next worker while tools run
+        stepProvider.prewarm?.({ model: stepModel, effort: stepEffort, systemPrompt: stepSystemPrompt, tools: toolSchemas });
+
+        const toolsByName = new Map((stepTools || []).map((t) => [t.name, t]));
+        const hasCustomHandlers = Boolean(
+          this.executeTool
+          || this.beforeToolCall
+          || this.afterToolResult
+          || (stepTools || []).some((t) => typeof t?.execute === "function"),
+        );
+
+        let allResults;
+        if (hasCustomHandlers) {
+          for (const _tc of toolCalls) this.usage.tools += 1;
+          const concurrency = this.serialTools ? 1 : this.maxParallelTools;
+          allResults = await runPool(toolCalls, concurrency, (tc, idx) =>
+            this._executeCustomTool(tc, toolsByName, activeSignal, idx),
+          );
+        } else {
+          const bashCalls = [];
+          const nonBashResults = new Map();
+          for (let i = 0; i < toolCalls.length; i++) {
+            const tc = toolCalls[i];
+            this.usage.tools += 1;
+            if (tc.inputError) {
+              nonBashResults.set(i, badInput(tc));
+            } else if (tc.name === "bash" && toolsByName.has("bash")) {
+              // Only a declared `bash` runs: a host that offers no tools must never have one run because a model named it.
+              bashCalls.push({ index: i, tc, args: tc.input || {} });
+            } else {
+              nonBashResults.set(i, {
+                output: `Unknown tool "${tc.name}". ${toolsByName.has("bash") ? "Only \`bash\` is" : "No tool is"} available.`,
+                isError: true,
+                outPath: "",
+              });
+            }
+          }
+
+          if (bashCalls.length > 0) mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
+          const batchResults = await runBashBatch(
+            bashCalls.map((b) => ({ args: b.args })),
+            {
+              ...this._bashOptions(activeSignal),
+              maxConcurrency: this.maxParallelTools,
+              onStart: (cmd, callIndex) => this.onEvent({ type: "tool_start", name: "bash", command: cmd, id: bashCalls[callIndex]?.tc.id }),
+            },
+          );
+
+          allResults = new Array(toolCalls.length);
+          bashCalls.forEach((b, j) => { allResults[b.index] = batchResults[j]; });
+          for (const [idx, res] of nonBashResults.entries()) allResults[idx] = res;
+        }
+
+        // Append tool results in exact tool_use order; attach the 1-line compact meter to the last result
+        const meterLine = this.meter
+          ? formatMeterLine({
+              turn: this.usage.turns,
+              contextTokens: this.lastContextTokens || estimateTokens(this.transcript.messages, stepSystemPrompt),
+              contextWindow: this.contextWindow,
+              cachedPct: this.lastCachedPct,
+              totalCostUsd: this.usage.costUsd,
+              elapsedMs: Date.now() - turnStart,
+            })
+          : "";
+
+        for (let i = 0; i < toolCalls.length; i++) {
+          const tc = toolCalls[i];
+          const r = allResults[i];
+          const isLast = i === toolCalls.length - 1;
+          const contentText = isLast && meterLine ? `${r.output}\n${meterLine}` : r.output;
+          const toolMsg = {
+            role: "tool",
+            tool_use_id: tc.id,
+            name: tc.name,
+            content: contentText,
+            is_error: Boolean(r.isError),
+            out_path: r.outPath || undefined,
+          };
+          if (Array.isArray(r.images) && r.images.length > 0) {
+            toolMsg.images = r.images;
+          }
+          this.transcript.messages.push(toolMsg);
+          this.onEvent({
+            type: "tool_end",
+            id: tc.id,
+            name: tc.name,
+            exitCode: r.exitCode ?? 0,
+            durationMs: r.durationMs ?? 0,
+            isError: Boolean(r.isError),
+            outPath: r.outPath || "",
+            output: r.output,
+            details: r.details,
+          });
+        }
+
+        // If any user message was steered in while tools were running, append it before the next model call
+        this._drainSteered();
+
+        // Check if any bash call edited transcript.json mid-turn; if not, persist the new tool results
+        if (this.persistSession) {
+          const midEdit = this.transcript.loadIfEdited();
+          if (midEdit.note) {
+            this.pendingNotes.push(midEdit.note);
+            this.onEvent({ type: "transcript_edited", ...midEdit });
+          }
+        }
+        this._saveTranscript({ good: !this.transcript.editPending });
+        this.saveMeta();
       }
-      this.transcript.save({ good: true });
+
+      // Reached maxTurns
+      this._saveTranscript({ good: true });
       this.saveMeta();
+      return {
+        text: finalText || `[stopped after max turns (${this.maxTurns})]`,
+        usage: { ...this.usage },
+        turns: this.usage.turns,
+        sessionId: this.sessionId,
+        messages: this.transcript.messages,
+        maxTurnsReached: true,
+        aborted: false,
+        stopReason: lastStopReason,
+        model: lastModel,
+        provider: lastProvider,
+      };
+    } catch (err) {
+      // Keep transcript clean on mid-turn errors, so the next API request stays valid.
+      settleTranscript();
+      try { this._saveTranscript({ good: true }); } catch { /* original error wins */ }
+      try { this.saveMeta(); } catch { /* original error wins */ }
+      // agent.abort() ends a turn with a result, also when the stop surfaced as an error from a host hook.
+      if (activeSignal.aborted && !signal?.aborted) return abortedResult();
       throw err;
+    } finally {
+      if (signal) signal.removeEventListener("abort", onExternalAbort);
+      if (this.activeAbort === controller) this.activeAbort = null;
+      // Messages steered into a turn that stopped or failed stay in the conversation, in the order they were sent. Left in
+      // the queue they would surface inside some later turn, after that turn's own message.
+      if (this._drainSteered() > 0) {
+        try { this._saveTranscript({ good: true }); } catch { /* the turn's own outcome wins */ }
+      }
     }
   }
 
   async close() {
     await this.provider?.close?.();
   }
+}
+
+/** The result of a call whose arguments never parsed: running it with none would do something nobody asked for. */
+function badInput(tc) {
+  return { output: `[not run: ${tc.inputError}]`, isError: true, durationMs: 0, outPath: "" };
+}
+
+function normalizeToolOutcome(raw, durationMs = 0) {
+  if (!raw || typeof raw !== "object") {
+    return { output: String(raw ?? ""), isError: false, durationMs, outPath: "" };
+  }
+  const plain = typeof raw.output === "string" ? raw.output : typeof raw.content === "string" ? raw.content : undefined;
+  if (plain !== undefined) {
+    return {
+      output: plain,
+      isError: Boolean(raw.isError),
+      durationMs: raw.durationMs ?? durationMs,
+      exitCode: raw.exitCode ?? (raw.isError ? 1 : 0),
+      outPath: raw.outPath || "",
+      images: raw.images,
+      details: raw.details,
+    };
+  }
+  if (Array.isArray(raw.content)) {
+    const texts = raw.content.filter((c) => c?.type === "text").map((c) => String(c.text ?? ""));
+    const images = raw.content
+      .filter((c) => c?.type === "image" && c.data)
+      .map((c) => ({ type: "image", mime: c.mime || c.mimeType || "image/png", data: c.data }));
+    return {
+      output: texts.join("\n"),
+      isError: Boolean(raw.isError),
+      durationMs: raw.durationMs ?? durationMs,
+      exitCode: raw.exitCode ?? (raw.isError ? 1 : 0),
+      outPath: raw.outPath || "",
+      images: images.length ? images : undefined,
+      details: raw.details,
+    };
+  }
+  return { output: JSON.stringify(raw), isError: Boolean(raw.isError), durationMs, outPath: "" };
 }

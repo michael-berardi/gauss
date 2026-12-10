@@ -56,6 +56,7 @@ export function createMcpBridge({ tools = [], onCall } = {}) {
       res.writeHead(401, { "www-authenticate": "Bearer" }).end();
       return;
     }
+    req.setEncoding("utf8"); // a character may be split across chunks
     let raw = "";
     for await (const chunk of req) {
       raw += chunk;

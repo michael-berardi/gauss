@@ -16,7 +16,7 @@ import { createMcpBridge, MCP_SERVER_NAME } from "./mcp-bridge.js";
 
 const AGENT_NAME = "gauss-bridge";
 
-function createBridgeAgentDir() {
+function createBridgeAgentDir(toolNames) {
   const dir = mkdtempSync(join(tmpdir(), "gauss-agy-"));
   const agentsDir = join(dir, ".agents", "agents", AGENT_NAME);
   mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
@@ -29,7 +29,7 @@ mainAgent: true
 subagent: false
 commandExecutionPolicy: off
 ---
-You are operating inside the Gauss minimal agent harness. Use only the tools exposed by the ${MCP_SERVER_NAME} MCP server (bash). Do not attempt any native file, shell, browser, or subagent tools.
+You are operating inside the Gauss minimal agent harness. Use only the tools exposed by the ${MCP_SERVER_NAME} MCP server${toolNames.length ? ` (${toolNames.join(", ")})` : ""}. Do not attempt any native file, shell, browser, or subagent tools.
 `;
   const file = join(agentsDir, "agent.md");
   writeFileSync(file, agentMd, { mode: 0o600 });
@@ -45,6 +45,35 @@ function killGroup(child) {
   } catch {
     try { child.kill("SIGKILL"); } catch { /* ignore */ }
   }
+}
+
+/**
+ * True only when an ACP permission request is for one of the tools Gauss itself serves over its loopback MCP bridge.
+ *
+ * A tool name alone proves nothing: agy's native tools may share one ("bash", "edit"), and titles and arguments carry text
+ * the model wrote ("run: echo gauss-tools"). Accepted are the bridge's full wire name, agy's own whole "MCP Tool <name>"
+ * title, or an MCP call naming this server; each with a tool that was declared to the session.
+ */
+export function isDeclaredBridgeCall(toolCall, declaredTools) {
+  if (!toolCall || !declaredTools?.size) return false;
+  const wire = new RegExp(`^mcp_{1,2}${MCP_SERVER_NAME}_{1,2}(.+)$`);
+  const name = typeof toolCall.name === "string" ? toolCall.name.trim() : "";
+  const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+  const args = toolCall.args ?? toolCall.rawInput ?? {};
+  const server = typeof args?.ServerName === "string" ? args.ServerName : "";
+
+  const byName = wire.exec(name);
+  if (byName) return declaredTools.has(byName[1]);
+  if (/^mcp_/i.test(name)) return false; // another MCP server's tool
+  if (server && server !== MCP_SERVER_NAME) return false;
+  const isMcpCall = name ? /^(?:call_mcp_tool|mcp_tool|mcp)$/i.test(name) : /^MCP Tool\b/.test(title);
+  if (server && isMcpCall && typeof args.ToolName === "string") return declaredTools.has(args.ToolName);
+  // agy titles an MCP call "MCP Tool <name>"; only the whole title counts, and never for a differently named tool.
+  if (name && !isMcpCall && !declaredTools.has(name)) return false;
+  const byTitle = /^MCP Tool\s+([A-Za-z0-9_.-]+)$/.exec(title);
+  if (!byTitle) return false;
+  const inner = wire.exec(byTitle[1]);
+  return declaredTools.has(inner ? inner[1] : byTitle[1]);
 }
 
 function extractText(content) {
@@ -127,6 +156,13 @@ class AsyncQueue {
   }
 }
 
+/** The plain text of a user or assistant message. */
+export function messageText(m) {
+  if (typeof m?.content === "string") return m.content;
+  if (!Array.isArray(m?.content)) return "";
+  return m.content.filter((b) => b?.type === "text").map((b) => b.text || "").join("\n");
+}
+
 export class AgyAcpSession {
   constructor({ command = "agy", env = process.env } = {}) {
     this.command = command;
@@ -146,7 +182,9 @@ export class AgyAcpSession {
     this.contextWindow = 0;
     this.lastOccupancy = 0;
     this.closed = false;
+    this.failed = false;
     this.stderr = "";
+    this.declaredTools = new Set();
     this.options = { modelOptionId: null, effortOptionId: null, models: [], efforts: [], contextWindow: 0 };
   }
 
@@ -160,6 +198,7 @@ export class AgyAcpSession {
   }
 
   _request(method, params, { timeoutMs = 45_000, idle = false, isIdlePaused = null, signal } = {}) {
+    if (signal?.aborted) return Promise.reject(new Error(`agy ACP request "${method}" cancelled`)); // its abort event has passed
     const id = ++this.rpcSeq;
     return new Promise((resolve, reject) => {
       let timer = null;
@@ -218,12 +257,13 @@ export class AgyAcpSession {
   }
 
   async start({ model, effort, cwd, tools, systemPrompt, signal }) {
+    this.declaredTools = new Set((tools || []).map((t) => t?.name).filter((n) => typeof n === "string" && n));
     this.bridge = createMcpBridge({
       tools,
       onCall: (call) => this._parkTool(call),
     });
     const mcpServer = await this.bridge.start();
-    this.agentDir = createBridgeAgentDir();
+    this.agentDir = createBridgeAgentDir([...this.declaredTools]);
 
     const args = [
       "acp",
@@ -236,7 +276,7 @@ export class AgyAcpSession {
 
     this.child = spawn(this.command, args, {
       cwd: this.agentDir.dir,
-      env: { ...this.env },
+      env: { ...this.env, STEAK_PI_ACP_HOST: "1", DO_NOT_TRACK: "1" },
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
       windowsHide: true,
@@ -244,6 +284,8 @@ export class AgyAcpSession {
 
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (d) => { this.stderr = (this.stderr + d).slice(-8192); });
+
+    this.child.stdin.on("error", () => {}); // EPIPE from a process that has gone; its exit fails the turn
 
     const rl = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
@@ -337,7 +379,7 @@ export class AgyAcpSession {
       this._handleServerRequest(msg).then(
         (result) => this._send({ jsonrpc: "2.0", id: msg.id, result }),
         (err) => this._send({ jsonrpc: "2.0", id: msg.id, error: { code: err.code || -32601, message: err.message } }),
-      );
+      ).catch(() => {}); // the process is gone: there is nobody to answer
       return;
     }
     // Notification
@@ -385,14 +427,12 @@ export class AgyAcpSession {
   async _handleServerRequest(msg) {
     if (msg.method === "session/request_permission") {
       const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
-      const tc = msg.params?.toolCall || {};
-      const serverName = tc.args?.ServerName || tc.rawInput?.ServerName || "";
-      const callName = String(tc.name || tc.title || "");
-      const allow = options.find((o) => String(o?.kind || "").startsWith("allow"));
-      const reject = options.find((o) => String(o?.kind || "").startsWith("reject"));
-      // Allow ONLY our own Gauss MCP server calls; refuse any native tool attempt
-      const isOurs = serverName === MCP_SERVER_NAME || callName.includes(MCP_SERVER_NAME) || callName === "bash";
-      const chosen = isOurs ? allow : reject;
+      const kind = (o) => String(o?.kind || "");
+      // One call at a time: "always" would outlive the check for the call it answered.
+      const allow = options.find((o) => kind(o) === "allow_once") || options.find((o) => kind(o).startsWith("allow"));
+      const reject = options.find((o) => kind(o).startsWith("reject"));
+      // Allow ONLY our own Gauss MCP server calls (any declared tool); refuse any native or external tool attempt
+      const chosen = isDeclaredBridgeCall(msg.params?.toolCall, this.declaredTools) ? allow : reject;
       return chosen ? { outcome: { outcome: "selected", optionId: chosen.optionId } } : { outcome: { outcome: "cancelled" } };
     }
     const err = new Error(`Gauss does not grant ACP method ${msg.method}`);
@@ -418,17 +458,22 @@ export class AgyAcpSession {
   }
 
   deliverToolResults(messages) {
-    let delivered = 0;
-    for (const m of messages || []) {
-      if (m.role !== "tool" || !m.tool_use_id) continue;
+    const ready = (messages || []).filter((m) => m?.role === "tool" && m.tool_use_id && this.parked.has(m.tool_use_id));
+    // The prompt is still running, so a message sent meanwhile can only reach the model with a tool result.
+    const steered = [];
+    for (let i = (messages || []).length - 1; i >= 0 && messages[i]?.role === "user"; i--) steered.unshift(messageText(messages[i]));
+    const note = steered.filter(Boolean).join("\n\n");
+    ready.forEach((m, i) => {
       const entry = this.parked.get(m.tool_use_id);
-      if (!entry) continue;
       this.parked.delete(m.tool_use_id);
-      entry.resolve({ text: String(m.content ?? ""), isError: Boolean(m.is_error) });
-      delivered += 1;
-    }
-    if (delivered > 0) this._touchRequests();
-    return delivered;
+      const text = String(m.content ?? "");
+      entry.resolve({
+        text: note && i === ready.length - 1 ? `${text}\n\n[New message from the user while you were working]\n${note}` : text,
+        isError: Boolean(m.is_error),
+      });
+    });
+    if (ready.length > 0) this._touchRequests();
+    return ready.length;
   }
 
   async waitUntilReady(signal) {
@@ -590,6 +635,7 @@ export class AgyAcpSession {
   }
 
   _failAll(err) {
+    this.failed = true;
     for (const w of this.pendingRpc.values()) w.reject(err);
     this.pendingRpc.clear();
     for (const p of this.parked.values()) p.reject(err);

@@ -22,6 +22,12 @@ export function compactDeterministic(messages, { keepRecent = 6, minToolChars = 
 
   const next = messages.map((msg, idx) => {
     if (idx >= cutoff) return msg;
+    if (msg.role === "tool" && Array.isArray(msg.images) && msg.images.length > 0) {
+      const { images, ...rest } = msg;
+      msg = { ...rest, content: `${String(msg.content ?? "")}\n[compacted: ${images.length} image(s) removed]` };
+      prunedCount += 1;
+      savedChars += images.length * 2000;
+    }
     if (msg.role === "tool" && typeof msg.content === "string" && msg.content.length >= minToolChars) {
       if (msg.content.startsWith("[compacted:")) return msg;
       const lines = msg.content.split("\n").length;

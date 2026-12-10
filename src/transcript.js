@@ -29,7 +29,8 @@ function writeAtomic(file, bytes) {
 
 export function estimateMessageChars(msg) {
   if (!msg) return 0;
-  if (typeof msg.content === "string") return msg.content.length;
+  const images = Array.isArray(msg.images) ? msg.images.length * 2000 : 0; // images returned by a tool
+  if (typeof msg.content === "string") return msg.content.length + images;
   if (Array.isArray(msg.content)) {
     let n = 0;
     for (const part of msg.content) {

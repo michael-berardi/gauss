@@ -2,7 +2,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { randomBytes } from "node:crypto";
 import { applyDefaultCacheBreakpoints, capCacheBreakpoints } from "../cache-control.js";
-import { parseAnthropicSseChunk } from "../anthropic.js";
+import { incompleteStreamError, parseAnthropicSseChunk, streamEventError } from "../anthropic.js";
 
 /**
  * Loopback Anthropic Messages turn-relay for the Claude Code subscription shim.
@@ -23,8 +23,9 @@ const STRIPPED_RES_HEADERS = new Set(["connection", "transfer-encoding", "server
 const RETRYABLE_STATUS = new Set([500, 502, 503, 504, 529]);
 
 export class ClaudeTurnRelay {
-  constructor({ upstreamBase = "https://api.anthropic.com", idleTimeoutMs = 180_000 } = {}) {
+  constructor({ upstreamBase = "https://api.anthropic.com", idleTimeoutMs = 180_000, allowApiKey = false } = {}) {
     this.upstreamBase = new URL(upstreamBase);
+    this.allowApiKey = allowApiKey;
     this.idleTimeoutMs = idleTimeoutMs;
     this.prefix = `/${randomBytes(12).toString("hex")}`;
     this.baseUrl = "";
@@ -58,6 +59,11 @@ export class ClaudeTurnRelay {
 
   beginTurn({ transformPayload, unmapToolName = (n) => n, onDelta, signal } = {}) {
     if (this.closed) throw new Error("Claude Code turn relay is closed");
+    if (signal?.aborted) throw new Error("Turn cancelled"); // its abort event has already passed
+    // One turn at a time: a second caller would receive the first one's reply.
+    if (this.turn && !this.turn.settled && !this.turn.controller.signal.aborted) {
+      throw new Error("Claude Code turn relay is busy with another turn");
+    }
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal?.reason || new Error("Turn cancelled"));
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -138,6 +144,18 @@ export class ClaudeTurnRelay {
     t.used = true;
     this.sockets.add(req);
     this.sockets.add(res);
+    res.once("close", () => { this.sockets.delete(req); this.sockets.delete(res); });
+
+    // A CLI signed in with a Console API key sends x-api-key: that bills the API account, not the subscription.
+    if (req.headers["x-api-key"] && !this.allowApiKey) {
+      const message = "Claude Code is signed in with an API key, not a Claude subscription; run `claude auth login`";
+      this._failTurn(t, new Error(message));
+      res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({
+        type: "error",
+        error: { type: "authentication_error", message },
+      }));
+      return;
+    }
 
     const rawBody = await this.readBody(req);
     let bodyBuf = rawBody;
@@ -170,9 +188,15 @@ export class ClaudeTurnRelay {
     let lastErr = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (t.controller.signal.aborted) {
+        this._failTurn(t, new Error("Turn aborted"));
+        res.destroy();
+        return;
+      }
       try {
-        const result = await this._forwardOnce(url.search, forwardHeaders, bodyBuf, res, t);
-        if (result.retry && attempt < maxAttempts) {
+        // The last attempt passes the upstream's own error through: swallowing it would leave the CLI and the turn waiting.
+        const result = await this._forwardOnce(url.search, forwardHeaders, bodyBuf, res, t, attempt < maxAttempts);
+        if (result.retry) {
           await new Promise((r) => setTimeout(r, 400 * attempt));
           continue;
         }
@@ -199,8 +223,17 @@ export class ClaudeTurnRelay {
     if (lastErr) this._failTurn(t, lastErr);
   }
 
-  _forwardOnce(search, headers, bodyBuf, clientRes, turn) {
+  _forwardOnce(search, headers, bodyBuf, clientRes, turn, mayRetry = false) {
     return new Promise((resolve, reject) => {
+      let idleTimer = null;
+      // Armed before the first byte too: an upstream that accepts the request and then says nothing is also idle.
+      const armIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          upReq.destroy(new Error(`Claude Code upstream idle timeout (${this.idleTimeoutMs}ms) (upstream_error)`));
+        }, this.idleTimeoutMs);
+        idleTimer.unref?.();
+      };
       const isHttps = this.upstreamBase.protocol === "https:";
       const transport = isHttps ? https : http;
       const upstreamPath = `${this.upstreamBase.pathname.replace(/\/+$/, "")}/v1/messages${search || ""}`;
@@ -214,7 +247,8 @@ export class ClaudeTurnRelay {
         headers,
       }, (upRes) => {
         const status = upRes.statusCode || 500;
-        if (RETRYABLE_STATUS.has(status) && !clientRes.headersSent) {
+        if (mayRetry && RETRYABLE_STATUS.has(status) && !clientRes.headersSent) {
+          clearTimeout(idleTimer);
           upRes.resume();
           resolve({ retry: true });
           return;
@@ -229,21 +263,17 @@ export class ClaudeTurnRelay {
         const isSse = String(upRes.headers["content-type"] || "").includes("text/event-stream");
         const decoder = new TextDecoder();
         const errChunks = [];
-        let idleTimer = null;
-
-        const armIdle = () => {
-          clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => {
-            upReq.destroy(new Error(`Claude Code upstream idle timeout (${this.idleTimeoutMs}ms)`));
-          }, this.idleTimeoutMs);
-          idleTimer.unref?.();
-        };
         armIdle();
 
         upRes.on("data", (chunk) => {
           armIdle();
           if (status >= 200 && status < 300 && isSse) {
-            parseAnthropicSseChunk(turn.state, decoder.decode(chunk, { stream: true }), turn.onDelta, turn.unmapToolName);
+            try {
+              parseAnthropicSseChunk(turn.state, decoder.decode(chunk, { stream: true }), turn.onDelta, turn.unmapToolName);
+            } catch (err) { // a listener that throws fails its turn, not the host process
+              upReq.destroy(err);
+              return;
+            }
           } else {
             errChunks.push(chunk);
           }
@@ -256,7 +286,9 @@ export class ClaudeTurnRelay {
             parseAnthropicSseChunk(turn.state, decoder.decode(), turn.onDelta, turn.unmapToolName);
             if (!clientRes.destroyed) clientRes.end();
             if (turn.state.error) {
-              this._failTurn(turn, new Error(`Claude Code stream error: ${turn.state.error}`));
+              this._failTurn(turn, streamEventError("Claude Code stream error", turn.state));
+            } else if (!turn.state.complete) {
+              this._failTurn(turn, incompleteStreamError("Claude Code"));
             } else {
               this._succeedTurn(turn);
             }
@@ -286,21 +318,26 @@ export class ClaudeTurnRelay {
           } else {
             const errText = Buffer.concat(errChunks).toString("utf8");
             if (!clientRes.destroyed) clientRes.end();
-            this._failTurn(turn, new Error(`Claude Code API ${status}: ${errText.slice(0, 500)}`));
+            this._failTurn(turn, Object.assign(new Error(`Claude Code API ${status}: ${errText.slice(0, 500)}`), { status }));
           }
           resolve({ retry: false });
         });
 
         upRes.on("error", (err) => {
           clearTimeout(idleTimer);
-          reject(err);
+          // A connection lost mid-reply is an outage, like a stream that just ends.
+          reject(turn.controller.signal.aborted ? err : Object.assign(incompleteStreamError("Claude Code"), { cause: err }));
         });
       });
 
       const onAbort = () => upReq.destroy(new Error("Turn aborted"));
       turn.controller.signal.addEventListener("abort", onAbort, { once: true });
-      upReq.once("close", () => turn.controller.signal.removeEventListener("abort", onAbort));
-      upReq.once("error", reject);
+      upReq.once("close", () => {
+        clearTimeout(idleTimer);
+        turn.controller.signal.removeEventListener("abort", onAbort);
+      });
+      upReq.on("error", reject);
+      armIdle();
       upReq.end(bodyBuf);
     });
   }

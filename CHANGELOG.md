@@ -2,6 +2,28 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.4.0] - 2026-12-10
+
+### Added
+- Public programmatic library entry point (`src/index.js`, `package.json` `main` and `exports`) so downstream hosts such as [Carl](https://github.com/michael-berardi/carl) can embed Gauss directly with zero third-party runtime dependencies.
+- `GaussAgent` host capabilities (opt-in, preserving the minimal single-`bash` CLI default): custom tool executors with concurrent execution, `beforeToolCall` (block / mutate input), `afterToolResult`, `transformContext`, `resolveTurn`, `onProviderError` mid-turn failover recovery, mid-turn `steer()`, cooperative `abort()`, `workspaceHeader: false`, and zero-disk `persistSession: false`.
+- Provider upgrades for embedded hosts: explicit `apiKey` (string or async getter), custom `headers`, HTTP `err.status` preservation, same-model OpenAI-compatible reasoning replay (`reasoning_content`, `reasoning`, `reasoning_text`, `reasoning_details`), `claude-code` multi-login `configDirs` failover and sandboxed `workdir`/`tmpRoot`, and `agy` ACP bridge support for arbitrary declared tools.
+- Carl downstream compatibility contract suite (`test/carl-contract.test.mjs`) and `npm run verify:carl` (`scripts/verify-carl.mjs`) plus `AGENTS.md` dependency guardrails.
+
+### Changed
+- A `contextWindow` passed to `GaussAgent` is a ceiling: a provider's own report may lower it, never raise it. `explicitContextWindow` still pins it (`true`) or makes it a mere default (`false`, as the CLI does).
+- Custom `headers` may be a function of the key in use on every HTTP provider.
+
+### Fixed
+- Agent loop: a tool named `bash` runs only when the host declares it (a host with `tools: []` ran any command a model named); lifecycle hooks no longer turn the built-in `bash` into an unknown tool; nothing starts once a turn is stopped.
+- Stopping a turn finds the unanswered message itself instead of trusting its position, so a compaction in the same turn neither keeps the cancelled request nor cuts off tool results. A stop inside a host hook ends the turn before the provider is called.
+- A recovered provider error no longer uses up a turn (with `maxTurns: 1` the recovery never ran); a provider-reported price is not added to the one computed from `rates`; a message steered in before the first model call reaches it; an unreadable `transcript.json` resumes from its last good copy.
+- A tool call whose arguments were cut off is answered with an error instead of being run without arguments.
+- HTTP providers: a connection lost mid-reply is reported as an outage (`502`); error events carry the status of their type; a refused output cap (`max_tokens`, `max_output_tokens`) is retried the way the endpoint asks; streamed `reasoning_details` are replayed as whole entries; an empty Gemini reply names its cause.
+- Claude Code: a turn stopped while a login is being chosen sends nothing; context windows are learned per model; a swept temp folder is made again; inherited `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_EXTRA_BODY`, and `CLAUDE_CODE_EFFORT_LEVEL` stay out of the CLI.
+- Antigravity: a cancel the CLI never confirms no longer hangs the next turn; the bridge agent is told the host's declared tools rather than `bash`; split multi-byte characters in tool arguments survive.
+- `npm run verify:carl` honours `CARL_DIR`; it was ignored, so only the contract tests ran and the command still succeeded.
+
 ## [0.3.4] - 2026-12-10
 
 ### Fixed
