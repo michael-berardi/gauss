@@ -28,6 +28,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     output: agent.usage.output,
     cacheRead: agent.usage.cacheRead,
     cacheWrite: agent.usage.cacheWrite,
+    occupancyFallback: agent.usage.occupancyFallback || 0,
     costUsd: agent.usage.costUsd,
   });
   const model = { name: agent.model, effort: agent.effort, usage };

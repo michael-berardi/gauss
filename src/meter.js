@@ -9,6 +9,7 @@ export function emptyUsage() {
     cacheWrite: 0,
     output: 0,
     reasoning: 0,
+    occupancyFallback: 0,
     turns: 0,
     tools: 0,
     costUsd: 0,
@@ -30,20 +31,26 @@ export function addTurnUsage(total, turn, rates = null) {
   const cacheWrite = Number(turn?.cacheWrite || 0);
   const output = Number(turn?.output || 0);
   const reasoning = Number(turn?.reasoning || 0);
+  const reportedContext = Number(turn?.contextTokens || 0);
   total.input += input;
   total.cacheRead += cacheRead;
   total.cacheWrite += cacheWrite;
   total.output += output;
   total.reasoning += reasoning;
+  const granularPrompt = input + cacheRead + cacheWrite;
+  if (granularPrompt === 0 && reportedContext > 0) {
+    total.occupancyFallback = Math.max(Number(total.occupancyFallback || 0), reportedContext);
+  }
   total.turns += 1;
   const turnCost = turn?.costUsd != null
     ? Number(turn.costUsd)
     : computeCost({ input, cacheRead, cacheWrite, output }, rates);
   total.costUsd += turnCost;
+  const contextTokens = reportedContext > 0 ? reportedContext : granularPrompt;
   return {
-    contextTokens: input + cacheRead + cacheWrite,
-    cachedPct: (input + cacheRead + cacheWrite) > 0
-      ? Math.round((cacheRead / (input + cacheRead + cacheWrite)) * 100)
+    contextTokens,
+    cachedPct: granularPrompt > 0
+      ? Math.round((cacheRead / granularPrompt) * 100)
       : 0,
   };
 }

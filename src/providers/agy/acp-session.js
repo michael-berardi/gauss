@@ -53,8 +53,22 @@ function extractText(content) {
   return content.map((b) => (b?.type === "text" && typeof b.text === "string" ? b.text : "")).join("");
 }
 
+function parseContextWindow(options) {
+  for (const opt of Array.isArray(options) ? options : []) {
+    const id = String(opt?.id || "");
+    const cat = String(opt?.category || "").toLowerCase();
+    if (!/context|window/i.test(id) && cat !== "model_config") continue;
+    const raw = String(opt?.currentValue ?? "").trim().toLowerCase();
+    const m = /^(\d+(?:\.\d+)?)\s*([km])?$/.exec(raw);
+    if (!m) continue;
+    const tokens = Number(m[1]) * (m[2] === "k" ? 1_000 : m[2] === "m" ? 1_000_000 : 1);
+    if (Number.isFinite(tokens) && tokens > 0) return Math.floor(tokens);
+  }
+  return 0;
+}
+
 function parseConfigOptions(options) {
-  const out = { modelOptionId: null, effortOptionId: null, models: [], efforts: [] };
+  const out = { modelOptionId: null, effortOptionId: null, models: [], efforts: [], contextWindow: parseContextWindow(options) };
   for (const opt of Array.isArray(options) ? options : []) {
     const id = String(opt?.id || "");
     const cat = String(opt?.category || "").toLowerCase();
@@ -127,9 +141,12 @@ export class AgyAcpSession {
     this.parked = new Map();
     this.toolSeq = 0;
     this.promptInFlight = false;
+    this.promptDonePromise = null;
+    this.poisoned = false;
+    this.contextWindow = 0;
     this.closed = false;
     this.stderr = "";
-    this.options = { modelOptionId: null, effortOptionId: null, models: [], efforts: [] };
+    this.options = { modelOptionId: null, effortOptionId: null, models: [], efforts: [], contextWindow: 0 };
   }
 
   _send(obj) {
@@ -137,33 +154,60 @@ export class AgyAcpSession {
     this.child.stdin.write(`${JSON.stringify(obj)}\n`);
   }
 
-  _request(method, params, { timeoutMs = 45_000, signal } = {}) {
+  _touchRequests() {
+    for (const w of this.pendingRpc.values()) w.touch?.();
+  }
+
+  _request(method, params, { timeoutMs = 45_000, idle = false, isIdlePaused = null, signal } = {}) {
     const id = ++this.rpcSeq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRpc.delete(id);
-        reject(new Error(`agy ACP request "${method}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      timer.unref?.();
+      let timer = null;
+      let settled = false;
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const arm = () => {
+        if (settled) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (settled) return;
+          if (idle && isIdlePaused?.()) {
+            arm();
+            return;
+          }
+          settled = true;
+          cleanup();
+          this.pendingRpc.delete(id);
+          reject(new Error(`agy ACP request "${method}" timed out after ${timeoutMs}ms${idle ? " of inactivity" : ""}`));
+        }, timeoutMs);
+        timer.unref?.();
+      };
 
       const onAbort = () => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        cleanup();
         this.pendingRpc.delete(id);
         reject(new Error(`agy ACP request "${method}" cancelled`));
       };
       signal?.addEventListener("abort", onAbort, { once: true });
 
       this.pendingRpc.set(id, {
-        resolve: (v) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); resolve(v); },
-        reject: (e) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(e); },
+        resolve: (v) => { if (settled) return; settled = true; cleanup(); resolve(v); },
+        reject: (e) => { if (settled) return; settled = true; cleanup(); reject(e); },
+        touch: idle ? () => arm() : null,
       });
+      arm();
       try {
         this._send({ jsonrpc: "2.0", id, method, params });
       } catch (err) {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        this.pendingRpc.delete(id);
-        reject(err);
+        if (!settled) {
+          settled = true;
+          cleanup();
+          this.pendingRpc.delete(id);
+          reject(err);
+        }
       }
     });
   }
@@ -245,6 +289,7 @@ export class AgyAcpSession {
     if (!created?.sessionId) throw new Error("agy ACP session/new returned no sessionId");
     this.sessionId = created.sessionId;
     this.options = parseConfigOptions(created.configOptions);
+    if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
 
     if (this.options.modelOptionId && model) {
       const resp = await this._request("session/set_config_option", {
@@ -252,7 +297,10 @@ export class AgyAcpSession {
         configId: this.options.modelOptionId,
         value: model,
       }, { signal });
-      if (Array.isArray(resp?.configOptions)) this.options = parseConfigOptions(resp.configOptions);
+      if (Array.isArray(resp?.configOptions)) {
+        this.options = parseConfigOptions(resp.configOptions);
+        if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
+      }
     }
 
     if (this.options.effortOptionId && effort) {
@@ -264,12 +312,16 @@ export class AgyAcpSession {
           configId: this.options.effortOptionId,
           value: matched.value,
         }, { signal });
-        if (Array.isArray(resp?.configOptions)) this.options = parseConfigOptions(resp.configOptions);
+        if (Array.isArray(resp?.configOptions)) {
+          this.options = parseConfigOptions(resp.configOptions);
+          if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
+        }
       }
     }
   }
 
   _onRpcMessage(msg) {
+    this._touchRequests();
     // Response to our client request
     if (msg.id !== undefined && !msg.method) {
       const waiter = this.pendingRpc.get(msg.id);
@@ -304,15 +356,20 @@ export class AgyAcpSession {
         }
         case "usage_update": {
           const input = Math.max(0, Number(u.inputTokens ?? u.input_tokens ?? u.usage?.inputTokens ?? 0));
-          const cacheRead = Math.max(0, Number(u.cacheReadTokens ?? u.cachedTokens ?? u.usage?.cachedTokens ?? 0));
+          const cacheRead = Math.max(0, Number(u.cacheReadTokens ?? u.cache_read_tokens ?? u.cachedTokens ?? u.usage?.cachedTokens ?? 0));
+          const cacheWrite = Math.max(0, Number(u.cacheWriteTokens ?? u.cache_write_tokens ?? 0));
           const output = Math.max(0, Number(u.outputTokens ?? u.output_tokens ?? u.usage?.outputTokens ?? 0));
-          const used = Math.max(0, Number(u.used ?? u.totalTokens ?? 0));
+          const used = Math.max(0, Number(u.used ?? u.totalTokens ?? u.total_tokens ?? 0));
+          const size = Math.max(0, Number(u.size ?? u.contextWindow ?? u.maxTokens ?? 0));
+          if (size > 0) this.contextWindow = size;
           const usage = {
-            input: input + cacheRead === 0 && used > 0 ? used : input,
+            input,
             cacheRead,
-            cacheWrite: 0,
+            cacheWrite,
             output,
             reasoning: Number(u.thoughtTokens ?? u.reasoningTokens ?? 0),
+            contextTokens: used > 0 ? used : (input + cacheRead + cacheWrite),
+            contextWindow: size || this.contextWindow || 0,
           };
           this.events.push({ kind: "usage", usage });
           break;
@@ -343,11 +400,19 @@ export class AgyAcpSession {
 
   _parkTool(call) {
     if (this.closed) return Promise.reject(new Error("ACP session closed"));
+    this._touchRequests();
     const id = `agy_tc_${++this.toolSeq}`;
     return new Promise((resolve, reject) => {
       this.parked.set(id, { ...call, resolve, reject });
       this.events.push({ kind: "tool_use", id, name: call.name, input: call.arguments || {} });
     });
+  }
+
+  _cancelParked(reason = "Tool call cancelled by user.") {
+    for (const [id, entry] of this.parked.entries()) {
+      this.parked.delete(id);
+      entry.resolve({ text: reason, isError: true });
+    }
   }
 
   deliverToolResults(messages) {
@@ -360,33 +425,89 @@ export class AgyAcpSession {
       entry.resolve({ text: String(m.content ?? ""), isError: Boolean(m.is_error) });
       delivered += 1;
     }
+    if (delivered > 0) this._touchRequests();
     return delivered;
   }
 
-  beginPrompt(text, { signal } = {}) {
-    if (this.promptInFlight) return;
+  async waitUntilReady(signal) {
+    if (!this.promptDonePromise) return;
+    // Give an in-flight cancel a short grace period to finish cleanly on the server
+    let timer;
+    const timeout = new Promise((r) => {
+      timer = setTimeout(r, 3000);
+      timer.unref?.();
+    });
+    const onAbort = () => {};
+    try {
+      signal?.addEventListener("abort", onAbort, { once: true });
+      await Promise.race([this.promptDonePromise.catch(() => {}), timeout]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  beginPrompt(text, { signal, timeoutMs = 600_000 } = {}) {
+    if (this.promptInFlight || signal?.aborted) return;
     this.promptInFlight = true;
+    // Drain any stale events left over from a cancelled turn
+    this.events.items.length = 0;
+    let cancelledBySignal = false;
     const onAbort = () => {
+      cancelledBySignal = true;
+      this._cancelParked();
       if (!this.closed) this._notify("session/cancel", { sessionId: this.sessionId });
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    this._request("session/prompt", {
-      sessionId: this.sessionId,
-      prompt: [{ type: "text", text }],
-    }, { timeoutMs: 600_000, signal }).then(
+    const runPrompt = async () => {
+      const delays = [250, 500, 1000, 1500];
+      for (let attempt = 0; ; attempt++) {
+        // Keep the JSON-RPC request alive across local abort so we observe the server's cancel ack
+        try {
+          return await this._request("session/prompt", {
+            sessionId: this.sessionId,
+            prompt: [{ type: "text", text }],
+          }, {
+            timeoutMs,
+            idle: true,
+            isIdlePaused: () => this.parked.size > 0,
+          });
+        } catch (err) {
+          const msg = String(err?.message || "");
+          if (!cancelledBySignal && !signal?.aborted && attempt < delays.length && /being cancelled|wait for it to finish/i.test(msg)) {
+            await new Promise((r) => setTimeout(r, delays[attempt]));
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
+
+    this.promptDonePromise = runPrompt().then(
       (res) => {
         this.promptInFlight = false;
+        this.promptDonePromise = null;
         signal?.removeEventListener("abort", onAbort);
+        if (cancelledBySignal) return;
         if (res?.usage) {
+          const input = Number(res.usage.inputTokens ?? res.usage.input_tokens ?? 0);
+          const cacheRead = Number(res.usage.cachedReadTokens ?? res.usage.cacheReadTokens ?? res.usage.cache_read_tokens ?? 0);
+          const cacheWrite = Number(res.usage.cachedWriteTokens ?? res.usage.cacheWriteTokens ?? res.usage.cache_write_tokens ?? 0);
+          const output = Number(res.usage.outputTokens ?? res.usage.output_tokens ?? 0);
+          const used = Number(res.usage.used ?? res.usage.totalTokens ?? res.usage.total_tokens ?? 0);
+          const size = Number(res.usage.size ?? res.usage.contextWindow ?? 0);
+          if (size > 0) this.contextWindow = size;
           this.events.push({
             kind: "usage",
             usage: {
-              input: Number(res.usage.inputTokens || 0),
-              cacheRead: Number(res.usage.cachedReadTokens ?? res.usage.cacheReadTokens ?? 0),
-              cacheWrite: Number(res.usage.cachedWriteTokens ?? 0),
-              output: Number(res.usage.outputTokens || 0),
-              reasoning: Number(res.usage.thoughtTokens || 0),
+              input,
+              cacheRead,
+              cacheWrite,
+              output,
+              reasoning: Number(res.usage.thoughtTokens ?? res.usage.reasoningTokens ?? 0),
+              contextTokens: used > 0 ? used : (input + cacheRead + cacheWrite),
+              contextWindow: size || this.contextWindow || 0,
             },
           });
         }
@@ -394,8 +515,15 @@ export class AgyAcpSession {
       },
       (err) => {
         this.promptInFlight = false;
+        this.promptDonePromise = null;
         signal?.removeEventListener("abort", onAbort);
-        this.events.push({ kind: "error", error: err });
+        const msg = String(err?.message || "");
+        if (/timed out|Can't add this prompt|being cancelled|code -32603/i.test(msg)) {
+          this.poisoned = true;
+          this._cancelParked();
+          if (!this.closed) this._notify("session/cancel", { sessionId: this.sessionId });
+        }
+        if (!cancelledBySignal) this.events.push({ kind: "error", error: err });
       },
     );
   }
@@ -404,7 +532,15 @@ export class AgyAcpSession {
     let text = "";
     let thinking = "";
     const toolCalls = [];
-    const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
+    const usage = {
+      input: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+      reasoning: 0,
+      contextTokens: 0,
+      contextWindow: this.contextWindow || 0,
+    };
 
     for (;;) {
       const ev = await this.events.next(signal);
@@ -417,8 +553,11 @@ export class AgyAcpSession {
       } else if (ev.kind === "usage") {
         usage.input = ev.usage.input || usage.input;
         usage.cacheRead = ev.usage.cacheRead || usage.cacheRead;
+        usage.cacheWrite = ev.usage.cacheWrite || usage.cacheWrite;
         usage.output = ev.usage.output || usage.output;
         usage.reasoning = ev.usage.reasoning || usage.reasoning;
+        if (ev.usage.contextTokens > 0) usage.contextTokens = ev.usage.contextTokens;
+        if (ev.usage.contextWindow > 0) usage.contextWindow = ev.usage.contextWindow;
       } else if (ev.kind === "tool_use") {
         toolCalls.push({ type: "tool_use", id: ev.id, name: ev.name, input: ev.input });
         // Drain any simultaneously-queued parallel tool calls before yielding back to Gauss

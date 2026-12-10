@@ -46,6 +46,8 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
 
   return {
     name: "agy",
+    stateful: true,
+    get contextWindow() { return session?.contextWindow || 0; },
 
     async complete({ systemPrompt, messages, tools, model, effort, cwd, signal, onDelta }) {
       if (mode === "headless") {
@@ -65,15 +67,27 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
         return { content: res.content, stopReason: res.stopReason, usage: res.usage };
       }
 
-      // ACP mode: keep one session alive across turns; deliver tool results into parked MCP calls
+      // ACP mode: keep one session alive across turns; recreate cleanly if poisoned by a timeout/error
+      if (session?.poisoned) {
+        await session.close();
+        session = null;
+      }
       if (!session || session.closed) {
         session = new AgyAcpSession({ command: agyBin, env });
         await session.start({ model, effort, cwd, tools, systemPrompt, signal });
       }
 
       const delivered = session.deliverToolResults(messages);
-      if (delivered === 0 && !session.promptInFlight) {
-        session.beginPrompt(lastUserText(messages), { signal });
+      if (delivered === 0) {
+        if (session.promptDonePromise) await session.waitUntilReady(signal);
+        if (session.poisoned) {
+          await session.close();
+          session = new AgyAcpSession({ command: agyBin, env });
+          await session.start({ model, effort, cwd, tools, systemPrompt, signal });
+        }
+        if (!session.promptInFlight) {
+          session.beginPrompt(lastUserText(messages), { signal });
+        }
       }
       return await session.nextStep({ onDelta, signal });
     },

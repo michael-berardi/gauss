@@ -65,6 +65,7 @@ export function loadConfig(env = process.env) {
     apiKeyEnv: env.GAUSS_API_KEY_ENV?.trim() || cfg.apiKeyEnv || "",
     maxOutputTokens: Number(env.GAUSS_MAX_OUTPUT_TOKENS || cfg.maxOutputTokens || 16384),
     contextWindow: Number(env.GAUSS_CONTEXT_WINDOW || cfg.contextWindow || 200000),
+    explicitContextWindow: Boolean(env.GAUSS_CONTEXT_WINDOW || cfg.contextWindow),
     bashTimeoutS: Number(env.GAUSS_BASH_TIMEOUT_S || cfg.bashTimeoutS || 120),
     maxOutputChars: Number(env.GAUSS_MAX_OUTPUT_CHARS || cfg.maxOutputChars || 12000),
     maxParallelTools: Number(env.GAUSS_MAX_PARALLEL_TOOLS || cfg.maxParallelTools || 6),

@@ -2,6 +2,18 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.3.3] - 2026-12-10
+
+### Added
+- TUI compressed pastes: multi-line and large (>400 chars) pastes show in the composer as compact numbered chips (`[paste #1 +27 lines]`, `[paste #2 +4 lines]`, `[paste #1 520 chars]`), keep small single-line pastes inline, support atomic cursor navigation and whole-chip Backspace/Delete editing around chips, and expand to the full text on submit (for the user band, model prompt, and UI transcript).
+- Semantic bash burst classification (`src/tui/shell-summary.js`): classifies read-only inspection (`explored`), file writes (`files`), and execution (`commands`), unwraps shell preambles and heredoc writes (`write <path>`), ignores `grep`/`rg` exit-1 no-match noise, and tracks recovered failures when a failing command later passes.
+
+### Fixed
+- TUI duplicate frames in tmux/narrow panes: tracks exact physical live-region rows at the drawn column width, clamps every emitted row to `cols - 1` (never autowrapping), bounds the live region to terminal height, and clears in place on resize (`ESC[3J` + per-row `ESC[2K`) without `ESC[2J` / `ESC[J` pushing frames into tmux scrollback.
+- TUI burst summary tautologies: homogeneous command bursts now show `N steps` (and read-only bursts `N explored`) instead of repeating `N steps · N commands`; mixed bursts show `N steps · K failed · C commands · E explored` with narrow-pane priority trimming.
+- Excessive compaction loop: resets `lastContextTokens` after compaction, enforces a minimum savings floor and token/message growth cooldown, evaluates local transcript size on stateful providers so server-side occupancy never triggers per-step compaction spam, and propagates provider-reported `contextWindow` (including ACP `usage_update.size`) without double-counting occupancy-only updates into cumulative `usage.input`.
+- Antigravity ACP long-turn timeouts and cancel recovery: switched `session/prompt` from a fixed 10-minute wall-clock deadline to an activity-reset idle timeout paused while bash tools execute, resolves parked MCP tool calls on Esc/abort before `session/cancel`, waits briefly and retries transient `being cancelled` responses, and recreates poisoned sessions cleanly.
+
 ## [0.3.2] - 2026-12-10
 
 ### Changed
