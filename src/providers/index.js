@@ -3,16 +3,9 @@ import { createOpenAiChatProvider, createOpenAiResponsesProvider } from "./opena
 import { createGeminiProvider } from "./gemini.js";
 import { createClaudeCodeProvider } from "./claude-code/index.js";
 import { createAgyProvider } from "./agy/index.js";
+import { SUPPORTED_PROVIDERS } from "./names.js";
 
-export const SUPPORTED_PROVIDERS = Object.freeze([
-  "anthropic",
-  "openai",
-  "openai-chat",
-  "gemini",
-  "claude-code",
-  "agy",
-  "antigravity",
-]);
+export { SUPPORTED_PROVIDERS };
 
 export function createProvider(name, opts = {}) {
   const key = String(name || "").trim().toLowerCase();

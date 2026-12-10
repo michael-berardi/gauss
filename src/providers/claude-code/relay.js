@@ -2,6 +2,8 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { randomBytes } from "node:crypto";
 import { applyDefaultCacheBreakpoints, capCacheBreakpoints } from "../cache-control.js";
+import { toJsonBody } from "../content.js";
+import { redactSecrets } from "../../errors.js";
 import { incompleteStreamError, parseAnthropicSseChunk, streamEventError } from "../anthropic.js";
 
 /**
@@ -83,7 +85,6 @@ export class ClaudeTurnRelay {
       controller,
       cleanupSignal: () => signal?.removeEventListener("abort", onAbort),
       state: {
-        buf: "",
         blocks: [],
         toolJson: new Map(),
         stopReason: "end_turn",
@@ -166,7 +167,7 @@ export class ClaudeTurnRelay {
       } else {
         capCacheBreakpoints(payload);
       }
-      bodyBuf = Buffer.from(JSON.stringify(payload), "utf8");
+      bodyBuf = Buffer.from(toJsonBody(payload), "utf8");
     } catch (err) {
       this._failTurn(t, new Error(`Claude Code relay transform failed: ${err.message}`));
       res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({
@@ -283,7 +284,11 @@ export class ClaudeTurnRelay {
         upRes.on("end", () => {
           clearTimeout(idleTimer);
           if (status >= 200 && status < 300 && isSse) {
-            parseAnthropicSseChunk(turn.state, decoder.decode(), turn.onDelta, turn.unmapToolName);
+            try {
+              parseAnthropicSseChunk(turn.state, `${decoder.decode()}\n\n`, turn.onDelta, turn.unmapToolName);
+            } catch (err) { // a listener that throws fails its turn, not the host process
+              turn.state.error ??= err.message;
+            }
             if (!clientRes.destroyed) clientRes.end();
             if (turn.state.error) {
               this._failTurn(turn, streamEventError("Claude Code stream error", turn.state));
@@ -318,7 +323,7 @@ export class ClaudeTurnRelay {
           } else {
             const errText = Buffer.concat(errChunks).toString("utf8");
             if (!clientRes.destroyed) clientRes.end();
-            this._failTurn(turn, Object.assign(new Error(`Claude Code API ${status}: ${errText.slice(0, 500)}`), { status }));
+            this._failTurn(turn, Object.assign(new Error(`Claude Code API ${status}: ${redactSecrets(errText.slice(0, 2000)).slice(0, 500)}`), { status }));
           }
           resolve({ retry: false });
         });

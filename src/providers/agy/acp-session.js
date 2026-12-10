@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { createMcpBridge, MCP_SERVER_NAME } from "./mcp-bridge.js";
+import { messageText } from "./text.js";
+
+export { messageText };
 
 /**
  * Antigravity CLI ACP session (`agy acp`).
@@ -154,13 +157,6 @@ class AsyncQueue {
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
-}
-
-/** The plain text of a user or assistant message. */
-export function messageText(m) {
-  if (typeof m?.content === "string") return m.content;
-  if (!Array.isArray(m?.content)) return "";
-  return m.content.filter((b) => b?.type === "text").map((b) => b.text || "").join("\n");
 }
 
 export class AgyAcpSession {
@@ -364,6 +360,7 @@ export class AgyAcpSession {
   }
 
   _onRpcMessage(msg) {
+    if (!msg || typeof msg !== "object") return; // a stray "null" on its output is not a message
     this._touchRequests();
     // Response to our client request
     if (msg.id !== undefined && !msg.method) {
@@ -484,10 +481,12 @@ export class AgyAcpSession {
       timer = setTimeout(r, 3000);
       timer.unref?.();
     });
-    const onAbort = () => {};
+    let onAbort = () => {};
+    const stopped = new Promise((r) => { onAbort = r; });
+    if (signal?.aborted) onAbort();
     try {
       signal?.addEventListener("abort", onAbort, { once: true });
-      await Promise.race([this.promptDonePromise.catch(() => {}), timeout]);
+      await Promise.race([this.promptDonePromise.catch(() => {}), timeout, stopped]);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);

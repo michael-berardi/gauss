@@ -2,6 +2,30 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.4.1] - 2026-12-10
+
+### Added
+- Requests to `opencode.ai` (by hostname) carry `x-opencode-session` and `x-opencode-client: gauss`; a header you set yourself stands.
+- The CLI tries a busy (408, 429, 5xx, 529) or unreachable endpoint twice more, honouring `retry-after` up to 30 s (`GAUSS_MAX_RETRIES`, config `maxRetries`). Embedded hosts opt in with the provider option `maxRetries`; the default stays 0, so their own fallbacks run at once.
+- A light colour scheme (`GAUSS_THEME=light`, or `COLORFGBG`).
+
+### Changed
+- Startup: `node:http` and the shims load on first use, and `--version` and `gauss ctx` load neither the agent nor the TUI. Importing Gauss adds about half as much to a process as before.
+- `/undo` removes files made since the snapshot, no longer resets your staging area, and says how to take it back. Snapshots reuse one git index instead of re-reading the workspace and leaving a whole index behind every turn.
+- A step that only checks for transcript edits no longer reads and hashes the file; images named in the transcript are read once; streamed responses are scanned once, whatever size their chunks are.
+- Anthropic requests also mark where the previous request was cached, so a step with more than 20 blocks of parallel calls still finds it; trimming to four markers never gives up the newest message.
+
+### Fixed
+- `gauss -p` to a pipe cut replies off at 64 KB when the reader was slow. Ctrl-C (and SIGTERM, SIGHUP) left the running command behind. It also stops when its reader goes away.
+- `--no-session` left command output and undo snapshots in the data folder.
+- Errors: a multi-line API error overwrote the band and composer; JSON and HTML bodies are now one sentence, and keys quoted in them are redacted at the source.
+- Context overflow folded away what the user had asked since the first message. It also pruned results of the newest parallel calls before the model saw them, and could split a call from its results in an edited transcript.
+- Transcript repair kept results without a call, and duplicates; providers refuse both. Messages edited to plain string content were dropped. Half an emoji, from any cut, made every later request invalid.
+- Bash: `cmd &` held its call until the timeout, which then killed it; a NUL or a command over the OS argument limit ended the whole turn; output over 2 GB read as empty, and over 2 MB was reported with the wrong size.
+- OpenAI-compatible: parallel calls under one stream index were merged into one broken call; a stream cut off in a tool call ran it, and a cut-off reply passed for a whole one; the last event's usage was lost without a closing blank line.
+- TUI: escape sequences in model, command and error text reached the terminal; code blocks and typed text lost their indentation; emoji were measured too narrow and wrapped rows; the cursor could split an emoji; Esc took half a second; dragging the window edge replayed the conversation at every step; a block cut off by Esc inverted all Markdown after the next resize; pasted CRLF doubled; history discarded the draft; `/compact` reported twice.
+- `/model` sent another provider the configured base URL and API key. `maxParallelTools` was read from the configuration but not applied; non-numeric number flags broke the run; `gauss ctx` was not on the PATH when installed under a folder with spaces.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added

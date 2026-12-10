@@ -1,6 +1,9 @@
-import { writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
+import { describeError } from "./errors.js";
 import { fmtCount } from "./meter.js";
 import { fmtTokens } from "./tui/term.js";
 import { SnapshotManager } from "./snapshot.js";
@@ -13,8 +16,16 @@ import { GaussTui, SLASH_COMMANDS } from "./tui/app.js";
  * UltraTerm UI transcript. Rendering is fire-and-forget, so the agent never waits on the screen.
  */
 
+/** Providers that talk to the same kind of endpoint with the same key. */
+function providerFamily(name) {
+  const key = String(name || "").toLowerCase();
+  return { "openai-chat": "openai", "openai-compatible": "openai", claude: "claude-code", antigravity: "agy" }[key] || key;
+}
+
 export async function runInteractive({ agent, opts, input = process.stdin, output = process.stdout, env = process.env }) {
-  const snapshots = new SnapshotManager(agent.cwd, agent.sessionDir);
+  // A session that is not kept leaves nothing behind: its undo snapshots go when it ends.
+  const tempSnapshots = agent.persistSession ? "" : join(tmpdir(), `gauss-undo-${randomBytes(8).toString("hex")}`);
+  const snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
   const ui = openUiTranscript({ env, cwd: agent.cwd });
   let activeAbort = null;
   let draining = false;
@@ -91,17 +102,17 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       case "/context": {
         const pct = agent.contextWindow ? Math.round((agent.lastContextTokens / agent.contextWindow) * 100) : 0;
         const acct = agent.provider.account?.label ? ` · ${agent.provider.account.label}` : "";
-        tui.plain(`${pct}% · ${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)} tokens · ${agent.lastCachedPct}% cached · ${agent.transcript.messages.length} msgs${acct}\ntranscript: ${agent.transcript.file}`);
+        tui.plain(`${pct}% · ${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)} tokens · ${agent.lastCachedPct}% cached · ${agent.transcript.messages.length} ${agent.transcript.messages.length === 1 ? "msg" : "msgs"}${acct}\ntranscript: ${agent.transcript.file}`);
         return;
       }
       case "/compact": {
-        const res = agent.compactNow();
-        tui.plain(`compacted ${res.prunedCount} item(s), saved ~${res.savedChars} chars`);
+        // What was compacted is announced by the agent's own event.
+        if (agent.compactNow().prunedCount === 0) tui.plain("nothing to compact");
         return;
       }
       case "/undo": {
         const res = snapshots.undo();
-        if (res.ok) tui.plain(`restored snapshot #${res.restored.id} (${res.restored.at})`);
+        if (res.ok) tui.plain(`restored snapshot #${res.restored.id} (${res.restored.at})\nto take that back: git restore --source=${res.undone} :/`);
         else tui.note(res.reason, "warning");
         return;
       }
@@ -128,11 +139,19 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           return;
         }
         const [newProv, newModel, newEffort] = rest;
-        const next = createProvider(newProv, { env, baseUrl: opts.baseUrl || undefined, apiKeyEnv: opts.apiKeyEnv || undefined });
+        // The configured endpoint and key belong to the configured provider: another one must not get them.
+        const own = providerFamily(newProv) === providerFamily(opts.provider);
+        const next = createProvider(newProv, {
+          env,
+          maxRetries: opts.maxRetries,
+          baseUrl: (own && opts.baseUrl) || undefined,
+          apiKeyEnv: (own && opts.apiKeyEnv) || undefined,
+        });
         await agent.provider.close?.();
         agent.provider = next;
         agent.model = newModel;
         if (newEffort !== undefined) agent.effort = newEffort;
+        if (opts.contextWindow > 0) agent.contextWindow = opts.contextWindow; // not what the previous model reported
         model.name = newModel;
         model.effort = agent.effort;
         tui.plain(`switched to ${agent.provider.name}/${agent.model}${agent.effort ? ` (${agent.effort})` : ""}`);
@@ -158,8 +177,9 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         ui?.end("aborted");
         tui.turnEnd({ aborted: true });
       } else {
-        ui?.end("error", err.message);
-        tui.turnEnd({ ok: false, error: err.message });
+        const error = describeError(err);
+        ui?.end("error", error);
+        tui.turnEnd({ ok: false, error });
       }
     } finally {
       activeAbort = null;
@@ -174,7 +194,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         const line = tui.queue.shift();
         if (line === "/quit" || line === "/exit") { exit(); break; }
         if (line.startsWith("/")) {
-          try { await slash(line); } catch (err) { tui.note(err.message, "error", "!"); }
+          try { await slash(line); } catch (err) { tui.note(describeError(err), "error", "!"); }
         } else {
           await runTurn(line);
         }
@@ -188,6 +208,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   const onSigTerm = () => exit();
   process.on("SIGINT", onSigInt);
   process.on("SIGTERM", onSigTerm);
+  process.on("SIGHUP", onSigTerm); // the window was closed: stop running commands too, they would outlive it
 
   const account = agent.provider.account?.label;
   tui.start({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account });
@@ -204,6 +225,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   tui.close();
   process.off("SIGINT", onSigInt);
   process.off("SIGTERM", onSigTerm);
+  process.off("SIGHUP", onSigTerm);
   ui?.close();
+  if (tempSnapshots) rmSync(tempSnapshots, { recursive: true, force: true });
   await agent.close();
 }

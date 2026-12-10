@@ -1,13 +1,23 @@
 import { spawn } from "node:child_process";
-import { createWriteStream, mkdirSync, statSync, readFileSync } from "node:fs";
+import {
+  closeSync, createWriteStream, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { binDirPath } from "./config.js";
+import { headChars, tailChars } from "./text.js";
 
 const DEFAULT_TIMEOUT_S = 120;
 const MIN_TIMEOUT_S = 1;
 const MAX_TIMEOUT_S = 86400;
 const DEFAULT_MAX_OUTPUT_CHARS = 12_000;
 const MAX_DISK_READ_BYTES = 2_000_000;
+/** Longest command passed as an argument: Linux refuses a single argument of 128 KB, macOS about 1 MB in all. */
+const MAX_ARG_BYTES = 100_000;
+/** After the shell ends, output still in its pipes arrives at once; a pipe that stays open belongs to a background process. */
+const DRAIN_IDLE_MS = 400;
+const DRAIN_MAX_MS = 1_500;
+const DISK_BUFFER_BYTES = 4 * 1024 * 1024;
 
 /**
  * Smart head+tail output truncation:
@@ -24,8 +34,8 @@ export function formatToolOutput(rawText, { maxChars = DEFAULT_MAX_OUTPUT_CHARS,
   if (cleaned.length > maxChars) {
     const headBudget = Math.floor(maxChars * 0.6);
     const tailBudget = Math.max(0, maxChars - headBudget - 120);
-    const head = cleaned.slice(0, headBudget);
-    const tail = tailBudget > 0 ? cleaned.slice(-tailBudget) : "";
+    const head = headChars(cleaned, headBudget);
+    const tail = tailChars(cleaned, tailBudget);
     const omitted = cleaned.length - head.length - tail.length;
     const saved = outPath ? ` · full output (${totalLines} lines, ${totalBytes}B): ${outPath}` : "";
     body = `${head}\n... [${omitted} chars omitted${saved}] ...\n${tail}`;
@@ -42,6 +52,24 @@ export function formatToolOutput(rawText, { maxChars = DEFAULT_MAX_OUTPUT_CHARS,
   }
   // Exit 0: zero-noise when output is non-empty; crisp confirmation when silent.
   return body || "[exit 0]";
+}
+
+/** Output too large to load: its two ends, read straight from the file, within `maxChars`. */
+function readEnds(file, size, maxChars) {
+  const marker = `\n... [${size} bytes total, middle omitted · full output: ${file}] ...\n`;
+  const headBudget = Math.floor(maxChars * 0.6);
+  const tailBudget = Math.max(0, maxChars - headBudget - marker.length);
+  const fd = openSync(file, "r");
+  try {
+    const read = (bytes, at) => {
+      const buf = Buffer.alloc(Math.min(bytes, size));
+      return buf.subarray(0, readSync(fd, buf, 0, buf.length, at)).toString("utf8");
+    };
+    const tail = tailBudget > 0 ? read(tailBudget * 4, Math.max(0, size - tailBudget * 4)).replace(/\n+$/, "") : "";
+    return `${headChars(read(headBudget * 4, 0), headBudget)}${marker}${tailChars(tail, tailBudget)}`;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function killProcessGroup(pid, sig = "SIGKILL") {
@@ -62,6 +90,7 @@ export function validateBashArgs(args, defaultTimeoutS = DEFAULT_TIMEOUT_S) {
   if (typeof command !== "string" || !command.trim()) {
     return { error: "bash: `command` must be a non-empty string" };
   }
+  if (command.includes("\0")) return { error: "bash: `command` must not contain NUL characters" };
   let timeoutS = defaultTimeoutS;
   if (args.timeout_s !== undefined && args.timeout_s !== null) {
     const n = Number(args.timeout_s);
@@ -77,7 +106,16 @@ export function validateBashArgs(args, defaultTimeoutS = DEFAULT_TIMEOUT_S) {
  * Execute a single bash command using fast non-login bash (`--noprofile --norc`).
  * Writes raw stdout+stderr directly to `outPath` so huge outputs never OOM Node.
  */
-export async function runBashTool(args, {
+export async function runBashTool(args, opts = {}) {
+  try {
+    return await runBash(args, opts);
+  } catch (err) {
+    // A command that cannot even be started is that call's result; it must not end the turn.
+    return { output: `bash: could not run the command: ${err.message}`, exitCode: 127, timedOut: false, durationMs: 0, outPath: "", isError: true };
+  }
+}
+
+async function runBash(args, {
   cwd,
   outDir,
   turn = 1,
@@ -120,9 +158,23 @@ export async function runBashTool(args, {
   if (transcriptPath) childEnv.GAUSS_TRANSCRIPT = transcriptPath;
 
   const shell = process.platform === "win32" ? (env.COMSPEC || "cmd.exe") : "/bin/bash";
-  const argv = process.platform === "win32"
-    ? ["/c", command]
-    : ["--noprofile", "--norc", "-c", command];
+  let scriptDir = "";
+  let argv = ["--noprofile", "--norc", "-c", command];
+  if (process.platform === "win32") {
+    argv = ["/c", command];
+  } else if (Buffer.byteLength(command) > MAX_ARG_BYTES) {
+    scriptDir = mkdtempSync(join(tmpdir(), "gauss-cmd-"));
+    const script = join(scriptDir, "command.sh");
+    writeFileSync(script, command, { mode: 0o600 });
+    argv = ["--noprofile", "--norc", script];
+  }
+  try {
+    return await spawnBash();
+  } finally {
+    if (scriptDir) rmSync(scriptDir, { recursive: true, force: true });
+  }
+
+  async function spawnBash() {
 
   const t0 = performance.now();
   onStart?.(command, callIndex);
@@ -131,11 +183,7 @@ export async function runBashTool(args, {
     let stream = null;
     const chunks = [];
     let memBytes = 0;
-
-    if (outPath) {
-      stream = createWriteStream(outPath, { mode: 0o600 });
-      stream.on("error", () => {}); // a full disk or a removed folder loses the saved output, not the host process
-    }
+    let paused = false;
 
     const child = spawn(shell, argv, {
       cwd,
@@ -145,9 +193,25 @@ export async function runBashTool(args, {
       windowsHide: true,
     });
 
+    const resume = () => {
+      paused = false;
+      child.stdout?.resume();
+      child.stderr?.resume();
+    };
+    if (outPath) {
+      stream = createWriteStream(outPath, { mode: 0o600, highWaterMark: DISK_BUFFER_BYTES });
+      // A full disk or a removed folder loses the saved copy, not the host process; what follows is kept in memory.
+      stream.on("error", () => { stream = null; outPath = ""; resume(); });
+      stream.on("drain", resume);
+    }
+
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let shellExit = null; // set once the shell itself has ended
+    let drainTimer = null;
+    let drainUntil = 0;
+    let arrivals = 0;
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -162,10 +226,31 @@ export async function runBashTool(args, {
     if (signal?.aborted) onAbort();
     else signal?.addEventListener("abort", onAbort, { once: true });
 
+    // The shell has ended but its pipes are open: wait while output still arrives, then leave the rest to the background
+    // process that holds them. Waiting for it would hang the call until the timeout, which then killed that process.
+    const armDrain = () => {
+      clearTimeout(drainTimer);
+      const seen = arrivals;
+      drainTimer = setTimeout(() => {
+        // A busy host runs timers before it reads: look at the pipes once more before deciding they are idle.
+        setImmediate(() => setImmediate(() => {
+          if (settled) return;
+          if ((arrivals !== seen || paused) && performance.now() < drainUntil) armDrain();
+          else finish(shellExit.code, "", { held: true });
+        }));
+      }, Math.max(0, Math.min(DRAIN_IDLE_MS, drainUntil - performance.now())));
+    };
+
     const onData = (buf) => {
+      arrivals += 1;
       if (stream) {
-        stream.write(buf);
-      } else if (memBytes < MAX_DISK_READ_BYTES) {
+        // Output faster than the disk waits in the pipe, not in memory.
+        if (!stream.write(buf) && !paused) {
+          paused = true;
+          child.stdout?.pause();
+          child.stderr?.pause();
+        }
+      } else if (!settled && memBytes < MAX_DISK_READ_BYTES) {
         chunks.push(buf);
         memBytes += buf.length;
       }
@@ -173,10 +258,11 @@ export async function runBashTool(args, {
     child.stdout?.on("data", onData);
     child.stderr?.on("data", onData);
 
-    const finish = (code, errMsg) => {
+    const finish = (code, errMsg, { held = false } = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(drainTimer);
       signal?.removeEventListener("abort", onAbort);
       const durationMs = performance.now() - t0;
 
@@ -191,33 +277,37 @@ export async function runBashTool(args, {
         } else if (outPath) {
           try {
             const st = statSync(outPath);
-            if (st.size <= MAX_DISK_READ_BYTES) {
-              raw = readFileSync(outPath, "utf8");
-            } else {
-              // Read head and tail slices directly from disk without loading multi-GB files
-              const fd = readFileSync(outPath, { encoding: null });
-              raw = fd.subarray(0, maxOutputChars).toString("utf8")
-                + `\n... [${st.size} bytes total; full output at ${outPath}] ...\n`
-                + fd.subarray(Math.max(0, fd.length - Math.floor(maxOutputChars * 0.4))).toString("utf8");
-            }
-          } catch {
-            raw = "";
+            raw = st.size <= MAX_DISK_READ_BYTES ? readFileSync(outPath, "utf8") : readEnds(outPath, st.size, maxOutputChars);
+          } catch (err) {
+            raw = `[the output could not be read back: ${err.message}]`;
           }
         } else {
           raw = Buffer.concat(chunks).toString("utf8");
         }
         const exitCode = code ?? (timedOut ? 124 : 1);
-        const output = formatToolOutput(raw, { maxChars: maxOutputChars, outPath, exitCode, timedOut, timeoutS, durationMs });
+        let output = formatToolOutput(raw, { maxChars: maxOutputChars, outPath, exitCode, timedOut, timeoutS, durationMs });
+        if (held && !timedOut) output += `\n[a background process is still running${outPath ? `; its further output goes to ${outPath}` : ""}]`;
         resolve({ output, exitCode, timedOut, durationMs, outPath, isError: exitCode !== 0 || timedOut });
       };
 
-      if (stream) stream.end(finalize);
-      else finalize();
+      if (!stream) finalize();
+      else if (held) stream.write("", finalize);
+      else stream.end(finalize);
     };
 
     child.once("error", (err) => finish(127, `bash spawn error: ${err.message}`));
-    child.once("close", (code) => finish(code));
+    child.once("exit", (code) => {
+      shellExit = { code };
+      drainUntil = performance.now() + DRAIN_MAX_MS;
+      armDrain();
+    });
+    child.once("close", (code) => {
+      clearTimeout(drainTimer);
+      if (settled) stream?.end();
+      else finish(code);
+    });
   });
+  }
 }
 
 /**

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
@@ -22,9 +24,32 @@ function sha256(buf) {
 function writeAtomic(file, bytes) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, bytes, { mode: 0o600 });
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, bytes, { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (err) {
+    rmSync(tmp, { force: true }); // a full disk must not also collect half-written copies
+    throw err;
+  }
   try { chmodSync(file, 0o600); } catch { /* ignore */ }
+}
+
+/**
+ * Identifies one state of a file without reading it; any write changes its change time. "" where the filesystem keeps whole
+ * milliseconds or coarser: an edit right after a save could go unseen there, so the content is compared instead.
+ */
+function fileStamp(file) {
+  try {
+    const s = statSync(file, { bigint: true });
+    return s.ctimeNs % 1_000_000n === 0n ? "" : `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch {
+    return "";
+  }
+}
+
+/** Copy a file; on filesystems that can share blocks (APFS, Btrfs, XFS) this takes no time whatever its size. */
+function cloneFile(from, to) {
+  copyFileSync(from, to, constants.COPYFILE_FICLONE);
 }
 
 export function estimateMessageChars(msg) {
@@ -68,6 +93,7 @@ export class TranscriptStore {
     this.lastGoodFile = join(sessionDir, "transcript.last_good.json");
     this.messages = [];
     this.savedSha = "";
+    this.savedStamp = "";
     this.savedLen = 0;
     this.editPending = false;
     this.editCount = 0;
@@ -77,9 +103,10 @@ export class TranscriptStore {
     const raw = Buffer.from(`${JSON.stringify({ version: 1, messages: this.messages }, null, 2)}\n`, "utf8");
     writeAtomic(this.file, raw);
     this.savedSha = sha256(raw);
+    this.savedStamp = fileStamp(this.file);
     this.savedLen = this.messages.length;
     if (good && !this.editPending) {
-      copyFileSync(this.file, this.lastGoodFile);
+      cloneFile(this.file, this.lastGoodFile);
       try { chmodSync(this.lastGoodFile, 0o600); } catch { /* ignore */ }
     }
     return raw.length;
@@ -89,7 +116,7 @@ export class TranscriptStore {
     if (this.editPending) {
       this.editPending = false;
       if (existsSync(this.file)) {
-        copyFileSync(this.file, this.lastGoodFile);
+        cloneFile(this.file, this.lastGoodFile);
       }
     }
   }
@@ -116,6 +143,8 @@ export class TranscriptStore {
    * Preserves any messages appended after the last save (current turn's assistant + tool results).
    */
   loadIfEdited() {
+    const stamp = fileStamp(this.file);
+    if (stamp && stamp === this.savedStamp) return { edited: false };
     if (!existsSync(this.file)) return { edited: false };
     let raw;
     try {
@@ -124,6 +153,7 @@ export class TranscriptStore {
       return { edited: false };
     }
     const nextSha = sha256(raw);
+    this.savedStamp = stamp;
     if (nextSha === this.savedSha) return { edited: false };
 
     const tail = this.messages.slice(this.savedLen);
@@ -173,41 +203,44 @@ export class TranscriptStore {
     }
   }
 
-  /** Ensure every assistant tool_use has a matching tool result immediately following. */
+  /**
+   * Ensure every assistant tool_use has its tool result right after it, and no result stands without its call: providers
+   * refuse a conversation with either. A result that got separated (a message steered in between) is moved back.
+   */
   repairToolPairs() {
+    const src = this.messages;
     const out = [];
     let repaired = 0;
     let i = 0;
-    while (i < this.messages.length) {
-      const msg = this.messages[i];
-      out.push(msg);
+    while (i < src.length) {
+      const msg = src[i];
       i += 1;
-      if (msg.role === "assistant" && Array.isArray(msg.content)) {
-        const calls = msg.content.filter((b) => b && b.type === "tool_use" && b.id);
-        if (calls.length > 0) {
-          const seen = new Set();
-          while (i < this.messages.length && this.messages[i].role === "tool") {
-            const t = this.messages[i];
-            if (calls.some((c) => c.id === t.tool_use_id)) {
-              seen.add(t.tool_use_id);
-              out.push(t);
-            }
-            i += 1;
-          }
-          for (const c of calls) {
-            if (!seen.has(c.id)) {
-              out.push({
-                role: "tool",
-                tool_use_id: c.id,
-                name: c.name || "bash",
-                content: "[interrupted: no tool result recorded]",
-                is_error: true,
-              });
-              repaired += 1;
-            }
-          }
-        }
+      if (msg.role === "tool") { repaired += 1; continue; } // its call is gone
+      out.push(msg);
+      if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+      const open = msg.content.filter((b) => b && b.type === "tool_use" && b.id);
+      if (!open.length) continue;
+      const later = []; // what the user said before the next reply
+      for (; i < src.length && src[i].role !== "assistant"; i++) {
+        const m = src[i];
+        if (m.role !== "tool") { later.push(m); continue; }
+        const call = open.findIndex((c) => c.id === m.tool_use_id);
+        if (call < 0) { repaired += 1; continue; } // another call's result, or a second one for this call
+        open.splice(call, 1);
+        if (later.length) repaired += 1;
+        out.push(m);
       }
+      for (const c of open) {
+        out.push({
+          role: "tool",
+          tool_use_id: c.id,
+          name: c.name || "bash",
+          content: "[interrupted: no tool result recorded]",
+          is_error: true,
+        });
+        repaired += 1;
+      }
+      out.push(...later);
     }
     this.messages = out;
     return repaired;

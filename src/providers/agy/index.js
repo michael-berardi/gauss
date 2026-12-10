@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { AgyAcpSession, messageText } from "./acp-session.js";
-import { runAgyHeadless } from "./headless.js";
+import { toolText } from "../content.js";
+import { headChars, tailChars } from "../../text.js";
+import { messageText } from "./text.js";
 
 /**
  * Antigravity Compatibility Shim (Model Provider).
@@ -40,12 +41,12 @@ function renderHistory(messages) {
     else if (m.role === "assistant") {
       if (text) lines.push(`Assistant: ${text}`);
       for (const b of Array.isArray(m.content) ? m.content : []) {
-        if (b?.type === "tool_use") lines.push(`Assistant called ${b.name}(${JSON.stringify(b.input || {}).slice(0, 1_000)})`);
+        if (b?.type === "tool_use") lines.push(`Assistant called ${b.name}(${headChars(JSON.stringify(b.input || {}), 1_000)})`);
       }
-    } else if (m.role === "tool") lines.push(`Result of ${m.name || "tool"}${m.is_error ? " (error)" : ""}: ${String(m.content ?? "").slice(0, 6_000)}`);
+    } else if (m.role === "tool") lines.push(`Result of ${m.name || "tool"}${m.is_error ? " (error)" : ""}: ${headChars(toolText(m.content), 6_000)}`);
   }
   const out = lines.join("\n\n");
-  return out.length > HISTORY_MAX_CHARS ? `[earlier messages omitted]\n\n${out.slice(-HISTORY_MAX_CHARS)}` : out;
+  return out.length > HISTORY_MAX_CHARS ? `[earlier messages omitted]\n\n${tailChars(out, HISTORY_MAX_CHARS)}` : out;
 }
 
 /**
@@ -79,6 +80,7 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
 
   async function open({ model, effort, cwd, tools, systemPrompt, signal }) {
     seen = 0;
+    const { AgyAcpSession } = await import("./acp-session.js"); // on first use: it brings node's HTTP server along
     session = new AgyAcpSession({ command: agyBin, env });
     try {
       await session.start({ model, effort, cwd, tools, systemPrompt, signal });
@@ -95,6 +97,7 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
 
     async complete({ systemPrompt, messages, tools, model, effort, cwd, signal, onDelta }) {
       if (mode === "headless") {
+        const { runAgyHeadless } = await import("./headless.js");
         const prompt = lastUserText(messages);
         const res = await runAgyHeadless({
           command: agyBin,

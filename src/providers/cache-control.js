@@ -52,10 +52,11 @@ export function capCacheBreakpoints(payload, maxBreakpoints = MAX_CACHE_BREAKPOI
     dropped += 1;
   };
 
-  // Drop oldest message markers first, then tools, preserving system prefix & newest message
-  for (const m of markers.filter((x) => x.kind === "message")) drop(m);
-  for (const m of markers.filter((x) => x.kind === "tools")) drop(m);
-  for (const m of markers.filter((x) => x.kind === "system")) drop(m);
+  // Oldest message markers first, then tools, then earlier system blocks; the newest message and the last system block go last
+  const of = (kind) => markers.filter((x) => x.kind === kind);
+  const messages = of("message");
+  const system = of("system");
+  for (const m of [...messages.slice(0, -1), ...of("tools"), ...system.slice(0, -1), messages.at(-1), system.at(-1)]) drop(m);
   return { remaining, dropped };
 }
 
@@ -73,14 +74,17 @@ export function applyDefaultCacheBreakpoints(payload, ttl) {
     payload.system[payload.system.length - 1].cache_control = { ...cc };
   }
   if (Array.isArray(payload.messages) && payload.messages.length > 0) {
-    // Pin the newest user/tool_result message so every subsequent turn reads the entire prefix from cache
-    for (let i = payload.messages.length - 1; i >= 0; i--) {
+    // Pin the newest user/tool_result message so every subsequent turn reads the entire prefix from cache, and the one
+    // before it, where the previous request was pinned: the API looks back only 20 blocks for a cached prefix, so a step
+    // with many parallel calls would otherwise find nothing and pay for the whole conversation again.
+    let pinned = 0;
+    for (let i = payload.messages.length - 1; i >= 0 && pinned < 2; i--) {
       const m = payload.messages[i];
       if (m?.role === "user" && Array.isArray(m.content) && m.content.length > 0) {
         const lastBlock = m.content[m.content.length - 1];
         if (isObj(lastBlock)) {
           lastBlock.cache_control = { ...cc };
-          break;
+          pinned += 1;
         }
       }
     }

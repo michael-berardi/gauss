@@ -1,4 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { applyDefaultCacheBreakpoints } from "./cache-control.js";
+import { contentBlocks, toJsonBody, toolText } from "./content.js";
+import { fetchRetry, withHostHeaders } from "./http.js";
+import { createSseReader } from "./sse.js";
+import { redactSecrets } from "../errors.js";
 
 /**
  * Direct Anthropic Messages API provider (SSE streaming, prompt caching, adaptive/extended thinking).
@@ -41,7 +46,7 @@ export function toAnthropicMessages(canonicalMessages, { mapToolName = (n) => n,
     const m = canonicalMessages[i];
     if (m.role === "user") {
       const blocks = [];
-      for (const p of Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content ?? "") }]) {
+      for (const p of contentBlocks(m.content)) {
         if (p?.type === "text") {
           // The API refuses blank text blocks (an image sent without a caption has one).
           if (String(p.text ?? "").trim()) blocks.push({ type: "text", text: String(p.text) });
@@ -55,7 +60,7 @@ export function toAnthropicMessages(canonicalMessages, { mapToolName = (n) => n,
     } else if (m.role === "assistant") {
       const blocks = [];
       const sameModel = !targetModel || !m.model || m.model === targetModel;
-      for (const p of Array.isArray(m.content) ? m.content : []) {
+      for (const p of contentBlocks(m.content)) {
         if (p?.type === "thinking" && p.signature) {
           if (sameModel && !isForeignThinking(p)) blocks.push({ type: "thinking", thinking: String(p.thinking ?? ""), signature: p.signature });
         } else if (p?.type === "redacted_thinking" && p.data) {
@@ -74,7 +79,7 @@ export function toAnthropicMessages(canonicalMessages, { mapToolName = (n) => n,
       while (i < canonicalMessages.length && canonicalMessages[i].role === "tool") {
         const t = canonicalMessages[i];
         const images = (Array.isArray(t.images) ? t.images : []).filter((p) => p?.data && p.mime);
-        const text = String(t.content ?? "");
+        const text = toolText(t.content);
         blocks.push({
           type: "tool_result",
           tool_use_id: t.tool_use_id,
@@ -111,22 +116,14 @@ export function toAnthropicTools(tools, { mapToolName = (n) => n } = {}) {
 }
 
 export function parseAnthropicSseChunk(state, chunk, onDelta, unmapToolName = (n) => n) {
-  state.buf += chunk;
-  for (;;) {
-    const match = /\r?\n\r?\n/.exec(state.buf);
-    if (!match) break;
-    const frame = state.buf.slice(0, match.index);
-    state.buf = state.buf.slice(match.index + match[0].length);
-    const data = frame
-      .split(/\r?\n/)
-      .filter((l) => l.startsWith("data:"))
-      .map((l) => l.slice(5).trimStart())
-      .join("\n");
-    if (!data || data === "[DONE]") continue;
+  state.sse ??= createSseReader((data) => state.onData(data));
+  state.onData = (data) => {
+    if (!data || data === "[DONE]") return;
     let ev;
-    try { ev = JSON.parse(data); } catch { continue; }
+    try { ev = JSON.parse(data); } catch { return; }
     applyAnthropicEvent(state, ev, onDelta, unmapToolName);
-  }
+  };
+  state.sse.push(chunk);
 }
 
 export function applyAnthropicEvent(state, ev, onDelta, unmapToolName = (n) => n) {
@@ -148,7 +145,7 @@ export function applyAnthropicEvent(state, ev, onDelta, unmapToolName = (n) => n
       } else if (b?.type === "redacted_thinking") {
         state.blocks[ev.index] = { type: "redacted_thinking", data: b.data || "" };
       } else if (b?.type === "tool_use") {
-        state.blocks[ev.index] = { type: "tool_use", id: b.id, name: unmapToolName(b.name), input: {} };
+        state.blocks[ev.index] = { type: "tool_use", id: b.id, name: unmapToolName(b.name), input: b.input && typeof b.input === "object" ? b.input : {} };
         state.toolJson.set(ev.index, "");
       }
       break;
@@ -175,7 +172,7 @@ export function applyAnthropicEvent(state, ev, onDelta, unmapToolName = (n) => n
       if (b?.type === "tool_use" && state.toolJson.has(ev.index)) {
         const raw = (state.toolJson.get(ev.index) || "").trim();
         try {
-          b.input = raw ? JSON.parse(raw) : {};
+          if (raw) b.input = JSON.parse(raw); // none streamed: a compatible server may have sent it whole with the block
         } catch {
           b.input = {};
           b.inputError = BAD_TOOL_INPUT;
@@ -236,12 +233,14 @@ export function createAnthropicProvider({
   apiKeyEnv = "ANTHROPIC_API_KEY",
   headers: extraHeaders = {},
   env = process.env,
+  maxRetries = 0,
 } = {}) {
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/messages`;
+  const clientSession = randomUUID();
 
   return {
     name: "anthropic",
-    async complete({ systemPrompt, messages, tools, model, effort, maxOutputTokens, signal, onDelta }) {
+    async complete({ systemPrompt, messages, tools, model, effort, maxOutputTokens, sessionId, signal, onDelta, onNotice }) {
       const resolvedKey = typeof apiKey === "function" ? String((await apiKey()) || "") : (apiKey || env[apiKeyEnv] || "");
       if (!resolvedKey) {
         throw new Error(`Anthropic API key missing: set ${apiKeyEnv} (or use --provider claude-code for subscription login).`);
@@ -260,27 +259,26 @@ export function createAnthropicProvider({
       }
       applyDefaultCacheBreakpoints(payload);
 
-      const res = await fetch(endpoint, {
+      const res = await fetchRetry(endpoint, {
         method: "POST",
-        headers: {
+        headers: withHostHeaders(endpoint, {
           "content-type": "application/json",
           "x-api-key": resolvedKey,
           "anthropic-version": "2023-06-01",
           ...await resolveHeaders(extraHeaders, resolvedKey),
-        },
-        body: JSON.stringify(payload),
+        }, sessionId || clientSession),
+        body: toJsonBody(payload),
         signal,
-      });
+      }, { maxRetries, label: "Anthropic API", onNotice });
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        const err = new Error(`Anthropic API ${res.status}: ${text.slice(0, 500)}`);
+        const err = new Error(`Anthropic API ${res.status}: ${redactSecrets(text.slice(0, 2000), resolvedKey).slice(0, 500)}`);
         err.status = res.status;
         throw err;
       }
 
       const state = {
-        buf: "",
         blocks: [],
         toolJson: new Map(),
         stopReason: "end_turn",
@@ -291,7 +289,7 @@ export function createAnthropicProvider({
       for await (const chunk of readBody(res.body, "Anthropic", signal)) {
         parseAnthropicSseChunk(state, decoder.decode(chunk, { stream: true }), onDelta);
       }
-      parseAnthropicSseChunk(state, decoder.decode(), onDelta);
+      parseAnthropicSseChunk(state, `${decoder.decode()}\n\n`, onDelta); // the last event may lack its closing blank line
       if (state.error) throw streamEventError("Anthropic stream error", state);
       if (!state.complete) throw incompleteStreamError("Anthropic");
 

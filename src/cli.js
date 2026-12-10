@@ -4,24 +4,18 @@ import {
   configPath, loadConfig, packageVersion, readJsonSafe,
   requireRoute, saveConfigPatch, sessionsRoot, trustDir,
 } from "./config.js";
-import { GaussAgent, newSessionId } from "./agent.js";
-import { createProvider, SUPPORTED_PROVIDERS } from "./providers/index.js";
-import { checkClaudeAuth } from "./providers/claude-code/index.js";
-import { listAgyModels } from "./providers/agy/index.js";
-import { loadWorkspaceContext } from "./compat/workspace.js";
-import { emitStreamJsonEvent, formatClaudeJson, formatPiAgentEnd } from "./compat/formats.js";
-import { runContextCli } from "./context-cli.js";
-import { runInteractive } from "./interactive.js";
-import {
-  checkForUpdate, cleanupStaleRollback, defaultInstallDir, formatUpdateNotice, recordNoticeShown,
-  rollbackInstall, setAutoUpdate, setSkippedVersion, shouldCheckAutomatically,
-  shouldShowNotice,
-} from "./updates.js";
+import { describeError } from "./errors.js";
+import { SUPPORTED_PROVIDERS } from "./providers/names.js";
 
 /**
  * Gauss CLI + drop-in compatibility flag parser for Claude Code (`gauss-claude`),
  * Antigravity (`gauss-agy`), and Pi/ParetoBench (`--mode json`).
+ *
+ * Everything a command needs beyond its flags is imported where it is used: `--version` and `gauss ctx` (which a model
+ * runs in the middle of its work) should not load providers, the agent loop or the terminal UI.
  */
+
+const STOP_SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
 
 export function parseArgs(argv, { compatMode = "gauss" } = {}) {
   const opts = {
@@ -68,6 +62,10 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
+    const nextNumber = () => { // anything but a positive number leaves the configured value in place
+      const n = Number(next());
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
     switch (a) {
       case "-h":
       case "--help":
@@ -142,17 +140,17 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
         break;
       }
       case "--max-turns":
-        opts.maxTurns = Number(next());
+        opts.maxTurns = nextNumber();
         break;
       case "--max-output-tokens":
-        opts.maxOutputTokens = Number(next());
+        opts.maxOutputTokens = nextNumber();
         break;
       case "--context-window":
-        opts.contextWindow = Number(next());
+        opts.contextWindow = nextNumber();
         break;
       case "--timeout":
       case "--bash-timeout":
-        opts.bashTimeoutS = Number(next());
+        opts.bashTimeoutS = nextNumber();
         break;
       case "--print-timeout": {
         const raw = next() || "0";
@@ -161,7 +159,7 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
         break;
       }
       case "--max-output-chars":
-        opts.maxOutputChars = Number(next());
+        opts.maxOutputChars = nextNumber();
         break;
       case "--auto-compact":
         opts.autoCompact = true;
@@ -307,6 +305,7 @@ function findLatestSessionForCwd(cwd, env = process.env) {
 
 async function runSubcommand(sub, args, env = process.env) {
   if (sub === "ctx") {
+    const { runContextCli } = await import("./context-cli.js");
     const res = runContextCli(args, env);
     process.stdout.write(`${res.output}\n`);
     return res.exitCode;
@@ -348,6 +347,9 @@ async function runSubcommand(sub, args, env = process.env) {
     return 0;
   }
   if (sub === "doctor") {
+    const [{ checkClaudeAuth }, { listAgyModels }] = await Promise.all([
+      import("./providers/claude-code/index.js"), import("./providers/agy/index.js"),
+    ]);
     const cfg = loadConfig(env);
     const cc = checkClaudeAuth({ command: env.GAUSS_CLAUDE_CODE_COMMAND || "claude", env });
     let agyStatus = "not found";
@@ -367,6 +369,7 @@ async function runSubcommand(sub, args, env = process.env) {
     return 0;
   }
   if (sub === "update") {
+    const { checkForUpdate, defaultInstallDir, rollbackInstall, setAutoUpdate, setSkippedVersion } = await import("./updates.js");
     if (args.includes("--auto")) {
       const idx = args.indexOf("--auto");
       const mode = args[idx + 1] || "status";
@@ -447,6 +450,16 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     return await runSubcommand(opts.subcommand, opts.subArgs, env);
   }
 
+  const [
+    { GaussAgent, newSessionId },
+    { createProvider },
+    { loadWorkspaceContext },
+    { emitStreamJsonEvent, formatClaudeJson, formatPiAgentEnd },
+    { checkForUpdate, cleanupStaleRollback, defaultInstallDir, formatUpdateNotice, recordNoticeShown, shouldCheckAutomatically, shouldShowNotice },
+  ] = await Promise.all([
+    import("./agent.js"), import("./providers/index.js"), import("./compat/workspace.js"), import("./compat/formats.js"), import("./updates.js"),
+  ]);
+
   cleanupStaleRollback(defaultInstallDir(env));
 
   const cfg = loadConfig(env);
@@ -462,6 +475,8 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     explicitContextWindow: opts.contextWindow != null || Boolean(cfg.explicitContextWindow),
     bashTimeoutS: opts.bashTimeoutS ?? cfg.bashTimeoutS,
     maxOutputChars: opts.maxOutputChars ?? cfg.maxOutputChars,
+    maxParallelTools: cfg.maxParallelTools,
+    maxRetries: cfg.maxRetries,
     autoCompact: opts.autoCompact ?? cfg.autoCompact,
     workspaceSnapshot: opts.workspaceSnapshot ?? cfg.workspaceSnapshot,
     meter: opts.meter ?? cfg.meter,
@@ -469,7 +484,7 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
 
   requireRoute(resolved);
 
-  const providerOpts = { env };
+  const providerOpts = { env, maxRetries: resolved.maxRetries };
   if (resolved.baseUrl) providerOpts.baseUrl = resolved.baseUrl;
   if (resolved.apiKeyEnv) providerOpts.apiKeyEnv = resolved.apiKeyEnv;
   const provider = createProvider(resolved.provider, providerOpts);
@@ -503,6 +518,7 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     explicitContextWindow: resolved.explicitContextWindow,
     bashTimeoutS: resolved.bashTimeoutS,
     maxOutputChars: resolved.maxOutputChars,
+    maxParallelTools: resolved.maxParallelTools,
     autoCompact: resolved.autoCompact,
     workspaceSnapshot: resolved.workspaceSnapshot,
     meter: resolved.meter,
@@ -553,6 +569,18 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
       timer.unref?.();
     }
 
+    // Commands run in their own process groups, which a Ctrl-C in the terminal never reaches: stop the turn, and it stops them.
+    let stopped = "";
+    const onStop = (sig) => {
+      if (stopped) process.exit(128 + (STOP_SIGNALS[sig] ?? 13));
+      stopped = sig;
+      controller.abort(new Error(`stopped by ${sig}`));
+    };
+    for (const sig of Object.keys(STOP_SIGNALS)) process.on(sig, onStop);
+    // Nobody reads the answer any more (`| head`): working on would only spend tokens.
+    const onReaderGone = () => { if (!stopped) onStop("SIGPIPE"); };
+    process.stdout.on("error", onReaderGone);
+
     try {
       const result = await agent.runTurn(promptText, { signal: controller.signal });
       if (opts.outputFormat === "json") {
@@ -565,9 +593,15 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
         process.stdout.write(`${result.text}\n`);
       }
       return 0;
+    } catch (err) {
+      if (!stopped) throw err;
+      process.stderr.write(`gauss: ${err?.message || err}\n`);
+      return 128 + (STOP_SIGNALS[stopped] ?? 13);
     } finally {
+      process.stdout.off("error", onReaderGone);
       clearTimeout(timer);
       await agent.close();
+      for (const sig of Object.keys(STOP_SIGNALS)) process.off(sig, onStop);
     }
   }
 
@@ -578,6 +612,7 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     updateNoticePromise = checkForUpdate({ env }).catch(() => null);
   }
 
+  const { runInteractive } = await import("./interactive.js");
   await runInteractive({ agent, opts: resolved, env });
 
   if (updateNoticePromise) {
@@ -588,4 +623,18 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     }
   }
   return 0;
+}
+
+/** Run the CLI as this process: report errors, deliver everything printed, then exit. */
+export async function runMain(argv, { name = "gauss", compatMode = "gauss" } = {}) {
+  process.stdout.on("error", () => {}); // a reader that went away (`| head`) must not crash a turn half way
+  let code = 1;
+  try {
+    code = await runCli(argv, { compatMode });
+  } catch (err) {
+    process.stderr.write(`${name}: ${describeError(err)}\n`);
+  }
+  // Output to a pipe is written in the background: exiting at once would cut off whatever the reader has not taken yet.
+  await new Promise((done) => process.stdout.write("", done));
+  process.exit(code);
 }
