@@ -1,17 +1,18 @@
 import { emitKeypressEvents } from "node:readline";
 import { createMarkdown } from "./markdown.js";
+import { classifyBashCall } from "./shell-summary.js";
 import {
-  createPalette, cut, fitSegs, fmtElapsed, fmtTokens, oneLine, paint, segWidth, strWidth, wrapSegs,
+  createPalette, cut, fitSegs, fmtElapsed, fmtTokens, oneLine, paint, physRows, segWidth, strWidth, wrapSegs,
 } from "./term.js";
 
 /**
  * Gauss terminal UI (main screen, so terminal hosts can read and scroll it).
  *
  * Layout, top to bottom:
- *   scrollback   committed history: user messages on a raised band, Markdown replies, collapsed step rows
- *   live region  redrawn in place: streaming line, "◆ Working · 2 steps · 3 commands", running commands
+ *   scrollback   committed history: header, user messages on a raised band, Markdown replies, collapsed step rows
+ *   live region  redrawn in place: streaming line, active tool burst ("◆ Running …" / "◆ Working · …" / "◆ Thinking · …")
  *   band         ◆ model · effort · status ━━━━──── ◫ 3%/200k · 1.2M tok · 95% cache · $0.12
- *   composer     └ Message
+ *   composer     ╰─  Message
  *
  * Rendering is coalesced (≤30 fps) and never awaited by the agent loop, so model streaming is never slowed.
  */
@@ -28,12 +29,17 @@ export const SLASH_COMMANDS = Object.freeze([
 ]);
 
 const FRAME_MS = 33;
+const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const PASTE_CHIP_RE = /\[paste #(\d+) (?:\+\d+ lines|\d+ chars)\]/g;
+const PASTE_LARGE_CHARS = 400;
 
-function firstLine(cmd) {
-  const lines = String(cmd || "").split("\n");
-  const head = oneLine(lines[0]);
-  const more = lines.length - 1;
-  return { head, more };
+function plural(n, singular, suffix = "s") {
+  return n === 1 ? `1 ${singular}` : `${n} ${singular}${suffix}`;
+}
+
+function cmdDisplay(cmd) {
+  const info = classifyBashCall({ command: cmd });
+  return { head: info.displayHead || oneLine(cmd), more: info.extraLines || 0 };
 }
 
 export function errorLine(output) {
@@ -42,17 +48,100 @@ export function errorLine(output) {
   return oneLine(lines.at(-1) || "");
 }
 
-/** Pure description of a tool burst, shared by live and committed rendering. */
+/** Pure semantic description of a tool burst, shared by live and committed rendering. */
 export function burstSummary(burst) {
-  const calls = burst.calls;
-  const failed = calls.filter((c) => c.done && c.isError && !c.cancelled);
-  const cancelled = calls.filter((c) => c.cancelled);
-  const running = calls.filter((c) => !c.done);
-  const parts = [];
-  if (burst.steps.size > 1) parts.push(`${burst.steps.size} steps`);
-  parts.push(calls.length === 1 ? "1 command" : `${calls.length} commands`);
-  if (failed.length) parts.push(`${failed.length} failed`);
-  return { parts, failed, cancelled, running };
+  const calls = burst.calls || [];
+  const infos = calls.map((c) => classifyBashCall(c));
+  const latestPassByKey = new Map();
+  calls.forEach((c, idx) => {
+    const info = infos[idx];
+    const effectiveError = Boolean(c.isError && !info.isGrepNoMatch);
+    if (c.done && !effectiveError && !c.cancelled && info.commandKey) {
+      latestPassByKey.set(info.commandKey, idx);
+    }
+  });
+
+  const failed = [];
+  const recovered = [];
+  const cancelled = [];
+  const running = [];
+  const filesSet = new Set();
+  let fileCalls = 0;
+  let commands = 0;
+  let explored = 0;
+
+  calls.forEach((c, idx) => {
+    const info = infos[idx];
+    if (info.category === "file") {
+      fileCalls += 1;
+      if (info.mutatedPath) filesSet.add(info.mutatedPath);
+    } else if (info.category === "explore") {
+      explored += 1;
+    } else {
+      commands += 1;
+    }
+    if (!c.done) {
+      running.push(c);
+    } else if (c.cancelled) {
+      cancelled.push(c);
+    } else if (c.isError && !info.isGrepNoMatch) {
+      const passIdx = info.commandKey ? latestPassByKey.get(info.commandKey) : undefined;
+      if (passIdx !== undefined && passIdx > idx) recovered.push(c);
+      else failed.push(c);
+    }
+  });
+
+  const total = calls.length;
+  const items = [];
+  const allCommands = total > 0 && commands === total && explored === 0 && fileCalls === 0;
+  const allExplored = total > 0 && explored === total && commands === 0 && fileCalls === 0;
+  const allFiles = total > 0 && fileCalls === total && commands === 0 && explored === 0;
+
+  if (allCommands) {
+    items.push({ text: plural(total, "step"), prio: 4, kind: "steps" });
+  } else if (allExplored) {
+    items.push({ text: `${explored} explored`, prio: 4, kind: "explored" });
+  } else if (allFiles) {
+    items.push({ text: plural(Math.max(1, filesSet.size || fileCalls), "file"), prio: 2, kind: "files" });
+  } else if (total > 0) {
+    items.push({ text: plural(total, "step"), prio: 4, kind: "steps" });
+    if (filesSet.size > 0 || fileCalls > 0) {
+      items.push({ text: plural(Math.max(1, filesSet.size || fileCalls), "file"), prio: 2, kind: "files" });
+    }
+  }
+
+  if (failed.length > 0) {
+    items.push({ text: `${failed.length} failed`, prio: 1, kind: "failed" });
+  } else if (recovered.length > 0) {
+    items.push({ text: `${recovered.length} recovered`, prio: 6, kind: "recovered" });
+  }
+
+  if (!allCommands && !allExplored && !allFiles) {
+    if (commands > 0) items.push({ text: plural(commands, "command"), prio: 3, kind: "commands" });
+    if (explored > 0) items.push({ text: `${explored} explored`, prio: 5, kind: "explored" });
+  }
+
+  return {
+    parts: items.map((x) => x.text),
+    items,
+    failed,
+    recovered,
+    cancelled,
+    running,
+    files: filesSet.size || fileCalls,
+    commands,
+    explored,
+    infos,
+  };
+}
+
+function joinSegGroups(groups, sepText, sepStyle) {
+  const out = [];
+  for (let i = 0; i < groups.length; i++) {
+    if (i > 0) out.push([sepText, sepStyle]);
+    out.push(...groups[i]);
+  }
+  return out;
 }
 
 export class GaussTui {
@@ -70,20 +159,28 @@ export class GaussTui {
 
     this.pending = []; // committed rows waiting to be written (strings)
     this.log = []; // re-renderable history: {fn(width) => rows} | {md: line}; replayed when the width changes
-    this.lastWidth = 0;
     this.lastBlock = "none";
+    this.lastCommittedBlank = false;
+
+    // exact physical live-region geometry at the width last drawn
+    this.drawnCols = 0;
+    this.lastHeight = 0;
     this.liveRows = 0;
+    this.livePhysRows = 0;
     this.liveWidths = [];
     this.cursorRow = 0;
+    this.cursorPhysRow = 0;
+
     this.renderTimer = null;
     this.tickTimer = null;
     this.closed = false;
 
     // turn state
     this.busy = false;
-    this.phase = "ready"; // ready | waiting | thinking | writing | tools | complete | error | stopped
-    this.phaseDetail = "";
+    this.phase = "ready"; // ready | thinking | writing | tools | complete | error | stopped
     this.turnStarted = 0;
+    this.lastElapsed = 0;
+    this.stepNo = 0;
     this.textBuf = "";
     this.burst = null;
     this.queue = [];
@@ -94,13 +191,18 @@ export class GaussTui {
     this.history = [];
     this.histIdx = -1;
     this.pasting = false;
+    this.pasteBuf = "";
+    this.pastes = new Map();
+    this.pasteSeq = 0;
     this.lastCtrlC = 0;
     this.hint = "";
   }
 
   // ---- geometry ------------------------------------------------------------------------------
-  get width() { return Math.max(20, (this.output.columns || 100) - 1); }
-  get height() { return Math.max(8, this.output.rows || 40); }
+  get cols() { return Math.max(1, Math.floor(this.output.columns || 100)); }
+  /** Leave 1 spare column on panes >= 20 cols so rows never trigger right-margin autowrap. */
+  get width() { const c = this.cols; return c >= 20 ? c - 1 : c; }
+  get height() { return Math.max(4, Math.floor(this.output.rows || 40)); }
 
   // ---- lifecycle -----------------------------------------------------------------------------
   start(headerInfo) {
@@ -136,33 +238,61 @@ export class GaussTui {
   }
 
   // ---- committed output ----------------------------------------------------------------------
+  _paintRow(r, w) {
+    if (Array.isArray(r)) {
+      const clamped = fitSegs(r, w, this.P.dim);
+      return { text: paint(clamped), blank: segWidth(clamped) === 0 };
+    }
+    const text = String(r);
+    return { text, blank: text.replace(ANSI_RE, "").trim() === "" };
+  }
+
   /** Commit a block rendered by `fn(width)`; it is replayed at the new width after a resize. */
   commit(fn) {
     this.log.push({ fn });
     if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
-    for (const r of fn(this.width)) this.pending.push(Array.isArray(r) ? paint(r) : r);
+    const w = this.width;
+    for (const r of fn(w)) {
+      const p = this._paintRow(r, w);
+      this.pending.push(p.text);
+      this.lastCommittedBlank = p.blank;
+    }
     this.schedule();
   }
 
   commitMd(line) {
+    if (!this.md.inFence && !String(line).trim() && this.lastCommittedBlank) return;
     this.log.push({ md: line });
-    for (const r of this.md.line(line, this.width)) this.pending.push(paint(r));
+    if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
+    const w = this.width;
+    for (const r of this.md.line(line, w)) {
+      const p = this._paintRow(r, w);
+      this.pending.push(p.text);
+      this.lastCommittedBlank = p.blank;
+    }
     this.schedule();
   }
 
   replay(width) {
     const md = createMarkdown(this.P);
     const out = [];
+    let lastBlank = false;
     for (const e of this.log) {
       const rows = e.md !== undefined ? md.line(e.md, width) : e.fn(width);
-      for (const r of rows) out.push(Array.isArray(r) ? paint(r) : r);
+      for (const r of rows) {
+        const p = this._paintRow(r, width);
+        out.push(p.text);
+        lastBlank = p.blank;
+      }
     }
+    this.lastCommittedBlank = lastBlank;
     return out;
   }
 
   gap(kind) {
-    // The user band carries its own padding rows, so nothing needs a spacer after it.
-    if (this.lastBlock !== "none" && this.lastBlock !== "user" && (this.lastBlock !== kind || kind !== "text")) this.commit(() => [""]);
+    if (this.lastBlock !== "none" && !this.lastCommittedBlank && (this.lastBlock !== kind || kind !== "text")) {
+      this.commit(() => [""]);
+    }
     this.lastBlock = kind;
   }
 
@@ -174,30 +304,38 @@ export class GaussTui {
   headerRows(_info, w) {
     const P = this.P;
     const left = [["◆ ", P.accent], ["GAUSS", `${P.bold}${P.bright}`]];
-    const hints = w >= 64 ? "/ commands · /model · /context" : w >= 40 ? "/ · /model" : "";
-    const spare = w - segWidth(left) - strWidth(hints);
+    const hints = w >= 64
+      ? "/ commands · /model · /context"
+      : w >= 40
+        ? "/ · /model · /context"
+        : w >= 24
+          ? "/ · /model"
+          : "";
+    const spare = hints ? w - segWidth(left) - strWidth(hints) : -1;
     const row = spare >= 2 ? [...left, [" ".repeat(spare), ""], [hints, P.dim]] : left;
-    return [row];
+    return [fitSegs(row, w, P.dim)];
   }
 
   user(text) {
-    const P = this.P;
     this.gap("user");
     this.commit((w) => this.userRows(text, w));
   }
 
   userRows(text, w) {
     const P = this.P;
+    const inner = w >= 4 ? w - 1 : w;
+    const padPrefix = w >= 3 ? [[" ", ""]] : [];
     const rows = [];
     for (const ln of String(text).split("\n")) {
-      rows.push(...wrapSegs([[ln, P.bright]], w - 2, { first: [[" ", ""]], rest: [[" ", ""]] }));
+      rows.push(...wrapSegs([[ln, P.bright]], inner, { first: padPrefix, rest: padPrefix }));
     }
     const bg = P.raisedBg;
-    const pad = (r) => {
-      const fill = Math.max(0, w - segWidth(r));
-      return paint([...r, [" ".repeat(fill), ""]], { bg });
-    };
-    return [pad([]), ...rows.map(pad), pad([])];
+    if (!bg) return rows.map((r) => fitSegs(r, w, P.dim));
+    return rows.map((r) => {
+      const clamped = fitSegs(r, w, P.dim);
+      const fill = Math.max(0, w - segWidth(clamped));
+      return paint([...clamped, ...(fill > 0 ? [[" ".repeat(fill), ""]] : [])], { bg });
+    });
   }
 
   note(text, tone = "muted", mark = "◇") {
@@ -220,7 +358,7 @@ export class GaussTui {
   // ---- turn events ---------------------------------------------------------------------------
   turnStart() {
     this.busy = true;
-    this.phase = "waiting";
+    this.phase = "thinking";
     this.turnStarted = Date.now();
     this.textBuf = "";
     this.burst = null;
@@ -234,7 +372,7 @@ export class GaussTui {
 
   step(n) {
     this.stepNo = n;
-    if (!this.burst || !this.burst.calls.some((c) => !c.done)) this.phase = "waiting";
+    if (!this.burst || !this.burst.calls.some((c) => !c.done)) this.phase = "thinking";
     this.schedule();
   }
 
@@ -287,7 +425,7 @@ export class GaussTui {
       call.cancelled = exitCode === 130 && /\[cancelled\]/.test(String(output || ""));
       call.err = isError ? errorLine(output) : "";
     }
-    if (this.burst && this.burst.calls.every((c) => c.done)) this.phase = "waiting";
+    if (this.burst && this.burst.calls.every((c) => c.done)) this.phase = "thinking";
     this.schedule();
   }
 
@@ -319,161 +457,310 @@ export class GaussTui {
   // ---- row builders --------------------------------------------------------------------------
   burstRows(b, live, w = this.width) {
     const P = this.P;
-    const { parts, failed, cancelled, running } = burstSummary(b);
+    const { items, failed, cancelled, running, infos } = burstSummary(b);
     const rows = [];
-    const single = b.calls.length === 1 && b.steps.size <= 1;
-    if (live) {
-      const lead = this.phase === "thinking" ? "Thinking" : "Working";
-      rows.push(fitSegs([[" ", ""], ["◆ ", P.accent], [lead, `${P.bold}${P.text}`], [` · ${parts.join(" · ")}`, P.muted]], w));
-      const show = running.slice(-3);
-      show.forEach((c, i) => {
-        const { head, more } = firstLine(c.command);
-        const branch = i === show.length - 1 ? "└" : "├";
-        rows.push(fitSegs([
-          ["   ", ""], [`${branch} `, P.dim], ["Running ", P.text], [head, P.muted],
-          ...(more ? [[` (${more} more lines)`, P.dim]] : []), [` ${fmtElapsed(Date.now() - c.started)}`, P.dim],
-        ], w));
-      });
-      if (running.length > 3) rows.push([["   ", ""], [`… ${running.length - 3} more running`, P.dim]]);
-      for (const c of failed.slice(-1)) {
-        rows.push(fitSegs([["   ", ""], ["! ", P.error], [`${firstLine(c.command).head}${c.err ? `: ${c.err}` : ""}`, P.muted]], w));
+    const single = b.calls.length === 1;
+
+    if (single) {
+      const c = b.calls[0];
+      const info = infos[0] || classifyBashCall(c);
+      const head = info.displayHead || oneLine(c.command);
+      const more = info.extraLines || 0;
+      const morePart = more ? [[` (${more} more lines)`, P.dim]] : [];
+      if (live && !c.done) {
+        const el = Date.now() - c.started;
+        const elPart = el >= 1000 ? [[` ${fmtElapsed(el)}`, P.dim]] : [];
+        rows.push(fitSegs([[" ", ""], ["◆ ", P.accent], ["Running ", P.text], [head, P.muted], ...morePart, ...elPart], w, P.dim));
+        return rows;
+      }
+      const durPart = c.ms >= 2000 ? [[" · ", P.dim], [`${(c.ms / 1000).toFixed(1)}s`, P.dim]] : [];
+      if (c.cancelled) {
+        const prefix = live ? [[" ", ""], ["◆ ", P.accent], ["Thinking", `${P.bold}${P.text}`], [" · ", P.dim], ["⊘ ", P.warning]] : [[" ", ""], ["⊘ ", P.warning]];
+        rows.push(fitSegs([...prefix, ["Interrupted ", P.muted], [head, P.muted], ...morePart], w, P.dim));
+        return rows;
+      }
+      if (c.isError && !info.isGrepNoMatch) {
+        const prefix = live ? [[" ", ""], ["◆ ", P.accent], ["Thinking", `${P.bold}${P.text}`], [" · ", P.dim], ["! ", P.error]] : [[" ", ""], ["! ", P.error]];
+        rows.push(fitSegs([...prefix, [head, P.muted], ...morePart, [" failed", P.muted], ...durPart], w, P.dim));
+        const detail = c.err || (c.exit != null ? `exit ${c.exit}` : "");
+        if (detail) rows.push(fitSegs([["   ", ""], ["└ ", P.dim], [detail, P.muted]], w, P.dim));
+        return rows;
+      }
+      if (live) {
+        rows.push(fitSegs([[" ", ""], ["◆ ", P.accent], ["Thinking", `${P.bold}${P.text}`], [" · ", P.dim], ["Ran ", P.muted], [head, P.muted], ...morePart, ...durPart], w, P.dim));
+      } else {
+        rows.push(fitSegs([[" ", ""], ["✓ ", P.success], ["Ran ", P.muted], [head, P.muted], ...morePart, ...durPart], w, P.dim));
       }
       return rows;
     }
-    if (single) {
-      const c = b.calls[0];
-      const { head, more } = firstLine(c.command);
-      const icon = c.cancelled ? ["⊘ ", P.warning] : c.isError ? ["! ", P.error] : ["✓ ", P.success];
-      const verb = c.cancelled ? "Interrupted " : "Ran ";
-      rows.push(fitSegs([
-        [" ", ""], icon, [verb, P.muted], [head, P.muted],
-        ...(more ? [[` (${more} more lines)`, P.dim]] : []),
-        ...(c.ms >= 2000 ? [[` · ${(c.ms / 1000).toFixed(1)}s`, P.dim]] : []),
-      ], w, P.dim));
-      if (c.isError && !c.cancelled && c.err) rows.push(fitSegs([["   ", ""], ["└ ", P.dim], [c.err, P.muted]], w, P.dim));
+
+    // Priority-trim burst header on narrow panes (keep failed > files > commands > steps > explored > recovered).
+    const buildBurstHeader = (prefixSegs, active) => {
+      const assemble = (list) => {
+        const tail = joinSegGroups(
+          list.map(({ text, kind }) => [[
+            text,
+            active && kind === "failed" ? P.error : kind === "recovered" ? P.dim : P.muted,
+          ]]),
+          " · ",
+          P.dim,
+        );
+        return list.length ? [...prefixSegs, ...(active ? [[" · ", P.dim]] : []), ...tail] : prefixSegs;
+      };
+      let cur = items;
+      let segs = assemble(cur);
+      while (cur.length > 1 && segWidth(segs) > w) {
+        let drop = 0;
+        for (let i = 1; i < cur.length; i++) if (cur[i].prio >= cur[drop].prio) drop = i;
+        cur = cur.filter((_, i) => i !== drop);
+        segs = assemble(cur);
+      }
+      return fitSegs(segs, w, P.dim);
+    };
+
+    if (live) {
+      const lead = running.length > 0 ? "Working" : "Thinking";
+      rows.push(buildBurstHeader([[" ", ""], ["◆ ", P.accent], [lead, `${P.bold}${P.text}`]], true));
+      const detailItems = [];
+      const show = running.slice(-3);
+      for (const c of show) {
+        const { head, more } = cmdDisplay(c.command);
+        const el = Date.now() - c.started;
+        detailItems.push([
+          ["Running ", P.text], [head, P.muted],
+          ...(more ? [[` (${more} more lines)`, P.dim]] : []),
+          ...(el >= 1000 ? [[` ${fmtElapsed(el)}`, P.dim]] : []),
+        ]);
+      }
+      if (running.length > 3) {
+        detailItems.push([[`… ${running.length - 3} more running`, P.dim]]);
+      } else if (failed.length > 0) {
+        const c = failed[failed.length - 1];
+        const head = cmdDisplay(c.command).head;
+        const msg = c.err ? `${head}: ${c.err}` : `${head} failed`;
+        detailItems.push([["! ", P.error], [msg, P.muted]]);
+      }
+      detailItems.forEach((segs, i) => {
+        const branch = i === detailItems.length - 1 ? "└ " : "├ ";
+        rows.push(fitSegs([["   ", ""], [branch, P.dim], ...segs], w, P.dim));
+      });
       return rows;
     }
-    const icon = cancelled.length ? ["⊘ ", P.warning] : failed.length ? ["! ", P.error] : ["✓ ", P.success];
-    rows.push(fitSegs([[" ", ""], icon, [parts.join(" · "), P.muted]], w, P.dim));
+
+    const icon = failed.length ? ["! ", P.error] : cancelled.length ? ["⊘ ", P.warning] : ["✓ ", P.success];
+    rows.push(buildBurstHeader([[" ", ""], icon], false));
     const notable = [...failed.slice(-2), ...cancelled.slice(-1)];
     notable.forEach((c, i) => {
-      const branch = i === notable.length - 1 ? "└" : "├";
-      const mark = c.cancelled ? ["⊘ ", P.warning] : ["! ", P.error];
-      rows.push(fitSegs([["   ", ""], [`${branch} `, P.dim], mark, [`${firstLine(c.command).head}${c.err ? `: ${c.err}` : ""}`, P.muted]], w, P.dim));
+      const branch = i === notable.length - 1 ? "└ " : "├ ";
+      const head = cmdDisplay(c.command).head;
+      if (c.cancelled) {
+        rows.push(fitSegs([["   ", ""], [branch, P.dim], ["⊘ ", P.warning], [`Interrupted ${head}`, P.muted]], w, P.dim));
+      } else {
+        const msg = c.err ? `${head}: ${c.err}` : `${head} failed`;
+        rows.push(fitSegs([["   ", ""], [branch, P.dim], ["! ", P.error], [msg, P.muted]], w, P.dim));
+      }
     });
     return rows;
   }
 
   statusText() {
-    const el = this.busy ? fmtElapsed(Date.now() - this.turnStarted) : "";
+    // Suppress duplicate active status in the band while an active burst already renders it above.
+    const burstActive = Boolean(this.burst && this.busy);
+    const el = this.busy && (Date.now() - this.turnStarted) >= 1000 ? fmtElapsed(Date.now() - this.turnStarted) : "";
     switch (this.phase) {
-      case "waiting": return ["◆ working", "accent", el];
-      case "thinking": return ["◆ thinking", "accent", el];
+      case "ready": return ["● ready", "success", ""];
+      case "thinking": return burstActive ? ["", "muted", ""] : ["◆ thinking", "accent", el];
       case "writing": return ["◆ responding", "accent", el];
-      case "tools": return ["◆ running", "accent", el];
-      case "complete": return ["✓ complete", "success", this.lastElapsed ? fmtElapsed(this.lastElapsed) : ""];
+      case "tools": return burstActive ? ["", "muted", ""] : ["◆ running", "accent", el];
+      case "complete": return ["✓ complete", "success", this.lastElapsed >= 1000 ? fmtElapsed(this.lastElapsed) : ""];
       case "error": return ["! error", "error", ""];
       case "stopped": return ["! stopped", "warning", ""];
       default: return ["", "muted", ""];
     }
   }
 
-  bandRows() {
+  _identitySegs(w) {
     const P = this.P;
-    const w = this.width;
     const m = this.model;
-    const u = m.usage?.() || {};
+    const name = oneLine(m.name || "");
+    const effort = oneLine(m.effort || "");
     const [status, tone, el] = this.statusText();
-    const identity = [["◆ ", P.accent], [m.name || "", `${P.bold}${P.text}`]];
-    if (m.effort) identity.push([" · ", P.dim], [m.effort, P.text]);
-    if (status) identity.push([" · ", P.dim], [status, P[tone]]);
-    if (el) identity.push([` ${el}`, P.dim]);
+    const statusFull = status ? (el ? `${status} ${el}` : status) : "";
+    const statusStyle = `${P.bold}${P[tone]}`;
 
+    if (w < 14) {
+      const text = statusFull || name;
+      return [[cut(text, w), statusFull ? statusStyle : `${P.bold}${P.text}`]];
+    }
+
+    const full = [["◆ ", `${P.bold}${P.accent}`], [name, `${P.bold}${P.text}`]];
+    if (effort) full.push([" · ", `${P.bold}${P.dim}`], [effort, `${P.bold}${P.text}`]);
+    if (status) {
+      full.push([" · ", `${P.bold}${P.dim}`], [status, statusStyle]);
+      if (el) full.push([` ${el}`, P.dim]);
+    }
+    if (segWidth(full) <= w) return full;
+
+    // Narrow pane: protect effort and status so a long model name never swallows them.
+    const statusBudget = statusFull ? Math.min(strWidth(statusFull), Math.max(4, Math.floor(w * 0.45))) : 0;
+    const effortText = effort ? cut(effort, Math.max(1, Math.floor(w / 5))) : "";
+    const sep = statusFull ? (w >= 38 ? " · " : " ") : "";
+    const prefixW = 2; // "◆ "
+    const modelBudget = Math.max(0, w - prefixW - statusBudget - strWidth(sep) - (effortText ? strWidth(effortText) + 1 : 0));
+    const out = [["◆ ", `${P.bold}${P.accent}`]];
+    if (modelBudget > 0 && name) out.push([cut(name, modelBudget), `${P.bold}${P.text}`]);
+    if (effortText) out.push([` ${effortText}`, `${P.bold}${P.text}`]);
+    if (statusFull) out.push([sep, `${P.bold}${P.dim}`], [cut(statusFull, statusBudget), statusStyle]);
+    return fitSegs(out, w, P.dim);
+  }
+
+  _metricAtoms(u, density) {
+    const P = this.P;
+    const compact = density !== "full";
+    const tight = density === "tight";
     const pct = u.contextWindow > 0 ? Math.min(100, (u.contextTokens / u.contextWindow) * 100) : null;
-    const ctxTone = pct >= 90 ? P.error : pct >= 70 ? P.warning : P.muted;
-    const metrics = [[`◫ ${pct === null ? "—" : `${Math.round(pct)}%`}/${fmtTokens(u.contextWindow || 0)}`, ctxTone]];
-    const total = (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
-    if (total > 0) metrics.push([" · ", P.dim], [`${fmtTokens(total)} tok`, P.muted]);
-    if (u.cachedPct > 0) metrics.push([" · ", P.dim], [`${u.cachedPct}% cache`, P.muted]);
-    if (u.costUsd > 0) metrics.push([" · ", P.dim], [`$${u.costUsd.toFixed(3)}`, P.muted]);
+    const ctxTone = pct !== null && pct >= 90 ? P.error : pct !== null && pct >= 70 ? P.warning : P.muted;
+    const ctxLabel = u.contextWindow > 0
+      ? `${pct === null ? "—" : `${Math.round(pct)}%`}/${fmtTokens(u.contextWindow)}`
+      : "—";
+    const atoms = [[[`◫${compact ? "" : " "}${ctxLabel}`, ctxTone]]];
+    const granular = (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+    const total = granular > 0 ? granular : (u.occupancyFallback || 0);
+    if (total > 0) atoms.push([[`${fmtTokens(total)}${tight ? "t" : " tok"}`, P.muted]]);
+    if (u.cachedPct > 0) atoms.push([[tight ? `c${u.cachedPct}%` : `${u.cachedPct}% cache`, P.muted]]);
+    if (u.costUsd > 0) atoms.push([[`$${u.costUsd.toFixed(3)}`, P.muted]]);
+    return { atoms, pct };
+  }
 
-    const spare = w - 1 - segWidth(identity) - segWidth(metrics);
+  _meterGap(spare, pct) {
+    const P = this.P;
+    if (spare >= 6) {
+      const mw = spare - 2;
+      const used = pct === null || pct <= 0 ? 0 : pct >= 100 ? mw : Math.max(1, Math.min(mw, Math.ceil((mw * pct) / 100)));
+      const meterTone = pct !== null && pct >= 90 ? P.error : pct !== null && pct >= 70 ? P.warning : P.accent;
+      return [[" ", ""], ...(used > 0 ? [["━".repeat(used), meterTone]] : []), ...(mw - used > 0 ? [["─".repeat(mw - used), P.rule]] : []), [" ", ""]];
+    }
+    if (spare >= 3) return [[" · ", P.dim], ...(spare > 3 ? [[" ".repeat(spare - 3), ""]] : [])];
+    return spare > 0 ? [[" ".repeat(spare), ""]] : [];
+  }
+
+  bandRows(w = this.width) {
+    const P = this.P;
+    const u = this.model.usage?.() || {};
+    const identity = this._identitySegs(w);
+    const full = this._metricAtoms(u, "full");
+    const fullMetrics = joinSegGroups(full.atoms, " · ", P.dim);
+    const spare = w - segWidth(identity) - segWidth(fullMetrics);
     if (spare >= 1) {
-      let gap = [[" ".repeat(spare), ""]];
-      if (spare >= 8) {
-        const mw = spare - 2;
-        const used = pct === null || pct <= 0 ? 0 : Math.max(1, Math.min(mw, Math.ceil((mw * pct) / 100)));
-        const meterTone = pct >= 90 ? P.error : pct >= 70 ? P.warning : P.accent;
-        gap = [[" ", ""], ["━".repeat(used), meterTone], ["─".repeat(mw - used), P.rule], [" ", ""]];
+      return [fitSegs([...identity, ...this._meterGap(spare, full.pct), ...fullMetrics], w, P.dim)];
+    }
+
+    for (const density of ["full", "compact", "tight"]) {
+      const { atoms, pct } = this._metricAtoms(u, density);
+      const metrics = joinSegGroups(atoms, density === "full" ? " · " : " ", P.dim);
+      const room = w - segWidth(metrics);
+      if (room >= 0) {
+        const lead = room >= 6 ? this._meterGap(room, pct) : [];
+        return [identity, fitSegs([...lead, ...metrics], w, P.dim)];
       }
-      return [[[" ", ""], ...identity, ...gap, ...metrics]];
     }
-    const room = w - 3 - segWidth(metrics);
-    let lead = [];
-    if (room >= 6) {
-      const mw = room - 1;
-      const used = pct === null || pct <= 0 ? 0 : Math.max(1, Math.min(mw, Math.ceil((mw * pct) / 100)));
-      const meterTone = pct >= 90 ? P.error : pct >= 70 ? P.warning : P.accent;
-      lead = [["━".repeat(used), meterTone], ["─".repeat(mw - used), P.rule], [" ", ""]];
+
+    // Tiny panes: pack indivisible tight atoms without slicing numbers.
+    const { atoms } = this._metricAtoms(u, "tight");
+    const packed = [];
+    let used = 0;
+    for (const atom of atoms) {
+      const aw = segWidth(atom);
+      if (aw > w) continue;
+      const need = packed.length ? 1 + aw : aw;
+      if (used + need > w) break;
+      if (packed.length) { packed.push([" ", P.dim]); used += 1; }
+      packed.push(...atom);
+      used += aw;
     }
-    return [fitSegs([[" ", ""], ...identity], w, P.dim), fitSegs([["   ", ""], ...lead, ...metrics], w, P.dim)];
+    return packed.length ? [identity, fitSegs(packed, w, P.dim)] : [identity];
   }
 
   /** Composer rows plus cursor position {row, col} relative to the first composer row. */
-  composerRows() {
+  composerRows(w = this.width) {
     const P = this.P;
-    const w = this.width;
-    const avail = Math.max(4, w - 3);
+    const gutterW = w >= 6 ? 3 : 0;
+    const avail = Math.max(1, w - gutterW);
     const rows = [];
-    let cursor = { row: 0, col: 3 };
+    let cursor = { row: 0, col: Math.min(gutterW, Math.max(0, w - 1)) };
+    const gutter = (first) => (gutterW === 0 ? [] : first ? [["╰─ ", P.accent]] : [["   ", ""]]);
+
     if (!this.buf) {
-      rows.push([[" ", ""], ["└ ", P.dim], [" ", ""], [this.busy ? "Message (queued until this turn ends)" : "Message", P.dim]]);
+      const placeholder = this.busy
+        ? (w >= 44 ? "Message (queued until turn ends)" : "Message (queued)")
+        : "Message";
+      // Hardware cursor rests on the space right after "╰─ ", one cell before "Message" (zero overlap).
+      const row = w >= gutterW + 2
+        ? fitSegs([...gutter(true), [" ", ""], [placeholder, P.dim]], w, P.dim)
+        : fitSegs([...gutter(true)], w, P.dim);
+      rows.push(row);
       return { rows, cursor };
     }
-    // Lay out by characters, honoring explicit newlines.
-    let row = [];
+
+    const spans = this.activePasteSpans();
+    const styleAt = (idx) => {
+      for (const sp of spans) if (idx >= sp.start && idx < sp.end) return P.accent;
+      return P.bright;
+    };
+
     let col = 0;
-    let rowText = "";
+    let rowSegs = [];
+    const pushChar = (ch, style) => {
+      const last = rowSegs.at(-1);
+      if (last && last[1] === style) last[0] += ch;
+      else rowSegs.push([ch, style]);
+    };
     const flush = () => {
-      rows.push([[" ", ""], [rows.length === 0 ? "└ " : "  ", P.dim], [rowText, P.bright]]);
-      rowText = ""; col = 0; row = [];
+      rows.push(fitSegs([...gutter(rows.length === 0), ...rowSegs], w, P.dim));
+      rowSegs = [];
+      col = 0;
     };
     let i = 0;
     for (const ch of this.buf) {
-      if (i === this.cur) cursor = { row: rows.length, col: 3 + col };
-      if (ch === "\n") { flush(); i += ch.length; continue; }
+      if (ch === "\n") {
+        if (i === this.cur) cursor = { row: rows.length, col: Math.min(gutterW + col, Math.max(0, w - 1)) };
+        flush();
+        i += ch.length;
+        continue;
+      }
       const cw = strWidth(ch);
-      if (col + cw > avail) flush();
-      rowText += ch; col += cw;
+      if (col > 0 && col + cw > avail) flush();
+      if (i === this.cur) cursor = { row: rows.length, col: Math.min(gutterW + col, Math.max(0, w - 1)) };
+      if (cw <= avail) { pushChar(ch, styleAt(i)); col += cw; }
       i += ch.length;
     }
     if (this.cur >= this.buf.length) {
-      if (col >= avail) { flush(); }
-      cursor = { row: rows.length, col: 3 + col };
+      if (col >= avail) flush();
+      cursor = { row: rows.length, col: Math.min(gutterW + col, Math.max(0, w - 1)) };
     }
     flush();
-    void row;
     return { rows, cursor };
   }
 
-  suggestionRows() {
+  suggestionRows(w = this.width) {
     const P = this.P;
-    if (!this.buf.startsWith("/") || this.buf.includes(" ") || this.buf.includes("\n")) return this.hint ? [[[" ", ""], [this.hint, P.dim]]] : [];
+    const pad = w >= 6 ? "   " : " ";
+    if (!this.buf.startsWith("/") || this.buf.includes(" ") || this.buf.includes("\n")) {
+      return this.hint ? [fitSegs([[pad, ""], [this.hint, P.dim]], w, P.dim)] : [];
+    }
     const matches = SLASH_COMMANDS.filter(([c]) => c.startsWith(this.buf)).slice(0, 6);
-    return matches.map(([c, d], i) => fitSegs([["   ", ""], [c.padEnd(10), i === 0 ? P.bright : P.muted], [d, P.dim]], this.width, P.dim));
+    return matches.map(([c, d], i) => fitSegs([[pad, ""], [c.padEnd(10), i === 0 ? P.bright : P.muted], [d, P.dim]], w, P.dim));
   }
 
-  liveActivityRows() {
+  liveActivityRows(w = this.width) {
     const P = this.P;
-    const w = this.width;
     const rows = [];
-    if (this.textBuf) rows.push(...this.md.line(this.textBuf, w, { peek: true }).map((r) => fitSegs(r, w)));
+    if (this.textBuf) {
+      rows.push(...this.md.line(this.textBuf, w, { peek: true }).map((r) => fitSegs(r, w, P.dim)));
+    }
     if (this.burst) {
       if (rows.length) rows.push([]);
-      rows.push(...this.burstRows(this.burst, true));
-    } else if (this.busy && !this.textBuf && (this.phase === "waiting" || this.phase === "thinking")) {
-      const lead = this.phase === "thinking" ? "Thinking" : "Working";
-      rows.push([[" ", ""], ["◆ ", P.accent], [lead, `${P.bold}${P.text}`]]);
+      rows.push(...this.burstRows(this.burst, true, w));
     }
     for (const q of this.queue) {
       rows.push(fitSegs([[" ", ""], ["⋯ ", P.dim], ["queued: ", P.dim], [oneLine(q), P.muted]], w, P.dim));
@@ -498,94 +785,237 @@ export class GaussTui {
   }
 
   resize() {
-    if (this.width !== this.lastWidth) {
-      // The terminal re-wraps old rows at the new width; redraw the whole history instead (as Pi does).
+    const cols = this.cols;
+    const height = this.height;
+    if (cols !== this.drawnCols || height < this.livePhysRows) {
+      // Width changed (reflow invalidates prior wraps) or height shrank into the live region:
+      // clear cleanly without ESC[2J and replay history at the new width.
       this.pending = [];
       this._clear = true;
-    } else {
-      const cols = Math.max(1, this.output.columns || 100);
-      let up = 0;
-      for (let i = 0; i < this.cursorRow; i++) up += Math.max(1, Math.ceil((this.liveWidths[i] || 0) / cols));
-      this._resizeUp = up;
     }
     this.render(true);
   }
 
+  /** Clear scrollback + every visible row in place without ESC[2J or ESC[J (so tmux never pushes screen to history). */
+  _clearScreenInPlace(height) {
+    const out = ["\x1b[3J"];
+    for (let r = 1; r <= height; r++) out.push(`\x1b[${r};1H\x1b[2K`);
+    out.push("\x1b[1;1H");
+    return out.join("");
+  }
+
   render(force = false, final = false) {
     if (!this.live) return;
-    const out = [];
-    out.push("\x1b[?25l");
-    if (this.lastWidth && this.width !== this.lastWidth) this._clear = true;
+    const cols = this.cols;
+    const width = this.width;
+    const height = this.height;
+    const out = ["\x1b[?2026h\x1b[?25l"];
+
+    if (this.drawnCols && (cols !== this.drawnCols || height < this.livePhysRows)) {
+      this._clear = true;
+    }
+
+    let prevLivePhys = this.livePhysRows;
     if (this._clear) {
       this._clear = false;
-      this._resizeUp = undefined;
-      this.pending = this.replay(this.width);
-      out.push("\x1b[H\x1b[2J\x1b[3J");
+      this.pending = this.replay(width);
+      out.push(this._clearScreenInPlace(height));
+      prevLivePhys = 0;
     } else {
-      const up = this._resizeUp ?? this.cursorRow;
-      this._resizeUp = undefined;
-      if (up > 0) out.push(`\x1b[${up}A`);
-      out.push("\r\x1b[J");
+      if (this.cursorPhysRow > 0) out.push(`\x1b[${this.cursorPhysRow}A`);
+      out.push("\r");
     }
-    this.lastWidth = this.width;
+
+    let pendingCount = 0;
     if (this.pending.length) {
+      pendingCount = this.pending.length;
       for (const r of this.pending) out.push(`${r}\x1b[K\r\n`);
       this.pending = [];
     }
+
+    const remOld = Math.max(0, prevLivePhys - pendingCount);
+
     if (final) {
-      out.push("\x1b[?25h");
+      if (remOld > 0) {
+        out.push("\r\x1b[2K");
+        for (let i = 1; i < remOld; i++) out.push("\x1b[1B\r\x1b[2K");
+        if (remOld > 1) out.push(`\x1b[${remOld - 1}A`);
+        out.push("\r");
+      }
+      out.push("\x1b[?25h\x1b[?2026l");
       this.output.write(out.join(""));
       this.liveRows = 0;
+      this.livePhysRows = 0;
+      this.liveWidths = [];
       this.cursorRow = 0;
+      this.cursorPhysRow = 0;
+      this.drawnCols = cols;
+      this.lastHeight = height;
       return;
     }
-    const activity = this.liveActivityRows();
-    const band = this.bandRows();
-    const { rows: comp, cursor } = this.composerRows();
-    const sugg = this.suggestionRows();
-    const budget = this.height - 1;
-    let act = activity;
-    const fixed = 1 + band.length + comp.length + sugg.length + (activity.length ? 1 : 0);
-    if (act.length + fixed > budget) act = act.slice(Math.max(0, act.length - Math.max(0, budget - fixed)));
-    const rows = [[], ...act, ...(act.length ? [[]] : []), ...band, ...comp, ...sugg];
+
+    let act = this.liveActivityRows(width);
+    const band = this.bandRows(width);
+    let { rows: comp, cursor } = this.composerRows(width);
+    let sugg = this.suggestionRows(width);
+    let leadGap = this.log.length > 0 && !this.lastCommittedBlank ? 1 : 0;
+
+    // Fit the live region strictly within `height` rows so writing it can never scroll live rows into history.
+    const totalNeeded = () => leadGap + act.length + (act.length ? 1 : 0) + band.length + comp.length + sugg.length;
+    if (totalNeeded() > height && act.length > 0) {
+      const fixed = leadGap + band.length + comp.length + sugg.length + 1;
+      const keep = Math.max(0, height - fixed);
+      act = keep > 0 ? act.slice(act.length - keep) : [];
+    }
+    if (totalNeeded() > height && sugg.length > 0) {
+      const keep = Math.max(0, sugg.length - (totalNeeded() - height));
+      sugg = sugg.slice(0, keep);
+    }
+    if (totalNeeded() > height && comp.length > 1) {
+      const maxComp = Math.max(1, comp.length - (totalNeeded() - height));
+      const start = Math.max(0, Math.min(cursor.row - maxComp + 1, comp.length - maxComp));
+      comp = comp.slice(start, start + maxComp);
+      cursor = { row: cursor.row - start, col: cursor.col };
+    }
+    if (totalNeeded() > height && leadGap > 0) leadGap = 0;
+
+    const rawRows = [
+      ...(leadGap ? [[]] : []),
+      ...act,
+      ...(act.length ? [[]] : []),
+      ...band,
+      ...comp,
+      ...sugg,
+    ];
+    // Belt-and-suspenders clamp: no emitted row may ever exceed `width` (<= cols).
+    const rows = rawRows.map((r) => fitSegs(r, width, this.P.dim));
+    const rowWidths = rows.map((r) => segWidth(r));
+    const rowPhys = rowWidths.map((rw) => physRows(rw, cols));
+    const newLivePhys = rowPhys.reduce((a, b) => a + b, 0);
+
+    const cursorRow = leadGap + act.length + (act.length ? 1 : 0) + band.length + cursor.row;
+    let cursorPhys = 0;
+    for (let i = 0; i < cursorRow && i < rowPhys.length; i++) cursorPhys += rowPhys[i];
+
     const painted = rows.map((r) => paint(r));
     out.push(painted.join("\x1b[K\r\n"), "\x1b[K");
-    const cursorRow = 1 + act.length + (act.length ? 1 : 0) + band.length + cursor.row;
-    const fromBottom = rows.length - 1 - cursorRow;
+
+    const extra = Math.max(0, remOld - newLivePhys);
+    for (let i = 0; i < extra; i++) out.push("\x1b[1B\r\x1b[2K");
+
+    const fromBottom = extra + (newLivePhys - 1 - cursorPhys);
     if (fromBottom > 0) out.push(`\x1b[${fromBottom}A`);
-    out.push(`\r${cursor.col > 0 ? `\x1b[${cursor.col}C` : ""}\x1b[?25h`);
+    const curCol = Math.min(cursor.col, Math.max(0, cols - 1));
+    out.push(`\r${curCol > 0 ? `\x1b[${curCol}C` : ""}\x1b[?25h\x1b[?2026l`);
+
     this.output.write(out.join(""));
+    this.drawnCols = cols;
+    this.lastHeight = height;
     this.liveRows = rows.length;
+    this.livePhysRows = newLivePhys;
+    this.liveWidths = rowWidths;
     this.cursorRow = cursorRow;
-    this.liveWidths = rows.map((r) => segWidth(r));
+    this.cursorPhysRow = cursorPhys;
     void force;
   }
 
-  // ---- input ---------------------------------------------------------------------------------
-  setBuf(text, cur = text.length) {
+  // ---- input & compressed pastes -------------------------------------------------------------
+  activePasteSpans(buf = this.buf) {
+    if (!this.pastes.size || !buf.includes("[paste #")) return [];
+    const spans = [];
+    PASTE_CHIP_RE.lastIndex = 0;
+    let m;
+    while ((m = PASTE_CHIP_RE.exec(buf))) {
+      const id = Number(m[1]);
+      if (this.pastes.has(id)) {
+        spans.push({ start: m.index, end: m.index + m[0].length, id, marker: m[0] });
+      }
+    }
+    return spans;
+  }
+
+  _pasteSpanTouching(pos, mode) {
+    for (const sp of this.activePasteSpans()) {
+      if (mode === "end" && pos > sp.start && pos <= sp.end) return sp;
+      if (mode === "start" && pos >= sp.start && pos < sp.end) return sp;
+      if (mode === "inside" && pos > sp.start && pos < sp.end) return sp;
+    }
+    return null;
+  }
+
+  _pruneUnusedPastes() {
+    if (!this.buf) {
+      this.pastes.clear();
+      this.pasteSeq = 0;
+      return;
+    }
+    if (!this.pastes.size) return;
+    const used = new Set(this.activePasteSpans().map((sp) => sp.id));
+    for (const id of [...this.pastes.keys()]) {
+      if (!used.has(id)) this.pastes.delete(id);
+    }
+  }
+
+  expandPastes(text = this.buf, pastes = this.pastes) {
+    if (!pastes.size || !text.includes("[paste #")) return text;
+    return text.replace(PASTE_CHIP_RE, (full, idStr) => {
+      const id = Number(idStr);
+      return pastes.has(id) ? pastes.get(id) : full;
+    });
+  }
+
+  insertPaste(raw) {
+    const clean = String(raw || "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    if (!clean) return;
+    const trimmed = clean.endsWith("\n") ? clean.slice(0, -1) : clean;
+    if (!trimmed) return;
+    const lines = trimmed.split("\n");
+    if (lines.length >= 2 || trimmed.length > PASTE_LARGE_CHARS) {
+      const id = ++this.pasteSeq;
+      this.pastes.set(id, clean);
+      const chip = lines.length >= 2
+        ? `[paste #${id} +${lines.length} lines]`
+        : `[paste #${id} ${trimmed.length} chars]`;
+      this.insert(chip);
+      return;
+    }
+    this.insert(trimmed);
+  }
+
+  setBuf(text, cur = text.length, { keepPastes = false } = {}) {
     this.buf = text;
-    this.cur = cur;
+    this.cur = Math.max(0, Math.min(cur, text.length));
     this.hint = "";
+    if (!keepPastes) this._pruneUnusedPastes();
     this.schedule();
   }
 
   insert(text) {
-    this.setBuf(this.buf.slice(0, this.cur) + text + this.buf.slice(this.cur), this.cur + text.length);
+    // Never splice typed characters into the middle of an active paste chip.
+    const inside = this._pasteSpanTouching(this.cur, "inside");
+    const pos = inside ? inside.end : this.cur;
+    this.setBuf(this.buf.slice(0, pos) + text + this.buf.slice(pos), pos + text.length, { keepPastes: true });
   }
 
   submit() {
-    const text = this.buf;
-    if (!text.trim()) return;
-    this.history.push(text);
+    const expanded = this.expandPastes(this.buf, this.pastes);
+    if (!expanded.trim()) return;
+    this.history.push({ buf: this.buf, pastes: new Map(this.pastes), text: expanded });
     this.histIdx = -1;
+    this.pastes.clear();
+    this.pasteSeq = 0;
     this.setBuf("");
-    this.queue.push(text.trim());
+    this.queue.push(expanded.trim());
     this.onSubmit();
   }
 
   wordLeft(pos) {
     let i = pos;
     while (i > 0 && /\s/.test(this.buf[i - 1])) i--;
+    const sp = this._pasteSpanTouching(i, "end");
+    if (sp) return sp.start;
     while (i > 0 && !/\s/.test(this.buf[i - 1])) i--;
     return i;
   }
@@ -593,6 +1023,8 @@ export class GaussTui {
   wordRight(pos) {
     let i = pos;
     while (i < this.buf.length && /\s/.test(this.buf[i])) i++;
+    const sp = this._pasteSpanTouching(i, "start");
+    if (sp) return sp.end;
     while (i < this.buf.length && !/\s/.test(this.buf[i])) i++;
     return i;
   }
@@ -600,11 +1032,17 @@ export class GaussTui {
   key(s, k = {}) {
     if (this.closed) return;
     const name = k.name;
-    if (name === "paste-start") { this.pasting = true; return; }
-    if (name === "paste-end") { this.pasting = false; return; }
+    if (name === "paste-start") { this.pasting = true; this.pasteBuf = ""; return; }
+    if (name === "paste-end") {
+      this.pasting = false;
+      const raw = this.pasteBuf;
+      this.pasteBuf = "";
+      this.insertPaste(raw);
+      return;
+    }
     if (this.pasting) {
-      if (name === "return" || name === "enter") this.insert("\n");
-      else if (s) this.insert(s.replace(/\r\n?/g, "\n"));
+      if (name === "return" || name === "enter") this.pasteBuf += "\n";
+      else if (s) this.pasteBuf += s;
       return;
     }
     if (k.ctrl && name === "c") {
@@ -619,7 +1057,11 @@ export class GaussTui {
     }
     if (k.ctrl && name === "d") {
       if (!this.buf && !this.busy) this.onExit();
-      else if (this.cur < this.buf.length) this.setBuf(this.buf.slice(0, this.cur) + this.buf.slice(this.cur + 1), this.cur);
+      else if (this.cur < this.buf.length) {
+        const sp = this._pasteSpanTouching(this.cur, "start");
+        if (sp) this.setBuf(this.buf.slice(0, sp.start) + this.buf.slice(sp.end), sp.start);
+        else this.setBuf(this.buf.slice(0, this.cur) + this.buf.slice(this.cur + 1), this.cur);
+      }
       return;
     }
     if (name === "escape") { if (this.busy) this.onInterrupt(); return; }
@@ -639,6 +1081,11 @@ export class GaussTui {
     if (name === "backspace") {
       if (k.meta || (k.ctrl && name === "w")) { const to = this.wordLeft(this.cur); this.setBuf(this.buf.slice(0, to) + this.buf.slice(this.cur), to); return; }
       if (this.cur > 0) {
+        const sp = this._pasteSpanTouching(this.cur, "end");
+        if (sp) {
+          this.setBuf(this.buf.slice(0, sp.start) + this.buf.slice(sp.end), sp.start);
+          return;
+        }
         const prev = [...this.buf.slice(0, this.cur)].pop();
         const n = prev ? prev.length : 1;
         this.setBuf(this.buf.slice(0, this.cur - n) + this.buf.slice(this.cur), this.cur - n);
@@ -646,7 +1093,11 @@ export class GaussTui {
       return;
     }
     if (name === "delete") {
-      if (this.cur < this.buf.length) this.setBuf(this.buf.slice(0, this.cur) + this.buf.slice(this.cur + 1), this.cur);
+      if (this.cur < this.buf.length) {
+        const sp = this._pasteSpanTouching(this.cur, "start");
+        if (sp) this.setBuf(this.buf.slice(0, sp.start) + this.buf.slice(sp.end), sp.start);
+        else this.setBuf(this.buf.slice(0, this.cur) + this.buf.slice(this.cur + 1), this.cur);
+      }
       return;
     }
     if (k.ctrl && name === "w") { const to = this.wordLeft(this.cur); this.setBuf(this.buf.slice(0, to) + this.buf.slice(this.cur), to); return; }
@@ -655,12 +1106,22 @@ export class GaussTui {
     if ((k.ctrl && name === "a") || name === "home") { this.cur = this.buf.lastIndexOf("\n", this.cur - 1) + 1; this.schedule(); return; }
     if ((k.ctrl && name === "e") || name === "end") { const le = this.buf.indexOf("\n", this.cur); this.cur = le < 0 ? this.buf.length : le; this.schedule(); return; }
     if (name === "left" || (k.ctrl && name === "b")) {
-      this.cur = k.meta || k.ctrl && name === "left" ? this.wordLeft(this.cur) : Math.max(0, this.cur - 1);
+      if (k.meta || (k.ctrl && name === "left")) {
+        this.cur = this.wordLeft(this.cur);
+      } else {
+        const sp = this._pasteSpanTouching(this.cur, "end");
+        this.cur = sp ? sp.start : Math.max(0, this.cur - 1);
+      }
       this.schedule();
       return;
     }
     if (name === "right" || (k.ctrl && name === "f")) {
-      this.cur = k.meta || k.ctrl && name === "right" ? this.wordRight(this.cur) : Math.min(this.buf.length, this.cur + 1);
+      if (k.meta || (k.ctrl && name === "right")) {
+        this.cur = this.wordRight(this.cur);
+      } else {
+        const sp = this._pasteSpanTouching(this.cur, "start");
+        this.cur = sp ? sp.end : Math.min(this.buf.length, this.cur + 1);
+      }
       this.schedule();
       return;
     }
@@ -686,10 +1147,23 @@ export class GaussTui {
       if (!this.history.length) return;
       if (name === "up") this.histIdx = this.histIdx < 0 ? this.history.length - 1 : Math.max(0, this.histIdx - 1);
       else if (this.histIdx >= 0) this.histIdx = this.histIdx + 1 >= this.history.length ? -1 : this.histIdx + 1;
-      this.setBuf(this.histIdx < 0 ? "" : this.history[this.histIdx]);
+      if (this.histIdx < 0) {
+        this.pastes.clear();
+        this.pasteSeq = 0;
+        this.setBuf("");
+      } else {
+        const entry = this.history[this.histIdx];
+        this.pastes = new Map(entry.pastes);
+        this.pasteSeq = this.pastes.size ? Math.max(...this.pastes.keys()) : 0;
+        this.setBuf(entry.buf, entry.buf.length, { keepPastes: true });
+      }
       return;
     }
     if (k.ctrl || k.meta) return;
+    if (s && s.length > 1 && (s.includes("\n") || s.includes("\r") || s.length > PASTE_LARGE_CHARS)) {
+      this.insertPaste(s);
+      return;
+    }
     if (s && !/[\x00-\x08\x0b-\x1f\x7f]/.test(s)) this.insert(s);
   }
 }

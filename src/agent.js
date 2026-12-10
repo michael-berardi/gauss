@@ -84,6 +84,7 @@ export class GaussAgent {
     maxTurns = 100,
     maxOutputTokens = 16384,
     contextWindow = 200000,
+    explicitContextWindow = false,
     bashTimeoutS = 120,
     maxOutputChars = 12000,
     maxParallelTools = 6,
@@ -108,6 +109,7 @@ export class GaussAgent {
     this.maxTurns = maxTurns;
     this.maxOutputTokens = maxOutputTokens;
     this.contextWindow = contextWindow;
+    this.explicitContextWindow = explicitContextWindow;
     this.bashTimeoutS = bashTimeoutS;
     this.maxOutputChars = maxOutputChars;
     this.maxParallelTools = maxParallelTools;
@@ -125,8 +127,24 @@ export class GaussAgent {
     this.usage = emptyUsage();
     this.lastContextTokens = 0;
     this.lastCachedPct = 0;
+    this._lastCompactionTokens = 0;
+    this._lastCompactionMsgCount = 0;
     this.pendingNotes = [];
     this.startedAt = Date.now();
+  }
+
+  _adoptContextWindow(reported) {
+    const n = Number(reported || 0);
+    if (!Number.isFinite(n) || n <= 0) return;
+    if (!this.explicitContextWindow) this.contextWindow = Math.floor(n);
+  }
+
+  _compactionCooledDown(localTokens) {
+    if (this._lastCompactionMsgCount <= 0) return false;
+    const minTokenGrowth = Math.max(4000, Math.floor(this.contextWindow * 0.08));
+    const grownTokens = localTokens - this._lastCompactionTokens;
+    const grownMsgs = this.transcript.messages.length - this._lastCompactionMsgCount;
+    return grownTokens < minTokenGrowth && grownMsgs < 8;
   }
 
   loadSession() {
@@ -159,6 +177,10 @@ export class GaussAgent {
     if (res.prunedCount > 0) {
       this.transcript.messages = res.messages;
       this.transcript.save({ good: true });
+      const afterTokens = estimateTokens(this.transcript.messages, this.systemPrompt);
+      if (!this.provider?.stateful) this.lastContextTokens = afterTokens;
+      this._lastCompactionTokens = afterTokens;
+      this._lastCompactionMsgCount = this.transcript.messages.length;
       this.onEvent({ type: "compaction", stage: 1, prunedCount: res.prunedCount, savedChars: res.savedChars });
     }
     return res;
@@ -198,19 +220,33 @@ export class GaussAgent {
         this.onEvent({ type: "transcript_edited", ...editCheck });
       }
 
-      // Deterministic compaction when autoCompact is on or nearing context window overflow
-      const estTokens = Math.max(this.lastContextTokens, estimateTokens(this.transcript.messages, this.systemPrompt));
+      // Deterministic compaction when autoCompact is on or nearing context window overflow.
+      // For stateful providers (server-managed conversation history), check local transcript size
+      // so server occupancy never triggers an endless compaction loop on every step.
+      const localTokens = estimateTokens(this.transcript.messages, this.systemPrompt);
+      const estTokens = this.provider?.stateful
+        ? localTokens
+        : Math.max(this.lastContextTokens, localTokens);
       const overflowLimit = Math.floor(this.contextWindow * 0.90);
       const autoLimit = Math.floor(this.contextWindow * 0.72);
-      if (estTokens > overflowLimit || (this.autoCompact && estTokens > autoLimit)) {
+      const hardCeiling = Math.floor(this.contextWindow * 0.98);
+      const shouldCompact = estTokens > overflowLimit || (this.autoCompact && estTokens > autoLimit);
+      if (shouldCompact && (estTokens > hardCeiling || !this._compactionCooledDown(localTokens))) {
         const compacted = compactOverflow(this.transcript.messages, {
           targetTokens: Math.floor(this.contextWindow * 0.65),
           systemPrompt: this.systemPrompt,
         });
-        if (compacted.prunedCount > 0) {
+        if (compacted.prunedCount > 0 && (compacted.stage > 1 || compacted.savedChars >= 2000)) {
           this.transcript.messages = compacted.messages;
           this.transcript.save({ good: true });
+          const afterTokens = estimateTokens(this.transcript.messages, this.systemPrompt);
+          if (!this.provider?.stateful) this.lastContextTokens = afterTokens;
+          this._lastCompactionTokens = afterTokens;
+          this._lastCompactionMsgCount = this.transcript.messages.length;
           this.onEvent({ type: "compaction", ...compacted });
+        } else {
+          this._lastCompactionTokens = localTokens;
+          this._lastCompactionMsgCount = this.transcript.messages.length;
         }
       }
 
@@ -255,6 +291,7 @@ export class GaussAgent {
       }
 
       this.transcript.markAccepted();
+      this._adoptContextWindow(response.usage?.contextWindow || this.provider?.contextWindow);
       const accounted = addTurnUsage(this.usage, response.usage || {}, this.rates);
       if (accounted.contextTokens > 0) {
         this.lastContextTokens = accounted.contextTokens;

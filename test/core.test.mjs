@@ -202,3 +202,85 @@ test("GaussAgent runs multi-turn loop with parallel bash calls and meter", async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("compaction never thrashes on every step (updates lastContextTokens, respects provider contextWindow and stateful sessions)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-compact-loop-"));
+  try {
+    // 1. Stateful provider (e.g. ACP) reporting 208k occupancy in a 1.05M window across 12 tool steps:
+    //    must adopt 1.05M contextWindow, must NOT double-count occupancy into usage.input, and must emit 0 compactions.
+    let sStep = 0;
+    const statefulEvents = [];
+    const statefulProvider = {
+      name: "fake-stateful",
+      stateful: true,
+      async complete() {
+        sStep += 1;
+        if (sStep <= 12) {
+          return {
+            content: [{ type: "tool_use", id: `s_${sStep}`, name: "bash", input: { command: `printf 'step-${sStep}: '; head -c 1600 /dev/zero | tr '\\0' 'x'` } }],
+            stopReason: "tool_use",
+            usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 20, reasoning: 0, contextTokens: 208450, contextWindow: 1_050_000 },
+          };
+        }
+        return {
+          content: [{ type: "text", text: "stateful done" }],
+          stopReason: "end_turn",
+          usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 10, reasoning: 0, contextTokens: 210000, contextWindow: 1_050_000 },
+        };
+      },
+    };
+    const agent1 = new GaussAgent({
+      provider: statefulProvider,
+      model: "m",
+      cwd: dir,
+      sessionDir: join(dir, "s1"),
+      onEvent: (ev) => { if (ev.type === "compaction") statefulEvents.push(ev); },
+    });
+    const r1 = await agent1.runTurn("run 12 steps");
+    assert.equal(r1.text, "stateful done");
+    assert.equal(agent1.contextWindow, 1_050_000);
+    assert.equal(agent1.lastContextTokens, 210000);
+    assert.equal(agent1.usage.input, 0, "occupancy-only updates must not be summed into usage.input");
+    assert.equal(agent1.usage.occupancyFallback, 210000);
+    assert.equal(statefulEvents.length, 0, "stateful provider within 1.05M window must not compact");
+
+    // 2. Stateless provider hitting >90% overflow: compacts ONCE, then cools down instead of compacting on every single subsequent step.
+    let step = 0;
+    const compactions = [];
+    const statelessProvider = {
+      name: "fake-stateless",
+      async complete() {
+        step += 1;
+        if (step <= 10) {
+          // Simulate provider reporting 92% occupancy on step 7; without resetting lastContextTokens
+          // + cooldown, steps 8, 9, 10 would each trigger a tiny 1-item compaction.
+          const ctx = step === 7 ? 19000 : 4000;
+          return {
+            content: [{ type: "tool_use", id: `u_${step}`, name: "bash", input: { command: `printf 'step-${step}: '; head -c 1600 /dev/zero | tr '\\0' 'y'` } }],
+            stopReason: "tool_use",
+            usage: { input: ctx, cacheRead: 0, cacheWrite: 0, output: 10, reasoning: 0 },
+          };
+        }
+        return {
+          content: [{ type: "text", text: "stateless done" }],
+          stopReason: "end_turn",
+          usage: { input: 3000, cacheRead: 0, cacheWrite: 0, output: 10, reasoning: 0 },
+        };
+      },
+    };
+    const agent2 = new GaussAgent({
+      provider: statelessProvider,
+      model: "m",
+      cwd: dir,
+      sessionDir: join(dir, "s2"),
+      contextWindow: 20000,
+      explicitContextWindow: true,
+      onEvent: (ev) => { if (ev.type === "compaction") compactions.push(ev); },
+    });
+    const r2 = await agent2.runTurn("overflow once");
+    assert.equal(r2.text, "stateless done");
+    assert.equal(compactions.length, 1, `expected exactly 1 compaction, got ${compactions.length}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

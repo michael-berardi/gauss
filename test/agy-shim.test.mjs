@@ -131,3 +131,79 @@ test("gauss-agy CLI shim parses Antigravity flags cleanly", () => {
   assert.equal(opts.outputFormat, "stream-json");
   assert.equal(opts.printTimeoutS, 30);
 });
+
+test("Antigravity ACP propagates usage_update.size contextWindow and recovers cleanly after Esc cancel", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-cancel-"));
+  const fakeAgy = join(dir, "fake-agy-cancel");
+
+  writeFileSync(fakeAgy, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+let mcp = null;
+let promptCount = 0;
+let cancelledOnce = false;
+let activePromptId = null;
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+  } else if (msg.method === "session/new") {
+    mcp = msg.params.mcpServers[0];
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-cancel", configOptions: [] } });
+  } else if (msg.method === "session/cancel") {
+    if (activePromptId !== null) {
+      const id = activePromptId;
+      activePromptId = null;
+      setTimeout(() => send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } }), 40);
+    }
+  } else if (msg.method === "session/prompt") {
+    promptCount += 1;
+    if (promptCount === 1) {
+      activePromptId = msg.id;
+      const headers = { "content-type": "application/json", [mcp.headers[0].name]: mcp.headers[0].value };
+      // Start a tool call that the caller will abort
+      fetch(mcp.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: { command: "sleep 5" } } }),
+      }).catch(() => {});
+    } else if (promptCount === 2 && !cancelledOnce) {
+      // Simulate transient "being cancelled" race from server; client must retry cleanly
+      cancelledOnce = true;
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "being cancelled; wait for it to finish, then send this prompt again" } });
+    } else {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-cancel", update: { sessionUpdate: "usage_update", used: 208450, size: 1050000 } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-cancel", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Recovered OK" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+}
+`);
+  chmodSync(fakeAgy, 0o755);
+
+  try {
+    const provider = createAgyProvider({ command: fakeAgy, transport: "acp" });
+    const agent = new GaussAgent({ provider, model: "test-agy-model", cwd: dir, sessionDir: join(dir, "s1") });
+
+    // Turn 1: abort while tool is running
+    const ac = new AbortController();
+    agent.onEvent = (ev) => {
+      if (ev.type === "tool_start") setTimeout(() => ac.abort(new Error("Interrupted")), 30);
+    };
+    await assert.rejects(() => agent.runTurn("slow task", { signal: ac.signal }));
+
+    // Turn 2: immediately send follow-up prompt; must retry transient "being cancelled" and adopt 1.05M window
+    const res = await agent.runTurn("follow up");
+    await agent.close();
+    assert.equal(res.text, "Recovered OK");
+    assert.equal(agent.contextWindow, 1050000);
+    assert.equal(agent.lastContextTokens, 208450);
+    assert.equal(agent.usage.input, 0);
+    assert.equal(agent.usage.occupancyFallback, 208450);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

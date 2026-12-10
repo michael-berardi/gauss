@@ -9,12 +9,18 @@ const RESET = "\x1b[0m";
 
 function cpWidth(cp) {
   if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;
-  if ((cp >= 0x300 && cp <= 0x36f) || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0x200d) return 0;
+  if (
+    (cp >= 0x300 && cp <= 0x36f) || (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0x1dc0 && cp <= 0x1dff)
+    || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f)
+    || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xfe20 && cp <= 0xfe2f) || (cp >= 0xe0100 && cp <= 0xe01ef)
+    || cp === 0x200d || cp === 0xfeff
+  ) return 0;
   if (
     (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3)
-    || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60)
-    || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1f64f) || (cp >= 0x1f900 && cp <= 0x1f9ff)
-    || (cp >= 0x1f680 && cp <= 0x1f6ff) || (cp >= 0x20000 && cp <= 0x3fffd)
+    || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe10 && cp <= 0xfe19) || (cp >= 0xfe30 && cp <= 0xfe6f)
+    || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6)
+    || (cp >= 0x1f300 && cp <= 0x1f64f) || (cp >= 0x1f680 && cp <= 0x1f6ff) || (cp >= 0x1f900 && cp <= 0x1f9ff)
+    || (cp >= 0x1fa70 && cp <= 0x1faff) || (cp >= 0x20000 && cp <= 0x3fffd)
   ) return 2;
   return 1;
 }
@@ -25,12 +31,22 @@ export function strWidth(text) {
   return w;
 }
 
+/** Physical terminal rows occupied by a single logical line of display width `lineWidth` at `cols` columns. */
+export function physRows(lineWidth, cols) {
+  const c = Math.max(1, Math.floor(cols || 1));
+  if (lineWidth <= 0) return 1;
+  return Math.ceil(lineWidth / c);
+}
+
 /** Cut plain text to `width` columns, adding `ellipsis` when cut. */
 export function cut(text, width, ellipsis = "…") {
   const s = String(text);
-  if (strWidth(s) <= width) return s;
-  if (width <= 0) return "";
-  const room = width - strWidth(ellipsis);
+  const wMax = Math.max(0, Math.floor(width || 0));
+  if (strWidth(s) <= wMax) return s;
+  if (wMax <= 0) return "";
+  const ew = strWidth(ellipsis);
+  if (ew >= wMax) return ew === wMax ? ellipsis : "";
+  const room = wMax - ew;
   let out = "";
   let w = 0;
   for (const ch of s) {
@@ -109,15 +125,21 @@ export function paint(segs, { bg = "" } = {}) {
   return out;
 }
 
-/** Truncate a segment line to `width`, ending with a styled ellipsis. */
+/** Truncate a segment line to `width` columns, ending with a styled ellipsis. Never exceeds `width`. */
 export function fitSegs(segs, width, ellipsisStyle = "") {
-  if (segWidth(segs) <= width) return segs;
+  const wMax = Math.max(0, Math.floor(width || 0));
+  if (wMax <= 0) return [];
+  if (segWidth(segs) <= wMax) return segs;
+  if (wMax === 1) return [["…", ellipsisStyle]];
   const out = [];
-  let room = Math.max(0, width - 1);
+  let room = wMax - 1;
   for (const [t, s] of segs) {
     const w = strWidth(t);
     if (w <= room) { out.push([t, s]); room -= w; continue; }
-    if (room > 0) out.push([cut(t, room, ""), s]);
+    if (room > 0) {
+      const piece = cut(t, room, "");
+      if (piece) out.push([piece, s]);
+    }
     break;
   }
   out.push(["…", ellipsisStyle]);
@@ -126,19 +148,35 @@ export function fitSegs(segs, width, ellipsisStyle = "") {
 
 /**
  * Greedy word wrap of styled segments. `first`/`rest` are prefix segment arrays for the first and continuation rows.
- * Words longer than the row are split by character.
+ * Words longer than the row are split by character. Guaranteed never to emit a row wider than `width`.
  */
 export function wrapSegs(segs, width, { first = [], rest = first } = {}) {
+  const wMax = Math.max(1, Math.floor(width || 1));
+  const safePrefix = (p) => (segWidth(p) < wMax ? p : fitSegs(p, Math.max(0, wMax - 1)));
+  const pFirst = safePrefix(first);
+  const pRest = safePrefix(rest);
+  const firstW = segWidth(pFirst);
+  const restW = segWidth(pRest);
+
   const tokens = [];
   for (const [t, s] of segs) {
     for (const part of String(t).split(/(\s+)/)) if (part) tokens.push([part, s, /^\s+$/.test(part)]);
   }
   const rows = [];
-  let row = [...first];
-  let w = segWidth(first);
-  let room = Math.max(1, width - w);
+  let row = [...pFirst];
+  let room = Math.max(1, wMax - firstW);
   let empty = true;
-  const push = () => { rows.push(row); row = [...rest]; w = segWidth(rest); room = Math.max(1, width - w); empty = true; };
+  const trimRight = (r) => {
+    const minLen = rows.length === 0 ? pFirst.length : pRest.length;
+    while (r.length > minLen && /^\s+$/.test(r[r.length - 1][0])) r.pop();
+  };
+  const push = () => {
+    trimRight(row);
+    rows.push(row);
+    row = [...pRest];
+    room = Math.max(1, wMax - restW);
+    empty = true;
+  };
   for (const [t, s, space] of tokens) {
     const tw = strWidth(t);
     if (space) {
@@ -146,9 +184,7 @@ export function wrapSegs(segs, width, { first = [], rest = first } = {}) {
       continue;
     }
     if (tw <= room) { row.push([t, s]); room -= tw; empty = false; continue; }
-    if (!empty && tw <= width - segWidth(rest)) {
-      // drop trailing spaces before breaking
-      while (row.length && /^\s+$/.test(row[row.length - 1][0])) row.pop();
+    if (!empty && tw <= wMax - restW) {
       push();
       row.push([t, s]); room -= tw; empty = false;
       continue;
@@ -159,15 +195,19 @@ export function wrapSegs(segs, width, { first = [], rest = first } = {}) {
     for (const ch of t) {
       const chw = cpWidth(ch.codePointAt(0));
       if (cw + chw > room) {
-        if (chunk) row.push([chunk, s]);
-        push();
+        if (chunk) { row.push([chunk, s]); empty = false; }
+        if (!empty) push();
         chunk = ""; cw = 0;
+        if (chw > room) continue; // char wider than entire available cell width
       }
       chunk += ch; cw += chw;
     }
     if (chunk) { row.push([chunk, s]); room -= cw; empty = false; }
   }
-  if (!empty || rows.length === 0) rows.push(row);
+  if (!empty || rows.length === 0) {
+    trimRight(row);
+    rows.push(row);
+  }
   return rows;
 }
 

@@ -1,8 +1,9 @@
-import { wrapSegs } from "./term.js";
+import { fitSegs, wrapSegs } from "./term.js";
 
 /**
  * Line-at-a-time Markdown-lite renderer: headings, lists, quotes, fences, rules, inline code/bold/links.
  * Stateful only for fenced code blocks, so streamed text can be committed one completed line at a time.
+ * Every emitted row is guaranteed to fit within `width` columns.
  */
 
 export function inlineSegs(text, P, base) {
@@ -29,38 +30,46 @@ export function createMarkdown(P) {
   let inFence = false;
   const margin = [[" ", ""]];
 
-  /** Render one logical line into wrapped segment rows. */
+  /** Render one logical line into wrapped segment rows, each guaranteed <= width. */
   function line(raw, width, { peek = false } = {}) {
-    const text = raw.replace(/\t/g, "  ");
+    const w = Math.max(1, Math.floor(width || 1));
+    const text = String(raw ?? "").replace(/\t/g, "  ");
     const fence = text.match(/^\s*```/);
     if (fence) {
       if (!peek) inFence = !inFence;
-      return [[...margin, [text.trim(), P.dim]]];
+      return [fitSegs([...margin, [text.trim(), P.dim]], w, P.dim)];
     }
     if (inFence) {
-      return wrapSegs([[text, P.code]], width, { first: [...margin, ["  ", ""]], rest: [...margin, ["  ", ""]] });
+      const pad = w >= 5 ? [...margin, ["  ", ""]] : w >= 2 ? margin : [];
+      return wrapSegs([[text, P.code]], w, { first: pad, rest: pad });
     }
     if (!text.trim()) return [[]];
     let m;
     if ((m = text.match(/^(#{1,6})\s+(.*)$/))) {
-      return wrapSegs(inlineSegs(m[2], P, `${P.bold}${P.bright}`), width, { first: margin, rest: margin });
+      const pad = w >= 2 ? margin : [];
+      return wrapSegs(inlineSegs(m[2], P, `${P.bold}${P.bright}`), w, { first: pad, rest: pad });
     }
     if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(text)) {
-      return [[...margin, ["─".repeat(Math.max(3, Math.min(width - 2, 48))), P.rule]]];
+      const ruleW = Math.max(1, Math.min(Math.max(1, w - 2), 48));
+      const pad = w >= 3 ? margin : [];
+      return [fitSegs([...pad, ["─".repeat(ruleW), P.rule]], w, P.rule)];
     }
     if ((m = text.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/))) {
-      const indent = " ".repeat(Math.min(m[1].length, 8));
+      const maxIndent = Math.max(0, Math.min(8, w - 6));
+      const indent = " ".repeat(Math.min(m[1].length, maxIndent));
       const bullet = /\d/.test(m[2]) ? m[2] : "-";
       const lead = `${indent}${bullet} `;
-      return wrapSegs(inlineSegs(m[3], P, P.text), width, {
-        first: [...margin, [indent, ""], [`${bullet} `, P.dim]],
-        rest: [...margin, [" ".repeat(lead.length), ""]],
-      });
+      const pad = w >= 2 ? margin : [];
+      const first = [...pad, ...(indent ? [[indent, ""]] : []), [`${bullet} `, P.dim]];
+      const rest = [...pad, [" ".repeat(lead.length), ""]];
+      return wrapSegs(inlineSegs(m[3], P, P.text), w, { first, rest });
     }
     if ((m = text.match(/^>\s?(.*)$/))) {
-      return wrapSegs(inlineSegs(m[1], P, P.muted), width, { first: [...margin, ["│ ", P.rule]], rest: [...margin, ["│ ", P.rule]] });
+      const pad = w >= 5 ? [...margin, ["│ ", P.rule]] : w >= 3 ? [["│ ", P.rule]] : [];
+      return wrapSegs(inlineSegs(m[1], P, P.muted), w, { first: pad, rest: pad });
     }
-    return wrapSegs(inlineSegs(text, P, P.text), width, { first: margin, rest: margin });
+    const pad = w >= 2 ? margin : [];
+    return wrapSegs(inlineSegs(text, P, P.text), w, { first: pad, rest: pad });
   }
 
   return {
