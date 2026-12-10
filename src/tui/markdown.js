@@ -1,4 +1,4 @@
-import { fitSegs, wrapSegs } from "./term.js";
+import { cleanRow, fitSegs, wrapSegs } from "./term.js";
 
 /**
  * Line-at-a-time Markdown-lite renderer: headings, lists, quotes, fences, rules, inline code/bold/links.
@@ -33,7 +33,7 @@ export function createMarkdown(P) {
   /** Render one logical line into wrapped segment rows, each guaranteed <= width. */
   function line(raw, width, { peek = false } = {}) {
     const w = Math.max(1, Math.floor(width || 1));
-    const text = String(raw ?? "").replace(/\t/g, "  ");
+    const text = cleanRow(raw);
     const fence = text.match(/^\s*```/);
     if (fence) {
       if (!peek) inFence = !inFence;
@@ -41,7 +41,7 @@ export function createMarkdown(P) {
     }
     if (inFence) {
       const pad = w >= 5 ? [...margin, ["  ", ""]] : w >= 2 ? margin : [];
-      return wrapSegs([[text, P.code]], w, { first: pad, rest: pad });
+      return wrapSegs([[text, P.code]], w, { first: pad, rest: pad, indent: true });
     }
     if (!text.trim()) return [[]];
     let m;

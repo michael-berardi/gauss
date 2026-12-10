@@ -2,7 +2,7 @@ import { emitKeypressEvents } from "node:readline";
 import { createMarkdown } from "./markdown.js";
 import { classifyBashCall } from "./shell-summary.js";
 import {
-  createPalette, cut, fitSegs, fmtElapsed, fmtTokens, oneLine, paint, physRows, segWidth, strWidth, wrapSegs,
+  cleanRow, createPalette, cut, fitSegs, fmtElapsed, fmtTokens, oneLine, paint, physRows, segWidth, strWidth, wrapSegs,
 } from "./term.js";
 
 /**
@@ -29,6 +29,10 @@ export const SLASH_COMMANDS = Object.freeze([
 ]);
 
 const FRAME_MS = 33;
+/** While a window edge is dragged, redraw when it rests: every step would replay the whole conversation. */
+const RESIZE_REST_MS = 80;
+/** How long a lone Esc waits to be told apart from an escape sequence (node's default is half a second). */
+const ESC_TIMEOUT_MS = 50;
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 const PASTE_CHIP_RE = /\[paste #(\d+) (?:\+\d+ lines|\d+ chars)\]/g;
 const PASTE_LARGE_CHARS = 400;
@@ -43,7 +47,7 @@ function cmdDisplay(cmd) {
 }
 
 export function errorLine(output) {
-  const lines = String(output || "").split("\n").map((l) => l.trim()).filter(Boolean)
+  const lines = String(output || "").split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean)
     .filter((l) => !/^\[(exit \d+|timeout|cancelled)/.test(l));
   return oneLine(lines.at(-1) || "");
 }
@@ -144,6 +148,17 @@ function joinSegGroups(groups, sepText, sepStyle) {
   return out;
 }
 
+let segmenter = null;
+
+/** The characters on both sides of `pos` as the user sees them: an emoji or an accented letter is one, however long it is. */
+function graphemeBounds(text, pos) {
+  segmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const segs = segmenter.segment(text);
+  const before = pos > 0 ? segs.containing(pos - 1) : null;
+  const after = pos < text.length ? segs.containing(pos) : null;
+  return { prev: before ? before.index : 0, next: after ? after.index + after.segment.length : text.length };
+}
+
 export class GaussTui {
   constructor({ input, output, env = process.env, model = {}, onSubmit, onInterrupt, onExit }) {
     this.input = input;
@@ -172,6 +187,8 @@ export class GaussTui {
     this.cursorPhysRow = 0;
 
     this.renderTimer = null;
+    this.resizeTimer = null;
+    this.lastResize = 0;
     this.tickTimer = null;
     this.closed = false;
 
@@ -190,6 +207,7 @@ export class GaussTui {
     this.cur = 0;
     this.history = [];
     this.histIdx = -1;
+    this.draft = null; // what was being typed when history was opened
     this.pasting = false;
     this.pasteBuf = "";
     this.pastes = new Map();
@@ -207,7 +225,7 @@ export class GaussTui {
   // ---- lifecycle -----------------------------------------------------------------------------
   start(headerInfo) {
     if (this.live) {
-      emitKeypressEvents(this.input);
+      emitKeypressEvents(this.input, { escapeCodeTimeout: ESC_TIMEOUT_MS });
       this.input.setRawMode?.(true);
       this.input.resume();
       this.output.write("\x1b[?2004h");
@@ -215,6 +233,9 @@ export class GaussTui {
       this.input.on("keypress", this._onKey);
       this._onResize = () => this.resize();
       this.output.on("resize", this._onResize);
+      // However the process ends, the terminal is not left pasting in brackets or without a cursor.
+      this._onProcessExit = () => { if (!this.closed) this.output.write("\x1b[?2004l\x1b[?25h"); };
+      process.once("exit", this._onProcessExit);
     }
     this.header(headerInfo);
     this.render(true);
@@ -224,8 +245,11 @@ export class GaussTui {
     if (this.closed) return;
     this.closed = true;
     clearTimeout(this.renderTimer);
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = null;
     clearInterval(this.tickTimer);
     if (this.live) {
+      process.off("exit", this._onProcessExit);
       this.flush({ final: true });
       this.input.off("keypress", this._onKey);
       this.output.off("resize", this._onResize);
@@ -278,6 +302,7 @@ export class GaussTui {
     const out = [];
     let lastBlank = false;
     for (const e of this.log) {
+      if (e.mdReset) { md.reset(); continue; }
       const rows = e.md !== undefined ? md.line(e.md, width) : e.fn(width);
       for (const r of rows) {
         const p = this._paintRow(r, width);
@@ -327,7 +352,7 @@ export class GaussTui {
     const padPrefix = w >= 3 ? [[" ", ""]] : [];
     const rows = [];
     for (const ln of String(text).split("\n")) {
-      rows.push(...wrapSegs([[ln, P.bright]], inner, { first: padPrefix, rest: padPrefix }));
+      rows.push(...wrapSegs([[cleanRow(ln), P.bright]], inner, { first: padPrefix, rest: padPrefix, indent: true }));
     }
     const bg = P.raisedBg;
     if (!bg) return rows.map((r) => fitSegs(r, w, P.dim));
@@ -343,7 +368,10 @@ export class GaussTui {
     this.finishText();
     this.finishBurst();
     this.gap("note");
-    this.commit((w) => wrapSegs([[text, P[tone]]], w, { first: [[" ", ""], [`${mark} `, P[tone]]], rest: [["   ", ""]] }));
+    const lines = String(text ?? "").split(/[\r\n]+/).map(cleanRow).filter((ln) => ln.trim());
+    const lead = [[" ", ""], [`${mark} `, P[tone]]];
+    const rest = [["   ", ""]];
+    this.commit((w) => (lines.length ? lines : [""]).flatMap((ln, i) => wrapSegs([[ln, P[tone]]], w, { first: i === 0 ? lead : rest, rest })));
   }
 
   plain(text) {
@@ -351,7 +379,8 @@ export class GaussTui {
     this.finishBurst();
     this.gap("note");
     for (const ln of String(text).replace(/\n$/, "").split("\n")) {
-      this.commit((w) => wrapSegs([[ln, this.P.text]], w, { first: [[" ", ""]], rest: [["   ", ""]] }));
+      const clean = cleanRow(ln);
+      this.commit((w) => wrapSegs([[clean, this.P.text]], w, { first: [[" ", ""]], rest: [["   ", ""]], indent: true }));
     }
   }
 
@@ -363,6 +392,7 @@ export class GaussTui {
     this.textBuf = "";
     this.burst = null;
     this.md.reset();
+    this.log.push({ mdReset: true }); // a reply stopped inside a code block ends there, also when replayed
     if (this.live && !this.tickTimer) {
       this.tickTimer = setInterval(() => this.schedule(), 1000);
       this.tickTimer.unref?.();
@@ -729,7 +759,8 @@ export class GaussTui {
       col = 0;
     };
     let i = 0;
-    for (const ch of this.buf) {
+    for (const raw of this.buf) {
+      const ch = raw === "\t" ? " " : raw; // one cell, so the cursor stays where the text is
       if (ch === "\n") {
         if (i === this.cur) cursor = { row: rows.length, col: Math.min(gutterW + col, Math.max(0, w - 1)) };
         flush();
@@ -793,6 +824,18 @@ export class GaussTui {
   }
 
   resize() {
+    if (this.closed) return;
+    const now = Date.now();
+    const dragging = now - this.lastResize < RESIZE_REST_MS;
+    this.lastResize = now;
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = null;
+    if (!dragging) { this._resized(); return; }
+    this.resizeTimer = setTimeout(() => { this.resizeTimer = null; this._resized(); }, RESIZE_REST_MS);
+    this.resizeTimer.unref?.();
+  }
+
+  _resized() {
     const cols = this.cols;
     const height = this.height;
     if (cols !== this.drawnCols || height < this.livePhysRows) {
@@ -814,6 +857,11 @@ export class GaussTui {
 
   render(force = false, final = false) {
     if (!this.live) return;
+    if (this.resizeTimer) {
+      if (!force && !final) return; // the size is still changing; the redraw that follows shows everything
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
     const cols = this.cols;
     const width = this.width;
     const height = this.height;
@@ -837,7 +885,8 @@ export class GaussTui {
     let pendingCount = 0;
     if (this.pending.length) {
       pendingCount = this.pending.length;
-      for (const r of this.pending) out.push(`${r}\x1b[K\r\n`);
+      // Erased before, not after: past a full row, erasing to the end of the line would take its last character.
+      for (const r of this.pending) out.push(`\x1b[2K${r}\r\n`);
       this.pending = [];
     }
 
@@ -905,8 +954,7 @@ export class GaussTui {
     let cursorPhys = 0;
     for (let i = 0; i < cursorRow && i < rowPhys.length; i++) cursorPhys += rowPhys[i];
 
-    const painted = rows.map((r) => paint(r));
-    out.push(painted.join("\x1b[K\r\n"), "\x1b[K");
+    out.push(rows.map((r, i) => (rowWidths[i] < cols ? `${paint(r)}\x1b[K` : `\x1b[2K${paint(r)}`)).join("\r\n"));
 
     const extra = Math.max(0, remOld - newLivePhys);
     for (let i = 0; i < extra; i++) out.push("\x1b[1B\r\x1b[2K");
@@ -924,7 +972,6 @@ export class GaussTui {
     this.liveWidths = rowWidths;
     this.cursorRow = cursorRow;
     this.cursorPhysRow = cursorPhys;
-    void force;
   }
 
   // ---- input & compressed pastes -------------------------------------------------------------
@@ -975,7 +1022,7 @@ export class GaussTui {
   insertPaste(raw) {
     const clean = String(raw || "")
       .replace(/\r\n?/g, "\n")
-      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
     if (!clean) return;
     const trimmed = clean.endsWith("\n") ? clean.slice(0, -1) : clean;
     if (!trimmed) return;
@@ -1049,7 +1096,7 @@ export class GaussTui {
       return;
     }
     if (this.pasting) {
-      if (name === "return" || name === "enter") this.pasteBuf += "\n";
+      if (name === "return" || name === "enter") this.pasteBuf += s === "\r" ? "\r" : "\n"; // "\r\n" is one line break
       else if (s) this.pasteBuf += s;
       return;
     }
@@ -1068,7 +1115,7 @@ export class GaussTui {
       else if (this.cur < this.buf.length) {
         const sp = this._pasteSpanTouching(this.cur, "start");
         if (sp) this.setBuf(this.buf.slice(0, sp.start) + this.buf.slice(sp.end), sp.start);
-        else this.setBuf(this.buf.slice(0, this.cur) + this.buf.slice(this.cur + 1), this.cur);
+        else this.setBuf(this.buf.slice(0, this.cur) + this.buf.slice(graphemeBounds(this.buf, this.cur).next), this.cur);
       }
       return;
     }
@@ -1094,9 +1141,8 @@ export class GaussTui {
           this.setBuf(this.buf.slice(0, sp.start) + this.buf.slice(sp.end), sp.start);
           return;
         }
-        const prev = [...this.buf.slice(0, this.cur)].pop();
-        const n = prev ? prev.length : 1;
-        this.setBuf(this.buf.slice(0, this.cur - n) + this.buf.slice(this.cur), this.cur - n);
+        const { prev } = graphemeBounds(this.buf, this.cur);
+        this.setBuf(this.buf.slice(0, prev) + this.buf.slice(this.cur), prev);
       }
       return;
     }
@@ -1104,7 +1150,7 @@ export class GaussTui {
       if (this.cur < this.buf.length) {
         const sp = this._pasteSpanTouching(this.cur, "start");
         if (sp) this.setBuf(this.buf.slice(0, sp.start) + this.buf.slice(sp.end), sp.start);
-        else this.setBuf(this.buf.slice(0, this.cur) + this.buf.slice(this.cur + 1), this.cur);
+        else this.setBuf(this.buf.slice(0, this.cur) + this.buf.slice(graphemeBounds(this.buf, this.cur).next), this.cur);
       }
       return;
     }
@@ -1118,7 +1164,7 @@ export class GaussTui {
         this.cur = this.wordLeft(this.cur);
       } else {
         const sp = this._pasteSpanTouching(this.cur, "end");
-        this.cur = sp ? sp.start : Math.max(0, this.cur - 1);
+        this.cur = sp ? sp.start : graphemeBounds(this.buf, this.cur).prev;
       }
       this.schedule();
       return;
@@ -1128,7 +1174,7 @@ export class GaussTui {
         this.cur = this.wordRight(this.cur);
       } else {
         const sp = this._pasteSpanTouching(this.cur, "start");
-        this.cur = sp ? sp.end : Math.min(this.buf.length, this.cur + 1);
+        this.cur = sp ? sp.end : graphemeBounds(this.buf, this.cur).next;
       }
       this.schedule();
       return;
@@ -1139,6 +1185,7 @@ export class GaussTui {
       if (this.buf.includes("\n")) {
         const ls = this.buf.lastIndexOf("\n", this.cur - 1) + 1;
         const col = this.cur - ls;
+        const from = this.cur;
         if (name === "up" && ls > 0) {
           const pls = this.buf.lastIndexOf("\n", ls - 2) + 1;
           this.cur = Math.min(pls + col, ls - 1);
@@ -1149,16 +1196,24 @@ export class GaussTui {
             this.cur = Math.min(le + 1 + col, nle < 0 ? this.buf.length : nle);
           }
         }
+        // Never inside a character of the line arrived at: the one before ends here, or the cursor goes to its start.
+        if (this.cur !== from && this.cur > 0) {
+          const start = graphemeBounds(this.buf, this.cur).prev;
+          if (graphemeBounds(this.buf, start).next !== this.cur) this.cur = start;
+        }
         this.schedule();
         return;
       }
       if (!this.history.length) return;
+      if (name === "up" && this.histIdx < 0) this.draft = { buf: this.buf, pastes: new Map(this.pastes) };
       if (name === "up") this.histIdx = this.histIdx < 0 ? this.history.length - 1 : Math.max(0, this.histIdx - 1);
       else if (this.histIdx >= 0) this.histIdx = this.histIdx + 1 >= this.history.length ? -1 : this.histIdx + 1;
       if (this.histIdx < 0) {
-        this.pastes.clear();
-        this.pasteSeq = 0;
-        this.setBuf("");
+        const draft = this.draft || { buf: "", pastes: new Map() };
+        this.draft = null;
+        this.pastes = new Map(draft.pastes);
+        this.pasteSeq = this.pastes.size ? Math.max(...this.pastes.keys()) : 0;
+        this.setBuf(draft.buf, draft.buf.length, { keepPastes: true });
       } else {
         const entry = this.history[this.histIdx];
         this.pastes = new Map(entry.pastes);
@@ -1172,6 +1227,6 @@ export class GaussTui {
       this.insertPaste(s);
       return;
     }
-    if (s && !/[\x00-\x08\x0b-\x1f\x7f]/.test(s)) this.insert(s);
+    if (s && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(s)) this.insert(s);
   }
 }

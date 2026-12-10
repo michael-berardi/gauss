@@ -238,7 +238,7 @@ export function classifyBashCall(call) {
     category,
     mutatedPath,
     commandKey: normalizeCommandKey(raw, unwrapped),
-    displayHead: unwrapped.displayHead || oneLine(raw),
+    displayHead: oneLine(unwrapped.displayHead || raw),
     extraLines: unwrapped.extraLines,
     isGrepNoMatch: isGrepNoMatch(raw, call, unwrapped),
   };

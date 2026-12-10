@@ -87,6 +87,8 @@ gauss --provider openai-chat --base-url http://127.0.0.1:8080/v1 --model <model-
 gauss --provider claude-code --model <model-id>
 ```
 
+On a light terminal background set `GAUSS_THEME=light` (detected by itself where the terminal sets `COLORFGBG`). Direct APIs that are busy or unreachable are tried twice more before a turn fails; `GAUSS_MAX_RETRIES` changes that.
+
 ## Compatibility shims (Claude Code, Antigravity, Pi)
 
 Gauss includes both **provider shims** (using your existing CLI logins without reading credentials) and **drop-in CLI shims**:

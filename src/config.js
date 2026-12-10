@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /**
  * Provider-neutral configuration loader.
@@ -70,6 +71,7 @@ export function loadConfig(env = process.env) {
     maxOutputChars: Number(env.GAUSS_MAX_OUTPUT_CHARS || cfg.maxOutputChars || 12000),
     maxParallelTools: Number(env.GAUSS_MAX_PARALLEL_TOOLS || cfg.maxParallelTools || 6),
     maxTurns: Number(env.GAUSS_MAX_TURNS || cfg.maxTurns || 100),
+    maxRetries: Number(env.GAUSS_MAX_RETRIES || (cfg.maxRetries ?? 2)),
     autoCompact: Boolean(cfg.autoCompact ?? false),
     workspaceSnapshot: cfg.workspaceSnapshot !== false,
     meter: cfg.meter !== false,
@@ -142,7 +144,7 @@ export function repoSlug() {
 }
 
 export function binDirPath() {
-  return resolve(dirname(new URL(import.meta.url).pathname), "..", "bin");
+  return resolve(dirname(fileURLToPath(import.meta.url)), "..", "bin"); // a URL's pathname keeps spaces as %20
 }
 
 export function exists(file) {

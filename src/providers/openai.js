@@ -1,4 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { BAD_TOOL_INPUT, incompleteStreamError, readBody, resolveHeaders } from "./anthropic.js";
+import { contentBlocks, toJsonBody, toolText } from "./content.js";
+import { fetchRetry, withHostHeaders } from "./http.js";
+import { redactSecrets } from "../errors.js";
+import { createLineReader, createSseReader } from "./sse.js";
 
 /**
  * OpenAI Responses API (`openai`) and OpenAI-compatible Chat Completions API (`openai-chat`).
@@ -12,8 +17,9 @@ async function resolveApiKey(apiKeyOpt, apiKeyEnv, env) {
   return apiKeyEnv ? String(env[apiKeyEnv] || "") : "";
 }
 
-function httpError(prefix, status, body) {
-  const err = new Error(`${prefix} ${status}: ${String(body || "").slice(0, 500)}`);
+function httpError(prefix, status, body, key) {
+  // Some endpoints quote the key they refused.
+  const err = new Error(`${prefix} ${status}: ${redactSecrets(String(body || "").slice(0, 2000), key).slice(0, 500)}`);
   err.status = status;
   return err;
 }
@@ -31,7 +37,7 @@ function streamError(prefix, error) {
  * POST a streaming request. Some endpoints refuse an output cap, or the name it goes by: such a 400 is tried once more the
  * way the endpoint asks, and `caps` remembers it per model (`undefined` as sent, "" for none).
  */
-async function postStream({ endpoint, headers, payload, capField, caps, signal, label, onPayload }) {
+async function postStream({ endpoint, headers, key, payload, capField, caps, signal, label, onPayload, maxRetries, onNotice }) {
   const withCap = (field) => {
     if (field === capField) return payload;
     const { [capField]: cap, ...rest } = payload;
@@ -41,11 +47,11 @@ async function postStream({ endpoint, headers, payload, capField, caps, signal, 
   for (let attempt = 0; ; attempt++) {
     const sent = withCap(field);
     onPayload?.(sent);
-    const res = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(sent), signal });
+    const res = await fetchRetry(endpoint, { method: "POST", headers, body: toJsonBody(sent), signal }, { maxRetries, label, onNotice });
     if (res.ok) return res;
     const body = await res.text().catch(() => "");
     const refused = field && res.status === 400 && new RegExp(`\\b${field}\\b`).test(body) && /unsupported|not supported|unrecognized|unknown/i.test(body);
-    if (!refused || attempt > 0) throw httpError(label, res.status, body);
+    if (!refused || attempt > 0) throw httpError(label, res.status, body, key);
     field = field === "max_tokens" && /\bmax_completion_tokens\b/.test(body) ? "max_completion_tokens" : "";
     caps.set(payload.model, field);
   }
@@ -55,6 +61,15 @@ async function postStream({ endpoint, headers, payload, capField, caps, signal, 
 function parseToolInput(raw) {
   if (!String(raw || "").trim()) return { input: {} };
   try { return { input: JSON.parse(raw) }; } catch { return { input: {}, inputError: BAD_TOOL_INPUT }; }
+}
+
+function isJson(text) {
+  try { JSON.parse(text); return true; } catch { return false; }
+}
+
+/** Some servers stream every parallel call under one index (or none): a new id and name after complete arguments is another call. */
+function startsAnotherCall(cur, tc) {
+  return Boolean(tc.id && cur.id && tc.id !== cur.id && tc.function?.name) && (tc.index == null || isJson(cur.args));
 }
 
 /** Streamed reasoning_details come in pieces of one entry; the endpoint expects the entry back whole. */
@@ -86,7 +101,7 @@ export function toChatMessages(systemPrompt, canonicalMessages, { targetModel } 
   for (const m of canonicalMessages) {
     if (m.role !== "tool") flushToolImages();
     if (m.role === "user") {
-      const parts = Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content ?? "") }];
+      const parts = contentBlocks(m.content);
       const hasImages = parts.some((p) => p?.type === "image");
       if (!hasImages) {
         out.push({ role: "user", content: parts.map((p) => p.text || "").join("\n") });
@@ -100,7 +115,7 @@ export function toChatMessages(systemPrompt, canonicalMessages, { targetModel } 
         });
       }
     } else if (m.role === "assistant") {
-      const parts = Array.isArray(m.content) ? m.content : [];
+      const parts = contentBlocks(m.content);
       const text = parts.filter((p) => p.type === "text").map((p) => p.text).join("");
       const thinkingParts = parts.filter((p) => p.type === "thinking");
       const sameModel = !targetModel || !m.model || m.model === targetModel;
@@ -136,7 +151,7 @@ export function toChatMessages(systemPrompt, canonicalMessages, { targetModel } 
       out.push({
         role: "tool",
         tool_call_id: m.tool_use_id,
-        content: String(m.content ?? ""),
+        content: toolText(m.content),
       });
       for (const p of Array.isArray(m.images) ? m.images : []) if (p?.data && p.mime) toolImages.push(imagePart(p));
     }
@@ -163,13 +178,15 @@ export function createOpenAiChatProvider({
   headers: extraHeaders = {},
   env = process.env,
   onPayload,
+  maxRetries = 0,
 } = {}) {
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
   const caps = new Map();
+  const clientSession = randomUUID();
 
   return {
     name: "openai-chat",
-    async complete({ systemPrompt, messages, tools, model, effort, maxOutputTokens, signal, onDelta }) {
+    async complete({ systemPrompt, messages, tools, model, effort, maxOutputTokens, sessionId, signal, onDelta, onNotice }) {
       const resolvedKey = await resolveApiKey(apiKey, apiKeyEnv, env);
       const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\b/i.test(endpoint);
       if (!resolvedKey && !isLocal) {
@@ -189,21 +206,21 @@ export function createOpenAiChatProvider({
         payload.reasoning_effort = effort;
       }
 
-      const headers = { "content-type": "application/json", ...await resolveHeaders(extraHeaders, resolvedKey) };
+      const headers = withHostHeaders(endpoint, { "content-type": "application/json", ...await resolveHeaders(extraHeaders, resolvedKey) }, sessionId || clientSession);
       if (resolvedKey && !headers.authorization && !headers.Authorization) {
         headers.authorization = `Bearer ${resolvedKey}`;
       }
 
-      const res = await postStream({ endpoint, headers, payload, capField: "max_tokens", caps, signal, label: "OpenAI Chat API", onPayload });
+      const res = await postStream({ endpoint, headers, key: resolvedKey, payload, capField: "max_tokens", caps, signal, label: "OpenAI Chat API", onPayload, maxRetries, onNotice });
 
-      let buf = "";
       let text = "";
       let reasoning = "";
       let reasoningField = "";
       let reasoningDetails = null;
       let finishReason = "stop";
       let finished = false;
-      const toolCalls = new Map();
+      const toolCalls = []; // in order of appearance
+      const callAt = new Map(); // the call each stream index is on
       const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, cost: 0 };
       const decoder = new TextDecoder();
 
@@ -248,24 +265,31 @@ export function createOpenAiChatProvider({
         if (Array.isArray(d.tool_calls)) {
           for (const tc of d.tool_calls) {
             const idx = tc.index ?? 0;
-            const cur = toolCalls.get(idx) || { id: "", name: "", args: "" };
+            let cur = callAt.get(idx);
+            if (!cur || startsAnotherCall(cur, tc)) {
+              cur = { idx, id: "", name: "", args: "" };
+              callAt.set(idx, cur);
+              toolCalls.push(cur);
+            }
             if (tc.id) cur.id = tc.id;
             // Some servers repeat the whole name in every chunk; appending it would invent a tool.
             if (tc.function?.name && cur.name !== tc.function.name) cur.name += tc.function.name;
-            if (tc.function?.arguments) cur.args += tc.function.arguments;
-            toolCalls.set(idx, cur);
+            const args = tc.function?.arguments;
+            if (args) cur.args += typeof args === "string" ? args : JSON.stringify(args);
           }
         }
       };
 
-      for await (const chunk of readBody(res.body, "OpenAI Chat", signal)) {
-        buf += decoder.decode(chunk, { stream: true });
-        const lines = buf.split(/\r?\n/);
-        buf = lines.pop() ?? "";
-        for (const line of lines) processLine(line);
+      const lines = createLineReader(processLine);
+      for await (const chunk of readBody(res.body, "OpenAI Chat", signal)) lines.push(decoder.decode(chunk, { stream: true }));
+      lines.push(decoder.decode());
+      lines.end();
+      // A cut-off call must not run on half its arguments. Text is kept: a few servers announce no end, and it was already shown.
+      if (!finished && (!text || toolCalls.length > 0)) throw incompleteStreamError("OpenAI Chat");
+      if (!finished) {
+        finishReason = "incomplete";
+        onNotice?.("The stream ended without saying the reply was complete; it may be cut off.");
       }
-      if (buf) processLine(buf);
-      if (!finished && !text && toolCalls.size === 0) throw incompleteStreamError("OpenAI Chat");
 
       const content = [];
       if (reasoning || reasoningDetails) {
@@ -280,13 +304,13 @@ export function createOpenAiChatProvider({
         content.push(block);
       }
       if (text) content.push({ type: "text", text });
-      for (const [, tc] of [...toolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+      for (const tc of toolCalls.sort((a, b) => a.idx - b.idx)) {
         content.push({ type: "tool_use", id: tc.id || `call_${Math.random().toString(36).slice(2, 10)}`, name: tc.name, ...parseToolInput(tc.args) });
       }
 
       return {
         content,
-        stopReason: toolCalls.size > 0 ? "tool_use" : finishReason,
+        stopReason: toolCalls.length > 0 ? "tool_use" : finishReason,
         usage,
         model,
       };
@@ -296,7 +320,7 @@ export function createOpenAiChatProvider({
 
 function toolOutput(m) {
   const images = (Array.isArray(m.images) ? m.images : []).filter((p) => p?.data && p.mime);
-  const text = String(m.content ?? "");
+  const text = toolText(m.content);
   if (!images.length) return text;
   return [{ type: "input_text", text }, ...images.map((p) => ({ type: "input_image", image_url: `data:${p.mime};base64,${p.data}` }))];
 }
@@ -305,7 +329,8 @@ function toResponsesInput(canonicalMessages) {
   const items = [];
   for (const m of canonicalMessages) {
     if (m.role === "user") {
-      const parts = Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content ?? "") }];
+      const parts = contentBlocks(m.content);
+      if (!parts.length) parts.push({ type: "text", text: "" });
       items.push({
         type: "message",
         role: "user",
@@ -317,7 +342,7 @@ function toResponsesInput(canonicalMessages) {
         }),
       });
     } else if (m.role === "assistant") {
-      for (const p of Array.isArray(m.content) ? m.content : []) {
+      for (const p of contentBlocks(m.content)) {
         if (p.type === "text" && p.text) {
           items.push({
             type: "message",
@@ -351,13 +376,15 @@ export function createOpenAiResponsesProvider({
   headers: extraHeaders = {},
   env = process.env,
   onPayload,
+  maxRetries = 0,
 } = {}) {
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/responses`;
   const caps = new Map();
+  const clientSession = randomUUID();
 
   return {
     name: "openai",
-    async complete({ systemPrompt, messages, tools, model, effort, maxOutputTokens, signal, onDelta }) {
+    async complete({ systemPrompt, messages, tools, model, effort, maxOutputTokens, sessionId, signal, onDelta, onNotice }) {
       const resolvedKey = await resolveApiKey(apiKey, apiKeyEnv, env);
       const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\b/i.test(endpoint);
       if (!resolvedKey && !isLocal) {
@@ -382,14 +409,13 @@ export function createOpenAiResponsesProvider({
         payload.reasoning = { effort };
       }
 
-      const headers = { "content-type": "application/json", ...await resolveHeaders(extraHeaders, resolvedKey) };
+      const headers = withHostHeaders(endpoint, { "content-type": "application/json", ...await resolveHeaders(extraHeaders, resolvedKey) }, sessionId || clientSession);
       if (resolvedKey && !headers.authorization && !headers.Authorization) {
         headers.authorization = `Bearer ${resolvedKey}`;
       }
 
-      const res = await postStream({ endpoint, headers, payload, capField: "max_output_tokens", caps, signal, label: "OpenAI Responses API", onPayload });
+      const res = await postStream({ endpoint, headers, key: resolvedKey, payload, capField: "max_output_tokens", caps, signal, label: "OpenAI Responses API", onPayload, maxRetries, onNotice });
 
-      let buf = "";
       let text = "";
       const calls = [];
       let stopReason = "end_turn";
@@ -419,22 +445,17 @@ export function createOpenAiResponsesProvider({
         }
       };
 
-      for await (const chunk of readBody(res.body, "OpenAI Responses", signal)) {
-        buf += decoder.decode(chunk, { stream: true });
-        for (;;) {
-          const match = /\r?\n\r?\n/.exec(buf);
-          if (!match) break;
-          const frame = buf.slice(0, match.index);
-          buf = buf.slice(match.index + match[0].length);
-          const data = frame.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
-          if (!data || data === "[DONE]") continue;
-          let ev;
-          try { ev = JSON.parse(data); } catch { continue; }
-          handleEvent(ev);
-        }
-      }
+      const sse = createSseReader((data) => {
+        if (!data || data === "[DONE]") return;
+        let ev;
+        try { ev = JSON.parse(data); } catch { return; }
+        handleEvent(ev);
+      });
+      for await (const chunk of readBody(res.body, "OpenAI Responses", signal)) sse.push(decoder.decode(chunk, { stream: true }));
+      sse.push(decoder.decode());
+      sse.end();
 
-      if (!finished && !text && calls.length === 0) throw incompleteStreamError("OpenAI Responses");
+      if (!finished) throw incompleteStreamError("OpenAI Responses");
 
       const content = [];
       if (text) content.push({ type: "text", text });

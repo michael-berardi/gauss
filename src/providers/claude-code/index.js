@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { ClaudeTurnRelay, applyDefaultCacheBreakpoints } from "./relay.js";
+import { applyDefaultCacheBreakpoints } from "../cache-control.js";
 import { toAnthropicMessages } from "../anthropic.js";
 import { createAccountRouting, describeClaudeError, isAccountAuthError } from "./accounts.js";
 
@@ -109,6 +109,7 @@ export function createClaudeCodeProvider({
   const allowCredits = allowUsageCredits ?? (env.GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS === "1");
 
   let relay = null;
+  let relayStarting = null;
   let tempDir = "";
   let initialUserPrefix = null;
   let warmed = null;
@@ -124,10 +125,18 @@ export function createClaudeCodeProvider({
   const dirCooldowns = new Map();
   const PENDING = Symbol("pending");
 
+  async function startRelay() {
+    // Loaded on first use: node's HTTP server is most of what importing Gauss used to cost, and few callers need it.
+    const { ClaudeTurnRelay } = await import("./relay.js");
+    const started = new ClaudeTurnRelay({ upstreamBase, idleTimeoutMs, allowApiKey: env.GAUSS_CLAUDE_CODE_ALLOW_OVERRIDES === "1" });
+    await started.start();
+    return started;
+  }
+
   async function ensureRelay() {
     if (!relay) {
-      relay = new ClaudeTurnRelay({ upstreamBase, idleTimeoutMs, allowApiKey: env.GAUSS_CLAUDE_CODE_ALLOW_OVERRIDES === "1" });
-      await relay.start();
+      relayStarting ??= startRelay().finally(() => { relayStarting = null; });
+      relay = await relayStarting;
     }
     if (!tempDir) {
       const baseTmp = tmpRoot || tmpdir();

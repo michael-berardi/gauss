@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BASH_TOOL, buildSystemPrompt, buildWorkspaceHeader } from "./prompt.js";
 import { runBashBatch, runBashTool } from "./tool-bash.js";
@@ -7,6 +8,7 @@ import { TranscriptStore, estimateTokens } from "./transcript.js";
 import { compactDeterministic, compactOverflow } from "./compact.js";
 import { addTurnUsage, emptyUsage, formatMeterLine } from "./meter.js";
 import { sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
+import { toolText } from "./providers/content.js";
 
 /**
  * Core minimal agent loop.
@@ -27,6 +29,23 @@ export function resolveSessionDir(sessionId, env = process.env) {
   return join(sessionsRoot(env), sessionId);
 }
 
+/** Images read from disk, by the transcript block that names them: the whole conversation is sent on every step. */
+const imageCache = new WeakMap();
+
+function readImagePart(part) {
+  const st = statSync(part.path);
+  const stamp = `${part.path}:${st.size}:${st.mtimeMs}`;
+  const cached = imageCache.get(part);
+  if (cached?.stamp === stamp) return cached.block;
+  const buf = readFileSync(part.path);
+  const mime = detectImageMime(buf);
+  const block = mime
+    ? { type: "image", mime, data: buf.toString("base64"), path: part.path }
+    : { type: "text", text: `[image not loaded, only PNG, JPEG, GIF and WebP are supported: ${part.path}]` };
+  imageCache.set(part, { stamp, block });
+  return block;
+}
+
 export function loadImageParts(messages) {
   // Resolve any { type: "image", path: "/abs/file.png" } blocks inserted by the model into transcript.json
   return messages.map((msg) => {
@@ -34,15 +53,10 @@ export function loadImageParts(messages) {
     let changed = false;
     const content = msg.content.map((part) => {
       if (part?.type === "image" && part.path && !part.data) {
+        changed = true;
         try {
-          const buf = readFileSync(part.path);
-          const mime = detectImageMime(buf);
-          if (mime) {
-            changed = true;
-            return { type: "image", mime, data: buf.toString("base64"), path: part.path };
-          }
+          return readImagePart(part);
         } catch {
-          changed = true;
           return { type: "text", text: `[image load failed: ${part.path}]` };
         }
       }
@@ -135,7 +149,9 @@ export class GaussAgent {
     this.sessionId = sessionId;
     this.persistSession = persistSession;
     this.sessionDir = sessionDir || resolveSessionDir(sessionId, env);
-    this.outDir = join(this.sessionDir, "out");
+    // Without a kept session, long command output lives in a temporary folder until `close()`.
+    this._tempOut = !persistSession && !sessionDir;
+    this.outDir = this._tempOut ? join(tmpdir(), `gauss-out-${randomBytes(8).toString("hex")}`) : join(this.sessionDir, "out");
     this.metaFile = join(this.sessionDir, "meta.json");
     this.systemPrompt = buildSystemPrompt({ customPrompt: systemPrompt, appendPrompt, extraContext });
     this.tools = tools;
@@ -545,7 +561,7 @@ export class GaussAgent {
           const noteBlock = this.pendingNotes.splice(0).join("\n");
           const last = this.transcript.messages.at(-1);
           if (last?.role === "tool") {
-            last.content = `${last.content}\n${noteBlock}`;
+            last.content = `${toolText(last.content)}\n${noteBlock}`;
           } else if (last?.role === "user" && Array.isArray(last.content)) {
             last.content.push({ type: "text", text: noteBlock });
           } else {
@@ -579,6 +595,7 @@ export class GaussAgent {
             effort: stepEffort,
             maxOutputTokens: this.maxOutputTokens,
             cwd: this.cwd,
+            sessionId: this.sessionId,
             signal: activeSignal,
             onDelta: (delta) => this.onEvent({ type: "delta", ...delta }),
             onNotice: (text) => this.onEvent({ type: "notice", text }),
@@ -839,6 +856,7 @@ export class GaussAgent {
   }
 
   async close() {
+    if (this._tempOut) rmSync(this.outDir, { recursive: true, force: true });
     await this.provider?.close?.();
   }
 }

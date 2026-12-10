@@ -1,4 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { incompleteStreamError, readBody, resolveHeaders } from "./anthropic.js";
+import { contentBlocks, toJsonBody, toolText } from "./content.js";
+import { fetchRetry, withHostHeaders } from "./http.js";
+import { createSseReader } from "./sse.js";
+import { redactSecrets } from "../errors.js";
 
 /**
  * Direct Google Gemini REST API provider (generateContent / streamGenerateContent).
@@ -19,7 +24,7 @@ function toGeminiContents(canonicalMessages) {
     if (m.role !== "tool") flushImages();
     if (m.role === "user") {
       const parts = [];
-      for (const p of Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content ?? "") }]) {
+      for (const p of contentBlocks(m.content)) {
         if (p?.type === "text") {
           if (String(p.text ?? "").trim()) parts.push({ text: p.text }); // an image sent without a caption has a blank one
         }
@@ -30,7 +35,7 @@ function toGeminiContents(canonicalMessages) {
       out.push({ role: "user", parts: parts.length ? parts : [{ text: " " }] });
     } else if (m.role === "assistant") {
       const parts = [];
-      for (const p of Array.isArray(m.content) ? m.content : []) {
+      for (const p of contentBlocks(m.content)) {
         if (p.type === "text" && p.text) parts.push({ text: p.text });
         else if (p.type === "tool_use") {
           callNameById.set(p.id, p.name);
@@ -41,7 +46,7 @@ function toGeminiContents(canonicalMessages) {
       if (parts.length) out.push({ role: "model", parts });
     } else if (m.role === "tool") {
       const name = m.name || callNameById.get(m.tool_use_id) || "bash";
-      const part = { functionResponse: { name, response: { output: String(m.content ?? "") } } };
+      const part = { functionResponse: { name, response: { output: toolText(m.content) } } };
       const prev = out[out.length - 1];
       if (prev && prev.role === "user" && prev.parts.every((x) => x.functionResponse)) {
         prev.parts.push(part);
@@ -62,10 +67,12 @@ export function createGeminiProvider({
   apiKeyEnv = "GEMINI_API_KEY",
   headers: extraHeaders = {},
   env = process.env,
+  maxRetries = 0,
 } = {}) {
+  const clientSession = randomUUID();
   return {
     name: "gemini",
-    async complete({ systemPrompt, messages, tools, model, maxOutputTokens, signal, onDelta }) {
+    async complete({ systemPrompt, messages, tools, model, maxOutputTokens, sessionId, signal, onDelta, onNotice }) {
       const resolvedKey = typeof apiKey === "function" ? String((await apiKey()) || "") : (apiKey || env[apiKeyEnv] || "");
       if (!resolvedKey) {
         throw new Error(`Gemini API key missing: set ${apiKeyEnv} (or use --provider agy for Antigravity CLI login).`);
@@ -73,7 +80,7 @@ export function createGeminiProvider({
 
       const endpoint = `${baseUrl.replace(/\/+$/, "")}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
       const payload = {
-        systemInstruction: { parts: [{ text: systemPrompt }] },
+        ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}), // a blank part is refused
         contents: toGeminiContents(messages),
         ...(tools && tools.length > 0 ? {
           tools: [{
@@ -88,25 +95,24 @@ export function createGeminiProvider({
         generationConfig: { maxOutputTokens: maxOutputTokens || 16384 },
       };
 
-      const res = await fetch(endpoint, {
+      const res = await fetchRetry(endpoint, {
         method: "POST",
-        headers: {
+        headers: withHostHeaders(endpoint, {
           "content-type": "application/json",
           "x-goog-api-key": resolvedKey,
           ...await resolveHeaders(extraHeaders, resolvedKey),
-        },
-        body: JSON.stringify(payload),
+        }, sessionId || clientSession),
+        body: toJsonBody(payload),
         signal,
-      });
+      }, { maxRetries, label: "Gemini API", onNotice });
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        const err = new Error(`Gemini API ${res.status}: ${text.slice(0, 500)}`);
+        const err = new Error(`Gemini API ${res.status}: ${redactSecrets(text.slice(0, 2000), resolvedKey).slice(0, 500)}`);
         err.status = res.status;
         throw err;
       }
 
-      let buf = "";
       let text = "";
       const calls = [];
       let finishReason = "";
@@ -114,8 +120,7 @@ export function createGeminiProvider({
       const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
       const decoder = new TextDecoder();
 
-      const processFrame = (frame) => {
-        const data = frame.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+      const sse = createSseReader((data) => {
         if (!data || data === "[DONE]") return;
         let ev;
         try { ev = JSON.parse(data); } catch { return; }
@@ -152,18 +157,11 @@ export function createGeminiProvider({
             });
           }
         }
-      };
+      });
 
-      for await (const chunk of readBody(res.body, "Gemini", signal)) {
-        buf += decoder.decode(chunk, { stream: true });
-        for (;;) {
-          const match = /\r?\n\r?\n/.exec(buf);
-          if (!match) break;
-          processFrame(buf.slice(0, match.index));
-          buf = buf.slice(match.index + match[0].length);
-        }
-      }
-      if (buf.trim()) processFrame(buf);
+      for await (const chunk of readBody(res.body, "Gemini", signal)) sse.push(decoder.decode(chunk, { stream: true }));
+      sse.push(decoder.decode());
+      sse.end();
       // Nothing at all is never an answer: the stream was cut off, or the model was stopped for a reason it names.
       if (!text && calls.length === 0) {
         if (blockReason) throw new Error(`Gemini API refused the prompt (${blockReason})`);
