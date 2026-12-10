@@ -94,6 +94,7 @@ export function createClaudeCodeProvider({
   let initialUserPrefix = null;
   let warmed = null;
   let lastConfigKey = "";
+  let learnedContextWindow = 0;
   let closed = false;
   const accounts = createAccountRouting({ env, call: accountRouter });
   let pendingNotice = "";
@@ -184,6 +185,8 @@ export function createClaudeCodeProvider({
     let overageDetected = false;
     let rateLimitInfo = null;
     let resultError = "";
+    let resultContextWindow = 0;
+    let resultSeen = false;
     const listeners = new Set();
 
     child.stderr?.setEncoding("utf8");
@@ -198,7 +201,16 @@ export function createClaudeCodeProvider({
           rateLimitInfo = ev.rate_limit_info;
           if (ev.rate_limit_info.isUsingOverage === true) overageDetected = true;
         }
-        if (ev?.type === "result" && ev.is_error && typeof ev.result === "string") resultError = ev.result;
+        if (ev?.type === "result") {
+          resultSeen = true;
+          if (ev.is_error && typeof ev.result === "string") resultError = ev.result;
+          if (ev.modelUsage && typeof ev.modelUsage === "object") {
+            for (const entry of Object.values(ev.modelUsage)) {
+              const cw = Number(entry?.contextWindow || 0);
+              if (Number.isFinite(cw) && cw > 0) { resultContextWindow = Math.floor(cw); break; }
+            }
+          }
+        }
         for (const fn of listeners) fn(ev);
       } catch { /* non-json line */ }
     });
@@ -219,6 +231,8 @@ export function createClaudeCodeProvider({
       get overageDetected() { return overageDetected; },
       get rateLimitInfo() { return rateLimitInfo; },
       get resultError() { return resultError; },
+      get contextWindow() { return resultContextWindow; },
+      get resultSeen() { return resultSeen; },
       kill() {
         try { rl.close(); } catch { /* ignore */ }
         killGroup(child);
@@ -257,6 +271,7 @@ export function createClaudeCodeProvider({
     },
 
     get account() { return accounts.current; },
+    get contextWindow() { return learnedContextWindow; },
 
     async complete(req) {
       checkClaudeOverrides(env);
@@ -348,14 +363,28 @@ export function createClaudeCodeProvider({
 
         const reply = await Promise.race([turn.done, exitFail]);
 
-        // Give stdout a brief 30ms window to surface any trailing rate_limit_event before tearing down
-        await new Promise((r) => setTimeout(r, 30));
+        // Wait briefly for trailing stdout `result` (modelUsage.contextWindow) and `rate_limit_event`
+        if (!worker.resultSeen && !worker.exited) {
+          await new Promise((resolve) => {
+            const done = () => { clearTimeout(t); worker.listeners.delete(onEv); resolve(); };
+            const onEv = (ev) => { if (ev?.type === "result" || ev?.type === "_exit") done(); };
+            const t = setTimeout(done, 150);
+            t.unref?.();
+            worker.listeners.add(onEv);
+          });
+        }
         accounts.report(worker.rateLimitInfo);
         if (worker.overageDetected && !allowCredits) {
           throw new Error(
             "Claude Code billing guard: account reported usage-credit overage (isUsingOverage=true). "
             + "Set GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1 only if you accept overage charges.",
           );
+        }
+        if (worker.contextWindow > 0) {
+          learnedContextWindow = worker.contextWindow;
+          reply.usage = { ...(reply.usage || {}), contextWindow: worker.contextWindow };
+        } else if (learnedContextWindow > 0) {
+          reply.usage = { ...(reply.usage || {}), contextWindow: learnedContextWindow };
         }
 
         return reply;

@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { fmtCount } from "./meter.js";
+import { fmtTokens } from "./tui/term.js";
 import { SnapshotManager } from "./snapshot.js";
 import { createProvider } from "./providers/index.js";
 import { openUiTranscript } from "./ui-transcript.js";
@@ -90,7 +91,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       case "/context": {
         const pct = agent.contextWindow ? Math.round((agent.lastContextTokens / agent.contextWindow) * 100) : 0;
         const acct = agent.provider.account?.label ? ` · ${agent.provider.account.label}` : "";
-        tui.plain(`${pct}% · ${fmtCount(agent.lastContextTokens)}/${fmtCount(agent.contextWindow)} tokens · ${agent.lastCachedPct}% cached · ${agent.transcript.messages.length} msgs${acct}\ntranscript: ${agent.transcript.file}`);
+        tui.plain(`${pct}% · ${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)} tokens · ${agent.lastCachedPct}% cached · ${agent.transcript.messages.length} msgs${acct}\ntranscript: ${agent.transcript.file}`);
         return;
       }
       case "/compact": {
@@ -105,8 +106,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         return;
       }
       case "/clear":
-        agent.transcript.messages = [];
-        agent.transcript.save({ good: true });
+        await agent.clearSession();
+        tui.phase = "ready";
         tui.plain("conversation cleared");
         return;
       case "/export": {
