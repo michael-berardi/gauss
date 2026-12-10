@@ -2,6 +2,18 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.3.0] - 2026-12-10
+
+### Changed
+- New interactive TUI (zero dependencies, main screen so terminal hosts can scroll and read it):
+  - Header with workspace and route; user messages on a raised band; Markdown replies (headings, lists, quotes, code fences, inline code).
+  - Collapsed tool bursts: `✓ Ran <command> · 3.1s`, `! 2 commands · 1 failed` with the failing command's last error line, `⊘ Interrupted …`.
+  - Live region redrawn in place: `◆ Working · 2 steps · 3 commands` with each running command and its elapsed time, plus queued messages.
+  - Status band: `◆ model · effort · status elapsed ━━━─── ◫ ctx%/window · tok · cache% · $cost`; the context meter turns amber at 70% and red at 90%.
+  - Composer: multi-line editing (Shift/Alt-Enter or `\` Enter), bracketed paste as one message, ↑/↓ history, word and line editing keys, `/` command suggestions with Tab completion.
+  - Muted neutral palette (truecolor with 256-color fallback; honours `NO_COLOR`).
+- Rendering is coalesced at most 30 frames per second and never awaited by the agent loop.
+
 ## [0.2.0] - 2026-12-10
 
 ### Fixed
