@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.3.2] - 2026-12-10
+
+### Changed
+- TUI header is one line (`◆ GAUSS` + command hints); the route already shows in the status band, and the folder and account are in `/context`.
+
 ## [0.3.1] - 2026-12-10
 
 ### Fixed

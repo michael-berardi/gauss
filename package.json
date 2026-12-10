@@ -1,6 +1,6 @@
 {
   "name": "gauss-harness",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Gauss: a minimal, provider-neutral coding-agent harness with model-managed context, parallel bash execution, deterministic compaction, and compatibility shims for Claude Code and Antigravity.",
   "license": "MIT",
   "author": "Pareto Cybernetics",
