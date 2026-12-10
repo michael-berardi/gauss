@@ -2,6 +2,13 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.3.1] - 2026-12-10
+
+### Fixed
+- TUI history is re-rendered at the new width after a pane resize (no torn or re-wrapped rows).
+- Narrow panes keep the context meter on the band's second row; the header shows `~` for the home folder and never wraps.
+- One blank row always separates history from the live area; the composer cursor sits before the placeholder.
+
 ## [0.3.0] - 2026-12-10
 
 ### Changed
