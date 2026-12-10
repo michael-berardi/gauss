@@ -144,6 +144,7 @@ export class AgyAcpSession {
     this.promptDonePromise = null;
     this.poisoned = false;
     this.contextWindow = 0;
+    this.lastOccupancy = 0;
     this.closed = false;
     this.stderr = "";
     this.options = { modelOptionId: null, effortOptionId: null, models: [], efforts: [], contextWindow: 0 };
@@ -362,6 +363,7 @@ export class AgyAcpSession {
           const used = Math.max(0, Number(u.used ?? u.totalTokens ?? u.total_tokens ?? 0));
           const size = Math.max(0, Number(u.size ?? u.contextWindow ?? u.maxTokens ?? 0));
           if (size > 0) this.contextWindow = size;
+          if (used > 0) this.lastOccupancy = used;
           const usage = {
             input,
             cacheRead,
@@ -498,6 +500,11 @@ export class AgyAcpSession {
           const used = Number(res.usage.used ?? res.usage.totalTokens ?? res.usage.total_tokens ?? 0);
           const size = Number(res.usage.size ?? res.usage.contextWindow ?? 0);
           if (size > 0) this.contextWindow = size;
+          // ACP's prompt-end inputTokens sums across all tool steps; prefer single-call occupancy when known
+          const rawCtx = used > 0 ? used : (input + cacheRead + cacheWrite);
+          const singleCallCtx = this.lastOccupancy > 0 && rawCtx > this.lastOccupancy
+            ? this.lastOccupancy
+            : rawCtx;
           this.events.push({
             kind: "usage",
             usage: {
@@ -506,7 +513,7 @@ export class AgyAcpSession {
               cacheWrite,
               output,
               reasoning: Number(res.usage.thoughtTokens ?? res.usage.reasoningTokens ?? 0),
-              contextTokens: used > 0 ? used : (input + cacheRead + cacheWrite),
+              contextTokens: singleCallCtx,
               contextWindow: size || this.contextWindow || 0,
             },
           });

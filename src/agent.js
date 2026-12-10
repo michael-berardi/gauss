@@ -186,9 +186,24 @@ export class GaussAgent {
     return res;
   }
 
+  async clearSession() {
+    this.transcript.messages = [];
+    this.transcript.save({ good: true });
+    this.lastContextTokens = 0;
+    this.lastCachedPct = 0;
+    this._lastCompactionTokens = 0;
+    this._lastCompactionMsgCount = 0;
+    this.pendingNotes = [];
+    this.saveMeta();
+    if (this.provider?.stateful) {
+      await this.provider.close?.();
+    }
+  }
+
   async runTurn(userText, { signal, images = [] } = {}) {
     const turnStart = Date.now();
-    const isFirstTurn = this.transcript.messages.length === 0;
+    const turnStartIdx = this.transcript.messages.length;
+    const isFirstTurn = turnStartIdx === 0;
 
     // On turn 1, attach the 1-line workspace metadata header to the user message
     // (never to system prompt, keeping system prompt 100% cache-immutable).
@@ -209,6 +224,7 @@ export class GaussAgent {
     let finalText = "";
     let step = 0;
 
+    try {
     while (step < this.maxTurns) {
       signal?.throwIfAborted();
       step += 1;
@@ -431,6 +447,20 @@ export class GaussAgent {
       messages: this.transcript.messages,
       maxTurnsReached: true,
     };
+    } catch (err) {
+      // Keep transcript clean on Esc/abort or mid-turn error:
+      // - If aborted before any assistant reply was recorded, drop the unanswered user turn
+      //   so a follow-up prompt never merges and executes the cancelled request.
+      // - Otherwise repair any dangling tool_use blocks so the next API request stays valid.
+      if (signal?.aborted && this.transcript.messages.length === turnStartIdx + 1) {
+        this.transcript.messages.length = turnStartIdx;
+      } else {
+        this.transcript.repairToolPairs();
+      }
+      this.transcript.save({ good: true });
+      this.saveMeta();
+      throw err;
+    }
   }
 
   async close() {

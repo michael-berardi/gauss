@@ -2,6 +2,15 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.3.4] - 2026-12-10
+
+### Fixed
+- Esc/abort hygiene in `GaussAgent`: interrupting a turn before any assistant reply drops the unanswered user turn from `transcript.json` so the next prompt never merges and executes the cancelled request; partial-turn aborts repair any dangling `tool_use` blocks.
+- `/clear` now calls `agent.clearSession()` to reset context/cache counters, reset the status band to `ready`, and close stateful provider sessions (such as ACP) so server-side memory is genuinely cleared.
+- Claude Code shim learns the active model's real `contextWindow` from `result.modelUsage` (e.g. `1M` instead of defaulting to `200k`) with zero hardcoded model IDs.
+- ACP prompt-end usage clamps multi-step cumulative token counts to single-call `usage_update` occupancy so context percentage does not inflate on multi-tool turns.
+- TUI polish: narrow-pane error rows preserve the stderr reason alongside a budgeted command prefix, `_meterGap` draws a compact meter bar at 4–5 spare columns (eliminating dangling middots), and `/context` matches the status band's token formatting.
+
 ## [0.3.3] - 2026-12-10
 
 ### Added

@@ -284,3 +284,54 @@ test("compaction never thrashes on every step (updates lastContextTokens, respec
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("abort before reply drops cancelled user turn so follow-up never executes it; clearSession resets context & stateful provider", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-abort-clear-"));
+  try {
+    let seenMessages = null;
+    let closedCount = 0;
+    let call = 0;
+    const provider = {
+      name: "fake-stateful",
+      stateful: true,
+      async complete({ messages, signal }) {
+        call += 1;
+        if (call === 1) {
+          await new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          });
+        }
+        seenMessages = structuredClone(messages);
+        return {
+          content: [{ type: "text", text: "FOLLOW_UP_ONLY" }],
+          stopReason: "end_turn",
+          usage: { input: 500, cacheRead: 100, output: 10, contextWindow: 1_000_000 },
+        };
+      },
+      async close() { closedCount += 1; },
+    };
+
+    const agent = new GaussAgent({ provider, model: "m", cwd: dir, sessionDir: join(dir, "s"), workspaceSnapshot: false });
+    const ac = new AbortController();
+    const p1 = agent.runTurn("CANCELLED_RUN_SLEEP_12", { signal: ac.signal });
+    setTimeout(() => ac.abort(new Error("Interrupted")), 20);
+    await assert.rejects(() => p1);
+    assert.equal(agent.transcript.messages.length, 0, "unanswered aborted user turn must be dropped");
+
+    const res = await agent.runTurn("ONLY_SAY_OK");
+    assert.equal(res.text, "FOLLOW_UP_ONLY");
+    const joined = JSON.stringify(seenMessages);
+    assert.doesNotMatch(joined, /CANCELLED_RUN_SLEEP_12/, "cancelled prompt must never leak into next turn");
+    assert.match(joined, /ONLY_SAY_OK/);
+    assert.equal(agent.lastContextTokens, 600);
+    assert.equal(agent.contextWindow, 1_000_000);
+
+    await agent.clearSession();
+    assert.equal(agent.transcript.messages.length, 0);
+    assert.equal(agent.lastContextTokens, 0);
+    assert.equal(agent.lastCachedPct, 0);
+    assert.equal(closedCount, 1, "clearSession must close stateful provider session");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

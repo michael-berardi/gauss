@@ -86,7 +86,7 @@ for await (const line of rl) {
   // Try a second recovery POST — relay must deny it with 400
   const second = await fetch(base + "/v1/messages", { method: "POST", body: "{}" });
   if (second.status !== 400) process.exit(9);
-  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", num_turns: 1 }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", num_turns: 1, modelUsage: { "test-claude": { contextWindow: 1000000 } } }) + "\\n");
 }
 `);
   chmodSync(fakeClaude, 0o755);
@@ -100,6 +100,7 @@ for await (const line of rl) {
     assert.equal(res.text, "Verified: shim-ok");
     assert.equal(res.turns, 2);
     assert.equal(res.usage.cacheRead, 200);
+    assert.equal(agent.contextWindow, 1_000_000);
     assert.equal(seenPayloads.length, 2);
     assert.ok(collectCacheBreakpoints(seenPayloads[0]).length <= 4);
     assert.ok(collectCacheBreakpoints(seenPayloads[1]).length <= 4);

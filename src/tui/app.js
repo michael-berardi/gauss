@@ -518,6 +518,17 @@ export class GaussTui {
       return fitSegs(segs, w, P.dim);
     };
 
+    const formatFailMsg = (c) => {
+      const head = cmdDisplay(c.command).head;
+      if (!c.err) return `${head} failed`;
+      const full = `${head}: ${c.err}`;
+      const avail = Math.max(8, w - 7); // "   └ ! " = 7 cells
+      if (strWidth(full) <= avail) return full;
+      // Preserve the actual error reason on narrow panes instead of letting a long command swallow it.
+      const cmdBudget = Math.max(10, Math.min(strWidth(head), Math.floor(avail * 0.45)));
+      return `${cut(head, cmdBudget)}: ${c.err}`;
+    };
+
     if (live) {
       const lead = running.length > 0 ? "Working" : "Thinking";
       rows.push(buildBurstHeader([[" ", ""], ["◆ ", P.accent], [lead, `${P.bold}${P.text}`]], true));
@@ -536,9 +547,7 @@ export class GaussTui {
         detailItems.push([[`… ${running.length - 3} more running`, P.dim]]);
       } else if (failed.length > 0) {
         const c = failed[failed.length - 1];
-        const head = cmdDisplay(c.command).head;
-        const msg = c.err ? `${head}: ${c.err}` : `${head} failed`;
-        detailItems.push([["! ", P.error], [msg, P.muted]]);
+        detailItems.push([["! ", P.error], [formatFailMsg(c), P.muted]]);
       }
       detailItems.forEach((segs, i) => {
         const branch = i === detailItems.length - 1 ? "└ " : "├ ";
@@ -556,8 +565,7 @@ export class GaussTui {
       if (c.cancelled) {
         rows.push(fitSegs([["   ", ""], [branch, P.dim], ["⊘ ", P.warning], [`Interrupted ${head}`, P.muted]], w, P.dim));
       } else {
-        const msg = c.err ? `${head}: ${c.err}` : `${head} failed`;
-        rows.push(fitSegs([["   ", ""], [branch, P.dim], ["! ", P.error], [msg, P.muted]], w, P.dim));
+        rows.push(fitSegs([["   ", ""], [branch, P.dim], ["! ", P.error], [formatFailMsg(c), P.muted]], w, P.dim));
       }
     });
     return rows;
@@ -634,13 +642,13 @@ export class GaussTui {
 
   _meterGap(spare, pct) {
     const P = this.P;
-    if (spare >= 6) {
+    if (spare >= 4) {
       const mw = spare - 2;
       const used = pct === null || pct <= 0 ? 0 : pct >= 100 ? mw : Math.max(1, Math.min(mw, Math.ceil((mw * pct) / 100)));
       const meterTone = pct !== null && pct >= 90 ? P.error : pct !== null && pct >= 70 ? P.warning : P.accent;
       return [[" ", ""], ...(used > 0 ? [["━".repeat(used), meterTone]] : []), ...(mw - used > 0 ? [["─".repeat(mw - used), P.rule]] : []), [" ", ""]];
     }
-    if (spare >= 3) return [[" · ", P.dim], ...(spare > 3 ? [[" ".repeat(spare - 3), ""]] : [])];
+    if (spare === 3) return [[" · ", P.dim]];
     return spare > 0 ? [[" ".repeat(spare), ""]] : [];
   }
 
@@ -660,7 +668,7 @@ export class GaussTui {
       const metrics = joinSegGroups(atoms, density === "full" ? " · " : " ", P.dim);
       const room = w - segWidth(metrics);
       if (room >= 0) {
-        const lead = room >= 6 ? this._meterGap(room, pct) : [];
+        const lead = room >= 4 ? this._meterGap(room, pct) : [];
         return [identity, fitSegs([...lead, ...metrics], w, P.dim)];
       }
     }

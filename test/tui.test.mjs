@@ -281,6 +281,26 @@ test("burst summary and error line", () => {
   assert.deepEqual(recovered.parts, ["3 steps", "1 file", "1 recovered", "2 commands"]);
 
   assert.equal(errorLine("ls: x: No such file\n[exit 1 · 0.01s]"), "ls: x: No such file");
+
+  // Narrow-pane error detail preserves the actual error reason instead of letting a long command swallow it
+  const out = new PassThrough();
+  out.columns = 46;
+  const tui = new GaussTui({ input: new PassThrough(), output: out, env: { NO_COLOR: "1" }, model: { name: "m", effort: "med", usage: () => ({ contextTokens: 1000, contextWindow: 200000 }) }, onSubmit() {}, onInterrupt() {}, onExit() {} });
+  const rows = plain(tui.burstRows({
+    steps: new Set([1, 2]),
+    calls: [
+      { command: "ls -la", done: true },
+      { command: "sh -c 'echo INTENTIONAL_ERR >&2; exit 2'", done: true, isError: true, exit: 2, err: "INTENTIONAL_ERR" },
+    ],
+  }, false, 45)).join("\n");
+  assert.match(rows, /INTENTIONAL_ERR/, `narrow error row must keep stderr message: ${rows}`);
+
+  // _meterGap never emits a dangling middot followed by extra spaces
+  for (let spare = 1; spare <= 10; spare++) {
+    const gap = tui._meterGap(spare, 25).map(([t]) => t).join("");
+    assert.equal(gap.length, spare);
+    assert.doesNotMatch(gap, /· {2,}/, `dangling middot at spare=${spare}: ${JSON.stringify(gap)}`);
+  }
 });
 
 test("non-TTY output commits history and band rows stay within width", () => {
