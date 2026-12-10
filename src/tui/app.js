@@ -171,15 +171,13 @@ export class GaussTui {
     this.lastBlock = "header";
   }
 
-  headerRows({ provider, cwd, account }, w) {
+  headerRows(_info, w) {
     const P = this.P;
     const left = [["◆ ", P.accent], ["GAUSS", `${P.bold}${P.bright}`]];
     const hints = w >= 64 ? "/ commands · /model · /context" : w >= 40 ? "/ · /model" : "";
     const spare = w - segWidth(left) - strWidth(hints);
     const row = spare >= 2 ? [...left, [" ".repeat(spare), ""], [hints, P.dim]] : left;
-    const home = this.env.HOME && cwd.startsWith(this.env.HOME) ? `~${cwd.slice(this.env.HOME.length)}` : cwd;
-    const sub = [["  ", ""], [cut(`${provider}${account ? ` · ${account}` : ""} · ${home}`, w - 2), P.dim]];
-    return [row, sub];
+    return [row];
   }
 
   user(text) {
