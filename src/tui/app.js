@@ -69,6 +69,8 @@ export class GaussTui {
     this.onExit = onExit;
 
     this.pending = []; // committed rows waiting to be written (strings)
+    this.log = []; // re-renderable history: {fn(width) => rows} | {md: line}; replayed when the width changes
+    this.lastWidth = 0;
     this.lastBlock = "none";
     this.liveRows = 0;
     this.liveWidths = [];
@@ -134,33 +136,60 @@ export class GaussTui {
   }
 
   // ---- committed output ----------------------------------------------------------------------
-  commitRows(rows) {
-    for (const r of rows) this.pending.push(Array.isArray(r) ? paint(r) : r);
+  /** Commit a block rendered by `fn(width)`; it is replayed at the new width after a resize. */
+  commit(fn) {
+    this.log.push({ fn });
+    if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
+    for (const r of fn(this.width)) this.pending.push(Array.isArray(r) ? paint(r) : r);
     this.schedule();
+  }
+
+  commitMd(line) {
+    this.log.push({ md: line });
+    for (const r of this.md.line(line, this.width)) this.pending.push(paint(r));
+    this.schedule();
+  }
+
+  replay(width) {
+    const md = createMarkdown(this.P);
+    const out = [];
+    for (const e of this.log) {
+      const rows = e.md !== undefined ? md.line(e.md, width) : e.fn(width);
+      for (const r of rows) out.push(Array.isArray(r) ? paint(r) : r);
+    }
+    return out;
   }
 
   gap(kind) {
     // The user band carries its own padding rows, so nothing needs a spacer after it.
-    if (this.lastBlock !== "none" && this.lastBlock !== "user" && (this.lastBlock !== kind || kind !== "text")) this.pending.push("");
+    if (this.lastBlock !== "none" && this.lastBlock !== "user" && (this.lastBlock !== kind || kind !== "text")) this.commit(() => [""]);
     this.lastBlock = kind;
   }
 
-  header({ provider, cwd, account }) {
+  header(info) {
+    this.commit((w) => this.headerRows(info, w));
+    this.lastBlock = "header";
+  }
+
+  headerRows({ provider, cwd, account }, w) {
     const P = this.P;
-    const w = this.width;
-    const left = [["GAUSS", `${P.bold}${P.bright}`]];
+    const left = [["◆ ", P.accent], ["GAUSS", `${P.bold}${P.bright}`]];
     const hints = w >= 64 ? "/ commands · /model · /context" : w >= 40 ? "/ · /model" : "";
     const spare = w - segWidth(left) - strWidth(hints);
     const row = spare >= 2 ? [...left, [" ".repeat(spare), ""], [hints, P.dim]] : left;
-    const sub = [[" ", ""], [cut(`${provider}${account ? ` · ${account}` : ""} · ${cwd}`, w - 1), P.dim]];
-    this.commitRows([row, sub]);
-    this.lastBlock = "header";
+    const home = this.env.HOME && cwd.startsWith(this.env.HOME) ? `~${cwd.slice(this.env.HOME.length)}` : cwd;
+    const sub = [["  ", ""], [cut(`${provider}${account ? ` · ${account}` : ""} · ${home}`, w - 2), P.dim]];
+    return [row, sub];
   }
 
   user(text) {
     const P = this.P;
     this.gap("user");
-    const w = this.width;
+    this.commit((w) => this.userRows(text, w));
+  }
+
+  userRows(text, w) {
+    const P = this.P;
     const rows = [];
     for (const ln of String(text).split("\n")) {
       rows.push(...wrapSegs([[ln, P.bright]], w - 2, { first: [[" ", ""]], rest: [[" ", ""]] }));
@@ -170,8 +199,7 @@ export class GaussTui {
       const fill = Math.max(0, w - segWidth(r));
       return paint([...r, [" ".repeat(fill), ""]], { bg });
     };
-    this.pending.push(pad([]), ...rows.map(pad), pad([]));
-    this.schedule();
+    return [pad([]), ...rows.map(pad), pad([])];
   }
 
   note(text, tone = "muted", mark = "◇") {
@@ -179,7 +207,7 @@ export class GaussTui {
     this.finishText();
     this.finishBurst();
     this.gap("note");
-    this.commitRows(wrapSegs([[text, P[tone]]], this.width, { first: [[" ", ""], [`${mark} `, P[tone]]], rest: [["   ", ""]] }));
+    this.commit((w) => wrapSegs([[text, P[tone]]], w, { first: [[" ", ""], [`${mark} `, P[tone]]], rest: [["   ", ""]] }));
   }
 
   plain(text) {
@@ -187,7 +215,7 @@ export class GaussTui {
     this.finishBurst();
     this.gap("note");
     for (const ln of String(text).replace(/\n$/, "").split("\n")) {
-      this.commitRows(wrapSegs([[ln, this.P.text]], this.width, { first: [[" ", ""]], rest: [["   ", ""]] }));
+      this.commit((w) => wrapSegs([[ln, this.P.text]], w, { first: [[" ", ""]], rest: [["   ", ""]] }));
     }
   }
 
@@ -227,14 +255,14 @@ export class GaussTui {
     while ((nl = this.textBuf.indexOf("\n")) >= 0) {
       const ln = this.textBuf.slice(0, nl);
       this.textBuf = this.textBuf.slice(nl + 1);
-      this.commitRows(this.md.line(ln, this.width));
+      this.commitMd(ln);
     }
     this.schedule();
   }
 
   finishText() {
     if (this.textBuf) {
-      this.commitRows(this.md.line(this.textBuf, this.width));
+      this.commitMd(this.textBuf);
       this.textBuf = "";
     }
   }
@@ -269,7 +297,7 @@ export class GaussTui {
     const b = this.burst;
     if (!b) return;
     this.burst = null;
-    this.commitRows(this.burstRows(b, false));
+    this.commit((w) => this.burstRows(b, false, w));
   }
 
   turnEnd({ ok, aborted, error }) {
@@ -291,9 +319,8 @@ export class GaussTui {
   }
 
   // ---- row builders --------------------------------------------------------------------------
-  burstRows(b, live) {
+  burstRows(b, live, w = this.width) {
     const P = this.P;
-    const w = this.width;
     const { parts, failed, cancelled, running } = burstSummary(b);
     const rows = [];
     const single = b.calls.length === 1 && b.steps.size <= 1;
@@ -383,7 +410,15 @@ export class GaussTui {
       }
       return [[[" ", ""], ...identity, ...gap, ...metrics]];
     }
-    return [fitSegs([[" ", ""], ...identity], w, P.dim), fitSegs([["   ", ""], ...metrics], w, P.dim)];
+    const room = w - 3 - segWidth(metrics);
+    let lead = [];
+    if (room >= 6) {
+      const mw = room - 1;
+      const used = pct === null || pct <= 0 ? 0 : Math.max(1, Math.min(mw, Math.ceil((mw * pct) / 100)));
+      const meterTone = pct >= 90 ? P.error : pct >= 70 ? P.warning : P.accent;
+      lead = [["━".repeat(used), meterTone], ["─".repeat(mw - used), P.rule], [" ", ""]];
+    }
+    return [fitSegs([[" ", ""], ...identity], w, P.dim), fitSegs([["   ", ""], ...lead, ...metrics], w, P.dim)];
   }
 
   /** Composer rows plus cursor position {row, col} relative to the first composer row. */
@@ -394,7 +429,7 @@ export class GaussTui {
     const rows = [];
     let cursor = { row: 0, col: 3 };
     if (!this.buf) {
-      rows.push([[" ", ""], ["└ ", P.dim], [this.busy ? "Message (queued until this turn ends)" : "Message", P.dim]]);
+      rows.push([[" ", ""], ["└ ", P.dim], [" ", ""], [this.busy ? "Message (queued until this turn ends)" : "Message", P.dim]]);
       return { rows, cursor };
     }
     // Lay out by characters, honoring explicit newlines.
@@ -465,11 +500,16 @@ export class GaussTui {
   }
 
   resize() {
-    // Reflow can change how many physical lines the old live rows occupy; recompute the cursor offset.
-    const cols = Math.max(1, this.output.columns || 100);
-    let up = 0;
-    for (let i = 0; i < this.cursorRow; i++) up += Math.max(1, Math.ceil((this.liveWidths[i] || 0) / cols));
-    this._resizeUp = up;
+    if (this.width !== this.lastWidth) {
+      // The terminal re-wraps old rows at the new width; redraw the whole history instead (as Pi does).
+      this.pending = [];
+      this._clear = true;
+    } else {
+      const cols = Math.max(1, this.output.columns || 100);
+      let up = 0;
+      for (let i = 0; i < this.cursorRow; i++) up += Math.max(1, Math.ceil((this.liveWidths[i] || 0) / cols));
+      this._resizeUp = up;
+    }
     this.render(true);
   }
 
@@ -477,10 +517,19 @@ export class GaussTui {
     if (!this.live) return;
     const out = [];
     out.push("\x1b[?25l");
-    const up = this._resizeUp ?? this.cursorRow;
-    this._resizeUp = undefined;
-    if (up > 0) out.push(`\x1b[${up}A`);
-    out.push("\r\x1b[J");
+    if (this.lastWidth && this.width !== this.lastWidth) this._clear = true;
+    if (this._clear) {
+      this._clear = false;
+      this._resizeUp = undefined;
+      this.pending = this.replay(this.width);
+      out.push("\x1b[H\x1b[2J\x1b[3J");
+    } else {
+      const up = this._resizeUp ?? this.cursorRow;
+      this._resizeUp = undefined;
+      if (up > 0) out.push(`\x1b[${up}A`);
+      out.push("\r\x1b[J");
+    }
+    this.lastWidth = this.width;
     if (this.pending.length) {
       for (const r of this.pending) out.push(`${r}\x1b[K\r\n`);
       this.pending = [];
@@ -498,12 +547,12 @@ export class GaussTui {
     const sugg = this.suggestionRows();
     const budget = this.height - 1;
     let act = activity;
-    const fixed = band.length + comp.length + sugg.length + (activity.length ? 1 : 0);
+    const fixed = 1 + band.length + comp.length + sugg.length + (activity.length ? 1 : 0);
     if (act.length + fixed > budget) act = act.slice(Math.max(0, act.length - Math.max(0, budget - fixed)));
-    const rows = [...act, ...(act.length ? [[]] : []), ...band, ...comp, ...sugg];
+    const rows = [[], ...act, ...(act.length ? [[]] : []), ...band, ...comp, ...sugg];
     const painted = rows.map((r) => paint(r));
     out.push(painted.join("\x1b[K\r\n"), "\x1b[K");
-    const cursorRow = act.length + (act.length ? 1 : 0) + band.length + cursor.row;
+    const cursorRow = 1 + act.length + (act.length ? 1 : 0) + band.length + cursor.row;
     const fromBottom = rows.length - 1 - cursorRow;
     if (fromBottom > 0) out.push(`\x1b[${fromBottom}A`);
     out.push(`\r${cursor.col > 0 ? `\x1b[${cursor.col}C` : ""}\x1b[?25h`);
