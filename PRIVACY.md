@@ -26,5 +26,8 @@ All local state stays inside standard user directories with restrictive permissi
 | `~/.cache/gauss/update-check.json` | Single small JSON file caching last release check timestamp | Overwritten atomically |
 | `~/.cache/gauss/update.log` | Background update log (only when auto-update is enabled) | Capped at 256 KB; deleted by `gauss update --auto off` |
 | `~/.local/share/gauss/app.previous` | Single rollback copy after an update | Automatically removed after 7 days |
+| `$ULTRATERM_UI_TRANSCRIPT_FILE` (only when a host such as UltraTerm provides it) | Conversation copy for the host's UI Mode (0600) | Owned and deleted by the host |
+
+When a local account router is present, Gauss passes it the model id and each turn's official Claude rate-limit reading (no prompts, no credentials). It never reads Claude credentials.
 
 Temporary directories created for loopback shims (`claude-code` inert MCP / `agy` ephemeral bridge agent) are deleted automatically when each session closes.

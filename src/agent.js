@@ -242,6 +242,7 @@ export class GaussAgent {
           cwd: this.cwd,
           signal,
           onDelta: (delta) => this.onEvent({ type: "delta", ...delta }),
+          onNotice: (text) => this.onEvent({ type: "notice", text }),
         });
       } catch (err) {
         // If the model corrupted transcript.json and the API rejected it, roll back cleanly once
@@ -276,6 +277,7 @@ export class GaussAgent {
         totalUsage: { ...this.usage },
         toolCount: toolCalls.length,
         text,
+        content,
       });
 
       if (toolCalls.length === 0) {
@@ -326,7 +328,7 @@ export class GaussAgent {
           transcriptPath: this.transcript.file,
           env: this.env,
           signal,
-          onStart: (cmd) => this.onEvent({ type: "tool_start", name: "bash", command: cmd }),
+          onStart: (cmd, callIndex) => this.onEvent({ type: "tool_start", name: "bash", command: cmd, id: bashCalls[callIndex]?.tc.id }),
         },
       );
 
@@ -367,6 +369,7 @@ export class GaussAgent {
           durationMs: r.durationMs ?? 0,
           isError: Boolean(r.isError),
           outPath: r.outPath || "",
+          output: r.output,
         });
       }
 

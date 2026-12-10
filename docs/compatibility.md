@@ -19,6 +19,7 @@ Gauss provides compatibility in **both directions**:
 
 - **No credential access**: Gauss never reads `~/.claude` credentials. Set `GAUSS_CLAUDE_CODE_CONFIG_DIR` (or `CLAUDE_CONFIG_DIR`) if you maintain multiple Claude CLI profiles.
 - **Override refusal**: Refuses to run when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, or Bedrock/Vertex/Foundry env overrides are set, preventing accidental API billing (override with `GAUSS_CLAUDE_CODE_ALLOW_OVERRIDES=1`).
+- **Account routing (optional)**: With a local credential-free account router (`GAUSS_CLAUDE_ACCOUNT_ROUTER=<path>`, `ULTRATERM_ACCOUNT_ROUTER`, or UltraTerm's `~/.ultraterm/bin/ut-provider-accounts`; `GAUSS_CLAUDE_ACCOUNT_ROUTER=off` disables), Gauss asks the router for the Claude login folder when none is set, moves to the next eligible account after a 401/403/plan refusal or an owner reserve, and feeds each turn's `rate_limit_event` back. An explicit `CLAUDE_CONFIG_DIR` is always kept as the starting account.
 - **Usage-credit overage guard**: If Claude Code emits `rate_limit_event` with `isUsingOverage: true`, Gauss fails closed unless `GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1` is explicitly set.
 
 ### Drop-in CLI usage (`gauss-claude`)
@@ -74,3 +75,15 @@ In trusted directories (`gauss trust <dir>` or `--trust-cwd`, disabled by `--bar
 - `CLAUDE.md`
 - `.claude/skills/*/SKILL.md`
 - `.gemini/skills/*/SKILL.md`
+
+---
+
+## UltraTerm UI Mode
+
+Gauss publishes its conversation under UltraTerm's harness-neutral `ultraterm.transcript/1` contract when the launcher exports `ULTRATERM_UI_TRANSCRIPT_FILE` and `ULTRATERM_UI_SESSION_ID`. Declare it in `~/.config/ultraterm/harnesses/gauss.json`:
+
+```json
+"uiTranscript": { "schema": "ultraterm.transcript/1", "mainScreen": true, "interrupt": "escape" }
+```
+
+The file is created exclusively (0600, no symlinks), append-only, and these variables are removed from every `bash` tool's environment.

@@ -576,7 +576,7 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     updateNoticePromise = checkForUpdate({ env }).catch(() => null);
   }
 
-  await runInteractive({ agent, opts: resolved });
+  await runInteractive({ agent, opts: resolved, env });
 
   if (updateNoticePromise) {
     const upd = await Promise.race([updateNoticePromise, new Promise((r) => setTimeout(() => r(null), 500))]);

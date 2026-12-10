@@ -2,6 +2,18 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.2.0] - 2026-12-10
+
+### Fixed
+- Claude Code shim: a launch without a Claude login folder could hit a login the API refuses (`403 oauth_not_allowed_for_organization`). When a local account router is present (`GAUSS_CLAUDE_ACCOUNT_ROUTER`, `ULTRATERM_ACCOUNT_ROUTER`, or UltraTerm's `ut-provider-accounts`), Gauss now asks it for the login folder, moves to the next eligible account on a 401/403/plan refusal or an owner reserve, reports each turn's official usage reading back, and prints the move as one line. Without a router nothing changes.
+- API errors show as one readable line (`Claude API 403: … (code)`) instead of raw JSON; CLI exits surface Claude Code's own error text.
+- `xhigh` effort is passed to Claude Code (was silently dropped).
+
+### Changed
+- Interactive REPL: live status line (elapsed, step, thinking/writing/running N commands), per-command exit and duration, Esc stops a turn, a multi-line paste is one message, input typed during a turn is queued and kept on screen, Ctrl-C twice on an empty prompt exits.
+- UltraTerm UI Mode: publishes the conversation under `ultraterm.transcript/1` when the launcher provides `ULTRATERM_UI_TRANSCRIPT_FILE`; bash tools never inherit those variables.
+- Router lookup runs in parallel with relay start; owner-reserve checks run beside requests, at most once a minute.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added
