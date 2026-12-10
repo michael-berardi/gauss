@@ -108,6 +108,10 @@ export async function runBashTool(args, {
     ...env,
     PATH: env.PATH ? `${binPath}:${env.PATH}` : binPath,
   };
+  // The pane's UI transcript belongs to Gauss itself; a tool must never write into it.
+  delete childEnv.ULTRATERM_UI_TRANSCRIPT_FILE;
+  delete childEnv.ULTRATERM_UI_SESSION_ID;
+  delete childEnv.ULTRATERM_MAIN_SCREEN;
   if (sessionDir) childEnv.GAUSS_SESSION = sessionDir;
   if (transcriptPath) childEnv.GAUSS_TRANSCRIPT = transcriptPath;
 
@@ -117,7 +121,7 @@ export async function runBashTool(args, {
     : ["--noprofile", "--norc", "-c", command];
 
   const t0 = performance.now();
-  onStart?.(command);
+  onStart?.(command, callIndex);
 
   return await new Promise((resolve) => {
     let stream = null;
