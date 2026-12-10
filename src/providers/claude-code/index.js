@@ -1,5 +1,6 @@
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -32,6 +33,18 @@ const OVERRIDE_ENV_VARS = [
   "CLAUDE_CODE_USE_VERTEX",
   "CLAUDE_CODE_USE_FOUNDRY",
 ];
+
+// Also kept from the CLI, silently: they would change what is sent or how hard the model thinks, not who pays.
+const QUIET_OVERRIDE_ENV_VARS = ["ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_EFFORT_LEVEL"];
+
+/** The context window the CLI reported for `model`: helper models it also ran are listed beside it. */
+function reportedContextWindow(modelUsage, model) {
+  const seen = Object.entries(modelUsage || {})
+    .map(([id, u]) => [id, Math.floor(Number(u?.contextWindow || 0))])
+    .filter(([, n]) => Number.isFinite(n) && n > 0);
+  const own = seen.find(([id]) => id === model) || seen.find(([id]) => id.includes(model) || model.includes(id));
+  return (own || seen[0])?.[1] || 0;
+}
 
 function killGroup(child) {
   if (!child?.pid) return;
@@ -82,9 +95,15 @@ export function createClaudeCodeProvider({
   command,
   upstreamBase = "https://api.anthropic.com",
   env = process.env,
+  extraEnv = null,
+  workdir,
+  tmpRoot,
+  configDirs,
   allowUsageCredits,
   idleTimeoutMs = 180_000,
+  warmTtlMs = 120_000,
   accountRouter,
+  log,
 } = {}) {
   const claudeBin = command || env.GAUSS_CLAUDE_CODE_COMMAND || "claude";
   const allowCredits = allowUsageCredits ?? (env.GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS === "1");
@@ -93,27 +112,34 @@ export function createClaudeCodeProvider({
   let tempDir = "";
   let initialUserPrefix = null;
   let warmed = null;
+  let warmTimer = null;
   let lastConfigKey = "";
-  let learnedContextWindow = 0;
+  const contextWindows = new Map(); // learned per model
+  let lastModel = "";
   let closed = false;
   const accounts = createAccountRouting({ env, call: accountRouter });
   let pendingNotice = "";
   let reserveMove = null;
+  let activeConfigDir = undefined;
+  const dirCooldowns = new Map();
   const PENDING = Symbol("pending");
 
   async function ensureRelay() {
     if (!relay) {
-      relay = new ClaudeTurnRelay({ upstreamBase, idleTimeoutMs });
+      relay = new ClaudeTurnRelay({ upstreamBase, idleTimeoutMs, allowApiKey: env.GAUSS_CLAUDE_CODE_ALLOW_OVERRIDES === "1" });
       await relay.start();
     }
     if (!tempDir) {
-      tempDir = mkdtempSync(join(tmpdir(), "gauss-cc-"));
+      const baseTmp = tmpRoot || tmpdir();
+      if (tmpRoot) mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
+      tempDir = mkdtempSync(join(baseTmp, "gauss-cc-"));
     }
   }
 
   function writeSupportFiles(systemPrompt, tools, effort) {
     const sysFile = join(tempDir, "system.txt");
     const manifestFile = join(tempDir, "tools.json");
+    mkdirSync(tempDir, { recursive: true, mode: 0o700 }); // temp folders get swept under a long-lived host
     const settingsFile = join(tempDir, "settings.json");
 
     writeFileSync(sysFile, systemPrompt || "", { mode: 0o600 });
@@ -166,13 +192,22 @@ export function createClaudeCodeProvider({
     }
 
     const childEnv = { ...env };
+    for (const k of QUIET_OVERRIDE_ENV_VARS) delete childEnv[k];
+    Object.assign(childEnv, extraEnv || {});
     for (const k of OVERRIDE_ENV_VARS) delete childEnv[k];
     // Never leak the UltraTerm UI-transcript contract or Claude Code session markers into the CLI.
     for (const k of ["ULTRATERM_UI_TRANSCRIPT_FILE", "ULTRATERM_UI_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]) delete childEnv[k];
     childEnv.ANTHROPIC_BASE_URL = relay.baseUrl;
-    Object.assign(childEnv, accounts.envFor());
+    if (activeConfigDir !== undefined) {
+      if (activeConfigDir) childEnv.CLAUDE_CONFIG_DIR = activeConfigDir;
+      else delete childEnv.CLAUDE_CONFIG_DIR;
+    } else {
+      Object.assign(childEnv, accounts.envFor());
+    }
 
+    if (workdir) mkdirSync(workdir, { recursive: true, mode: 0o700 });
     const child = spawn(claudeBin, args, {
+      ...(workdir ? { cwd: workdir } : {}),
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
@@ -204,22 +239,26 @@ export function createClaudeCodeProvider({
         if (ev?.type === "result") {
           resultSeen = true;
           if (ev.is_error && typeof ev.result === "string") resultError = ev.result;
-          if (ev.modelUsage && typeof ev.modelUsage === "object") {
-            for (const entry of Object.values(ev.modelUsage)) {
-              const cw = Number(entry?.contextWindow || 0);
-              if (Number.isFinite(cw) && cw > 0) { resultContextWindow = Math.floor(cw); break; }
-            }
-          }
+          if (ev.modelUsage && typeof ev.modelUsage === "object") resultContextWindow = reportedContextWindow(ev.modelUsage, model) || resultContextWindow;
         }
         for (const fn of listeners) fn(ev);
       } catch { /* non-json line */ }
     });
 
-    child.once("exit", (code) => {
+    const gone = (code) => {
+      if (exited) return;
       exited = true;
       exitCode = code;
       for (const fn of listeners) fn({ type: "_exit", code });
+    };
+    child.once("exit", (code) => gone(code));
+    // A CLI that cannot start (moved, removed, mid-update) reports "error" and no "exit"; unheard it would end the host.
+    child.on("error", (err) => {
+      resultError ||= `could not run ${claudeBin}: ${err.message}`;
+      gone(err.code ?? -1);
     });
+    // Writing to a CLI that has already gone raises EPIPE here; its exit is what fails the turn.
+    child.stdin?.on("error", () => {});
 
     return {
       child,
@@ -240,7 +279,21 @@ export function createClaudeCodeProvider({
     };
   }
 
+  /**
+   * What a warmed worker was started with. A provider may serve several conversations in turn, so the whole prompt and tool
+   * list count: a length alone let one conversation's worker answer another whose prompt happened to be as long.
+   */
+  function configKey({ model, effort, systemPrompt, tools }) {
+    return createHash("sha256").update(JSON.stringify([
+      model, effort || "", systemPrompt || "",
+      (tools || []).map((t) => [t.name, t.description || "", t.parameters || { type: "object", properties: {} }]),
+      activeConfigDir ?? null, accounts.current?.configDir ?? null,
+    ])).digest("hex");
+  }
+
   function discardWarmed() {
+    clearTimeout(warmTimer);
+    warmTimer = null;
     if (warmed) {
       warmed.kill();
       warmed = null;
@@ -252,7 +305,7 @@ export function createClaudeCodeProvider({
 
     prewarm({ model, effort, systemPrompt, tools }) {
       if (closed || !relay || !tempDir) return;
-      const key = `${model}|${effort || ""}|${systemPrompt.length}`;
+      const key = configKey({ model, effort, systemPrompt, tools });
       if (warmed && !warmed.exited && lastConfigKey === key) return;
       discardWarmed();
       lastConfigKey = key;
@@ -261,6 +314,9 @@ export function createClaudeCodeProvider({
       } catch {
         warmed = null;
       }
+      // An idle worker is a whole CLI process: it waits a little for the next call, then goes.
+      warmTimer = setTimeout(discardWarmed, warmTtlMs);
+      warmTimer.unref?.();
     },
 
     /** One-line notice when the session moved to another Claude account (consumed once). */
@@ -271,10 +327,49 @@ export function createClaudeCodeProvider({
     },
 
     get account() { return accounts.current; },
-    get contextWindow() { return learnedContextWindow; },
+    /** The window of the model last asked for, once the CLI has reported it. */
+    get contextWindow() { return contextWindows.get(lastModel) || 0; },
 
     async complete(req) {
       checkClaudeOverrides(env);
+      const explicitDirs = typeof configDirs === "function" ? configDirs() : Array.isArray(configDirs) ? configDirs : null;
+      if (explicitDirs && explicitDirs.length > 0) {
+        await ensureRelay();
+        const now = Date.now();
+        const ordered = explicitDirs.filter((d) => (dirCooldowns.get(d) || 0) <= now);
+        const candidates = ordered.length > 0 ? ordered : explicitDirs;
+        let lastErr;
+        for (let i = 0; i < candidates.length; i++) {
+          const dir = candidates[i];
+          if (activeConfigDir !== dir) {
+            activeConfigDir = dir;
+            discardWarmed();
+            initialUserPrefix = null;
+          }
+          let wrote = false;
+          const onDelta = (d) => { wrote = true; req.onDelta?.(d); };
+          try {
+            return await this._attempt({ ...req, onDelta });
+          } catch (err) {
+            lastErr = err;
+            const msg = String(err?.message || err || "");
+            const isFailover = isAccountAuthError(err)
+              || /API (401|402|403|429)\b/i.test(msg)
+              || /\b(rate.?limit|usage limit|session limit|weekly limit|limit reached|too many requests|hit your limit|insufficient_quota|credit balance|billing_error)\b/i.test(msg);
+            // Another login only before any output: after it, the retry would repeat words already shown.
+            if (req.signal?.aborted || wrote || !isFailover || i === candidates.length - 1) {
+              const out = new Error(describeClaudeError(err), { cause: err });
+              if (err?.status) out.status = err.status;
+              throw out;
+            }
+            dirCooldowns.set(dir, Date.now() + 10 * 60_000);
+            log?.("warn", "Claude Code login refused; trying next configured login", { dir, error: msg.slice(0, 200) });
+            discardWarmed();
+            initialUserPrefix = null;
+          }
+        }
+        throw lastErr;
+      }
       await Promise.all([ensureRelay(), accounts.ensure(req.model)]);
       // The reserve check runs beside the request (never on the critical path); a move applies to the next request.
       if (reserveMove) {
@@ -287,11 +382,15 @@ export function createClaudeCodeProvider({
       }
       if (!reserveMove) reserveMove = accounts.checkReserve(req.model).catch((err) => err);
       for (let attempt = 0; ; attempt++) {
+        let wrote = false;
+        const onDelta = (d) => { wrote = true; req.onDelta?.(d); };
         try {
-          return await this._attempt(req);
+          return await this._attempt({ ...req, onDelta });
         } catch (err) {
-          if (req.signal?.aborted || attempt >= 3 || !accounts.enabled || !isAccountAuthError(err)) {
-            throw new Error(describeClaudeError(err), { cause: err });
+          if (req.signal?.aborted || wrote || attempt >= 3 || !accounts.enabled || !isAccountAuthError(err)) {
+            const out = new Error(describeClaudeError(err), { cause: err });
+            if (err?.status) out.status = err.status;
+            throw out;
           }
           pendingNotice = await accounts.moveAfterFailure(req.model, err);
           discardWarmed();
@@ -302,46 +401,55 @@ export function createClaudeCodeProvider({
     },
 
     async _attempt({ systemPrompt, messages, tools, model, effort, signal, onDelta }) {
-
-      const key = `${model}|${effort || ""}|${systemPrompt.length}`;
+      signal?.throwIfAborted(); // stopped while a login was being chosen: the abort event has already passed
+      lastModel = model;
+      const key = configKey({ model, effort, systemPrompt, tools });
       let worker;
       if (warmed && !warmed.exited && lastConfigKey === key) {
         worker = warmed;
         warmed = null;
+        clearTimeout(warmTimer);
+        warmTimer = null;
       } else {
         discardWarmed();
         lastConfigKey = key;
         worker = spawnWorker({ model, effort, systemPrompt, tools });
       }
 
-      const canonicalAnthropic = toAnthropicMessages(messages, { mapToolName });
-      const turn = relay.beginTurn({
-        unmapToolName,
-        onDelta,
-        signal,
-        transformPayload(payload) {
-          // Capture Claude Code's leading native reminder blocks once on turn 1 so every turn keeps an identical cache prefix
-          if (initialUserPrefix === null) {
-            const firstContent = payload.messages?.[0]?.content;
-            if (Array.isArray(firstContent)) {
-              initialUserPrefix = firstContent
-                .filter((b) => !(b?.type === "text" && b.text === "."))
-                .map((b) => structuredClone(b));
-            } else {
-              initialUserPrefix = [];
+      let turn;
+      try {
+        const canonicalAnthropic = toAnthropicMessages(messages, { mapToolName, targetModel: model });
+        turn = relay.beginTurn({
+          unmapToolName,
+          onDelta,
+          signal,
+          transformPayload(payload) {
+            // Capture Claude Code's leading native reminder blocks once on turn 1 so every turn keeps an identical cache prefix
+            if (initialUserPrefix === null) {
+              const firstContent = payload.messages?.[0]?.content;
+              if (Array.isArray(firstContent)) {
+                initialUserPrefix = firstContent
+                  .filter((b) => !(b?.type === "text" && b.text === "."))
+                  .map((b) => structuredClone(b));
+              } else {
+                initialUserPrefix = [];
+              }
             }
-          }
-          const rewritten = structuredClone(canonicalAnthropic);
-          if (initialUserPrefix.length > 0 && rewritten[0]?.role === "user" && Array.isArray(rewritten[0].content)) {
-            rewritten[0].content = [...structuredClone(initialUserPrefix), ...rewritten[0].content];
-          }
-          payload.messages = rewritten;
-          applyDefaultCacheBreakpoints(payload);
-        },
-      });
+            const rewritten = structuredClone(canonicalAnthropic);
+            if (initialUserPrefix.length > 0 && rewritten[0]?.role === "user" && Array.isArray(rewritten[0].content)) {
+              rewritten[0].content = [...structuredClone(initialUserPrefix), ...rewritten[0].content];
+            }
+            payload.messages = rewritten;
+            applyDefaultCacheBreakpoints(payload);
+          },
+        });
+      } catch (err) {
+        worker.kill();
+        throw err;
+      }
 
       const onAbort = () => {
-        relay.finishTurn();
+        relay?.finishTurn();
         worker.kill();
       };
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -363,14 +471,18 @@ export function createClaudeCodeProvider({
 
         const reply = await Promise.race([turn.done, exitFail]);
 
-        // Wait briefly for trailing stdout `result` (modelUsage.contextWindow) and `rate_limit_event`
-        if (!worker.resultSeen && !worker.exited) {
+        // Wait briefly for trailing stdout `result` (modelUsage.contextWindow) and `rate_limit_event` (billing guard).
+        if ((!worker.resultSeen || !worker.rateLimitInfo) && !worker.exited) {
           await new Promise((resolve) => {
-            const done = () => { clearTimeout(t); worker.listeners.delete(onEv); resolve(); };
-            const onEv = (ev) => { if (ev?.type === "result" || ev?.type === "_exit") done(); };
-            const t = setTimeout(done, 150);
-            t.unref?.();
-            worker.listeners.add(onEv);
+            const done = () => { clearTimeout(timer); worker.listeners.delete(onEvent); resolve(); };
+            const timer = setTimeout(done, 250);
+            timer.unref?.();
+            const onEvent = (ev) => {
+              if (worker.resultSeen && worker.rateLimitInfo) done();
+              else if (ev?.type === "result" || ev?.type === "_exit") setTimeout(done, 10);
+            };
+            worker.listeners.add(onEvent);
+            if (worker.exited) setTimeout(done, 5);
           });
         }
         accounts.report(worker.rateLimitInfo);
@@ -380,17 +492,16 @@ export function createClaudeCodeProvider({
             + "Set GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1 only if you accept overage charges.",
           );
         }
-        if (worker.contextWindow > 0) {
-          learnedContextWindow = worker.contextWindow;
-          reply.usage = { ...(reply.usage || {}), contextWindow: worker.contextWindow };
-        } else if (learnedContextWindow > 0) {
-          reply.usage = { ...(reply.usage || {}), contextWindow: learnedContextWindow };
-        }
+        if (worker.contextWindow > 0) contextWindows.set(model, worker.contextWindow);
+        const learned = contextWindows.get(model);
+        if (learned) reply.usage = { ...(reply.usage || {}), contextWindow: learned };
 
         return reply;
       } finally {
         signal?.removeEventListener("abort", onAbort);
         worker.kill();
+        // The CLI may die before its request settles; release the relay so the next turn can start.
+        if (!turn.settled) relay?.finishTurn();
       }
     },
 

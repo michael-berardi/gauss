@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { AgyAcpSession } from "./acp-session.js";
+import { AgyAcpSession, messageText } from "./acp-session.js";
 import { runAgyHeadless } from "./headless.js";
 
 /**
@@ -25,16 +25,42 @@ export function listAgyModels({ command = "agy", env = process.env } = {}) {
 }
 
 function lastUserText(messages) {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role === "user") {
-      if (typeof m.content === "string") return m.content;
-      if (Array.isArray(m.content)) {
-        return m.content.filter((b) => b?.type === "text").map((b) => b.text || "").join("\n");
-      }
-    }
-  }
+  for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === "user") return messageText(messages[i]);
   return "";
+}
+
+const HISTORY_MAX_CHARS = 120_000;
+
+/** Earlier messages as plain text, newest kept, for an agy session that did not see them. */
+function renderHistory(messages) {
+  const lines = [];
+  for (const m of messages) {
+    const text = messageText(m).trim();
+    if (m.role === "user" && text) lines.push(`User: ${text}`);
+    else if (m.role === "assistant") {
+      if (text) lines.push(`Assistant: ${text}`);
+      for (const b of Array.isArray(m.content) ? m.content : []) {
+        if (b?.type === "tool_use") lines.push(`Assistant called ${b.name}(${JSON.stringify(b.input || {}).slice(0, 1_000)})`);
+      }
+    } else if (m.role === "tool") lines.push(`Result of ${m.name || "tool"}${m.is_error ? " (error)" : ""}: ${String(m.content ?? "").slice(0, 6_000)}`);
+  }
+  const out = lines.join("\n\n");
+  return out.length > HISTORY_MAX_CHARS ? `[earlier messages omitted]\n\n${out.slice(-HISTORY_MAX_CHARS)}` : out;
+}
+
+/**
+ * The prompt for the next `session/prompt`. agy keeps its own history, so normally this is just the new user text. A session
+ * that starts in the middle of a conversation (a fallback, a restart, after a stop) gets what it missed, or it would answer
+ * the last line without any context and repeat tools that already ran.
+ */
+export function buildAgyPrompt(messages, seen = 0) {
+  let tail = messages.length;
+  while (tail > 0 && messages[tail - 1].role === "user") tail--;
+  const now = messages.slice(tail).map(messageText).filter(Boolean).join("\n\n");
+  // A compaction may have shortened the transcript below what the session saw: then it has missed nothing.
+  const history = renderHistory(messages.slice(Math.min(seen, tail), tail));
+  if (!history) return now || lastUserText(messages);
+  return `Conversation so far (for context; tool calls listed here have already run, do not repeat them):\n\n${history}\n\n---\n\n${now || "Continue the task from where the conversation stopped."}`;
 }
 
 export function createAgyProvider({ command, transport, env = process.env } = {}) {
@@ -42,7 +68,25 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
   const mode = (transport || env.GAUSS_AGY_TRANSPORT || "acp").toLowerCase();
 
   let session = null;
+  let seen = 0; // transcript messages the current session has seen
   let headlessConvId = "";
+
+  async function drop() {
+    const old = session;
+    session = null;
+    await old?.close().catch(() => {});
+  }
+
+  async function open({ model, effort, cwd, tools, systemPrompt, signal }) {
+    seen = 0;
+    session = new AgyAcpSession({ command: agyBin, env });
+    try {
+      await session.start({ model, effort, cwd, tools, systemPrompt, signal });
+    } catch (err) {
+      await drop(); // a half-started session would fail every later turn
+      throw err;
+    }
+  }
 
   return {
     name: "agy",
@@ -67,36 +111,42 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
         return { content: res.content, stopReason: res.stopReason, usage: res.usage };
       }
 
-      // ACP mode: keep one session alive across turns; recreate cleanly if poisoned by a timeout/error
-      if (session?.poisoned) {
-        await session.close();
-        session = null;
-      }
-      if (!session || session.closed) {
-        session = new AgyAcpSession({ command: agyBin, env });
-        await session.start({ model, effort, cwd, tools, systemPrompt, signal });
-      }
+      // ACP mode: keep one session alive across turns; recreate cleanly if closed, failed, or poisoned
+      if (session && (session.closed || session.failed || session.poisoned)) await drop();
+      if (!session) await open({ model, effort, cwd, tools, systemPrompt, signal });
 
-      const delivered = session.deliverToolResults(messages);
-      if (delivered === 0) {
-        if (session.promptDonePromise) await session.waitUntilReady(signal);
-        if (session.poisoned) {
-          await session.close();
-          session = new AgyAcpSession({ command: agyBin, env });
-          await session.start({ model, effort, cwd, tools, systemPrompt, signal });
+      try {
+        const delivered = session.deliverToolResults(messages);
+        if (delivered === 0) {
+          if (session.promptDonePromise) await session.waitUntilReady(signal);
+          // Still running after the wait: a cancel the CLI never confirmed. Its end is not announced to anyone, so waiting
+          // on that prompt would wait forever.
+          if (session.poisoned || session.closed || session.failed || session.promptInFlight) {
+            await drop();
+            await open({ model, effort, cwd, tools, systemPrompt, signal });
+          }
+          session.beginPrompt(buildAgyPrompt(messages, seen), { signal });
         }
-        if (!session.promptInFlight) {
-          session.beginPrompt(lastUserText(messages), { signal });
+        const step = await session.nextStep({ onDelta, signal });
+        const stepUsage = step?.usage || {};
+        const stepTokens = (stepUsage.input || 0) + (stepUsage.output || 0) + (stepUsage.cacheRead || 0) + (stepUsage.cacheWrite || 0);
+        const stepContent = Array.isArray(step?.content) ? step.content : [];
+        const hasTools = stepContent.some((b) => b?.type === "tool_use");
+        const stepText = stepContent.filter((b) => b?.type === "text").map((b) => b.text).join("").trim();
+        if (stepTokens === 0 && !hasTools && /^⚠\s+\S/.test(stepText)) {
+          throw new Error(`agy ACP error: ${stepText.replace(/^⚠\s*/, "")}`);
         }
+        seen = messages.length + 1; // everything sent plus this reply
+        return step;
+      } catch (err) {
+        // Stopped or broken mid-prompt: parked calls and queued events of that prompt must not leak into the next turn.
+        await drop();
+        throw err;
       }
-      return await session.nextStep({ onDelta, signal });
     },
 
     async close() {
-      if (session) {
-        await session.close();
-        session = null;
-      }
+      await drop();
     },
   };
 }

@@ -1,0 +1,106 @@
+/**
+ * Public programmatic API for Gauss (`gauss-harness`).
+ *
+ * Downstream consumers (including Carl, https://github.com/michael-berardi/carl)
+ * depend on these exports. Keep them backward-compatible and covered by
+ * `test/carl-contract.test.mjs`.
+ */
+
+export {
+  GaussAgent,
+  newSessionId,
+  resolveSessionDir,
+  loadImageParts,
+  extractAssistantText,
+} from "./agent.js";
+
+export {
+  BASE_SYSTEM_PROMPT,
+  BASH_TOOL,
+  buildSystemPrompt,
+  buildWorkspaceHeader,
+  workspaceName,
+} from "./prompt.js";
+
+export {
+  TranscriptStore,
+  estimateMessageChars,
+  estimateTokens,
+  validateMessages,
+} from "./transcript.js";
+
+export {
+  compactDeterministic,
+  compactOverflow,
+} from "./compact.js";
+
+export {
+  emptyUsage,
+  computeCost,
+  addTurnUsage,
+  fmtCount,
+  formatMeterLine,
+  renderContextBar,
+} from "./meter.js";
+
+export {
+  formatToolOutput,
+  validateBashArgs,
+  runBashTool,
+  runBashBatch,
+} from "./tool-bash.js";
+
+export {
+  SUPPORTED_PROVIDERS,
+  createProvider,
+} from "./providers/index.js";
+
+export {
+  createAnthropicProvider,
+  toAnthropicMessages,
+  toAnthropicTools,
+  parseAnthropicSseChunk,
+  applyAnthropicEvent,
+} from "./providers/anthropic.js";
+
+export {
+  createOpenAiChatProvider,
+  createOpenAiResponsesProvider,
+  toChatMessages,
+} from "./providers/openai.js";
+
+export {
+  createGeminiProvider,
+} from "./providers/gemini.js";
+
+export {
+  createClaudeCodeProvider,
+  checkClaudeAuth,
+  checkClaudeOverrides,
+  mapToolName,
+  unmapToolName,
+} from "./providers/claude-code/index.js";
+
+export {
+  createAgyProvider,
+  listAgyModels,
+} from "./providers/agy/index.js";
+
+export {
+  MAX_CACHE_BREAKPOINTS,
+  collectCacheBreakpoints,
+  capCacheBreakpoints,
+  applyDefaultCacheBreakpoints,
+} from "./providers/cache-control.js";
+
+export {
+  openUiTranscript,
+  UI_ENV_KEYS,
+} from "./ui-transcript.js";
+
+export {
+  packageVersion,
+  loadConfig,
+  saveConfigPatch,
+  requireRoute,
+} from "./config.js";

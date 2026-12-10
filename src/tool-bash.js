@@ -95,6 +95,10 @@ export async function runBashTool(args, {
     return { output: checked.error, exitCode: 2, timedOut: false, durationMs: 0, outPath: "", isError: true };
   }
   const { command, timeoutS } = checked;
+  // Already stopped: a command that is started and then killed may still have done its work.
+  if (signal?.aborted) {
+    return { output: "[cancelled]", exitCode: 130, timedOut: false, durationMs: 0, outPath: "", isError: true, cancelled: true };
+  }
 
   mkdirSync(cwd, { recursive: true });
   let outPath = "";
@@ -130,6 +134,7 @@ export async function runBashTool(args, {
 
     if (outPath) {
       stream = createWriteStream(outPath, { mode: 0o600 });
+      stream.on("error", () => {}); // a full disk or a removed folder loses the saved output, not the host process
     }
 
     const child = spawn(shell, argv, {

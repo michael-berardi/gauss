@@ -1,6 +1,17 @@
 {
   "name": "gauss-harness",
-  "version": "0.3.4",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./agent": "./src/agent.js",
+    "./providers": "./src/providers/index.js",
+    "./transcript": "./src/transcript.js",
+    "./compact": "./src/compact.js",
+    "./meter": "./src/meter.js",
+    "./prompt": "./src/prompt.js",
+    "./bash": "./src/tool-bash.js"
+  },
+  "version": "0.4.0",
   "description": "Gauss: a minimal, provider-neutral coding-agent harness with model-managed context, parallel bash execution, deterministic compaction, and compatibility shims for Claude Code and Antigravity.",
   "license": "MIT",
   "author": "Pareto Cybernetics",
@@ -44,6 +55,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "bench": "node scripts/bench-vs-pi.mjs"
+    "bench": "node scripts/bench-vs-pi.mjs",
+    "verify:carl": "node scripts/verify-carl.mjs"
   }
 }

@@ -1,3 +1,5 @@
+import { incompleteStreamError, readBody, resolveHeaders } from "./anthropic.js";
+
 /**
  * Direct Google Gemini REST API provider (generateContent / streamGenerateContent).
  * For Antigravity CLI login, use `--provider agy` instead.
@@ -6,12 +8,21 @@
 function toGeminiContents(canonicalMessages) {
   const out = [];
   const callNameById = new Map();
+  // Images a tool returned follow the run of function responses.
+  let pendingImages = [];
+  const flushImages = () => {
+    if (pendingImages.length) out.push({ role: "user", parts: pendingImages });
+    pendingImages = [];
+  };
 
   for (const m of canonicalMessages) {
+    if (m.role !== "tool") flushImages();
     if (m.role === "user") {
       const parts = [];
       for (const p of Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content ?? "") }]) {
-        if (p?.type === "text") parts.push({ text: p.text || "" });
+        if (p?.type === "text") {
+          if (String(p.text ?? "").trim()) parts.push({ text: p.text }); // an image sent without a caption has a blank one
+        }
         else if (p?.type === "image" && p.data && p.mime) {
           parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
         }
@@ -23,7 +34,8 @@ function toGeminiContents(canonicalMessages) {
         if (p.type === "text" && p.text) parts.push({ text: p.text });
         else if (p.type === "tool_use") {
           callNameById.set(p.id, p.name);
-          parts.push({ functionCall: { name: p.name, args: p.input || {} } });
+          // Newer Gemini models refuse a replayed call without the signature they issued with it.
+          parts.push({ functionCall: { name: p.name, args: p.input || {} }, ...(p.thoughtSignature ? { thoughtSignature: p.thoughtSignature } : {}) });
         }
       }
       if (parts.length) out.push({ role: "model", parts });
@@ -36,21 +48,26 @@ function toGeminiContents(canonicalMessages) {
       } else {
         out.push({ role: "user", parts: [part] });
       }
+      const images = (Array.isArray(m.images) ? m.images : []).filter((p) => p?.data && p.mime);
+      pendingImages.push(...images.map((p) => ({ inlineData: { mimeType: p.mime, data: p.data } })));
     }
   }
+  flushImages();
   return out;
 }
 
 export function createGeminiProvider({
   baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+  apiKey,
   apiKeyEnv = "GEMINI_API_KEY",
+  headers: extraHeaders = {},
   env = process.env,
 } = {}) {
   return {
     name: "gemini",
     async complete({ systemPrompt, messages, tools, model, maxOutputTokens, signal, onDelta }) {
-      const apiKey = env[apiKeyEnv];
-      if (!apiKey) {
+      const resolvedKey = typeof apiKey === "function" ? String((await apiKey()) || "") : (apiKey || env[apiKeyEnv] || "");
+      if (!resolvedKey) {
         throw new Error(`Gemini API key missing: set ${apiKeyEnv} (or use --provider agy for Antigravity CLI login).`);
       }
 
@@ -58,13 +75,16 @@ export function createGeminiProvider({
       const payload = {
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: toGeminiContents(messages),
-        tools: [{
-          functionDeclarations: (tools || []).map((t) => ({
-            name: t.name,
-            description: t.description || "",
-            parameters: t.parameters || { type: "OBJECT", properties: {} },
-          })),
-        }],
+        ...(tools && tools.length > 0 ? {
+          tools: [{
+            functionDeclarations: tools.map((t) => ({
+              name: t.name,
+              description: t.description || "",
+              // Tool schemas are JSON Schema; the older `parameters` field refuses keywords such as additionalProperties.
+              parametersJsonSchema: t.parameters || { type: "object", properties: {} },
+            })),
+          }],
+        } : {}),
         generationConfig: { maxOutputTokens: maxOutputTokens || 16384 },
       };
 
@@ -72,7 +92,8 @@ export function createGeminiProvider({
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-goog-api-key": apiKey,
+          "x-goog-api-key": resolvedKey,
+          ...await resolveHeaders(extraHeaders, resolvedKey),
         },
         body: JSON.stringify(payload),
         signal,
@@ -80,12 +101,16 @@ export function createGeminiProvider({
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        throw new Error(`Gemini API ${res.status}: ${text.slice(0, 500)}`);
+        const err = new Error(`Gemini API ${res.status}: ${text.slice(0, 500)}`);
+        err.status = res.status;
+        throw err;
       }
 
       let buf = "";
       let text = "";
       const calls = [];
+      let finishReason = "";
+      let blockReason = "";
       const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
       const decoder = new TextDecoder();
 
@@ -94,16 +119,26 @@ export function createGeminiProvider({
         if (!data || data === "[DONE]") return;
         let ev;
         try { ev = JSON.parse(data); } catch { return; }
+        if (ev.error) {
+          const err = new Error(`Gemini API ${ev.error.code || ""}: ${ev.error.message || JSON.stringify(ev.error)}${ev.error.status ? ` (${ev.error.status})` : ""}`);
+          if (Number(ev.error.code)) err.status = Number(ev.error.code);
+          throw err;
+        }
         const u = ev.usageMetadata;
+        const finish = ev.candidates?.[0]?.finishReason;
+        if (finish) finishReason = finish;
+        if (ev.promptFeedback?.blockReason) blockReason = ev.promptFeedback.blockReason;
         if (u) {
           const cached = u.cachedContentTokenCount || 0;
           usage.input = Math.max(0, (u.promptTokenCount || 0) - cached);
           usage.cacheRead = cached;
-          usage.output = u.candidatesTokenCount || 0;
+          // Thoughts are billed as output and reported apart from it; elsewhere in Gauss `output` includes `reasoning`.
           usage.reasoning = u.thoughtsTokenCount || 0;
+          usage.output = (u.candidatesTokenCount || 0) + usage.reasoning;
         }
         const parts = ev.candidates?.[0]?.content?.parts || [];
         for (const p of parts) {
+          if (p.thought === true) continue; // reasoning summary, not the reply
           if (typeof p.text === "string" && p.text) {
             text += p.text;
             onDelta?.({ kind: "text", text: p.text });
@@ -113,12 +148,13 @@ export function createGeminiProvider({
               id: `gem_${calls.length + 1}_${Math.random().toString(36).slice(2, 8)}`,
               name: p.functionCall.name,
               input: p.functionCall.args || {},
+              ...(p.thoughtSignature ? { thoughtSignature: p.thoughtSignature } : {}),
             });
           }
         }
       };
 
-      for await (const chunk of res.body) {
+      for await (const chunk of readBody(res.body, "Gemini", signal)) {
         buf += decoder.decode(chunk, { stream: true });
         for (;;) {
           const match = /\r?\n\r?\n/.exec(buf);
@@ -128,11 +164,17 @@ export function createGeminiProvider({
         }
       }
       if (buf.trim()) processFrame(buf);
+      // Nothing at all is never an answer: the stream was cut off, or the model was stopped for a reason it names.
+      if (!text && calls.length === 0) {
+        if (blockReason) throw new Error(`Gemini API refused the prompt (${blockReason})`);
+        if (!finishReason) throw incompleteStreamError("Gemini");
+        if (!["STOP", "MAX_TOKENS"].includes(finishReason)) throw new Error(`Gemini API returned no reply (${finishReason})`);
+      }
 
       const content = [];
       if (text) content.push({ type: "text", text });
       content.push(...calls);
-      return { content, stopReason: calls.length > 0 ? "tool_use" : "end_turn", usage };
+      return { content, stopReason: calls.length > 0 ? "tool_use" : finishReason === "MAX_TOKENS" ? "max_tokens" : "end_turn", usage };
     },
   };
 }

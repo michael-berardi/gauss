@@ -4,7 +4,37 @@ import { applyDefaultCacheBreakpoints } from "./cache-control.js";
  * Direct Anthropic Messages API provider (SSE streaming, prompt caching, adaptive/extended thinking).
  */
 
-export function toAnthropicMessages(canonicalMessages, { mapToolName = (n) => n } = {}) {
+/** Marks a tool call whose arguments did not parse (cut off by the output limit, say): the agent answers it without running it. */
+export const BAD_TOOL_INPUT = "the arguments were not valid JSON; send the call again";
+
+/** The HTTP status each error type stands for: inside a 200 stream the type is all there is. */
+const ERROR_TYPE_STATUS = {
+  invalid_request_error: 400, authentication_error: 401, billing_error: 402, permission_error: 403, not_found_error: 404,
+  request_too_large: 413, rate_limit_error: 429, api_error: 500, timeout_error: 504, overloaded_error: 529,
+};
+
+/** The error an event inside the stream reported, with the status it would have had as a response. */
+export function streamEventError(prefix, state) {
+  const err = new Error(`${prefix}: ${state.error}`);
+  if (state.errorStatus) err.status = state.errorStatus;
+  return err;
+}
+
+/** Thinking written by an OpenAI-compatible model: its "signature" is a field name or a JSON blob, which Anthropic refuses. */
+function isForeignThinking(p) {
+  const sig = String(p.signature || "").trim();
+  return Boolean(p.thinkingField || p.reasoningDetails) || sig.startsWith("[") || ["reasoning_content", "reasoning", "reasoning_text"].includes(sig);
+}
+
+function imageBlock(p) {
+  return { type: "image", source: { type: "base64", media_type: p.mime, data: p.data } };
+}
+
+/**
+ * Canonical messages -> Anthropic Messages. With `targetModel`, thinking is replayed only to the model that wrote it:
+ * signatures are model-specific, and one a fallback cannot verify fails every later request of that conversation.
+ */
+export function toAnthropicMessages(canonicalMessages, { mapToolName = (n) => n, targetModel } = {}) {
   const out = [];
   let i = 0;
   while (i < canonicalMessages.length) {
@@ -13,23 +43,24 @@ export function toAnthropicMessages(canonicalMessages, { mapToolName = (n) => n 
       const blocks = [];
       for (const p of Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content ?? "") }]) {
         if (p?.type === "text") {
-          blocks.push({ type: "text", text: String(p.text ?? "") });
+          // The API refuses blank text blocks (an image sent without a caption has one).
+          if (String(p.text ?? "").trim()) blocks.push({ type: "text", text: String(p.text) });
         } else if (p?.type === "image" && p.data && p.mime) {
-          blocks.push({
-            type: "image",
-            source: { type: "base64", media_type: p.mime, data: p.data },
-          });
+          blocks.push(imageBlock(p));
         }
       }
-      if (blocks.length === 0) blocks.push({ type: "text", text: " " });
+      if (blocks.length === 0) blocks.push({ type: "text", text: "(empty message)" });
       mergeAnthropicMessage(out, "user", blocks);
       i += 1;
     } else if (m.role === "assistant") {
       const blocks = [];
+      const sameModel = !targetModel || !m.model || m.model === targetModel;
       for (const p of Array.isArray(m.content) ? m.content : []) {
         if (p?.type === "thinking" && p.signature) {
-          blocks.push({ type: "thinking", thinking: String(p.thinking ?? ""), signature: p.signature });
-        } else if (p?.type === "text" && p.text) {
+          if (sameModel && !isForeignThinking(p)) blocks.push({ type: "thinking", thinking: String(p.thinking ?? ""), signature: p.signature });
+        } else if (p?.type === "redacted_thinking" && p.data) {
+          if (sameModel) blocks.push({ type: "redacted_thinking", data: p.data });
+        } else if (p?.type === "text" && String(p.text ?? "").trim()) {
           blocks.push({ type: "text", text: p.text });
         } else if (p?.type === "tool_use") {
           blocks.push({ type: "tool_use", id: p.id, name: mapToolName(p.name), input: p.input || {} });
@@ -42,10 +73,14 @@ export function toAnthropicMessages(canonicalMessages, { mapToolName = (n) => n 
       const blocks = [];
       while (i < canonicalMessages.length && canonicalMessages[i].role === "tool") {
         const t = canonicalMessages[i];
+        const images = (Array.isArray(t.images) ? t.images : []).filter((p) => p?.data && p.mime);
+        const text = String(t.content ?? "");
         blocks.push({
           type: "tool_result",
           tool_use_id: t.tool_use_id,
-          content: String(t.content ?? ""),
+          content: images.length
+            ? [...(text.trim() ? [{ type: "text", text }] : []), ...images.map(imageBlock)]
+            : text,
           ...(t.is_error ? { is_error: true } : {}),
         });
         i += 1;
@@ -110,6 +145,8 @@ export function applyAnthropicEvent(state, ev, onDelta, unmapToolName = (n) => n
         state.blocks[ev.index] = { type: "text", text: b.text || "" };
       } else if (b?.type === "thinking") {
         state.blocks[ev.index] = { type: "thinking", thinking: b.thinking || "", signature: b.signature || "" };
+      } else if (b?.type === "redacted_thinking") {
+        state.blocks[ev.index] = { type: "redacted_thinking", data: b.data || "" };
       } else if (b?.type === "tool_use") {
         state.blocks[ev.index] = { type: "tool_use", id: b.id, name: unmapToolName(b.name), input: {} };
         state.toolJson.set(ev.index, "");
@@ -141,13 +178,17 @@ export function applyAnthropicEvent(state, ev, onDelta, unmapToolName = (n) => n
           b.input = raw ? JSON.parse(raw) : {};
         } catch {
           b.input = {};
+          b.inputError = BAD_TOOL_INPUT;
         }
         state.toolJson.delete(ev.index);
       }
       break;
     }
     case "message_delta":
-      if (ev.delta?.stop_reason) state.stopReason = ev.delta.stop_reason;
+      if (ev.delta?.stop_reason) {
+        state.stopReason = ev.delta.stop_reason;
+        state.complete = true;
+      }
       if (ev.usage) {
         if (ev.usage.output_tokens != null) state.usage.output = ev.usage.output_tokens;
         if (ev.usage.input_tokens != null) state.usage.input = ev.usage.input_tokens;
@@ -155,32 +196,67 @@ export function applyAnthropicEvent(state, ev, onDelta, unmapToolName = (n) => n
         if (ev.usage.cache_creation_input_tokens != null) state.usage.cacheWrite = ev.usage.cache_creation_input_tokens;
       }
       break;
+    case "message_stop":
+      state.complete = true;
+      break;
     case "error":
-      state.error = ev.error?.message || JSON.stringify(ev.error || ev);
+      state.error = ev.error?.message
+        ? `${ev.error.message}${ev.error.type ? ` (${ev.error.type})` : ""}`
+        : JSON.stringify(ev.error || ev);
+      state.errorStatus = ERROR_TYPE_STATUS[ev.error?.type];
       break;
   }
 }
 
-export function createAnthropicProvider({ baseUrl = "https://api.anthropic.com", apiKeyEnv = "ANTHROPIC_API_KEY", env = process.env } = {}) {
+/** The error for a stream that closed before the model finished: a cut-off reply is an outage, never a complete answer. */
+export function incompleteStreamError(label) {
+  const err = new Error(`${label} stream ended before the message was complete (upstream_error)`);
+  err.status = 502;
+  return err;
+}
+
+/** The chunks of a response body. A connection lost on the way is an outage like any other cut-off reply, whatever its wording. */
+export async function* readBody(body, label, signal) {
+  try {
+    for await (const chunk of body) yield chunk;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw Object.assign(incompleteStreamError(label), { cause: err });
+  }
+}
+
+/** Custom headers: an object, or a function of the key in use (an account id carried inside a sign-in token, say). */
+export async function resolveHeaders(headers, key) {
+  return (typeof headers === "function" ? await headers(key) : headers) || {};
+}
+
+export function createAnthropicProvider({
+  baseUrl = "https://api.anthropic.com",
+  apiKey,
+  apiKeyEnv = "ANTHROPIC_API_KEY",
+  headers: extraHeaders = {},
+  env = process.env,
+} = {}) {
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/messages`;
 
   return {
     name: "anthropic",
     async complete({ systemPrompt, messages, tools, model, effort, maxOutputTokens, signal, onDelta }) {
-      const apiKey = env[apiKeyEnv];
-      if (!apiKey) {
+      const resolvedKey = typeof apiKey === "function" ? String((await apiKey()) || "") : (apiKey || env[apiKeyEnv] || "");
+      if (!resolvedKey) {
         throw new Error(`Anthropic API key missing: set ${apiKeyEnv} (or use --provider claude-code for subscription login).`);
       }
+      const mappedEffort = effort === "xhigh" ? "max" : effort === "minimal" ? "low" : effort;
       const payload = {
         model,
         max_tokens: maxOutputTokens || 16384,
         stream: true,
-        system: [{ type: "text", text: systemPrompt }],
+        ...(systemPrompt ? { system: [{ type: "text", text: systemPrompt }] } : {}), // a blank block is refused
         tools: toAnthropicTools(tools),
-        messages: toAnthropicMessages(messages),
+        messages: toAnthropicMessages(messages, { targetModel: model }),
       };
-      if (effort && ["low", "medium", "high", "max"].includes(effort)) {
-        payload.output_config = { effort };
+      if (mappedEffort && ["low", "medium", "high", "max"].includes(mappedEffort)) {
+        payload.output_config = { effort: mappedEffort };
       }
       applyDefaultCacheBreakpoints(payload);
 
@@ -188,8 +264,9 @@ export function createAnthropicProvider({ baseUrl = "https://api.anthropic.com",
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-api-key": apiKey,
+          "x-api-key": resolvedKey,
           "anthropic-version": "2023-06-01",
+          ...await resolveHeaders(extraHeaders, resolvedKey),
         },
         body: JSON.stringify(payload),
         signal,
@@ -197,7 +274,9 @@ export function createAnthropicProvider({ baseUrl = "https://api.anthropic.com",
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        throw new Error(`Anthropic API ${res.status}: ${text.slice(0, 500)}`);
+        const err = new Error(`Anthropic API ${res.status}: ${text.slice(0, 500)}`);
+        err.status = res.status;
+        throw err;
       }
 
       const state = {
@@ -209,11 +288,12 @@ export function createAnthropicProvider({ baseUrl = "https://api.anthropic.com",
         error: null,
       };
       const decoder = new TextDecoder();
-      for await (const chunk of res.body) {
+      for await (const chunk of readBody(res.body, "Anthropic", signal)) {
         parseAnthropicSseChunk(state, decoder.decode(chunk, { stream: true }), onDelta);
       }
       parseAnthropicSseChunk(state, decoder.decode(), onDelta);
-      if (state.error) throw new Error(`Anthropic stream error: ${state.error}`);
+      if (state.error) throw streamEventError("Anthropic stream error", state);
+      if (!state.complete) throw incompleteStreamError("Anthropic");
 
       return {
         content: state.blocks.filter(Boolean),
