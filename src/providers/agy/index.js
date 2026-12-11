@@ -12,6 +12,16 @@ import { messageText } from "./text.js";
  * (selected via GAUSS_AGY_TRANSPORT=headless or if ACP fails to initialize).
  */
 
+/** Default single-call bash timeout ceiling on ACP, safely below agy's ~3m HTTP MCP client deadline. */
+export const DEFAULT_AGY_MCP_TOOL_TIMEOUT_S = 170;
+
+function parseToolTimeoutS(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return n > 0 ? n : 0;
+}
+
 export function listAgyModels({ command = "agy", env = process.env } = {}) {
   const out = execFileSync(command, ["models"], {
     env,
@@ -64,11 +74,14 @@ export function buildAgyPrompt(messages, seen = 0) {
   return `Conversation so far (for context; tool calls listed here have already run, do not repeat them):\n\n${history}\n\n---\n\n${now || "Continue the task from where the conversation stopped."}`;
 }
 
-export function createAgyProvider({ command, transport, env = process.env } = {}) {
+export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpToolTimeoutS, env = process.env } = {}) {
   const agyBin = command || env.GAUSS_AGY_BIN || "agy";
   const mode = (transport || env.GAUSS_AGY_TRANSPORT || "acp").toLowerCase();
+  const rawTimeout = maxToolTimeoutS ?? mcpToolTimeoutS ?? env.GAUSS_AGY_TOOL_TIMEOUT_S ?? env.GAUSS_AGY_MCP_TIMEOUT_S;
+  const effectiveMaxToolTimeoutS = mode === "headless" ? 0 : parseToolTimeoutS(rawTimeout, DEFAULT_AGY_MCP_TOOL_TIMEOUT_S);
 
   let session = null;
+  let acpMod = null;
   let seen = 0; // transcript messages the current session has seen
   let headlessConvId = "";
 
@@ -80,8 +93,8 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
 
   async function open({ model, effort, cwd, tools, systemPrompt, signal }) {
     seen = 0;
-    const { AgyAcpSession } = await import("./acp-session.js"); // on first use: it brings node's HTTP server along
-    session = new AgyAcpSession({ command: agyBin, env });
+    if (!acpMod) acpMod = await import("./acp-session.js"); // on first use: it brings node's HTTP server along
+    session = new acpMod.AgyAcpSession({ command: agyBin, env, maxToolTimeoutS: effectiveMaxToolTimeoutS });
     try {
       await session.start({ model, effort, cwd, tools, systemPrompt, signal });
     } catch (err) {
@@ -93,9 +106,11 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
   return {
     name: "agy",
     stateful: true,
+    maxToolTimeoutS: effectiveMaxToolTimeoutS,
     get contextWindow() { return session?.contextWindow || 0; },
+    getToolDeadline(toolUseId) { return session?.getToolDeadline?.(toolUseId) || 0; },
 
-    async complete({ systemPrompt, messages, tools, model, effort, cwd, signal, onDelta }) {
+    async complete({ systemPrompt, messages, tools, model, effort, cwd, signal, onDelta, onNotice }) {
       if (mode === "headless") {
         const { runAgyHeadless } = await import("./headless.js");
         const prompt = lastUserText(messages);
@@ -114,37 +129,61 @@ export function createAgyProvider({ command, transport, env = process.env } = {}
         return { content: res.content, stopReason: res.stopReason, usage: res.usage };
       }
 
-      // ACP mode: keep one session alive across turns; recreate cleanly if closed, failed, or poisoned
-      if (session && (session.closed || session.failed || session.poisoned)) await drop();
-      if (!session) await open({ model, effort, cwd, tools, systemPrompt, signal });
+      const maxMcpRecoveries = 1;
+      for (let recovery = 0; ; recovery++) {
+        // ACP mode: keep one session alive across turns; recreate cleanly if closed, failed, poisoned, or MCP-broken
+        if (session && (session.closed || session.failed || session.poisoned || session.mcpFailed)) {
+          const mcpReason = session.mcpFailed ? session.mcpFailureReason : "";
+          await drop();
+          if (mcpReason) {
+            onNotice?.(`Antigravity MCP transport failed (${mcpReason}); reopened ACP session to continue.`);
+          }
+        }
+        if (!session) await open({ model, effort, cwd, tools, systemPrompt, signal });
 
-      try {
-        const delivered = session.deliverToolResults(messages);
-        if (delivered === 0) {
-          if (session.promptDonePromise) await session.waitUntilReady(signal);
-          // Still running after the wait: a cancel the CLI never confirmed. Its end is not announced to anyone, so waiting
-          // on that prompt would wait forever.
-          if (session.poisoned || session.closed || session.failed || session.promptInFlight) {
+        try {
+          let delivered = session.deliverToolResults(messages);
+          if (session.mcpFailed || session.poisoned || session.closed || session.failed) {
+            const mcpReason = session.mcpFailureReason || "MCP bridge closed before delivering tool results";
             await drop();
             await open({ model, effort, cwd, tools, systemPrompt, signal });
+            onNotice?.(`Antigravity MCP transport failed (${mcpReason}); reopened ACP session to continue.`);
+            delivered = 0;
           }
-          session.beginPrompt(buildAgyPrompt(messages, seen), { signal });
+          if (delivered === 0) {
+            if (session.promptDonePromise) await session.waitUntilReady(signal);
+            // Still running after the wait: a cancel the CLI never confirmed. Its end is not announced to anyone, so waiting
+            // on that prompt would wait forever.
+            if (session.poisoned || session.closed || session.failed || session.mcpFailed || session.promptInFlight) {
+              await drop();
+              await open({ model, effort, cwd, tools, systemPrompt, signal });
+            }
+            session.beginPrompt(buildAgyPrompt(messages, seen), { signal });
+          }
+          const step = await session.nextStep({ onDelta, signal });
+          const stepUsage = step?.usage || {};
+          const stepTokens = (stepUsage.input || 0) + (stepUsage.output || 0) + (stepUsage.cacheRead || 0) + (stepUsage.cacheWrite || 0);
+          const stepContent = Array.isArray(step?.content) ? step.content : [];
+          const hasTools = stepContent.some((b) => b?.type === "tool_use");
+          const stepText = stepContent.filter((b) => b?.type === "text").map((b) => b.text).join("").trim();
+          if (stepTokens === 0 && !hasTools && /^⚠\s+\S/.test(stepText)) {
+            const banner = stepText.replace(/^⚠\s*/, "");
+            const err = new Error(`agy ACP error: ${banner}`);
+            if (acpMod?.isMcpTransportErrorText?.(banner)) err.mcpTransportFailure = true;
+            throw err;
+          }
+          seen = messages.length + 1; // everything sent plus this reply
+          return step;
+        } catch (err) {
+          const recoverableMcp = Boolean(err?.mcpTransportFailure || session?.mcpFailed) && !signal?.aborted;
+          // Stopped or broken mid-prompt: parked calls and queued events of that prompt must not leak into the next turn.
+          await drop();
+          if (recoverableMcp && recovery < maxMcpRecoveries) {
+            onNotice?.(`Antigravity MCP transport failed (${err?.message || "transport error"}); reopening ACP session to continue.`);
+            continue;
+          }
+          throw err;
         }
-        const step = await session.nextStep({ onDelta, signal });
-        const stepUsage = step?.usage || {};
-        const stepTokens = (stepUsage.input || 0) + (stepUsage.output || 0) + (stepUsage.cacheRead || 0) + (stepUsage.cacheWrite || 0);
-        const stepContent = Array.isArray(step?.content) ? step.content : [];
-        const hasTools = stepContent.some((b) => b?.type === "tool_use");
-        const stepText = stepContent.filter((b) => b?.type === "text").map((b) => b.text).join("").trim();
-        if (stepTokens === 0 && !hasTools && /^⚠\s+\S/.test(stepText)) {
-          throw new Error(`agy ACP error: ${stepText.replace(/^⚠\s*/, "")}`);
-        }
-        seen = messages.length + 1; // everything sent plus this reply
-        return step;
-      } catch (err) {
-        // Stopped or broken mid-prompt: parked calls and queued events of that prompt must not leak into the next turn.
-        await drop();
-        throw err;
       }
     },
 

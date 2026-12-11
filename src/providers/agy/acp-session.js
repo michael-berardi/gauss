@@ -19,6 +19,38 @@ export { messageText };
  */
 
 const AGENT_NAME = "gauss-bridge";
+/** Default single-call bash timeout ceiling on ACP, safely below agy HTTP MCP client deadlines (~180s). */
+export const DEFAULT_MCP_TOOL_TIMEOUT_S = 170;
+
+const MCP_FAILURE_RE = new RegExp(
+  `server name\\s+${MCP_SERVER_NAME}\\s+failed to load`
+  + `|failed to read body:\\s*context deadline exceeded`
+  + `|mcp\\b[^\\n]*(?:context deadline exceeded|failed to load|connection refused|broken pipe|unexpected eof|transport closed)`,
+  "i",
+);
+
+export function isMcpTransportErrorText(text) {
+  return typeof text === "string" && MCP_FAILURE_RE.test(text);
+}
+
+function extractFailureText(value, depth = 0) {
+  if (!value || depth > 4) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value.map((v) => extractFailureText(v, depth + 1)).filter(Boolean).join("\n");
+  }
+  if (typeof value === "object") {
+    const parts = [];
+    for (const key of ["error", "message", "text", "rawOutput", "content"]) {
+      if (value[key] !== undefined && value[key] !== null) {
+        const s = extractFailureText(value[key], depth + 1);
+        if (s) parts.push(s);
+      }
+    }
+    return parts.join("\n");
+  }
+  return "";
+}
 
 function createBridgeAgentDir(toolNames) {
   const dir = mkdtempSync(join(tmpdir(), "gauss-agy-"));
@@ -161,9 +193,11 @@ class AsyncQueue {
 }
 
 export class AgyAcpSession {
-  constructor({ command = "agy", env = process.env } = {}) {
+  constructor({ command = "agy", env = process.env, maxToolTimeoutS = DEFAULT_MCP_TOOL_TIMEOUT_S } = {}) {
     this.command = command;
     this.env = env;
+    const cap = Number(maxToolTimeoutS);
+    this.maxToolTimeoutS = Number.isFinite(cap) && cap > 0 ? cap : 0;
     this.child = null;
     this.bridge = null;
     this.agentDir = null;
@@ -177,6 +211,9 @@ export class AgyAcpSession {
     this.promptInFlight = false;
     this.promptDonePromise = null;
     this.poisoned = false;
+    this.mcpFailed = false;
+    this.mcpFailureReason = "";
+    this._lastDeliveredTexts = [];
     this.contextWindow = 0;
     this.lastOccupancy = 0;
     this.closed = false;
@@ -259,6 +296,7 @@ export class AgyAcpSession {
     this.bridge = createMcpBridge({
       tools,
       onCall: (call) => this._parkTool(call),
+      onTransportFailure: ({ reason }) => this._onMcpTransportFailure(reason),
     });
     const mcpServer = await this.bridge.start();
     this.agentDir = createBridgeAgentDir([...this.declaredTools]);
@@ -417,6 +455,17 @@ export class AgyAcpSession {
           this.events.push({ kind: "usage", usage });
           break;
         }
+        case "tool_call_update":
+        case "tool_call": {
+          const status = String(u.status || "").toLowerCase();
+          if (status === "failed" || status === "error" || u.isError === true || u.error) {
+            const detail = extractFailureText(u);
+            if (detail && isMcpTransportErrorText(detail) && !this._wasDeliveredToolText(detail)) {
+              this._onMcpTransportFailure(detail.slice(0, 300));
+            }
+          }
+          break;
+        }
         default:
           break;
       }
@@ -442,11 +491,40 @@ export class AgyAcpSession {
   _parkTool(call) {
     if (this.closed) return Promise.reject(new Error("ACP session closed"));
     this._touchRequests();
+    this._lastDeliveredTexts = [];
     const id = `agy_tc_${this.toolPrefix}_${++this.toolSeq}`;
+    const deadlineAt = this.maxToolTimeoutS > 0 ? Date.now() + Math.floor(this.maxToolTimeoutS * 1000) : 0;
     return new Promise((resolve, reject) => {
-      this.parked.set(id, { ...call, resolve, reject });
+      this.parked.set(id, { ...call, deadlineAt, resolve, reject });
       this.events.push({ kind: "tool_use", id, name: call.name, input: call.arguments || {} });
     });
+  }
+
+  getToolDeadline(toolUseId) {
+    return this.parked.get(toolUseId)?.deadlineAt || 0;
+  }
+
+  _wasDeliveredToolText(detail) {
+    if (!this._lastDeliveredTexts.length) return false;
+    const match = MCP_FAILURE_RE.exec(String(detail || ""));
+    if (!match) return false;
+    const phrase = match[0].toLowerCase();
+    return this._lastDeliveredTexts.some((t) => t.toLowerCase().includes(phrase));
+  }
+
+  _onMcpTransportFailure(reason) {
+    if (this.closed || this.mcpFailed) return;
+    this.mcpFailed = true;
+    this.mcpFailureReason = String(reason || "MCP transport failure");
+    this.poisoned = true;
+    this._cancelParked(`MCP transport failure: ${this.mcpFailureReason}`);
+    if (!this.closed && this.sessionId) {
+      this._notify("session/cancel", { sessionId: this.sessionId });
+    }
+    const err = new Error(`agy MCP transport failure: ${this.mcpFailureReason}`);
+    err.mcpTransportFailure = true;
+    this.events.items.length = 0;
+    this.events.push({ kind: "error", error: err });
   }
 
   _cancelParked(reason = "Tool call cancelled by user.") {
@@ -457,6 +535,7 @@ export class AgyAcpSession {
   }
 
   deliverToolResults(messages) {
+    if (this.mcpFailed || this.closed || this.failed) return 0;
     const list = messages || [];
     // Deduplicate by tool_use_id keeping the newest tool message so a recreated or resumed
     // session never delivers a stale result or crashes on a duplicate parked lookup.
@@ -467,23 +546,35 @@ export class AgyAcpSession {
       }
     }
     const ready = [...latestById.values()];
+    if (ready.some((m) => {
+      const entry = this.parked.get(m.tool_use_id);
+      return entry?.isAlive && !entry.isAlive();
+    })) {
+      this._onMcpTransportFailure("MCP client disconnected before tool result could be delivered");
+      return 0;
+    }
     // The prompt is still running, so a message sent meanwhile can only reach the model with a tool result.
     const steered = [];
     for (let i = list.length - 1; i >= 0 && list[i]?.role === "user"; i--) steered.unshift(messageText(list[i]));
     const note = steered.filter(Boolean).join("\n\n");
     let delivered = 0;
+    const deliveredTexts = [];
     ready.forEach((m, i) => {
       const entry = this.parked.get(m.tool_use_id);
       if (!entry) return;
       this.parked.delete(m.tool_use_id);
       delivered += 1;
       const text = String(m.content ?? "");
+      deliveredTexts.push(text.slice(0, 8_000));
       entry.resolve({
         text: note && i === ready.length - 1 ? `${text}\n\n[New message from the user while you were working]\n${note}` : text,
         isError: Boolean(m.is_error),
       });
     });
-    if (delivered > 0) this._touchRequests();
+    if (delivered > 0) {
+      this._lastDeliveredTexts = deliveredTexts;
+      this._touchRequests();
+    }
     return delivered;
   }
 
@@ -583,6 +674,10 @@ export class AgyAcpSession {
         this.promptDonePromise = null;
         signal?.removeEventListener("abort", onAbort);
         const msg = String(err?.message || "");
+        if (!cancelledBySignal && isMcpTransportErrorText(msg)) {
+          this._onMcpTransportFailure(msg.slice(0, 300));
+          return;
+        }
         if (/timed out|Can't add this prompt|being cancelled|code -32603/i.test(msg)) {
           this.poisoned = true;
           this._cancelParked();
@@ -637,6 +732,11 @@ export class AgyAcpSession {
         content.push(...toolCalls);
         return { content, stopReason: "tool_use", usage };
       } else if (ev.kind === "prompt_done" || ev.kind === "end") {
+        if (this.mcpFailed) {
+          const err = new Error(`agy MCP transport failure: ${this.mcpFailureReason}`);
+          err.mcpTransportFailure = true;
+          throw err;
+        }
         const content = [];
         if (thinking) content.push({ type: "thinking", thinking });
         if (text) content.push({ type: "text", text });

@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.4.6] - 2026-12-11
+
+### Fixed
+- Antigravity ACP (`agy`) provider now clamps single-call `bash` timeouts below the HTTP MCP client deadline (default `170s`, configurable via `maxToolTimeoutS` / `GAUSS_AGY_TOOL_TIMEOUT_S` / `GAUSS_AGY_MCP_TIMEOUT_S`, including per-call deadlines for queued parallel calls) and returns a clear tool result instructing the model to run long work detached (`nohup CMD > LOG 2>&1 &`) and poll instead of hanging past the client deadline.
+- Antigravity ACP loopback MCP bridge and session now detect HTTP MCP transport failures (aborted/closed/errored `tools/call` streams) and ACP-reported `gauss-tools` load/deadline failures, closing the broken ACP session/bridge and reopening a fresh one with conversation history so the next tool call works in the same turn.
+
 ## [0.4.5] - 2026-12-11
 
 ### Added

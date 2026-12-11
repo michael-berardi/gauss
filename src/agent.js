@@ -342,12 +342,18 @@ export class GaussAgent {
     return { ...res, tokensBefore, tokensAfter: tokensBefore };
   }
 
-  _bashOptions(signal) {
+  _bashOptions(signal, toolUseId = "", provider = this.provider) {
+    const maxTimeoutS = Number(provider?.maxToolTimeoutS || 0);
+    const deadlineAt = toolUseId && typeof provider?.getToolDeadline === "function"
+      ? Number(provider.getToolDeadline(toolUseId) || 0)
+      : 0;
     return {
       cwd: this.cwd,
       outDir: this.outDir,
       turn: this.usage.turns,
       defaultTimeoutS: this.bashTimeoutS,
+      ...(maxTimeoutS > 0 ? { maxTimeoutS } : {}),
+      ...(deadlineAt > 0 ? { deadlineAt } : {}),
       maxOutputChars: this.maxOutputChars,
       sessionDir: this.sessionDir,
       transcriptPath: this.transcript.file,
@@ -356,7 +362,7 @@ export class GaussAgent {
     };
   }
 
-  async _executeCustomTool(tc, toolsByName, signal, callIndex = 0) {
+  async _executeCustomTool(tc, toolsByName, signal, callIndex = 0, provider = this.provider) {
     const t0 = Date.now();
     const ctx = {
       agent: this,
@@ -415,7 +421,7 @@ export class GaussAgent {
       } else if (typeof this.executeTool === "function") {
         rawResult = await this.executeTool({ id: tc.id, name: tc.name, input }, ctx);
       } else if (def && tc.name === "bash") {
-        rawResult = await runBashTool(input, { ...this._bashOptions(signal), callIndex });
+        rawResult = await runBashTool(input, { ...this._bashOptions(signal, tc.id, provider), callIndex });
       } else {
         rawResult = {
           output: `Unknown tool "${tc.name}".`,
@@ -871,7 +877,7 @@ export class GaussAgent {
           for (const _tc of toolCalls) this.usage.tools += 1;
           const concurrency = this.serialTools ? 1 : this.maxParallelTools;
           allResults = await runPool(toolCalls, concurrency, (tc, idx) =>
-            this._executeCustomTool(tc, toolsByName, activeSignal, idx),
+            this._executeCustomTool(tc, toolsByName, activeSignal, idx, stepProvider),
           );
         } else {
           const bashCalls = [];
@@ -895,9 +901,12 @@ export class GaussAgent {
 
           if (bashCalls.length > 0) mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
           const batchResults = await runBashBatch(
-            bashCalls.map((b) => ({ args: b.args })),
+            bashCalls.map((b) => ({
+              args: b.args,
+              deadlineAt: typeof stepProvider?.getToolDeadline === "function" ? Number(stepProvider.getToolDeadline(b.tc.id) || 0) : 0,
+            })),
             {
-              ...this._bashOptions(activeSignal),
+              ...this._bashOptions(activeSignal, "", stepProvider),
               maxConcurrency: this.maxParallelTools,
               onStart: (cmd, callIndex) => this.onEvent({ type: "tool_start", name: "bash", command: cmd, id: bashCalls[callIndex]?.tc.id }),
             },

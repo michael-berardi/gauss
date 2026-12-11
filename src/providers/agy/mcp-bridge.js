@@ -5,8 +5,9 @@ import { createServer } from "node:http";
  * Per-session loopback HTTP MCP server for the Antigravity ACP bridge.
  * - Binds strictly to 127.0.0.1 on an ephemeral port.
  * - Authenticates every POST with a 32-byte random Bearer token compared via timingSafeEqual(sha256).
- * - Flushes headers immediately on `tools/call` and sends periodic whitespace keepalives so
- *   long-running Gauss `bash` commands never hit HTTP MCP client timeouts.
+ * - Flushes headers immediately on `tools/call` and sends periodic whitespace keepalives for
+ *   idle-read timeouts, while also reporting dropped/errored HTTP streams so the ACP session can
+ *   recover if the client enforces a total per-request deadline.
  */
 
 const MAX_BODY = 1_048_576;
@@ -28,7 +29,7 @@ function sendError(res, id, code, message) {
   res.end(body);
 }
 
-export function createMcpBridge({ tools = [], onCall } = {}) {
+export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {}) {
   const advertised = (tools || [])
     .filter((t) => typeof t?.name === "string" && t.name)
     .map((t) => ({
@@ -100,27 +101,106 @@ export function createMcpBridge({ tools = [], onCall } = {}) {
           "cache-control": "no-cache",
           "x-accel-buffering": "no",
         });
-        const keepAlive = setInterval(() => {
-          if (!res.writableEnded) res.write("\n");
+
+        let finished = false;
+        let failed = false;
+        let keepAlive = null;
+        const isAlive = () => !closed && !finished && !failed && !res.destroyed && !res.writableEnded && !res.socket?.destroyed;
+
+        const failTransport = (reason) => {
+          if (closed || finished || failed) return;
+          failed = true;
+          if (keepAlive) {
+            clearInterval(keepAlive);
+            keepAlive = null;
+          }
+          try { onTransportFailure?.({ name, id, reason }); } catch { /* ignore */ }
+        };
+
+        const onReqAborted = () => failTransport("MCP client aborted tools/call request");
+        const onResError = (err) => failTransport(`MCP response error: ${err?.message || err}`);
+        const onResClose = () => {
+          if (!res.writableFinished) {
+            failTransport("MCP client closed tools/call connection before response completed");
+          }
+        };
+        req.once("aborted", onReqAborted);
+        res.once("error", onResError);
+        res.once("close", onResClose);
+
+        keepAlive = setInterval(() => {
+          if (closed || finished || failed) return;
+          if (!isAlive()) {
+            failTransport("MCP response stream closed during tools/call");
+            return;
+          }
+          try {
+            res.write("\n", (err) => {
+              if (err) failTransport(`MCP keepalive write failed: ${err.message}`);
+            });
+          } catch (err) {
+            failTransport(`MCP keepalive write threw: ${err.message}`);
+          }
         }, 15_000);
         keepAlive.unref?.();
+
+        const cleanup = () => {
+          if (keepAlive) {
+            clearInterval(keepAlive);
+            keepAlive = null;
+          }
+          req.off("aborted", onReqAborted);
+          res.off("error", onResError);
+          res.off("close", onResClose);
+        };
+
+        const finishWithPayload = async (payload) => {
+          if (closed) {
+            cleanup();
+            return;
+          }
+          if (!isAlive()) {
+            failTransport("MCP response stream closed before tools/call result could be delivered");
+            cleanup();
+            return;
+          }
+          await new Promise((resolve) => {
+            let settled = false;
+            const done = (err) => {
+              if (settled) return;
+              settled = true;
+              res.off("error", onEndError);
+              res.off("close", onEndClose);
+              if (err) failTransport(`MCP response write failed: ${err.message || err}`);
+              else finished = true;
+              cleanup();
+              resolve();
+            };
+            const onEndError = (err) => done(err);
+            const onEndClose = () => done(res.writableFinished ? null : new Error("connection closed"));
+            res.once("error", onEndError);
+            res.once("close", onEndClose);
+            try {
+              res.end(payload, (err) => done(err || null));
+            } catch (err) {
+              done(err);
+            }
+          });
+        };
+
         try {
-          const outcome = await onCall({ name, arguments: msg.params?.arguments || {} });
-          clearInterval(keepAlive);
+          const outcome = await onCall({ name, arguments: msg.params?.arguments || {}, isAlive });
           const result = {
             content: [{ type: "text", text: String(outcome?.text ?? "") }],
             ...(outcome?.isError ? { isError: true } : {}),
           };
-          res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          await finishWithPayload(JSON.stringify({ jsonrpc: "2.0", id, result }));
         } catch (err) {
-          clearInterval(keepAlive);
-          if (!res.writableEnded) {
-            res.end(JSON.stringify({
-              jsonrpc: "2.0",
-              id,
-              result: { isError: true, content: [{ type: "text", text: err.message || String(err) }] },
-            }));
-          }
+          await finishWithPayload(JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            result: { isError: true, content: [{ type: "text", text: err.message || String(err) }] },
+          }));
         }
         return;
       }
