@@ -364,12 +364,20 @@ export class GaussAgent {
 
   async _executeCustomTool(tc, toolsByName, signal, callIndex = 0, provider = this.provider) {
     const t0 = Date.now();
+    // Host tools that run their own commands (a bash tool outside Gauss) get the provider's single-call deadline here,
+    // so they can clamp the call the same way the built-in bash does.
+    const maxToolTimeoutS = Number(provider?.maxToolTimeoutS || 0);
+    const deadlineAt = tc.id && typeof provider?.getToolDeadline === "function"
+      ? Number(provider.getToolDeadline(tc.id) || 0)
+      : 0;
     const ctx = {
       agent: this,
       cwd: this.cwd,
       sessionId: this.sessionId,
       sessionDir: this.sessionDir,
       signal,
+      ...(maxToolTimeoutS > 0 ? { maxToolTimeoutS } : {}),
+      ...(deadlineAt > 0 ? { deadlineAt } : {}),
     };
 
     // A stopped turn runs nothing more: calls still queued behind maxParallelTools (or behind a slow approval in

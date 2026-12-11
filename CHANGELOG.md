@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.4.7] - 2026-12-11
+
+### Fixed
+- Host tools now receive the provider single-call tool cap (`maxToolTimeoutS`) and the call deadline (`deadlineAt`) in their execute `ctx`, so a host bash tool (Carl) can clamp its own command below the agy MCP deadline with the same detached-work guidance.
+- The agy false-positive guard for `gauss-tools` load failures compares the whole delivered tool result, not only its first 8,000 characters, so a failing command that prints the phrase late in long output no longer restarts a healthy session.
+
 ## [0.4.6] - 2026-12-11
 
 ### Fixed

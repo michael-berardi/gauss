@@ -565,7 +565,8 @@ export class AgyAcpSession {
       this.parked.delete(m.tool_use_id);
       delivered += 1;
       const text = String(m.content ?? "");
-      deliveredTexts.push(text.slice(0, 8_000));
+      // The whole delivered text: a failure phrase printed after 8,000 characters of bash output must still be seen.
+      deliveredTexts.push(text);
       entry.resolve({
         text: note && i === ready.length - 1 ? `${text}\n\n[New message from the user while you were working]\n${note}` : text,
         isError: Boolean(m.is_error),
