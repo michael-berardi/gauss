@@ -8,7 +8,7 @@ import { TranscriptStore, estimateTokens } from "./transcript.js";
 import { compactDeterministic, compactOverflow } from "./compact.js";
 import { addTurnUsage, emptyUsage, formatMeterLine } from "./meter.js";
 import { DEFAULT_CONTEXT_WINDOW, lookupModelContextWindow, recordLearnedContextWindow } from "./model-context.js";
-import { sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
+import { DEFAULT_MAX_TURNS, sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
 import { finishGuardSettings, finishVerdict, isTodoTool, normalizeTodos, openTodos, textOf, todosOfDetails, todosOfPhases, usageTokensOf } from "./finish-guard.js";
 import { toolText } from "./providers/content.js";
 
@@ -122,7 +122,7 @@ export class GaussAgent {
     appendPrompt,
     extraContext,
     tools = [BASH_TOOL],
-    maxTurns = 100,
+    maxTurns = DEFAULT_MAX_TURNS,
     maxOutputTokens = 16384,
     contextWindow,
     explicitContextWindow,
@@ -210,6 +210,11 @@ export class GaussAgent {
     this.steeredQueue = [];
     this.activeAbort = null;
     this.startedAt = Date.now();
+    this.turnState = "idle";
+    if (this.persistSession) {
+      if (!existsSync(this.transcript.file)) this._saveTranscript({ good: true });
+      if (!existsSync(this.metaFile)) this.saveMeta();
+    }
   }
 
   _adoptContextWindow(reported, { providerName = "", model = "" } = {}) {
@@ -256,10 +261,12 @@ export class GaussAgent {
     if (!this.persistSession) return;
     writeJsonAtomic(this.metaFile, {
       sessionId: this.sessionId,
+      pid: process.pid,
       cwd: this.cwd,
       provider: this.provider?.name || "",
       model: this.model,
       effort: this.effort,
+      turnState: this.turnState,
       updatedAt: new Date().toISOString(),
       usage: this.usage,
       lastContextTokens: this.lastContextTokens,
@@ -500,7 +507,9 @@ export class GaussAgent {
     };
     // Steered in while the host was still setting this turn up: they follow its message and reach the first model call.
     drainSteered();
+    this.turnState = "running";
     this._saveTranscript({ good: true });
+    this.saveMeta();
 
     let finalText = "";
     let step = 0;
@@ -562,6 +571,7 @@ export class GaussAgent {
       while (step < this.maxTurns || activeSignal.aborted) {
         if (activeSignal.aborted) {
           settleTranscript();
+          this.turnState = "aborted";
           this._saveTranscript({ good: true });
           this.saveMeta();
           if (signal?.aborted) {
@@ -836,6 +846,7 @@ export class GaussAgent {
               continue;
             }
           }
+          this.turnState = "final";
           this._saveTranscript({ good: true });
           this.saveMeta();
           return finishedResult(assistantMsg);
@@ -961,9 +972,16 @@ export class GaussAgent {
         this.saveMeta();
       }
 
-      // Reached maxTurns
+      // Reached maxTurns: settle any stateful provider session (e.g. agy ACP with a parked tool call)
+      // so the next user message starts cleanly instead of hanging, and record turnState="max_turns".
+      if (this.provider?.stateful && typeof this.provider.close === "function") {
+        await this.provider.close().catch(() => {});
+      }
+      this.turnState = "max_turns";
       this._saveTranscript({ good: true });
       this.saveMeta();
+      const maxTurnsMsg = `Stopped after max turns (${this.maxTurns}). Send a message to continue or raise --max-turns.`;
+      this.onEvent({ type: "notice", text: maxTurnsMsg });
       return {
         text: finalText || `[stopped after max turns (${this.maxTurns})]`,
         usage: { ...this.usage },
@@ -980,6 +998,7 @@ export class GaussAgent {
     } catch (err) {
       // Keep transcript clean on mid-turn errors, so the next API request stays valid.
       settleTranscript();
+      this.turnState = activeSignal.aborted ? "aborted" : "error";
       try { this._saveTranscript({ good: true }); } catch { /* original error wins */ }
       try { this.saveMeta(); } catch { /* original error wins */ }
       // agent.abort() ends a turn with a result, also when the stop surfaced as an error from a host hook.

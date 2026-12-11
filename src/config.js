@@ -10,6 +10,12 @@ import { fileURLToPath } from "node:url";
  */
 
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+export const DEFAULT_MAX_TURNS = 500;
+
+/** Strict session identifier check: single path segment, ASCII alnum/._-, never traversal. */
+export function isValidSessionId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) && !id.includes("..");
+}
 
 export function gaussConfigDir(env = process.env) {
   if (env.GAUSS_CONFIG_DIR?.trim()) return resolve(env.GAUSS_CONFIG_DIR.trim());
@@ -72,7 +78,7 @@ export function loadConfig(env = process.env) {
     bashTimeoutS: Number(env.GAUSS_BASH_TIMEOUT_S || cfg.bashTimeoutS || 120),
     maxOutputChars: Number(env.GAUSS_MAX_OUTPUT_CHARS || cfg.maxOutputChars || 12000),
     maxParallelTools: Number(env.GAUSS_MAX_PARALLEL_TOOLS || cfg.maxParallelTools || 6),
-    maxTurns: Number(env.GAUSS_MAX_TURNS || cfg.maxTurns || 100),
+    maxTurns: Number(env.GAUSS_MAX_TURNS || cfg.maxTurns || DEFAULT_MAX_TURNS),
     maxRetries: Number(env.GAUSS_MAX_RETRIES || (cfg.maxRetries ?? 2)),
     autoCompact: Boolean(cfg.autoCompact ?? false),
     workspaceSnapshot: cfg.workspaceSnapshot !== false,

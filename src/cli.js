@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
-  configPath, loadConfig, packageVersion, readJsonSafe,
+  configPath, isValidSessionId, loadConfig, packageVersion, readJsonSafe,
   requireRoute, saveConfigPatch, sessionsRoot, trustDir,
 } from "./config.js";
 import { describeError } from "./errors.js";
@@ -33,6 +33,7 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
     cwd: process.cwd(),
     continueLast: false,
     resumeId: "",
+    sessionId: "",
     persistSession: true,
     outputFormat: "text", // text | json | stream-json | pi-json
     inputFormat: "text",  // text | stream-json
@@ -125,6 +126,9 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
       case "--resume":
       case "--conversation":
         opts.resumeId = next() || "";
+        break;
+      case "--session-id":
+        opts.sessionId = next() || "";
         break;
       case "--no-session":
       case "--no-session-persistence":
@@ -232,7 +236,8 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
       case "-ne":
         break;
       default:
-        if (!a.startsWith("-")) positional.push(a);
+        if (a.startsWith("--session-id=")) opts.sessionId = a.slice("--session-id=".length);
+        else if (!a.startsWith("-")) positional.push(a);
         break;
     }
   }
@@ -276,9 +281,10 @@ Options:
   --api-key-env <VAR>         Env var holding API key
   -c, --continue              Continue latest session for current directory
   -r, --resume <id>           Resume session by ID
+  --session-id <id>           Pin a specific session ID (UUID or ASCII identifier)
   --no-session                Do not persist session metadata
   --output-format <fmt>       text | json (Claude) | stream-json | pi-json (--mode json)
-  --max-turns <N>             Maximum agent steps per turn (default 100)
+  --max-turns <N>             Maximum agent steps per turn (default 500)
   --auto-compact              Enable automatic zero-cost deterministic compaction
   --no-snapshot               Disable turn-1 workspace directory header
   --no-meter                  Disable per-turn context/cost meter line
@@ -535,6 +541,12 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     sessionId = findLatestSessionForCwd(opts.cwd, env) || "";
   }
   const resuming = Boolean(sessionId);
+  if (!sessionId && opts.sessionId) {
+    if (!isValidSessionId(opts.sessionId)) {
+      throw new Error(`Invalid --session-id "${opts.sessionId}": use ASCII letters, digits, '.', '_' or '-' (no path separators or '..').`);
+    }
+    sessionId = opts.sessionId;
+  }
   if (!sessionId) sessionId = newSessionId();
 
   const extraContext = loadWorkspaceContext(opts.cwd, {

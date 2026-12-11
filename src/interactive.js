@@ -181,9 +181,18 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     activeAbort = new AbortController();
     tui.turnStart();
     try {
-      await agent.runTurn(line, { signal: activeAbort.signal });
-      ui?.end("stop");
-      tui.turnEnd({ ok: true });
+      const res = await agent.runTurn(line, { signal: activeAbort.signal });
+      if (res?.maxTurnsReached) {
+        const error = `Stopped after max turns (${agent.maxTurns}). Send a message to continue or raise --max-turns.`;
+        ui?.end("error", error);
+        tui.turnEnd({ ok: false, error });
+      } else if (res?.aborted) {
+        ui?.end("aborted");
+        tui.turnEnd({ aborted: true });
+      } else {
+        ui?.end("stop");
+        tui.turnEnd({ ok: true });
+      }
     } catch (err) {
       if (activeAbort.signal.aborted) {
         ui?.end("aborted");
