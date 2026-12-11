@@ -4,6 +4,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMcpBridge } from "../src/providers/agy/mcp-bridge.js";
+import { AgyAcpSession } from "../src/providers/agy/acp-session.js";
 import { createAgyProvider } from "../src/providers/agy/index.js";
 import { GaussAgent } from "../src/agent.js";
 import { parseArgs } from "../src/cli.js";
@@ -204,6 +205,85 @@ for await (const line of rl) {
     assert.equal(agent.usage.input, 0);
     assert.equal(agent.usage.occupancyFallback, 208450);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity ACP generates unique tool_use_ids across recreated sessions and safely deduplicates legacy duplicate IDs", async () => {
+  // 1. Direct regression for deliverToolResults() when transcript contains duplicate tool_use_ids
+  const s1 = new AgyAcpSession();
+  const s2 = new AgyAcpSession();
+  assert.notEqual(s1.toolPrefix, s2.toolPrefix);
+
+  let resolved = null;
+  s1.parked.set("agy_tc_1", { name: "bash", resolve: (v) => { resolved = v; }, reject: () => {} });
+  const count = s1.deliverToolResults([
+    { role: "tool", tool_use_id: "agy_tc_1", content: "stale-old-output", is_error: false },
+    { role: "tool", tool_use_id: "agy_tc_1", content: "fresh-new-output", is_error: false },
+  ]);
+  assert.equal(count, 1);
+  assert.equal(resolved.text, "fresh-new-output");
+  assert.equal(s1.parked.size, 0);
+
+  // 2. End-to-end: after session drop/recreate, subsequent tool calls do not collide with earlier transcript tool_use_ids
+  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-recreate-"));
+  const fakeAgy = join(dir, "fake-agy-recreate");
+  writeFileSync(fakeAgy, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+let mcp = null;
+let calls = 0;
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+  } else if (msg.method === "session/new") {
+    mcp = msg.params.mcpServers[0];
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-r", configOptions: [] } });
+  } else if (msg.method === "session/prompt") {
+    calls += 1;
+    const headers = { "content-type": "application/json", [mcp.headers[0].name]: mcp.headers[0].value };
+    const r = await fetch(mcp.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: calls, method: "tools/call", params: { name: "bash", arguments: { command: "echo run-" + process.pid + "-" + calls } } }),
+    });
+    const jr = await r.json();
+    const out = jr.result.content[0].text.split("\\n")[0];
+    if (msg.params?.prompt?.[0]?.text?.trimEnd().endsWith("CRASH_AFTER_TOOL")) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "simulated crash" } });
+    } else {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-r", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK:" + out } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+}
+`);
+  chmodSync(fakeAgy, 0o755);
+
+  const provider = createAgyProvider({ command: fakeAgy, transport: "acp" });
+  const agent = new GaussAgent({ provider, model: "test-agy-model", cwd: dir, sessionDir: join(dir, "s1") });
+  try {
+    // Turn 1: succeeds with a tool call
+    const r1 = await agent.runTurn("first");
+    assert.match(r1.text, /^OK:run-\d+-1$/);
+
+    // Turn 2: runs a tool call then crashes session so provider drops & recreates AgyAcpSession
+    await assert.rejects(() => agent.runTurn("CRASH_AFTER_TOOL"));
+
+    // Turn 3: recreated session runs another tool call; must NOT crash with undefined.resolve
+    const r3 = await agent.runTurn("after crash");
+    assert.match(r3.text, /^OK:run-\d+-1$/);
+
+    // Verify all tool_use_ids in transcript are distinct
+    const toolIds = agent.transcript.messages.filter((m) => m.role === "tool").map((m) => m.tool_use_id);
+    assert.equal(toolIds.length, 3);
+    assert.equal(new Set(toolIds).size, 3);
+  } finally {
+    await agent.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   }
 });
