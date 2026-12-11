@@ -2,6 +2,15 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.4.5] - 2026-12-11
+
+### Added
+- `--session-id <id>` (and `--session-id=<id>`) CLI flag for launchers to pin a deterministic session directory (`<sessionsRoot>/<id>/meta.json` and `transcript.json`), strictly validated against path traversal and written immediately on startup with `pid` and live `turnState` (`idle` | `running` | `final` | `aborted` | `error` | `max_turns`).
+
+### Changed
+- Raised default `maxTurns` from `100` to `500` so long autonomous multi-step sessions no longer truncate prematurely at step 100.
+- Interactive TUI and `GaussAgent` no longer silently display `✓ complete` when `maxTurns` is reached: Gauss now records `turnState: "max_turns"`, emits an explicit notice/error state, and cleanly closes any wedged stateful provider session (e.g. Antigravity ACP with a parked tool call) so subsequent messages work immediately.
+
 ## [0.4.4] - 2026-12-11
 
 ### Added
