@@ -95,6 +95,10 @@ gauss --provider claude-code --model <model-id>
 
 On a light terminal background set `GAUSS_THEME=light` (detected by itself where the terminal sets `COLORFGBG`). Direct APIs that are busy or unreachable are tried twice more before a turn fails; `GAUSS_MAX_RETRIES` changes that.
 
+### Finish guard
+
+A turn that would end with work still open (unfinished items in a todo tool, or a reply like "still not done: ...") gets one more step instead, at most 3 times per prompt. It stays quiet after errors and stops, for real external blockers (a 2FA code, a credential, an approval), and when you ask to stop or only for an answer. Turn it off with `--no-finish-guard` or `GAUSS_FINISH_GUARD=0`, or tune it with `--finish-guard-max-pushes <n>` or `"finishGuard": { "enabled", "maxPushes", "message" }` in `config.json`. SDK hosts pass `finishGuard` and, for their own task list, `getTodos` to `GaussAgent`.
+
 ## Compatibility shims (Claude Code, Antigravity, Pi)
 
 Gauss includes both **provider shims** (using your existing CLI logins without reading credentials) and **drop-in CLI shims**:

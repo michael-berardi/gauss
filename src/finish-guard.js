@@ -44,7 +44,7 @@ const OPEN_WORK = [
   new RegExp(`\\b(?:haven'?t|have not)(?: yet)? ${WORK}\\b`, "gi"),
   // "The old code did not release the lock" describes the bug: the past tense counts only as the agent's own report.
   new RegExp(
-    "(?:(?<=(?:^|[\\n.!?])\\s*(?:[-•]\\s*|\\d+[.)]\\s*)?)|\\b(?:i|we) (?:also |still |just )?|\\b(?:i|we)\\b[^.!?\\n]{0,80}\\b(?:but|and) (?:also |still )?)"
+    "(?:(?=did)(?<=(?:^|[\\n.!?])\\s*(?:[-•]\\s*|\\d+[.)]\\s*)?)|\\b(?:i|we) (?:also |still |just )?|\\b(?:i|we)\\b[^.!?\\n]{0,80}\\b(?:but|and) (?:also |still )?)"
     + `(?:didn'?t|did not) ${WORK}\\b`,
     "gi",
   ),
@@ -56,7 +56,7 @@ const OPEN_WORK = [
   // "Clicking Continue opens the next step" is not a report.
   new RegExp(`\\bnext step(?=\\s*(?::${NOT_NONE}|[-–—]\\s|,\\s*(?:i|we)\\b|(?:is|will|would)\\b${NOT_NONE}))`, "gi"),
   /\bnext,? (?:i'?ll|i will)\b/gi,
-  /(?<=^|\n)\W*next\W*:\W*(?:i'?ll|i will|i'?m)\b/gi,
+  /(?<=^|\n)\W{0,20}next\W{0,20}:\W{0,20}(?:i'?ll|i will|i'?m)\b/gi,
   /\b(?:i'?m|i am) (?:fixing|working on|finishing|building|adding|shipping) (?:it|that|this|them) now\b/gi,
   /\b(?:gap|issue|bug|part) (?:i'?m|i am) (?:fixing|working on|finishing) now\b/gi,
   /\bstill needs? (?:a |the |an )?(?:test|tests|build|release|fix|review|deploy|install|verification)\b/gi,
@@ -73,11 +73,11 @@ const LEFT_OUT = /\b(?:as (?:you )?(?:asked|requested|instructed)|per your (?:re
 /** The operator told the agent to stop or hold, or only wanted an answer: never force more work. */
 const OPERATOR_STOP = /^\W*(?:(?:please|pls|ok|okay|no|hey|now|wait)\b[\s,.!:;–—-]*)*(?:hold|stop|pause)\b|\b(?:just|only) answer\b|\banswer only\b|\b(?:don'?t|do not) (?:do|change|touch|edit|modify) (?:anything|any (?:code|files?))\b|\b(?:don'?t|do not) make (?:any )?changes\b|\bno (?:code |file )?changes\b/i;
 /** The operator ruled out shipping: "I haven't pushed it" is then the result they asked for. */
-const OPERATOR_NO_SHIP = /\b(?:don'?t|do not|never|without)\b[^.!?\n]{0,40}\b(?:push|publish|releas|deploy|merg|ship|install)/i;
+const OPERATOR_NO_SHIP = /\b(?:don'?t|do not|never|without)\b[^.,;:!?\n]{0,40}\b(?:push|publish|releas|deploy|merg|ship|install)/i;
 const SHIP_PHRASE = /\b(?:publish|releas|deploy|merg|ship|install|push)/i;
 const SYSTEM_REMINDER = /<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi;
 /** The turn-1 workspace header: a line of its own, or (from another host) brackets in front of the prompt. */
-const ENV_LINE = /^\s*\[env\b[^\n]*\][^\S\n]*(?:\n|$)/;
+const ENV_LINE = /^\s*\[env\b[^\n]*\][^\S\n]*\n(?=\s*\S)/;
 const ENV_INLINE = /^\s*\[env\b(?:[^[\]\n]|\[(?:[^[\]\n]|\[[^[\]\n]*\])*\])*\]/;
 const DONE_STATUS = new Set(["done", "completed", "complete", "finished", "resolved", "closed", "skipped", "dropped", "cancelled", "canceled"]);
 /** Stop reasons that are not an answer: the model failed, was stopped, or declined. Pushing on would only repeat it. */
@@ -103,8 +103,7 @@ export function textOf(content) {
  */
 export function operatorText(text) {
   const own = String(text || "").replace(SYSTEM_REMINDER, "");
-  const inline = own.replace(ENV_INLINE, "");
-  return (inline === own || /^[^\S\n]*(?:\n|$)/.test(inline) ? own.replace(ENV_LINE, "") : inline).trim();
+  return own.replace(ENV_LINE.test(own) ? ENV_LINE : ENV_INLINE, "").trim();
 }
 
 export function isOperatorStop(text) {
@@ -139,9 +138,9 @@ export function openTodos(items) {
 const CODE_BLOCKS = [
   /(?<=^|\n)[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,})[^`\n]*(?:\n[\s\S]*?)??(?:\n[ \t>]*\1`*[ \t]*(?=\n|$)|$)/g,
   /(?<=^|\n)[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(~{3,})[^\n]*(?:\n[\s\S]*?)??(?:\n[ \t>]*\1~*[ \t]*(?=\n|$)|$)/g,
-  /<(pre|code)\b[^>]*>[\s\S]*?<\/\1>/gi,
 ];
 const QUOTED = [
+  /<(pre|code)\b[^>\n]*>[\s\S]{0,4000}?<\/\1>/gi,
   /(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g,
   /(?<=^|\n)[ \t]*>[^\n]*/g,
   /"[^"\n]{0,200}"|“[^”\n]{0,200}”|«[^»\n]{0,200}»|‘(?:[^’\n]|(?<=\w)’(?=\w)){0,200}’(?!\w)/g,

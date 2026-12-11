@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.4.4] - 2026-12-11
+
+### Added
+- Built-in finish guard (`src/finish-guard.js`, enabled by default with `maxPushes: 3`, cap `20`) that keeps turns going when open todos or unfinished work phrases remain before stopping, while respecting operator stop requests, genuine external blockers (2FA, credentials, payment/approval, legal sign-off), provider/API error turns, and `maxTurns`. Opt out via `--no-finish-guard`, `GAUSS_FINISH_GUARD=0|false|off|no`, config `finishGuard: false`, or `new GaussAgent({ finishGuard: false })`; tune via `--finish-guard-max-pushes <N>`.
+
 ## [0.4.3] - 2026-12-11
 
 ### Fixed
