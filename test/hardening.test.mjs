@@ -674,3 +674,21 @@ test("verify:carl runs the Carl checkout named by CARL_DIR against this Gauss, a
   assert.match(good.stdout, /VERIFIED function file:.*src\/index\.js/);
   assert.equal(run(join(dir, "missing")).status, 1);
 });
+
+test("host tools receive the provider's single-call deadline in ctx", async () => {
+  const seen = [];
+  const provider = {
+    maxToolTimeoutS: 170,
+    getToolDeadline: (id) => (id === "d1" ? 1_700_000_000_000 : 0),
+  };
+  const tools = [{ name: "shell", parameters: {}, async execute(id, input, signal, ctx) { seen.push({ id, maxToolTimeoutS: ctx?.maxToolTimeoutS, deadlineAt: ctx?.deadlineAt }); return { output: "ok" }; } }];
+  const agent = new GaussAgent({ provider, model: "test", cwd: tmpdir(), tools, serialTools: true, sessionDir: join(tmpdir(), `gauss-ctx-${process.pid}`) });
+  agent.provider = provider;
+  agent.client = null;
+  await agent._executeCustomTool({ id: "d1", name: "shell", input: {} }, new Map(tools.map((t) => [t.name, t])), new AbortController().signal, 0, provider);
+  await agent._executeCustomTool({ id: "d2", name: "shell", input: {} }, new Map(tools.map((t) => [t.name, t])), new AbortController().signal, 0, provider);
+  assert.deepEqual(seen, [
+    { id: "d1", maxToolTimeoutS: 170, deadlineAt: 1_700_000_000_000 },
+    { id: "d2", maxToolTimeoutS: 170, deadlineAt: undefined },
+  ]);
+});

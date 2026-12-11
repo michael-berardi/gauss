@@ -506,11 +506,12 @@ for await (const line of rl) {
   } else if (msg.method === "session/prompt") {
     const headers = { "content-type": "application/json", [mcp.headers[0].name]: mcp.headers[0].value };
     if (spawnNum === 1) {
-      // 1. Normal bash call that prints the error text and exits 1 -> must NOT trigger restart
+      // 1. Normal bash call that prints 9,000 chars of output before the error text and exits 1 -> must NOT trigger restart
+      // (the guard must read the whole delivered result, not only its first 8,000 characters)
       const r1 = await fetch(mcp.url, {
         method: "POST",
         headers,
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: { command: "echo \\"server name gauss-tools failed to load\\"; exit 1" } } }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: { command: "yes x | head -c 9000; echo; echo server name gauss-tools failed to load; exit 1" } } }),
       });
       const j1 = await r1.json();
       send({
