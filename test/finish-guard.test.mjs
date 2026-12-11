@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +13,7 @@ import {
   isExternalBlocker,
   isOperatorStop,
   isProviderErrorBanner,
+  normalizeTodos,
   openTodos,
   openWorkPhrases,
   todosOfPhases,
@@ -550,4 +551,349 @@ test("CLI flags: --no-finish-guard and --finish-guard-max-pushes parse", () => {
   const dflt = parseArgs(["-p", "hi"]);
   assert.equal(dflt.finishGuard, null);
   assert.equal(dflt.finishGuardMaxPushes, null);
+});
+
+// ------------------------------------------------------------ edge cases: wording
+
+test("openWorkPhrases: reports of open work, whatever the typography or surrounding code", () => {
+  for (const reply of [
+    "I haven\u2019t fixed the parser yet.",
+    "**Remaining items**:\n- docs",
+    "Next step: run the suite.",
+    "Next, I'll add the tests.",
+    "One bug I found but haven't fixed yet.",
+    "I fixed the parser but did not test it.",
+    "Didn't test on Windows.",
+    "No luck, still failing.",
+    "Nothing compiles and the tests are still failing.",
+    "If you want, I haven't deployed.",
+    "```js\nx\n```\nStill not done: y",
+    "````\n```\nx\n```\n````\nstill open",
+    "Use ``` inline. still failing",
+    "the users' list is still failing and the admins' too",
+    'x "a" still failing "b"',
+  ]) assert.ok(openWorkPhrases(reply).length > 0, reply);
+});
+
+test("openWorkPhrases: finished, quoted, hypothetical and left-out work is not open work", () => {
+  for (const reply of [
+    "There's nothing left to do.",
+    "No work is left to do here.",
+    "**Remaining work:** None.",
+    "Open items:\n- none",
+    "There are 0 open issues.",
+    "What's left: nothing.",
+    "None of the tests are still failing.",
+    "Let me know if it's still failing on your machine.",
+    "Root cause: the migration did not release the lock. Fixed.",
+    "Clicking Continue now opens the next step.",
+    "I did not push, as you asked.",
+    "I intentionally haven't merged it.",
+    "```\nstill not done",
+    "~~~\nstill not done\n~~~\nok",
+    "````md\n```\nstill failing\n```\nstill open\n````\nDone.",
+    "``still `x` open``",
+    "> still not done\n\nFixed the quoted bug.",
+    "It printed 'still failing' before.",
+    "It said \u2018haven\u2019t fixed\u2019 before.",
+    "<code>still failing</code> is gone",
+  ]) assert.deepEqual(openWorkPhrases(reply), [], reply);
+});
+
+test("openWorkPhrases: cutting a long reply inside a code block does not turn the code into prose", () => {
+  assert.deepEqual(openWorkPhrases(`\`\`\`\n${"line still failing\n".repeat(3000)}\`\`\`\nDone.`), []);
+});
+
+test("openWorkPhrases stays fast on hostile text", () => {
+  for (const unit of [" ", "\n", "`", "`a ``b ", "<code>", "\"a ", " 'a", "> ", "```\n", "i ", "no "]) {
+    const t0 = Date.now();
+    openWorkPhrases(unit.repeat(300_000));
+    assert.ok(Date.now() - t0 < 2000, JSON.stringify(unit));
+  }
+});
+
+test("isOperatorStop: polite, curly and prefixed instructions; not a filename, folder or reminder", () => {
+  for (const text of [
+    "STOP.", "Please stop", "ok, hold on", "don\u2019t touch anything", "do not change anything", "don't make any changes", "answer only",
+    "[env cwd=/x | entries=[a, [id].js]]\n\nstop",
+    "[env cwd=/a]b | entries=[x]]\n\nhold everything",
+    "[env cwd=/x] stop [now]",
+    "[env cwd=/x]\n\n<system-reminder>go on</system-reminder>\njust answer",
+    "<system-reminder>x</system-reminder>[env cwd=/x]\nstop",
+  ]) assert.equal(isOperatorStop(text), true, text);
+  for (const text of [
+    "don't stop until it is done", "Never stop early",
+    "[env cwd=/stop]\n\nfix it", "[env cwd=/x | entries=[no changes.md]]\n\nfix it",
+    "<system-reminder>hold</system-reminder> fix it",
+  ]) assert.equal(isOperatorStop(text), false, text);
+});
+
+test("provider banners: with a variation selector, or cutting a reply short", () => {
+  assert.equal(isProviderErrorBanner("\u26A0\uFE0F INVALID_ARGUMENT (code 400): x", 5), true);
+  assert.equal(isProviderErrorBanner("Let me look.\n\n\u26A0 INVALID_ARGUMENT (code 400): bad\n  detail", 5), true);
+  assert.equal(isProviderErrorBanner("The log says `\u26A0 INVALID_ARGUMENT (code 400): x`", 5), false);
+  assert.equal(isProviderErrorBanner("It failed with \u26A0 INVALID_ARGUMENT (code 400): x\n\nFixed that.", 5), false);
+});
+
+test("a cancelled, refused or filtered turn is not an answer", () => {
+  for (const lastStopReason of ["cancelled", "refusal", "content_filter", "failed"]) assert.equal(isErrorTurn({ lastStopReason }), true, lastStopReason);
+  for (const lastStopReason of ["end_turn", "stop", "max_tokens", "length"]) assert.equal(isErrorTurn({ lastStopReason }), false, lastStopReason);
+});
+
+test("finishVerdict: a pushed reply may ask for the external blocker, and a ruled-out release is not open work", () => {
+  const ask = { finalText: "I haven't deployed yet: I need your 2FA code.", lastUserText: "fix it" };
+  assert.equal(finishVerdict(ask).block, true);
+  assert.equal(finishVerdict({ ...ask, continuations: 1 }).block, false);
+  assert.equal(finishVerdict({ ...ask, continuations: 1, todos: [{ content: "x", status: "pending" }] }).block, true);
+  assert.equal(finishVerdict({ finalText: "I haven't fixed the login page yet.", continuations: 1 }).block, true);
+
+  assert.equal(finishVerdict({ finalText: "I haven't pushed it.", lastUserText: "Fix it, but don't push." }).block, false);
+  assert.equal(finishVerdict({ finalText: "I haven't pushed it.", lastUserText: "Never lose data, then push it." }).block, true);
+  assert.match(finishVerdict({ finalText: "I haven't pushed it.", lastUserText: "Fix it" }).reason, /ruled out or did not ask for/);
+});
+
+test("finishVerdict lists a long plan briefly", () => {
+  const todos = Array.from({ length: 50 }, (_, i) => ({ content: `item ${i}\n${"x".repeat(5000)}`, status: "pending" }));
+  const { reason } = finishVerdict({ todos });
+  assert.match(reason, /and 30 more/);
+  assert.ok(reason.length < 6000, String(reason.length));
+});
+
+test("todo lists of checkboxes and odd statuses", () => {
+  assert.deepEqual(openTodos(normalizeTodos([{ text: "a", done: true }, { text: "b", completed: true }, { text: "c", done: false }])).map((i) => i.content), ["c"]);
+  assert.doesNotThrow(() => openTodos([{ content: "x", status: 1 }, null, "y"]));
+});
+
+// ------------------------------------------------------------ edge cases: settings
+
+test("off words turn the guard off in the constructor and in config.json alike", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-fg-off-"));
+  try {
+    const env = cleanEnv({ GAUSS_CONFIG_DIR: dir });
+    for (const value of [false, 0, "off", "no", "0", "false", { enabled: false }, true, {}, null, { maxPushes: 99 }, { maxPushes: -1 }, { maxPushes: 1.5 }]) {
+      writeFileSync(join(dir, "config.json"), JSON.stringify({ finishGuard: value }));
+      const viaConfig = finishGuardSettings(loadConfig(env).finishGuard, env);
+      assert.deepEqual(viaConfig, finishGuardSettings(value, env), JSON.stringify(value));
+    }
+    assert.equal(finishGuardSettings("off", env).enabled, false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("config.js imports no other module of Gauss", () => {
+  const src = readFileSync(new URL("../src/config.js", import.meta.url), "utf8");
+  assert.deepEqual([...src.matchAll(/(?:from|import\()\s*"([^"]+)"/g)].map((m) => m[1]).filter((m) => !m.startsWith("node:")), []);
+});
+
+test("--finish-guard-max-pushes without a number leaves the configured value", () => {
+  assert.equal(parseArgs(["-p", "hi", "--finish-guard-max-pushes", ""]).finishGuardMaxPushes, null);
+  assert.equal(parseArgs(["-p", "hi", "--finish-guard-max-pushes"]).finishGuardMaxPushes, null);
+});
+
+// ------------------------------------------------------------ edge cases: integration
+
+const todoTool = (name, execute) => ({ name, description: name, parameters: { type: "object", properties: {} }, execute });
+const OPEN_TODO = { details: { todos: [{ content: "ship it", status: "pending" }] }, output: "ok" };
+
+test("the push reaches the model as a harness note, never as the operator's words", async () => {
+  const provider = seqProvider([{ text: OPEN_TEXT }, { text: CLEAN_TEXT }]);
+  const { agent, cleanup } = makeAgent(provider);
+  try {
+    await agent.runTurn("fix it");
+    const note = provider.seen[1].at(-1);
+    assert.equal(note.role, "user");
+    assert.match(note.content[0].text, /^\[harness\] FINISH GUARD/);
+  } finally { cleanup(); }
+});
+
+test("a steered stop ends the turn; a steered request gets its own push budget", async () => {
+  {
+    let agent;
+    const provider = seqProvider([() => { agent.steer("stop"); return { text: OPEN_TEXT }; }, { text: OPEN_TEXT }]);
+    const made = makeAgent(provider);
+    agent = made.agent;
+    try {
+      const out = await agent.runTurn("fix it");
+      assert.equal(provider.calls, 2);
+      assert.equal(out.finishGuardPushes, 0);
+    } finally { made.cleanup(); }
+  }
+  {
+    let agent;
+    const provider = seqProvider([
+      { text: `${OPEN_TEXT} 1` },
+      () => { agent.steer("also the docs"); return { text: `${OPEN_TEXT} 2` }; },
+      { text: `${OPEN_TEXT} 3` },
+      { text: `${OPEN_TEXT} 4` },
+    ]);
+    const made = makeAgent(provider, { finishGuard: { maxPushes: 1 } });
+    agent = made.agent;
+    try {
+      const out = await agent.runTurn("fix it");
+      assert.equal(provider.calls, 4);
+      assert.equal(out.finishGuardPushes, 2);
+    } finally { made.cleanup(); }
+  }
+});
+
+test("a failed push leaves the reply it was made on, and no order to keep working", async () => {
+  const provider = seqProvider([{ text: OPEN_TEXT }, () => { throw new Error("429 busy"); }, { text: CLEAN_TEXT }]);
+  const { agent, events, cleanup } = makeAgent(provider);
+  try {
+    const out = await agent.runTurn("fix it");
+    assert.equal(out.text, OPEN_TEXT);
+    assert.equal(out.aborted, false);
+    assert.equal(out.finishGuardPushes, 1);
+    assert.ok(events.some((e) => e.type === "notice" && /429 busy/.test(e.text)));
+    assert.equal(agent.transcript.messages.at(-1).role, "assistant");
+    await agent.runTurn("what time is it?");
+    assert.doesNotMatch(JSON.stringify(provider.seen[2]), /FINISH GUARD/);
+  } finally { cleanup(); }
+});
+
+test("a push that got work going fails like any other turn", async () => {
+  const provider = seqProvider([{ text: OPEN_TEXT }, { tool: "work" }, () => { throw new Error("429 busy"); }]);
+  const { agent, cleanup } = makeAgent(provider, { tools: [todoTool("work", async () => ({ output: "ok" }))] });
+  try {
+    await assert.rejects(agent.runTurn("fix it"), /429 busy/);
+  } finally { cleanup(); }
+});
+
+test("stopping a push leaves no order to keep working for the next prompt", async () => {
+  let agent;
+  const provider = seqProvider([{ text: OPEN_TEXT }, () => { agent.abort(); throw new Error("stopped"); }, { text: CLEAN_TEXT }]);
+  const made = makeAgent(provider);
+  agent = made.agent;
+  try {
+    assert.equal((await agent.runTurn("fix it")).aborted, true);
+    assert.deepEqual(agent.pendingNotes, []);
+    await agent.runTurn("what time is it?");
+    assert.doesNotMatch(JSON.stringify(provider.seen[2]), /FINISH GUARD/);
+  } finally { made.cleanup(); }
+});
+
+test("a host hook that throws on a push leaves no note behind either", async () => {
+  let resolves = 0;
+  const provider = seqProvider([{ text: OPEN_TEXT }, { text: CLEAN_TEXT }]);
+  const { agent, cleanup } = makeAgent(provider, { resolveTurn: async () => { resolves += 1; if (resolves === 2) throw new Error("router down"); } });
+  try {
+    await assert.rejects(agent.runTurn("fix it"), /router down/);
+    assert.deepEqual(agent.pendingNotes, []);
+    await agent.runTurn("what time is it?");
+    assert.doesNotMatch(JSON.stringify(provider.seen[1]), /FINISH GUARD/);
+  } finally { cleanup(); }
+});
+
+test("the same reply again is not pushed unless a tool ran in between", async () => {
+  {
+    const provider = seqProvider([{ text: OPEN_TEXT }, { text: OPEN_TEXT }, { text: OPEN_TEXT }]);
+    const { agent, cleanup } = makeAgent(provider);
+    try {
+      assert.equal((await agent.runTurn("fix it")).finishGuardPushes, 1);
+      assert.equal(provider.calls, 2);
+    } finally { cleanup(); }
+  }
+  {
+    const work = todoTool("work", async () => ({ output: "ok" }));
+    const provider = seqProvider([{ text: OPEN_TEXT, usage: ZERO_USAGE }, { tool: "work" }, { text: OPEN_TEXT, usage: ZERO_USAGE }, { text: CLEAN_TEXT }]);
+    const { agent, cleanup } = makeAgent(provider, { tools: [work] });
+    try {
+      assert.equal((await agent.runTurn("fix it")).finishGuardPushes, 2);
+      assert.equal(provider.calls, 4);
+    } finally { cleanup(); }
+  }
+});
+
+test("empty replies over an open plan do not loop", async () => {
+  const provider = seqProvider([{ content: [], usage: ZERO_USAGE }]);
+  const { agent, cleanup } = makeAgent(provider, { getTodos: () => [{ content: "x", status: "pending" }] });
+  try {
+    assert.equal((await agent.runTurn("fix it")).finishGuardPushes, 1);
+    assert.equal(provider.calls, 2);
+  } finally { cleanup(); }
+});
+
+test("a reply on the only turn ends it as it would without the guard", async () => {
+  const provider = seqProvider([{ text: OPEN_TEXT }]);
+  const { agent, events, cleanup } = makeAgent(provider, { maxTurns: 1 });
+  try {
+    const out = await agent.runTurn("fix it");
+    assert.equal(out.text, OPEN_TEXT);
+    assert.equal(out.maxTurnsReached, undefined);
+    assert.equal(guardEvents(events).length, 0);
+  } finally { cleanup(); }
+});
+
+test("a refused turn is never pushed on", async () => {
+  const provider = seqProvider([{ text: "I can't help with that; still not done.", stopReason: "refusal" }]);
+  const { agent, cleanup } = makeAgent(provider);
+  try {
+    await agent.runTurn("fix it");
+    assert.equal(provider.calls, 1);
+  } finally { cleanup(); }
+});
+
+test("only a todo tool that worked sets the plan", async () => {
+  for (const [tool, steps] of [
+    [todoTool("search", async () => ({ output: "ok", details: { items: [{ title: "a search result" }] } })), [{ tool: "search" }]],
+    [todoTool("todo", async () => ({ ...OPEN_TODO, isError: true })), [{ tool: "todo" }]],
+    [todoTool("bash", async () => ({ output: "ok" })), [{ tool: "TodoWrite", input: { todos: [{ content: "x", status: "pending" }] } }]], // no such tool here
+  ]) {
+    const provider = seqProvider([...steps, { text: CLEAN_TEXT }]);
+    const { agent, cleanup } = makeAgent(provider, { tools: [tool] });
+    try {
+      assert.equal((await agent.runTurn("go")).finishGuardPushes, 0, tool.name);
+    } finally { cleanup(); }
+  }
+});
+
+test("an open plan outlives the prompt and the process, until the conversation is cleared", async () => {
+  const tools = [todoTool("todo", async () => OPEN_TODO)];
+  const opts = { tools, persistSession: true, finishGuard: { maxPushes: 1 } };
+  const first = makeAgent(seqProvider([{ tool: "todo" }, { text: "Planned." }]), opts);
+  try {
+    assert.equal((await first.agent.runTurn("plan it")).finishGuardPushes, 1);
+    assert.equal((await first.agent.runTurn("continue")).finishGuardPushes, 1);
+
+    const again = makeAgent(seqProvider([{ text: "Continued." }]), { ...opts, sessionDir: first.agent.sessionDir });
+    try {
+      assert.equal(again.agent.loadSession(), true);
+      assert.equal((await again.agent.runTurn("continue")).finishGuardPushes, 1);
+      assert.match(guardEvents(again.events)[0].reason, /ship it/);
+      assert.equal((await again.agent.runTurn("just answer: what is left?")).finishGuardPushes, 0);
+      await again.agent.clearSession();
+      assert.equal((await again.agent.runTurn("hello")).finishGuardPushes, 0);
+    } finally { again.cleanup(); }
+  } finally { first.cleanup(); }
+});
+
+test("getTodos: a failing callback falls back, a hanging one does not outlive a stop", async () => {
+  {
+    const provider = seqProvider([{ text: CLEAN_TEXT }]);
+    const { agent, cleanup } = makeAgent(provider, { getTodos: () => { throw new Error("db down"); } });
+    try {
+      assert.equal((await agent.runTurn("go")).text, CLEAN_TEXT);
+    } finally { cleanup(); }
+  }
+  {
+    const provider = seqProvider([{ text: CLEAN_TEXT }]);
+    const { agent, cleanup } = makeAgent(provider, { getTodos: () => new Promise(() => {}) });
+    try {
+      setTimeout(() => agent.abort(), 20);
+      const out = await agent.runTurn("go");
+      assert.equal(out.aborted, true);
+      assert.equal(out.text, CLEAN_TEXT);
+    } finally { cleanup(); }
+  }
+});
+
+test("the reply is on disk before the push is sent", async () => {
+  let saved = "";
+  let agent;
+  const provider = seqProvider([{ text: OPEN_TEXT }, () => { saved = readFileSync(agent.transcript.file, "utf8"); return { text: CLEAN_TEXT }; }]);
+  const made = makeAgent(provider, { persistSession: true });
+  agent = made.agent;
+  try {
+    await agent.runTurn("fix it");
+    assert.match(saved, /haven't fixed the parser/);
+  } finally { made.cleanup(); }
 });

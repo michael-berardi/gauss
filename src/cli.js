@@ -5,7 +5,7 @@ import {
   requireRoute, saveConfigPatch, sessionsRoot, trustDir,
 } from "./config.js";
 import { describeError } from "./errors.js";
-import { finishGuardSettings } from "./finish-guard.js";
+import { FINISH_GUARD_MAX_PUSH_CAP, finishGuardSettings } from "./finish-guard.js";
 import { SUPPORTED_PROVIDERS } from "./providers/names.js";
 
 /**
@@ -180,8 +180,8 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
         opts.finishGuard = { enabled: true };
         break;
       case "--finish-guard-max-pushes": {
-        const n = Number(next());
-        opts.finishGuardMaxPushes = Number.isInteger(n) && n >= 0 ? Math.min(n, 20) : null;
+        const n = Number(next()?.trim() || NaN); // 0 is a value here: no pushes
+        opts.finishGuardMaxPushes = Number.isInteger(n) && n >= 0 ? Math.min(n, FINISH_GUARD_MAX_PUSH_CAP) : null;
         break;
       }
       case "--bare":
@@ -282,8 +282,9 @@ Options:
   --auto-compact              Enable automatic zero-cost deterministic compaction
   --no-snapshot               Disable turn-1 workspace directory header
   --no-meter                  Disable per-turn context/cost meter line
-  --no-finish-guard         Disable the finish guard (GAUSS_FINISH_GUARD=0 also works)
-  --finish-guard-max-pushes <N>  Max finish-guard pushes per prompt (default 3, cap 20)
+  --no-finish-guard           Let a turn end with work still open (also GAUSS_FINISH_GUARD=0)
+  --finish-guard              Turn the finish guard on when the config file turns it off
+  --finish-guard-max-pushes <N>  Finish-guard pushes per prompt (default 3, at most 20)
   --bare                      Ignore workspace AGENTS.md / CLAUDE.md / skills
   --trust-cwd                 Allow workspace context files for this run
 

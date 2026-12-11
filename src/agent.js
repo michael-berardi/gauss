@@ -9,7 +9,7 @@ import { compactDeterministic, compactOverflow } from "./compact.js";
 import { addTurnUsage, emptyUsage, formatMeterLine } from "./meter.js";
 import { DEFAULT_CONTEXT_WINDOW, lookupModelContextWindow, recordLearnedContextWindow } from "./model-context.js";
 import { sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
-import { finishGuardSettings, finishVerdict, normalizeTodos, todosOfDetails, todosOfPhases, usageTokensOf } from "./finish-guard.js";
+import { finishGuardSettings, finishVerdict, isTodoTool, normalizeTodos, openTodos, textOf, todosOfDetails, todosOfPhases, usageTokensOf } from "./finish-guard.js";
 import { toolText } from "./providers/content.js";
 
 /**
@@ -193,7 +193,7 @@ export class GaussAgent {
     this._getTodos = typeof getTodos === "function" ? getTodos
       : (finishGuard && typeof finishGuard === "object" && typeof finishGuard.getTodos === "function" ? finishGuard.getTodos : null);
     this.finishGuardPushes = 0;
-    this._finishTodos = [];
+    this._finishTodos = []; // the plan as last seen: it outlives a prompt ("continue") and, in meta.json, the process
 
     if (this.persistSession) {
       mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
@@ -208,8 +208,6 @@ export class GaussAgent {
     this._lastCompactionMsgCount = 0;
     this.pendingNotes = [];
     this.steeredQueue = [];
-    this.finishGuardPushes = 0;
-    this._finishTodos = [];
     this.activeAbort = null;
     this.startedAt = Date.now();
   }
@@ -249,6 +247,7 @@ export class GaussAgent {
       if (meta.usage) this.usage = { ...emptyUsage(), ...meta.usage };
       if (meta.lastContextTokens) this.lastContextTokens = Number(meta.lastContextTokens);
     }
+    this._finishTodos = (ok && normalizeTodos(meta?.todos)) || [];
     if (ok) this.transcript.repairToolPairs();
     return ok;
   }
@@ -264,7 +263,24 @@ export class GaussAgent {
       updatedAt: new Date().toISOString(),
       usage: this.usage,
       lastContextTokens: this.lastContextTokens,
+      ...(openTodos(this._finishTodos).length > 0 ? { todos: this._finishTodos } : {}),
     });
+  }
+
+  /** The open plan for the finish guard: the host's own list when it has one, else what the todo tool last reported. */
+  async _guardTodos(signal) {
+    if (!this._getTodos) return this._finishTodos;
+    let stop;
+    const stopped = new Promise((resolve) => { stop = resolve; });
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      const got = await Promise.race([this._getTodos(), stopped]); // a callback that hangs must not outlive a stop
+      return normalizeTodos(got) ?? todosOfDetails(got) ?? this._finishTodos;
+    } catch {
+      return this._finishTodos; // a failing host callback never traps the turn
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
   }
 
   /** Queue a user message to be injected into the active turn before the next model call. */
@@ -428,6 +444,8 @@ export class GaussAgent {
     this._lastCompactionMsgCount = 0;
     this.pendingNotes = [];
     this.steeredQueue = [];
+    this.finishGuardPushes = 0;
+    this._finishTodos = [];
     this.saveMeta();
     if (this.provider?.stateful) {
       await this.provider.close?.();
@@ -462,8 +480,26 @@ export class GaussAgent {
 
     const userMsg = { role: "user", content: parts, timestamp: Date.now() };
     this.transcript.messages.push(userMsg);
+    // Finish guard state. The operator speaking again (a steered message) starts a new request with its own push budget.
+    let operatorSaid = userText;
+    let finishGuardPushes = 0; // in this turn
+    let continuations = 0; // since the operator last spoke
+    let pushedText = null; // the reply the last push answered, until a tool runs
+    let guardNote = ""; // the last push, as queued
+    let guardReply = null; // the reply a push in flight would replace
+    this.finishGuardPushes = 0;
+    const drainSteered = () => {
+      const from = this.transcript.messages.length;
+      const count = this._drainSteered();
+      if (count > 0) {
+        operatorSaid = textOf(this.transcript.messages.slice(from).findLast((m) => textOf(m.content))?.content) || operatorSaid;
+        continuations = 0;
+        pushedText = null;
+      }
+      return count;
+    };
     // Steered in while the host was still setting this turn up: they follow its message and reach the first model call.
-    this._drainSteered();
+    drainSteered();
     this._saveTranscript({ good: true });
 
     let finalText = "";
@@ -473,17 +509,24 @@ export class GaussAgent {
     let lastStopReason = "end_turn";
     let answered = false;
     let recoveries = 0;
-    // Finish guard state: reset per operator prompt (per runTurn).
-    let finishGuardPushes = 0;
-    this.finishGuardPushes = 0;
-    let pushedText = "";
-    let trackedTodos = [];
-    this._finishTodos = trackedTodos;
 
+    // A push nobody answered (stopped, or its request failed) must not reach the next prompt as an order to keep working.
+    const dropGuardNote = () => {
+      if (!guardNote) return;
+      this.pendingNotes = this.pendingNotes.filter((note) => note !== guardNote);
+      const last = this.transcript.messages.at(-1);
+      if (last?.role !== "user" || !Array.isArray(last.content)) return;
+      const kept = last.content
+        .map((p) => (p?.type === "text" && String(p.text).includes(guardNote) ? { ...p, text: p.text.replace(guardNote, () => "").trim() } : p))
+        .filter((p) => p?.type !== "text" || p.text);
+      if (kept.length > 0) last.content = kept;
+      else this.transcript.messages.pop();
+    };
     // A stopped turn that got no reply leaves no trace, so the next prompt never carries out the cancelled request; any
     // other ending only needs its tool calls paired. The message is found by identity (or its timestamp, once an adopted
     // edit has re-read the file), never by position: compaction may have folded the messages before it.
     const settleTranscript = () => {
+      dropGuardNote();
       if (activeSignal.aborted && !answered) {
         const idx = this.transcript.messages.findLastIndex((m) => m === userMsg || (m?.role === "user" && m.timestamp === userMsg.timestamp));
         if (idx >= 0) this.transcript.messages.splice(idx, 1);
@@ -501,6 +544,18 @@ export class GaussAgent {
       finishGuardPushes,
       model: lastModel,
       provider: lastProvider,
+    });
+    const finishedResult = (reply) => ({
+      text: finalText,
+      usage: { ...this.usage },
+      turns: this.usage.turns,
+      sessionId: this.sessionId,
+      messages: this.transcript.messages,
+      aborted: false,
+      stopReason: lastStopReason,
+      finishGuardPushes,
+      model: reply.model,
+      provider: reply.provider,
     });
 
     try {
@@ -670,6 +725,14 @@ export class GaussAgent {
             step -= 1; // the rejected call was not a turn either
             continue;
           }
+          // Only the guard asked for this call, and the model had already answered: that reply stands, as without the guard.
+          if (guardReply) {
+            settleTranscript();
+            this._saveTranscript({ good: true });
+            this.saveMeta();
+            this.onEvent({ type: "notice", text: `The finish guard's follow-up request failed (${String(err?.message || err).slice(0, 200)}); the reply before it stands.` });
+            return finishedResult(guardReply);
+          }
           throw err;
         }
 
@@ -701,6 +764,7 @@ export class GaussAgent {
         };
         this.transcript.messages.push(assistantMsg);
         answered = true;
+        guardReply = null;
 
         const text = extractAssistantText(content);
         if (text) finalText = text;
@@ -720,73 +784,61 @@ export class GaussAgent {
         });
 
         if (toolCalls.length === 0) {
-          if (this._drainSteered() > 0) {
+          if (drainSteered() > 0) {
             this._saveTranscript({ good: true });
             continue;
           }
-          // Finish guard at the no-tool completion point: block, enqueue the verdict
-          // reason via pendingNotes, and continue (bounded by maxPushes and maxTurns).
-          if (this.finishGuard.enabled && !activeSignal.aborted) {
-            let guardTodos = trackedTodos;
-            if (this._getTodos) {
-              try {
-                const got = await this._getTodos();
-                const normalized = normalizeTodos(got) ?? todosOfDetails(got);
-                if (normalized) guardTodos = normalized;
-              } catch { /* a failing host callback never traps the turn */ }
+          // Finish guard: a reply that leaves the request open gets the verdict as a harness note and another step.
+          if (this.finishGuard.enabled && !activeSignal.aborted && continuations < this.finishGuard.maxPushes) {
+            const todos = await this._guardTodos(activeSignal);
+            // Stopped or steered while the host was looking its todos up.
+            if (activeSignal.aborted) continue;
+            if (drainSteered() > 0) {
+              this._saveTranscript({ good: true });
+              continue;
             }
-            const replyTokens = usageTokensOf(response.usage);
-            // Thinking/tool parts show the model ran, so a generic zero-usage banner is ignored;
-            // explicit status-code banners still count as errors in isErrorTurn.
-            const modelRan = content.some((b) => b && b.type !== "text");
-            const duplicateZeroProgress = Boolean(text.trim()) && text.trim() === pushedText && replyTokens === 0;
-            if (!duplicateZeroProgress) {
-              const verdict = finishVerdict({
-                todos: guardTodos,
-                finalText: text,
-                lastUserText: userText,
-                continuations: finishGuardPushes,
+            const reply = textOf(content);
+            // The same words again, with no tool run in between: another push would only get them a third time.
+            const repeated = reply.trim() === pushedText;
+            const verdict = repeated ? { block: false } : finishVerdict({
+              todos,
+              finalText: reply,
+              lastUserText: operatorSaid,
+              continuations,
+              maxPushes: this.finishGuard.maxPushes,
+              message: this.finishGuard.message,
+              assistantError: Boolean(response.isError || response.error),
+              lastStopReason,
+              errorMessage: response.errorMessage || (typeof response.error === "string" ? response.error : ""),
+              // Thinking shows that the model ran, so zero usage means "not reported" and a generic banner is its own
+              // words; an explicit status-code banner still counts as an error.
+              usageTokens: content.some((b) => b && b.type !== "text") ? undefined : usageTokensOf(response.usage),
+            });
+            // With no step left a reply ends the turn as it would without the guard, unless a push is what used them up.
+            if (verdict.block && step >= this.maxTurns && finishGuardPushes > 0) break;
+            if (verdict.block && step < this.maxTurns) {
+              finishGuardPushes += 1;
+              continuations += 1;
+              this.finishGuardPushes = finishGuardPushes;
+              pushedText = reply.trim();
+              guardReply = assistantMsg;
+              guardNote = `[harness] ${verdict.reason}`; // marked as the harness's: compaction carries on only what the user said
+              this.pendingNotes.push(guardNote);
+              this._saveTranscript({ good: true });
+              this.onEvent({
+                type: "finish_guard",
+                pushes: continuations,
+                finishGuardPushes,
+                reason: verdict.reason,
                 maxPushes: this.finishGuard.maxPushes,
-                message: this.finishGuard.message,
-                assistantError: Boolean(response.isError || response.error),
-                lastStopReason,
-                errorMessage: response.errorMessage || (typeof response.error === "string" ? response.error : ""),
-                usageTokens: modelRan ? undefined : replyTokens,
               });
-              if (verdict.block) {
-                if (step >= this.maxTurns) {
-                  this._saveTranscript({ good: true });
-                  break;
-                }
-                finishGuardPushes += 1;
-                this.finishGuardPushes = finishGuardPushes;
-                pushedText = text.trim();
-                this.pendingNotes.push(verdict.reason);
-                this.onEvent({
-                  type: "finish_guard",
-                  pushes: finishGuardPushes,
-                  finishGuardPushes,
-                  reason: verdict.reason,
-                  maxPushes: this.finishGuard.maxPushes,
-                });
-                continue;
-              }
+              this.onEvent({ type: "notice", text: `finish guard: work is still open, continuing (${continuations}/${this.finishGuard.maxPushes})` });
+              continue;
             }
           }
           this._saveTranscript({ good: true });
           this.saveMeta();
-          return {
-            text: finalText,
-            usage: { ...this.usage },
-            turns: this.usage.turns,
-            sessionId: this.sessionId,
-            messages: this.transcript.messages,
-            aborted: false,
-            stopReason: lastStopReason,
-            finishGuardPushes,
-            model: assistantMsg.model,
-            provider: assistantMsg.provider,
-          };
+          return finishedResult(assistantMsg);
         }
 
         // Save before executing tools so the model can inspect/edit transcript.json during bash calls
@@ -860,15 +912,11 @@ export class GaussAgent {
         for (let i = 0; i < toolCalls.length; i++) {
           const tc = toolCalls[i];
           const r = allResults[i];
-          // Finish-guard todo tracking: TodoWrite tool inputs, and custom `todo` tool
-          // results carrying details.state.phases / details.todos (any tool's structured
-          // details count; the latest capture wins).
-          if (/^todowrite$/i.test(tc.name || "") && tc.input && typeof tc.input === "object") {
-            const fromInput = normalizeTodos(tc.input.todos) ?? todosOfPhases(tc.input.phases);
-            if (fromInput) { trackedTodos = fromInput; this._finishTodos = trackedTodos; }
+          // The plan for the finish guard: a todo tool's result details, or the list the call itself carried.
+          if (isTodoTool(tc.name) && !r.isError) {
+            const plan = todosOfDetails(r.details) ?? normalizeTodos(tc.input?.todos) ?? todosOfPhases(tc.input?.phases);
+            if (plan) this._finishTodos = plan;
           }
-          const fromDetails = r ? todosOfDetails(r.details) : undefined;
-          if (fromDetails) { trackedTodos = fromDetails; this._finishTodos = trackedTodos; }
           const isLast = i === toolCalls.length - 1;
           const contentText = isLast && meterLine ? `${r.output}\n${meterLine}` : r.output;
           const toolMsg = {
@@ -896,8 +944,10 @@ export class GaussAgent {
           });
         }
 
+        pushedText = null; // tools ran: whatever the model says next, it did something
+
         // If any user message was steered in while tools were running, append it before the next model call
-        this._drainSteered();
+        drainSteered();
 
         // Check if any bash call edited transcript.json mid-turn; if not, persist the new tool results
         if (this.persistSession) {
