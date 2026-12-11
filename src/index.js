@@ -99,8 +99,16 @@ export {
 } from "./ui-transcript.js";
 
 export {
+  DEFAULT_CONTEXT_WINDOW,
   packageVersion,
   loadConfig,
   saveConfigPatch,
   requireRoute,
 } from "./config.js";
+
+export {
+  contextWindowsCachePath,
+  lookupModelContextWindow,
+  resolveModelContextWindow,
+  recordLearnedContextWindow,
+} from "./model-context.js";

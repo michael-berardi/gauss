@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.4.2] - 2026-12-10
+
+### Fixed
+- Startup and `/model` switches now resolve each model's actual context window from on-file model catalogs (`~/.config/gauss/models.json`, `~/.pi/agent/models.json`, `~/.pi/agent/models-store.json`, provider probe caches, and Gauss's own learned provider-reported cache at `~/.cache/gauss/context-windows.json`) instead of defaulting every model to 200k before turn 1.
+- Unlisted models with no on-file context window now default to 1,000,000 tokens (`DEFAULT_CONTEXT_WINDOW`) instead of 200,000, while still adopting any provider-reported window on the first turn and persisting it (bounded to 256 entries, 0600) for future startups.
+
 ## [0.4.1] - 2026-12-10
 
 ### Added

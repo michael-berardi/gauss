@@ -456,23 +456,37 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     { loadWorkspaceContext },
     { emitStreamJsonEvent, formatClaudeJson, formatPiAgentEnd },
     { checkForUpdate, cleanupStaleRollback, defaultInstallDir, formatUpdateNotice, recordNoticeShown, shouldCheckAutomatically, shouldShowNotice },
+    { resolveModelContextWindow },
   ] = await Promise.all([
-    import("./agent.js"), import("./providers/index.js"), import("./compat/workspace.js"), import("./compat/formats.js"), import("./updates.js"),
+    import("./agent.js"), import("./providers/index.js"), import("./compat/workspace.js"), import("./compat/formats.js"), import("./updates.js"), import("./model-context.js"),
   ]);
 
   cleanupStaleRollback(defaultInstallDir(env));
 
   const cfg = loadConfig(env);
+  const resolvedProvider = opts.provider || cfg.provider;
+  const resolvedModel = opts.model || cfg.model;
+  const resolvedEffort = opts.effort || cfg.effort;
+  const resolvedBaseUrl = opts.baseUrl || cfg.baseUrl;
+  const resolvedWindow = resolveModelContextWindow({
+    provider: resolvedProvider,
+    model: resolvedModel,
+    effort: resolvedEffort,
+    baseUrl: resolvedBaseUrl,
+    explicit: opts.contextWindow,
+    config: cfg,
+    env,
+  });
   const resolved = {
-    provider: opts.provider || cfg.provider,
-    model: opts.model || cfg.model,
-    effort: opts.effort || cfg.effort,
-    baseUrl: opts.baseUrl || cfg.baseUrl,
+    provider: resolvedProvider,
+    model: resolvedModel,
+    effort: resolvedEffort,
+    baseUrl: resolvedBaseUrl,
     apiKeyEnv: opts.apiKeyEnv || cfg.apiKeyEnv,
     maxTurns: opts.maxTurns ?? cfg.maxTurns,
     maxOutputTokens: opts.maxOutputTokens ?? cfg.maxOutputTokens,
-    contextWindow: opts.contextWindow ?? cfg.contextWindow,
-    explicitContextWindow: opts.contextWindow != null || Boolean(cfg.explicitContextWindow),
+    contextWindow: resolvedWindow.contextWindow,
+    explicitContextWindow: resolvedWindow.explicit,
     bashTimeoutS: opts.bashTimeoutS ?? cfg.bashTimeoutS,
     maxOutputChars: opts.maxOutputChars ?? cfg.maxOutputChars,
     maxParallelTools: cfg.maxParallelTools,
@@ -480,6 +494,7 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     autoCompact: opts.autoCompact ?? cfg.autoCompact,
     workspaceSnapshot: opts.workspaceSnapshot ?? cfg.workspaceSnapshot,
     meter: opts.meter ?? cfg.meter,
+    config: cfg,
   };
 
   requireRoute(resolved);

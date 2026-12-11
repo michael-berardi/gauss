@@ -26,6 +26,7 @@ All local state stays inside standard user directories with restrictive permissi
 | `~/.config/gauss/trusted.json` | Directories trusted for `AGENTS.md` / `CLAUDE.md` | User-managed |
 | `~/.local/share/gauss/sessions/<id>/` | Editable `transcript.json`, command spillover logs, git undo snapshots | Skipped with `--no-session`; safe to delete anytime |
 | `~/.cache/gauss/update-check.json` | Single small JSON file caching last release check timestamp | Overwritten atomically |
+| `~/.cache/gauss/context-windows.json` | Provider-reported model context windows (model ID + token count only; no prompts or credentials) | Bounded to 256 most recent entries; written only when changed |
 | `~/.cache/gauss/update.log` | Background update log (only when auto-update is enabled) | Capped at 256 KB; deleted by `gauss update --auto off` |
 | `~/.local/share/gauss/app.previous` | Single rollback copy after an update | Automatically removed after 7 days |
 | `$ULTRATERM_UI_TRANSCRIPT_FILE` (only when a host such as UltraTerm provides it) | Conversation copy for the host's UI Mode (0600) | Owned and deleted by the host |

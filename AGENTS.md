@@ -17,6 +17,7 @@ Carl imports Gauss programmatically through `src/index.js` (`package.json` `"mai
   - `runBashTool`, `runBashBatch`, `validateBashArgs`, `formatToolOutput`
   - `createProvider`, `SUPPORTED_PROVIDERS`, `createAnthropicProvider`, `createOpenAiChatProvider`, `createOpenAiResponsesProvider`, `createGeminiProvider`, `createClaudeCodeProvider`, `createAgyProvider`
   - `toAnthropicMessages`, `toAnthropicTools`, `toChatMessages`, `applyDefaultCacheBreakpoints`, `capCacheBreakpoints`
+  - `DEFAULT_CONTEXT_WINDOW`, `contextWindowsCachePath`, `lookupModelContextWindow`, `resolveModelContextWindow`, `recordLearnedContextWindow`
 - `GaussAgent` host features:
   - Custom `tools` with `execute` / `executeTool` and concurrent execution (`maxParallelTools`, `serialTools`)
   - Lifecycle hooks: `beforeToolCall` (block / mutate input), `afterToolResult`, `transformContext`, `resolveTurn`
