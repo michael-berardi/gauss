@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.4.3] - 2026-12-11
+
+### Fixed
+- Antigravity ACP sessions now prefix generated `tool_use_id`s with a per-session random nonce (`agy_tc_<nonce>_<seq>`) so recreated or resumed sessions never collide with earlier transcript IDs, and `deliverToolResults()` deduplicates by `tool_use_id` (keeping the newest result) and guards missing parked entries instead of crashing with `Cannot read properties of undefined (reading 'resolve')`.
+
 ## [0.4.2] - 2026-12-10
 
 ### Fixed

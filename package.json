@@ -11,7 +11,7 @@
     "./prompt": "./src/prompt.js",
     "./bash": "./src/tool-bash.js"
   },
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Gauss: a minimal, provider-neutral coding-agent harness with model-managed context, parallel bash execution, deterministic compaction, and compatibility shims for Claude Code and Antigravity.",
   "license": "MIT",
   "author": "Pareto Cybernetics",

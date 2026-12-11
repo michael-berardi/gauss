@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -171,6 +172,7 @@ export class AgyAcpSession {
     this.pendingRpc = new Map();
     this.events = new AsyncQueue();
     this.parked = new Map();
+    this.toolPrefix = randomBytes(4).toString("hex");
     this.toolSeq = 0;
     this.promptInFlight = false;
     this.promptDonePromise = null;
@@ -440,7 +442,7 @@ export class AgyAcpSession {
   _parkTool(call) {
     if (this.closed) return Promise.reject(new Error("ACP session closed"));
     this._touchRequests();
-    const id = `agy_tc_${++this.toolSeq}`;
+    const id = `agy_tc_${this.toolPrefix}_${++this.toolSeq}`;
     return new Promise((resolve, reject) => {
       this.parked.set(id, { ...call, resolve, reject });
       this.events.push({ kind: "tool_use", id, name: call.name, input: call.arguments || {} });
@@ -455,22 +457,34 @@ export class AgyAcpSession {
   }
 
   deliverToolResults(messages) {
-    const ready = (messages || []).filter((m) => m?.role === "tool" && m.tool_use_id && this.parked.has(m.tool_use_id));
+    const list = messages || [];
+    // Deduplicate by tool_use_id keeping the newest tool message so a recreated or resumed
+    // session never delivers a stale result or crashes on a duplicate parked lookup.
+    const latestById = new Map();
+    for (const m of list) {
+      if (m?.role === "tool" && m.tool_use_id && this.parked.has(m.tool_use_id)) {
+        latestById.set(m.tool_use_id, m);
+      }
+    }
+    const ready = [...latestById.values()];
     // The prompt is still running, so a message sent meanwhile can only reach the model with a tool result.
     const steered = [];
-    for (let i = (messages || []).length - 1; i >= 0 && messages[i]?.role === "user"; i--) steered.unshift(messageText(messages[i]));
+    for (let i = list.length - 1; i >= 0 && list[i]?.role === "user"; i--) steered.unshift(messageText(list[i]));
     const note = steered.filter(Boolean).join("\n\n");
+    let delivered = 0;
     ready.forEach((m, i) => {
       const entry = this.parked.get(m.tool_use_id);
+      if (!entry) return;
       this.parked.delete(m.tool_use_id);
+      delivered += 1;
       const text = String(m.content ?? "");
       entry.resolve({
         text: note && i === ready.length - 1 ? `${text}\n\n[New message from the user while you were working]\n${note}` : text,
         isError: Boolean(m.is_error),
       });
     });
-    if (ready.length > 0) this._touchRequests();
-    return ready.length;
+    if (delivered > 0) this._touchRequests();
+    return delivered;
   }
 
   async waitUntilReady(signal) {
