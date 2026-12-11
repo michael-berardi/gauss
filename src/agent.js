@@ -9,6 +9,7 @@ import { compactDeterministic, compactOverflow } from "./compact.js";
 import { addTurnUsage, emptyUsage, formatMeterLine } from "./meter.js";
 import { DEFAULT_CONTEXT_WINDOW, lookupModelContextWindow, recordLearnedContextWindow } from "./model-context.js";
 import { sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
+import { finishGuardSettings, finishVerdict, normalizeTodos, todosOfDetails, todosOfPhases, usageTokensOf } from "./finish-guard.js";
 import { toolText } from "./providers/content.js";
 
 /**
@@ -142,6 +143,8 @@ export class GaussAgent {
     transformContext = null,
     resolveTurn = null,
     onProviderError = null,
+    finishGuard,
+    getTodos = null,
   }) {
     this.provider = provider;
     this.model = model;
@@ -184,6 +187,13 @@ export class GaussAgent {
     this.transformContext = transformContext;
     this.resolveTurn = resolveTurn;
     this.onProviderError = onProviderError;
+    // Finish guard: on by default; `finishGuard: false | { enabled, maxPushes, message }`,
+    // `getTodos()` (or `finishGuard.getTodos`) as the host todo source, GAUSS_FINISH_GUARD=0 opts out.
+    this.finishGuard = finishGuardSettings(finishGuard, env);
+    this._getTodos = typeof getTodos === "function" ? getTodos
+      : (finishGuard && typeof finishGuard === "object" && typeof finishGuard.getTodos === "function" ? finishGuard.getTodos : null);
+    this.finishGuardPushes = 0;
+    this._finishTodos = [];
 
     if (this.persistSession) {
       mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
@@ -198,6 +208,8 @@ export class GaussAgent {
     this._lastCompactionMsgCount = 0;
     this.pendingNotes = [];
     this.steeredQueue = [];
+    this.finishGuardPushes = 0;
+    this._finishTodos = [];
     this.activeAbort = null;
     this.startedAt = Date.now();
   }
@@ -461,6 +473,12 @@ export class GaussAgent {
     let lastStopReason = "end_turn";
     let answered = false;
     let recoveries = 0;
+    // Finish guard state: reset per operator prompt (per runTurn).
+    let finishGuardPushes = 0;
+    this.finishGuardPushes = 0;
+    let pushedText = "";
+    let trackedTodos = [];
+    this._finishTodos = trackedTodos;
 
     // A stopped turn that got no reply leaves no trace, so the next prompt never carries out the cancelled request; any
     // other ending only needs its tool calls paired. The message is found by identity (or its timestamp, once an adopted
@@ -480,6 +498,7 @@ export class GaussAgent {
       messages: this.transcript.messages,
       aborted: true,
       stopReason: "aborted",
+      finishGuardPushes,
       model: lastModel,
       provider: lastProvider,
     });
@@ -705,6 +724,55 @@ export class GaussAgent {
             this._saveTranscript({ good: true });
             continue;
           }
+          // Finish guard at the no-tool completion point: block, enqueue the verdict
+          // reason via pendingNotes, and continue (bounded by maxPushes and maxTurns).
+          if (this.finishGuard.enabled && !activeSignal.aborted) {
+            let guardTodos = trackedTodos;
+            if (this._getTodos) {
+              try {
+                const got = await this._getTodos();
+                const normalized = normalizeTodos(got) ?? todosOfDetails(got);
+                if (normalized) guardTodos = normalized;
+              } catch { /* a failing host callback never traps the turn */ }
+            }
+            const replyTokens = usageTokensOf(response.usage);
+            // Thinking/tool parts show the model ran, so a generic zero-usage banner is ignored;
+            // explicit status-code banners still count as errors in isErrorTurn.
+            const modelRan = content.some((b) => b && b.type !== "text");
+            const duplicateZeroProgress = Boolean(text.trim()) && text.trim() === pushedText && replyTokens === 0;
+            if (!duplicateZeroProgress) {
+              const verdict = finishVerdict({
+                todos: guardTodos,
+                finalText: text,
+                lastUserText: userText,
+                continuations: finishGuardPushes,
+                maxPushes: this.finishGuard.maxPushes,
+                message: this.finishGuard.message,
+                assistantError: Boolean(response.isError || response.error),
+                lastStopReason,
+                errorMessage: response.errorMessage || (typeof response.error === "string" ? response.error : ""),
+                usageTokens: modelRan ? undefined : replyTokens,
+              });
+              if (verdict.block) {
+                if (step >= this.maxTurns) {
+                  this._saveTranscript({ good: true });
+                  break;
+                }
+                finishGuardPushes += 1;
+                this.finishGuardPushes = finishGuardPushes;
+                pushedText = text.trim();
+                this.pendingNotes.push(verdict.reason);
+                this.onEvent({
+                  type: "finish_guard",
+                  pushes: finishGuardPushes,
+                  finishGuardPushes,
+                  reason: verdict.reason,
+                  maxPushes: this.finishGuard.maxPushes,
+                });
+                continue;
+              }
+            }
+          }
           this._saveTranscript({ good: true });
           this.saveMeta();
           return {
@@ -715,6 +783,7 @@ export class GaussAgent {
             messages: this.transcript.messages,
             aborted: false,
             stopReason: lastStopReason,
+            finishGuardPushes,
             model: assistantMsg.model,
             provider: assistantMsg.provider,
           };
@@ -791,6 +860,15 @@ export class GaussAgent {
         for (let i = 0; i < toolCalls.length; i++) {
           const tc = toolCalls[i];
           const r = allResults[i];
+          // Finish-guard todo tracking: TodoWrite tool inputs, and custom `todo` tool
+          // results carrying details.state.phases / details.todos (any tool's structured
+          // details count; the latest capture wins).
+          if (/^todowrite$/i.test(tc.name || "") && tc.input && typeof tc.input === "object") {
+            const fromInput = normalizeTodos(tc.input.todos) ?? todosOfPhases(tc.input.phases);
+            if (fromInput) { trackedTodos = fromInput; this._finishTodos = trackedTodos; }
+          }
+          const fromDetails = r ? todosOfDetails(r.details) : undefined;
+          if (fromDetails) { trackedTodos = fromDetails; this._finishTodos = trackedTodos; }
           const isLast = i === toolCalls.length - 1;
           const contentText = isLast && meterLine ? `${r.output}\n${meterLine}` : r.output;
           const toolMsg = {
@@ -845,6 +923,7 @@ export class GaussAgent {
         maxTurnsReached: true,
         aborted: false,
         stopReason: lastStopReason,
+        finishGuardPushes,
         model: lastModel,
         provider: lastProvider,
       };

@@ -5,6 +5,7 @@ import {
   requireRoute, saveConfigPatch, sessionsRoot, trustDir,
 } from "./config.js";
 import { describeError } from "./errors.js";
+import { finishGuardSettings } from "./finish-guard.js";
 import { SUPPORTED_PROVIDERS } from "./providers/names.js";
 
 /**
@@ -43,6 +44,8 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
     autoCompact: null,
     workspaceSnapshot: null,
     meter: null,
+    finishGuard: null, // null = config/env default; false = --no-finish-guard; object = explicit opt-in
+    finishGuardMaxPushes: null,
     bare: false,
     trustCwd: false,
     systemPrompt: "",
@@ -170,6 +173,17 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
       case "--no-meter":
         opts.meter = false;
         break;
+      case "--no-finish-guard":
+        opts.finishGuard = false;
+        break;
+      case "--finish-guard":
+        opts.finishGuard = { enabled: true };
+        break;
+      case "--finish-guard-max-pushes": {
+        const n = Number(next());
+        opts.finishGuardMaxPushes = Number.isInteger(n) && n >= 0 ? Math.min(n, 20) : null;
+        break;
+      }
       case "--bare":
       case "--no-context-files":
         opts.bare = true;
@@ -268,6 +282,8 @@ Options:
   --auto-compact              Enable automatic zero-cost deterministic compaction
   --no-snapshot               Disable turn-1 workspace directory header
   --no-meter                  Disable per-turn context/cost meter line
+  --no-finish-guard         Disable the finish guard (GAUSS_FINISH_GUARD=0 also works)
+  --finish-guard-max-pushes <N>  Max finish-guard pushes per prompt (default 3, cap 20)
   --bare                      Ignore workspace AGENTS.md / CLAUDE.md / skills
   --trust-cwd                 Allow workspace context files for this run
 
@@ -477,6 +493,14 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     config: cfg,
     env,
   });
+  // CLI flags override config; the env opt-out (GAUSS_FINISH_GUARD=0|...) still wins last.
+  const finishGuard = (() => {
+    const base = { ...(cfg.finishGuard || {}) };
+    if (opts.finishGuard === false) base.enabled = false;
+    else if (opts.finishGuard && typeof opts.finishGuard === "object") Object.assign(base, opts.finishGuard);
+    if (opts.finishGuardMaxPushes != null) base.maxPushes = opts.finishGuardMaxPushes;
+    return finishGuardSettings(base, env);
+  })();
   const resolved = {
     provider: resolvedProvider,
     model: resolvedModel,
@@ -494,6 +518,7 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     autoCompact: opts.autoCompact ?? cfg.autoCompact,
     workspaceSnapshot: opts.workspaceSnapshot ?? cfg.workspaceSnapshot,
     meter: opts.meter ?? cfg.meter,
+    finishGuard,
     config: cfg,
   };
 
@@ -537,6 +562,7 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     autoCompact: resolved.autoCompact,
     workspaceSnapshot: resolved.workspaceSnapshot,
     meter: resolved.meter,
+    finishGuard: resolved.finishGuard,
     rates: cfg.rates,
     env,
     onEvent(ev) {

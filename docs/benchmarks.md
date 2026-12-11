@@ -72,9 +72,9 @@ On Opus Gauss cost less but was slower on average in this run: it took more turn
 
 ---
 
-## 3. Controlled ablation: Gauss vs Microsoft FreeHand design (`h1, h2, h4, h7, h8, h10`)
+## 3. Controlled ablation: Gauss vs a reimplementation of FreeHand's design (not stock FreeHand) (`h1, h2, h4, h7, h8, h10`)
 
-Model: **Claude Sonnet 5.5**, effort `medium`. Both arms ran over the exact same Claude Code turn-relay (`scripts/run-freehand-ablation.mjs` implements FreeHand's ~200-word prompt, mandatory ~180-word `description` parameter on `bash`, sequential `bash -lc`, `$ command` output echo, and no Turn-1 workspace snapshot).
+Model: **Claude Sonnet 5.5**, effort `medium`. This is not stock FreeHand: no installable official release was available, so the ablation reimplements its published design. Both arms ran over the exact same Claude Code turn-relay (`scripts/run-freehand-ablation.mjs` implements FreeHand's ~200-word prompt, mandatory ~180-word `description` parameter on `bash`, sequential `bash -lc`, `$ command` output echo, and no Turn-1 workspace snapshot).
 
 | Harness | Correct | Mean time | Mean cost (list-price) | Cost vs FreeHand design | Time vs FreeHand design | Avg cache write |
 |---|---:|---:|---:|---:|---:|---:|

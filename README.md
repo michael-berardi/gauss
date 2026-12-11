@@ -38,9 +38,9 @@ Cheaper on 19/20 tasks, faster on 9/20.
 
 Cheaper on 6/6 tasks, faster on 2/6.
 
-### Controlled ablation: Gauss vs FreeHand design, 6 hard tasks, Claude Sonnet 5.5 (`medium`)
+### Controlled ablation: Gauss vs a reimplementation of FreeHand's design (not stock FreeHand), 6 hard tasks, Claude Sonnet 5.5 (`medium`)
 
-Both arms ran over the exact same Claude Code relay transport so every delta comes strictly from harness design (prompt/tool schema, Turn-1 snapshot, non-login parallel bash, zero command echo):
+This is not stock FreeHand: no installable official release was available, so `scripts/run-freehand-ablation.mjs` reimplements its published design. Both arms ran over the exact same Claude Code relay transport so every delta comes strictly from harness design (prompt/tool schema, Turn-1 snapshot, non-login parallel bash, zero command echo):
 
 | Harness | Correct | Mean time | Mean cost (list-price) | Cost vs FreeHand design | Time vs FreeHand design | Avg cache write |
 |---|---:|---:|---:|---:|---:|---:|

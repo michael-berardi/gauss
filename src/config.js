@@ -78,6 +78,19 @@ export function loadConfig(env = process.env) {
     workspaceSnapshot: cfg.workspaceSnapshot !== false,
     meter: cfg.meter !== false,
     rates: cfg.rates && typeof cfg.rates === "object" ? cfg.rates : null,
+    // Finish guard settings (on by default); GAUSS_FINISH_GUARD=0|false|off|no opts out.
+    finishGuard: (() => {
+      const raw = cfg.finishGuard;
+      const envOff = /^(0|false|off|no)$/i.test(String(env.GAUSS_FINISH_GUARD ?? "").trim());
+      const enabled = !envOff && raw !== false && (typeof raw !== "object" || raw === null || raw.enabled !== false);
+      const mp = raw && typeof raw === "object" && Number.isInteger(raw.maxPushes) && raw.maxPushes >= 0
+        ? Math.min(raw.maxPushes, 20)
+        : 3;
+      const message = raw && typeof raw === "object" && typeof raw.message === "string" && raw.message.trim()
+        ? raw.message.trim()
+        : undefined;
+      return { enabled, maxPushes: mp, ...(message ? { message } : {}) };
+    })(),
     updates: cfg.updates && typeof cfg.updates === "object" ? cfg.updates : {},
     providers: cfg.providers && typeof cfg.providers === "object" ? cfg.providers : {},
     models: cfg.models && typeof cfg.models === "object" ? cfg.models : {},
