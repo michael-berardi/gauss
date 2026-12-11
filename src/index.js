@@ -112,3 +112,26 @@ export {
   resolveModelContextWindow,
   recordLearnedContextWindow,
 } from "./model-context.js";
+
+export {
+  FINISH_GUARD_MARK,
+  GAUSS_FINISH_GUARD,
+  GAUSS_FINISH_GUARD_ENV,
+  FINISH_GUARD_ENV,
+  FINISH_GUARD_DEFAULT_MAX_PUSHES,
+  FINISH_GUARD_DEFAULT_MESSAGE,
+  openTodos,
+  openWorkPhrases,
+  isExternalBlocker,
+  isOperatorStop,
+  isProviderErrorBanner,
+  isErrorTurn,
+  usageTokensOf,
+  finishGuardSettings,
+  finishVerdict,
+  todosOfPhases,
+  todosOfDetails,
+  normalizeTodos,
+  operatorText,
+  textOf,
+} from "./finish-guard.js";
