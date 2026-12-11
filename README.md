@@ -18,32 +18,38 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 
 ## Benchmark results
 
-All runs were paired and interleaved (alternating arm order per task) on identical fresh fixtures with hidden deterministic checkers from the 20-task coding suite. Cost is list-price token estimation for apples-to-apples comparison.
+Measured 2026-12-11 on Gauss 0.4.2 against Steak Pi 0.50.2. All runs were paired and interleaved (alternating arm order per task) on identical fresh fixtures with hidden deterministic checkers from the 20-task coding suite. Cost is list-price token estimation for apples-to-apples comparison.
 
-### Gauss vs Pi (Steak Pi) — 20 coding tasks (`t1..t8, h1..h12`), Claude Sonnet 5.5 (`medium`)
+### Gauss vs Pi (Steak Pi): 20 coding tasks (`t1..t8, h1..h12`), Claude Sonnet 5.5 (`medium`)
 
-| Harness | Correct | Mean time | Mean cost (list-price) | Cost vs Pi | Time vs Pi | Avg cache write |
+| Harness | Correct | Mean time | Mean cost (list-price) | Cost vs Steak Pi | Time vs Steak Pi | Avg cache write |
 |---|---:|---:|---:|---:|---:|---:|
-| Pi (Steak Pi) | 20/20 | 14.70 s | $0.02082 | 1.000× | 1.000× | 5,667 tok |
-| **Gauss** | **20/20** | **9.70 s** | **$0.00929** | **0.446× (−55.4%)** | **0.660× (−34.0%)** | **1,359 tok** |
+| Steak Pi | 20/20 | 14.46 s | $0.02209 | 1.000× | 1.000× | 6,091 tok |
+| **Gauss** | **20/20** | **14.91 s** | **$0.00964** | **0.436× (-56.4%)** | **1.031× (+3.1%)** | **1,329 tok** |
 
-### Gauss vs Pi (Steak Pi) — Frontier model, 6 hard tasks (`h1, h2, h4, h7, h8, h10`), Claude Opus 5.5 (`high`)
+Cheaper on 19/20 tasks, faster on 9/20.
 
-| Harness | Correct | Mean time | Mean cost (list-price) | Cost vs Pi | Time vs Pi | Avg cache write |
+### Gauss vs Pi (Steak Pi): frontier model, 6 hard tasks (`h1, h2, h4, h7, h8, h10`), Claude Opus 5.5 (`high`)
+
+| Harness | Correct | Mean time | Mean cost (list-price) | Cost vs Steak Pi | Time vs Steak Pi | Avg cache write |
 |---|---:|---:|---:|---:|---:|---:|
-| Pi (Steak Pi) | 6/6 | 22.86 s | $0.30905 | 1.000× | 1.000× | 11,422 tok |
-| **Gauss** | **6/6** | **16.34 s** | **$0.14000** | **0.453× (−54.7%)** | **0.715× (−28.5%)** | **2,284 tok** |
+| Steak Pi | 6/6 | 15.14 s | $0.29627 | 1.000× | 1.000× | 11,194 tok |
+| **Gauss** | **6/6** | **19.31 s** | **$0.16525** | **0.558× (-44.2%)** | **1.276× (+27.6%)** | **2,633 tok** |
 
-### Controlled ablation: Gauss vs FreeHand design — 6 hard tasks (`h1, h2, h4, h7, h8, h10`), Claude Sonnet 5.5 (`medium`)
+Cheaper on 6/6 tasks, faster on 2/6.
+
+### Controlled ablation: Gauss vs FreeHand design, 6 hard tasks, Claude Sonnet 5.5 (`medium`)
 
 Both arms ran over the exact same Claude Code relay transport so every delta comes strictly from harness design (prompt/tool schema, Turn-1 snapshot, non-login parallel bash, zero command echo):
 
-| Harness design | Correct | Mean time | Mean cost | Cost delta | Time delta | Avg cache write |
+| Harness | Correct | Mean time | Mean cost (list-price) | Cost vs FreeHand design | Time vs FreeHand design | Avg cache write |
 |---|---:|---:|---:|---:|---:|---:|
-| FreeHand design | 6/6 | 11.98 s | $0.01476 | baseline | baseline | 2,378 tok |
-| **Gauss** | **6/6** | **10.35 s** | **$0.01224** | **−17.1%** | **−13.6%** | **1,579 tok** |
+| FreeHand design | 6/6 | 17.51 s | $0.01724 | 1.000× | 1.000× | 2,779 tok |
+| **Gauss** | **6/6** | **14.51 s** | **$0.01374** | **0.797× (-20.3%)** | **0.829× (-17.1%)** | **1,774 tok** |
 
-Full per-task breakdowns and reproduction commands: [docs/benchmarks.md](docs/benchmarks.md).
+Cheaper on 5/6 tasks, faster on 5/6.
+
+Time on a shared subscription route is noisy (the Sonnet suite measured 0.66× Steak Pi's time on 2026-12-09 and 1.03× today); the cost ratio reproduced. Full per-task breakdowns and reproduction commands: [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Install
 
