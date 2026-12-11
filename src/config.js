@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
  * every route is explicitly supplied by the user via CLI flags, env, or config.json.
  */
 
+export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+
 export function gaussConfigDir(env = process.env) {
   if (env.GAUSS_CONFIG_DIR?.trim()) return resolve(env.GAUSS_CONFIG_DIR.trim());
   const xdg = env.XDG_CONFIG_HOME?.trim();
@@ -65,7 +67,7 @@ export function loadConfig(env = process.env) {
     baseUrl: env.GAUSS_BASE_URL?.trim() || cfg.baseUrl || "",
     apiKeyEnv: env.GAUSS_API_KEY_ENV?.trim() || cfg.apiKeyEnv || "",
     maxOutputTokens: Number(env.GAUSS_MAX_OUTPUT_TOKENS || cfg.maxOutputTokens || 16384),
-    contextWindow: Number(env.GAUSS_CONTEXT_WINDOW || cfg.contextWindow || 200000),
+    contextWindow: Number(env.GAUSS_CONTEXT_WINDOW || cfg.contextWindow || DEFAULT_CONTEXT_WINDOW),
     explicitContextWindow: Boolean(env.GAUSS_CONTEXT_WINDOW || cfg.contextWindow),
     bashTimeoutS: Number(env.GAUSS_BASH_TIMEOUT_S || cfg.bashTimeoutS || 120),
     maxOutputChars: Number(env.GAUSS_MAX_OUTPUT_CHARS || cfg.maxOutputChars || 12000),
@@ -78,6 +80,7 @@ export function loadConfig(env = process.env) {
     rates: cfg.rates && typeof cfg.rates === "object" ? cfg.rates : null,
     updates: cfg.updates && typeof cfg.updates === "object" ? cfg.updates : {},
     providers: cfg.providers && typeof cfg.providers === "object" ? cfg.providers : {},
+    models: cfg.models && typeof cfg.models === "object" ? cfg.models : {},
   };
 }
 

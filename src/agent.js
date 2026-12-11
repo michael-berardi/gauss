@@ -7,6 +7,7 @@ import { runBashBatch, runBashTool } from "./tool-bash.js";
 import { TranscriptStore, estimateTokens } from "./transcript.js";
 import { compactDeterministic, compactOverflow } from "./compact.js";
 import { addTurnUsage, emptyUsage, formatMeterLine } from "./meter.js";
+import { DEFAULT_CONTEXT_WINDOW, lookupModelContextWindow, recordLearnedContextWindow } from "./model-context.js";
 import { sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
 import { toolText } from "./providers/content.js";
 
@@ -160,7 +161,10 @@ export class GaussAgent {
     // A window the host passes is its budget: what a provider reports may lower it, never raise it. `explicitContextWindow`
     // says otherwise: true pins the window, false makes it only a default.
     const hostWindow = Number(contextWindow) > 0 ? Number(contextWindow) : 0;
-    this.contextWindow = hostWindow || 200000;
+    const onFileWindow = hostWindow
+      ? 0
+      : lookupModelContextWindow({ provider: provider?.name, model, effort, env });
+    this.contextWindow = hostWindow || onFileWindow || DEFAULT_CONTEXT_WINDOW;
     this.explicitContextWindow = Boolean(explicitContextWindow);
     this._contextBudget = hostWindow && explicitContextWindow === undefined ? hostWindow : Infinity;
     this.bashTimeoutS = bashTimeoutS;
@@ -198,10 +202,15 @@ export class GaussAgent {
     this.startedAt = Date.now();
   }
 
-  _adoptContextWindow(reported) {
+  _adoptContextWindow(reported, { providerName = "", model = "" } = {}) {
     const n = Number(reported || 0);
     if (!Number.isFinite(n) || n <= 0) return;
     if (!this.explicitContextWindow) this.contextWindow = Math.min(Math.floor(n), this._contextBudget);
+    if (!this.explicitContextWindow && this.persistSession && providerName && model) {
+      try {
+        recordLearnedContextWindow({ provider: providerName, model, contextWindow: Math.floor(n), env: this.env });
+      } catch { /* read-only or restricted cache dir must never fail a turn */ }
+    }
   }
 
   _compactionCooledDown(localTokens) {
@@ -646,7 +655,10 @@ export class GaussAgent {
         }
 
         this.transcript.markAccepted();
-        this._adoptContextWindow(response.usage?.contextWindow || stepProvider?.contextWindow);
+        this._adoptContextWindow(response.usage?.contextWindow || stepProvider?.contextWindow, {
+          providerName: lastProvider,
+          model: lastModel,
+        });
         // A price the provider reports replaces the one computed from `rates`; the two are never added up.
         const turnUsage = response.usage || {};
         const accounted = addTurnUsage(

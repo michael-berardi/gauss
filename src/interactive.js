@@ -7,6 +7,7 @@ import { describeError } from "./errors.js";
 import { fmtCount } from "./meter.js";
 import { fmtTokens } from "./tui/term.js";
 import { SnapshotManager } from "./snapshot.js";
+import { DEFAULT_CONTEXT_WINDOW, resolveModelContextWindow } from "./model-context.js";
 import { createProvider } from "./providers/index.js";
 import { openUiTranscript } from "./ui-transcript.js";
 import { GaussTui, SLASH_COMMANDS } from "./tui/app.js";
@@ -151,7 +152,18 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         agent.provider = next;
         agent.model = newModel;
         if (newEffort !== undefined) agent.effort = newEffort;
-        if (opts.contextWindow > 0) agent.contextWindow = opts.contextWindow; // not what the previous model reported
+        const nextWindow = resolveModelContextWindow({
+          provider: newProv,
+          model: newModel,
+          effort: agent.effort,
+          baseUrl: (own && opts.baseUrl) || undefined,
+          explicit: opts.explicitContextWindow ? opts.contextWindow : null,
+          config: opts.config,
+          fallback: opts.contextWindow > 0 ? opts.contextWindow : DEFAULT_CONTEXT_WINDOW,
+          env,
+        });
+        agent.contextWindow = nextWindow.contextWindow;
+        agent.explicitContextWindow = nextWindow.explicit;
         model.name = newModel;
         model.effort = agent.effort;
         tui.plain(`switched to ${agent.provider.name}/${agent.model}${agent.effort ? ` (${agent.effort})` : ""}`);
