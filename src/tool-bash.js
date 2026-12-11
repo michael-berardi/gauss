@@ -115,12 +115,27 @@ export async function runBashTool(args, opts = {}) {
   }
 }
 
+function formatTimeoutSeconds(seconds) {
+  return String(Math.round(seconds * 100) / 100);
+}
+
+function formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS, requestedTimeoutS, expiredBeforeStart = false }) {
+  const limitLabel = maxTimeoutS > 0 ? `${formatTimeoutSeconds(maxTimeoutS)}s` : `${formatTimeoutSeconds(effectiveTimeoutS)}s`;
+  const reqNote = requestedTimeoutS > effectiveTimeoutS ? ` (requested ${requestedTimeoutS}s)` : "";
+  if (expiredBeforeStart) {
+    return `[tool deadline ${limitLabel}${reqNote}: single-call tool deadline was already reached before this command started. Run long work detached (\`nohup CMD > LOG 2>&1 &\`) and poll its log/PID instead of waiting in one bash call.]`;
+  }
+  return `[tool deadline ${limitLabel}${reqNote}: command exceeded the single-call tool deadline and was stopped to avoid wedging the tool bridge. Run long work detached (\`nohup CMD > LOG 2>&1 &\`) and poll its log/PID instead of waiting in one bash call.]`;
+}
+
 async function runBash(args, {
   cwd,
   outDir,
   turn = 1,
   callIndex = 0,
   defaultTimeoutS = DEFAULT_TIMEOUT_S,
+  maxTimeoutS = 0,
+  deadlineAt = 0,
   maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS,
   sessionDir = "",
   transcriptPath = "",
@@ -132,11 +147,30 @@ async function runBash(args, {
   if (checked.error) {
     return { output: checked.error, exitCode: 2, timedOut: false, durationMs: 0, outPath: "", isError: true };
   }
-  const { command, timeoutS } = checked;
+  const { command, timeoutS: requestedTimeoutS } = checked;
   // Already stopped: a command that is started and then killed may still have done its work.
   if (signal?.aborted) {
     return { output: "[cancelled]", exitCode: 130, timedOut: false, durationMs: 0, outPath: "", isError: true, cancelled: true };
   }
+
+  const capMsFromMax = Number.isFinite(maxTimeoutS) && maxTimeoutS > 0 ? maxTimeoutS * 1000 : Infinity;
+  const capMsFromDeadline = Number.isFinite(deadlineAt) && deadlineAt > 0 ? deadlineAt - Date.now() : Infinity;
+  const capMs = Math.min(capMsFromMax, capMsFromDeadline);
+  const hasCap = capMs < Infinity;
+  if (hasCap && capMs <= 0) {
+    return {
+      output: formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS: 0, requestedTimeoutS, expiredBeforeStart: true }),
+      exitCode: 124,
+      timedOut: true,
+      durationMs: 0,
+      outPath: "",
+      isError: true,
+    };
+  }
+  const requestedMs = requestedTimeoutS * 1000;
+  const effectiveMs = hasCap ? Math.min(requestedMs, capMs) : requestedMs;
+  const clampedByCap = hasCap && capMs <= requestedMs;
+  const timeoutS = Number(formatTimeoutSeconds(effectiveMs / 1000));
 
   mkdirSync(cwd, { recursive: true });
   let outPath = "";
@@ -216,7 +250,7 @@ async function runBash(args, {
     const timer = setTimeout(() => {
       timedOut = true;
       killProcessGroup(child.pid, "SIGKILL");
-    }, timeoutS * 1000);
+    }, Math.max(1, Math.floor(effectiveMs)));
     timer.unref?.();
 
     const onAbort = () => {
@@ -286,6 +320,9 @@ async function runBash(args, {
         }
         const exitCode = code ?? (timedOut ? 124 : 1);
         let output = formatToolOutput(raw, { maxChars: maxOutputChars, outPath, exitCode, timedOut, timeoutS, durationMs });
+        if (timedOut && clampedByCap) {
+          output += `\n${formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS: timeoutS, requestedTimeoutS })}`;
+        }
         if (held && !timedOut) output += `\n[a background process is still running${outPath ? `; its further output goes to ${outPath}` : ""}]`;
         resolve({ output, exitCode, timedOut, durationMs, outPath, isError: exitCode !== 0 || timedOut });
       };
@@ -298,7 +335,7 @@ async function runBash(args, {
     child.once("error", (err) => finish(127, `bash spawn error: ${err.message}`));
     child.once("exit", (code) => {
       shellExit = { code };
-      drainUntil = performance.now() + DRAIN_MAX_MS;
+      drainUntil = performance.now() + (timedOut ? Math.min(DRAIN_MAX_MS, 250) : DRAIN_MAX_MS);
       armDrain();
     });
     child.once("close", (code) => {
@@ -316,17 +353,23 @@ async function runBash(args, {
  */
 export async function runBashBatch(calls, opts = {}) {
   const maxConcurrency = Math.max(1, Number(opts.maxConcurrency || 6));
+  const callOpts = (c, idx) => ({
+    ...opts,
+    ...(c?.deadlineAt ? { deadlineAt: c.deadlineAt } : {}),
+    ...(c?.maxTimeoutS ? { maxTimeoutS: c.maxTimeoutS } : {}),
+    callIndex: idx,
+  });
   if (calls.length <= 1) {
     if (!calls.length) return [];
     const c = calls[0];
-    return [await runBashTool(c.args, { ...opts, callIndex: 0 })];
+    return [await runBashTool(c.args, callOpts(c, 0))];
   }
   const results = new Array(calls.length);
   let cursor = 0;
   async function worker() {
     while (cursor < calls.length) {
       const idx = cursor++;
-      results[idx] = await runBashTool(calls[idx].args, { ...opts, callIndex: idx });
+      results[idx] = await runBashTool(calls[idx].args, callOpts(calls[idx], idx));
     }
   }
   const workers = Array.from({ length: Math.min(maxConcurrency, calls.length) }, () => worker());
