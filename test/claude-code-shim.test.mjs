@@ -91,8 +91,11 @@ for await (const line of rl) {
 `);
   chmodSync(fakeClaude, 0o755);
 
+  // Both simulated clients use the loopback fixture exclusively, independent of installed plan accounts.
+  const clients = [];
   try {
-    const provider = createClaudeCodeProvider({ command: fakeClaude, upstreamBase: upstreamUrl, env: { PATH: process.env.PATH } });
+    const provider = createClaudeCodeProvider({ accountRouter: null, command: fakeClaude, upstreamBase: upstreamUrl, env: { PATH: process.env.PATH } });
+    clients.push(provider);
     const agent = new GaussAgent({ provider, model: "test-claude", cwd: dir, sessionDir: join(dir, "sess") });
     const res = await agent.runTurn("Run echo shim-ok");
     await agent.close();
@@ -111,16 +114,18 @@ for await (const line of rl) {
     // Verify usage-credit overage guard fails closed
     upstreamCalls = 1;
     const overageProv = createClaudeCodeProvider({
+      accountRouter: null,
       command: fakeClaude,
       upstreamBase: upstreamUrl,
       env: { PATH: process.env.PATH, FAKE_OVERAGE: "1" },
     });
+    clients.push(overageProv);
     await assert.rejects(
       () => overageProv.complete({ systemPrompt: "s", messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], model: "m" }),
       /overage/i,
     );
-    await overageProv.close();
   } finally {
+    await Promise.allSettled(clients.map(client => client.close()));
     await new Promise((r) => upstream.close(r));
     rmSync(dir, { recursive: true, force: true });
   }
