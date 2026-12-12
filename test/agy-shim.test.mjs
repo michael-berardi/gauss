@@ -153,13 +153,18 @@ for await (const line of rl) {
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
   } else if (msg.method === "session/new") {
     mcp = msg.params.mcpServers[0];
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-cancel", configOptions: [] } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-cancel", configOptions: [
+          { id: "model", category: "model", currentValue: "test-agy-model", options: [{ value: "test-agy-model", name: "Test Agy Model" }] },
+          { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+        ] } });
   } else if (msg.method === "session/cancel") {
     if (activePromptId !== null) {
       const id = activePromptId;
       activePromptId = null;
       setTimeout(() => send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } }), 40);
     }
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } else if (msg.method === "session/prompt") {
     promptCount += 1;
     if (promptCount === 1) {
@@ -242,7 +247,12 @@ for await (const line of rl) {
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
   } else if (msg.method === "session/new") {
     mcp = msg.params.mcpServers[0];
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-r", configOptions: [] } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-r", configOptions: [
+          { id: "model", category: "model", currentValue: "test-agy-model", options: [{ value: "test-agy-model", name: "Test Agy Model" }] },
+          { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+        ] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } else if (msg.method === "session/prompt") {
     calls += 1;
     const headers = { "content-type": "application/json", [mcp.headers[0].name]: mcp.headers[0].value };
@@ -347,7 +357,12 @@ for await (const line of rl) {
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
   } else if (msg.method === "session/new") {
     mcp = msg.params.mcpServers[0];
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-clamp", configOptions: [] } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-clamp", configOptions: [
+          { id: "model", category: "model", currentValue: "test-agy-model", options: [{ value: "test-agy-model", name: "Test Agy Model" }] },
+          { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+        ] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } else if (msg.method === "session/prompt") {
     const first = await callMcp(1, { command: "sleep 10", timeout_s: 30 });
     const hasHint = /nohup/i.test(first) && /poll/i.test(first) && /requested 30s/i.test(first);
@@ -409,7 +424,12 @@ for await (const line of rl) {
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
   } else if (msg.method === "session/new") {
     mcp = msg.params.mcpServers[0];
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-rec-" + spawnNum, configOptions: [] } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-rec-" + spawnNum, configOptions: [
+          { id: "model", category: "model", currentValue: "test-agy-model", options: [{ value: "test-agy-model", name: "Test Agy Model" }] },
+          { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+        ] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } else if (msg.method === "session/prompt") {
     const promptText = msg.params?.prompt?.[0]?.text || "";
     const cur = JSON.parse(readFileSync(stateFile, "utf8"));
@@ -502,7 +522,12 @@ for await (const line of rl) {
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
   } else if (msg.method === "session/new") {
     mcp = msg.params.mcpServers[0];
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-upd-" + spawnNum, configOptions: [] } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-upd-" + spawnNum, configOptions: [
+          { id: "model", category: "model", currentValue: "test-agy-model", options: [{ value: "test-agy-model", name: "Test Agy Model" }] },
+          { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+        ] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } else if (msg.method === "session/prompt") {
     const headers = { "content-type": "application/json", [mcp.headers[0].name]: mcp.headers[0].value };
     if (spawnNum === 1) {

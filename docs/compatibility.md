@@ -50,6 +50,12 @@ Supported Claude Code flags include `-p/--print`, `--model`, `--effort`, `--outp
 
 Set `GAUSS_AGY_TRANSPORT=headless` to use `agy -p --input-format stream-json --output-format stream-json` instead of ACP. Gauss never passes `--dangerously-skip-permissions`.
 
+### Models, effort and the Gemini usage meter
+
+- `agy models` is the only source of model ids: Gauss hard-codes none. Each id is split into its ACP base id and trailing thought level (`low|medium|high|xhigh|minimal|max`), so `gauss models` shows one line per base model with the efforts it offers. Claude models served by the Google subscription are displayed as `Claude ... (Gemini)` to tell them apart from a Claude Code subscription login.
+- Over ACP the model option offers base ids and `thought_level` is a separate option: Gauss sends `<base>-<effort>` as base + effort, re-picks the effort after a model switch (a new model can reset the thought level), and refuses with a named `AgySelectionError` (`AGY_MODEL_NOT_OFFERED` / `AGY_EFFORT_NOT_OFFERED`) rather than letting agy run its default model.
+- `gauss usage` (or `gauss doctor`) reads `agy usage`, which is offline and spends no quota, and reports it as one meter named **Gemini** with the provider's own buckets (`Gemini Models`, `Claude and GPT models`) and their weekly / 5-hour windows, remaining percentage and reset time. It is deliberately separate from the Claude Code subscription meters: all of it is quota of the one Google/Antigravity subscription.
+
 ### Drop-in CLI usage (`gauss-agy`)
 
 ```sh

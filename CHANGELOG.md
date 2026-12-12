@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.5.0] - 2026-12-11
+
+### Added
+- `gauss models [--json]`: lists the models the local `agy` login offers from `agy models`, grouped by ACP base model with the thought levels each one supports. Claude models served by the Google/Antigravity subscription are displayed as `Claude ... (Gemini)` so they are never confused with a Claude Code subscription login.
+- `gauss usage [--json]`: parses `agy usage` into a separate **Gemini** subscription meter (the provider's `Gemini Models` and `Claude and GPT models` buckets with their weekly / 5-hour windows, remaining percentage and reset time), kept apart from Claude Code subscription meters. `gauss doctor` now shows the same meter and the agy model count.
+- Public exports `parseAgyModels`, `listAgyModelCatalog`, `groupAgyModels`, `AGY_EFFORT_LEVELS`, `parseAgyUsage`, `readAgyUsage`, `formatAgyUsageMeters`, `AGY_METER_ID` and `AGY_METER_LABEL`.
+
+### Fixed
+- Antigravity ACP model selection now maps an effort-suffixed id (`<base>-<effort>`) to the session's base model option plus its separate `thought_level` option, re-picks effort after a model switch, and refuses an unoffered model or effort with a named `AgySelectionError` (`AGY_MODEL_NOT_OFFERED` / `AGY_EFFORT_NOT_OFFERED`) instead of letting agy silently run its default Gemini model.
+
 ## [0.4.7] - 2026-12-11
 
 ### Fixed

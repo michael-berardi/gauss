@@ -596,7 +596,8 @@ const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }
 for await (const line of createInterface({ input: process.stdin })) {
   const m = JSON.parse(line);
   if (m.method === "initialize") send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
-  else if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s" } });
+  else if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s", configOptions: [{ id: "model", category: "model", currentValue: "m", options: [{ value: "m" }] }] } });
+  else if (m.method === "session/set_config_option") send({ id: m.id, result: {} });
   else if (m.method === "session/prompt") {
     const asked = m.params.prompt[0].text;
     if (asked === "die") process.exit(3);
@@ -622,7 +623,8 @@ const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }
 for await (const line of createInterface({ input: process.stdin })) {
   const m = JSON.parse(line);
   if (m.method === "initialize") send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
-  else if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s" } });
+  else if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s", configOptions: [{ id: "model", category: "model", currentValue: "m", options: [{ value: "m" }] }] } });
+  else if (m.method === "session/set_config_option") send({ id: m.id, result: {} });
   else if (m.method === "session/prompt") {
     send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: readFileSync(".agents/agents/gauss-bridge/agent.md", "utf8") } } } });
     send({ id: m.id, result: { stopReason: "end_turn" } });
@@ -644,7 +646,8 @@ let mcp;
 for await (const line of createInterface({ input: process.stdin })) {
   const m = JSON.parse(line);
   if (m.method === "initialize") send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
-  else if (m.method === "session/new") { mcp = m.params.mcpServers[0]; send({ id: m.id, result: { sessionId: "s" } }); }
+  else if (m.method === "session/new") { mcp = m.params.mcpServers[0]; send({ id: m.id, result: { sessionId: "s", configOptions: [{ id: "model", category: "model", currentValue: "m", options: [{ value: "m" }] }] } }); }
+  else if (m.method === "session/set_config_option") send({ id: m.id, result: {} });
   else if (m.method === "session/prompt") {
     const asked = m.params.prompt[0].text;
     if (asked === "slow") fetch(mcp.url, { method: "POST", headers: { [mcp.headers[0].name]: mcp.headers[0].value }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "act", arguments: {} } }) }).catch(() => {});

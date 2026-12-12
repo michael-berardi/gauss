@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { createMcpBridge, MCP_SERVER_NAME } from "./mcp-bridge.js";
 import { messageText } from "./text.js";
+import { AGY_EFFORT_LEVELS } from "./models.js";
 
 export { messageText };
 
@@ -133,7 +134,10 @@ function parseContextWindow(options) {
 }
 
 function parseConfigOptions(options) {
-  const out = { modelOptionId: null, effortOptionId: null, models: [], efforts: [], contextWindow: parseContextWindow(options) };
+  const out = {
+    modelOptionId: null, effortOptionId: null, models: [], efforts: [],
+    modelCurrent: "", effortCurrent: "", contextWindow: parseContextWindow(options),
+  };
   for (const opt of Array.isArray(options) ? options : []) {
     const id = String(opt?.id || "");
     const cat = String(opt?.category || "").toLowerCase();
@@ -148,12 +152,82 @@ function parseConfigOptions(options) {
     if (cat === "model" || id.toLowerCase().includes("model")) {
       out.modelOptionId = id;
       out.models = vals;
+      out.modelCurrent = String(opt?.currentValue ?? "");
     } else if (cat === "thought_level" || cat === "effort" || /effort|reason|think/i.test(id)) {
       out.effortOptionId = id;
       out.efforts = vals;
+      out.effortCurrent = String(opt?.currentValue ?? "");
     }
   }
   return out;
+}
+
+/** A model or effort the ACP session will not run; named so a caller can tell it from a transport failure. */
+export class AgySelectionError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "AgySelectionError";
+    this.code = code;
+  }
+}
+
+function optionValue(entry) {
+  return String(entry?.value ?? entry?.id ?? "");
+}
+
+function matchOption(list, wanted) {
+  const lower = String(wanted).toLowerCase();
+  return list.find((o) => optionValue(o).toLowerCase() === lower);
+}
+
+/**
+ * Resolve a requested model against the ACP session's offered model option values.
+ *
+ * ACP offers BASE model ids and a separate `thought_level` option, so `<base>-<effort>` maps to base + effort.
+ * A model the session does not offer is a named error:
+ * sending it anyway would let agy silently keep its default model.
+ */
+export function acpModelSelection(options, model) {
+  const wanted = String(model || "").trim();
+  if (!wanted) return null;
+  const models = options?.models || [];
+  if (!options?.modelOptionId || models.length === 0) {
+    throw new AgySelectionError("AGY_MODEL_NOT_OFFERED", `agy ACP session offers no model option, so it cannot run model "${wanted}"`);
+  }
+  const exact = matchOption(models, wanted);
+  if (exact) return { value: optionValue(exact), baseId: optionValue(exact), effort: "" };
+  const offeredEfforts = (options.efforts || []).map((e) => optionValue(e).toLowerCase());
+  const levels = [...new Set([...AGY_EFFORT_LEVELS, ...offeredEfforts])].sort((a, b) => b.length - a.length);
+  const lower = wanted.toLowerCase();
+  for (const level of levels) {
+    const suffix = `-${level}`;
+    if (!level || !lower.endsWith(suffix) || wanted.length <= suffix.length) continue;
+    const match = matchOption(models, wanted.slice(0, -suffix.length));
+    if (match) return { value: optionValue(match), baseId: optionValue(match), effort: level };
+  }
+  throw new AgySelectionError(
+    "AGY_MODEL_NOT_OFFERED",
+    `agy does not offer model "${wanted}" in this session (offered: ${models.map(optionValue).join(", ")})`,
+  );
+}
+
+/** Resolve a requested thinking level against the session's `thought_level` option; `off` means the lowest level. */
+export function acpEffortSelection(options, effort) {
+  const wanted = String(effort ?? "").trim().toLowerCase();
+  if (!wanted) return null;
+  const normalized = wanted === "off" || wanted === "none" ? "low" : wanted;
+  const efforts = options?.efforts || [];
+  if (!options?.effortOptionId || efforts.length === 0) {
+    throw new AgySelectionError("AGY_EFFORT_NOT_OFFERED", `agy ACP session offers no thinking level, so it cannot run effort "${effort}"`);
+  }
+  const match = matchOption(efforts, normalized);
+  if (!match) {
+    throw new AgySelectionError(
+      "AGY_EFFORT_NOT_OFFERED",
+      `agy does not offer effort "${effort}" for this model (offered: ${efforts.map(optionValue).join(", ")})`,
+    );
+  }
+  return { value: optionValue(match) };
 }
 
 class AsyncQueue {
@@ -370,11 +444,15 @@ export class AgyAcpSession {
     this.options = parseConfigOptions(created.configOptions);
     if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
 
-    if (this.options.modelOptionId && model) {
+    // Resolve before switching anything: an unsupported model or effort must refuse, never leave agy on its default.
+    const modelSelection = acpModelSelection(this.options, model);
+    const effortBeforeSwitch = this.options.effortCurrent;
+
+    if (modelSelection) {
       const resp = await this._request("session/set_config_option", {
         sessionId: this.sessionId,
         configId: this.options.modelOptionId,
-        value: model,
+        value: modelSelection.value,
       }, { signal });
       if (Array.isArray(resp?.configOptions)) {
         this.options = parseConfigOptions(resp.configOptions);
@@ -382,19 +460,18 @@ export class AgyAcpSession {
       }
     }
 
-    if (this.options.effortOptionId && effort) {
-      const wanted = String(effort).toLowerCase() === "off" ? "low" : String(effort).toLowerCase();
-      const matched = this.options.efforts.find((e) => e.id.toLowerCase() === wanted || String(e.value).toLowerCase() === wanted);
-      if (matched) {
-        const resp = await this._request("session/set_config_option", {
-          sessionId: this.sessionId,
-          configId: this.options.effortOptionId,
-          value: matched.value,
-        }, { signal });
-        if (Array.isArray(resp?.configOptions)) {
-          this.options = parseConfigOptions(resp.configOptions);
-          if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
-        }
+    // Re-pick effort after a model switch (a new model may reset thought_level) and honor an effort suffix.
+    const desiredEffort = effort || modelSelection?.effort || (modelSelection ? effortBeforeSwitch : "");
+    const effortSelection = acpEffortSelection(this.options, desiredEffort);
+    if (effortSelection) {
+      const resp = await this._request("session/set_config_option", {
+        sessionId: this.sessionId,
+        configId: this.options.effortOptionId,
+        value: effortSelection.value,
+      }, { signal });
+      if (Array.isArray(resp?.configOptions)) {
+        this.options = parseConfigOptions(resp.configOptions);
+        if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
       }
     }
   }
