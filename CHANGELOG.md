@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.6.2] - 2026-12-12
+
+### Fixed
+- The macOS and Linux installer checks the downloaded app before replacing the current one. If activation fails, it restores the existing app and launchers.
+
 ## [0.6.1] - 2026-12-12
 
 ### Fixed
