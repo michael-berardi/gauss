@@ -18,7 +18,7 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 
 ## Benchmarks
 
-There is no verified comparison for 0.6.1. The previous run stopped early, and its checker could count incorrect answers as passes. See the [run record and limitations](docs/benchmarks.md).
+There is no current verified comparison. The previous run stopped early, and its checker could count incorrect answers as passes. See the [run record and limitations](docs/benchmarks.md).
 
 ## Install
 
@@ -29,6 +29,8 @@ macOS and Linux:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/gauss/main/scripts/install.sh | sh
 ```
+
+The macOS and Linux installer checks the download before replacing an existing Gauss install and restores the old app if activation fails.
 
 Windows (PowerShell):
 

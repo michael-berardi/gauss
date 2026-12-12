@@ -60,17 +60,88 @@ fi
 mkdir -p "$TMPDIR_WORK/extract"
 tar -xzf "$TMPDIR_WORK/$ARCHIVE" -C "$TMPDIR_WORK/extract"
 
-mkdir -p "$(dirname "$INSTALL_ROOT")" "$BIN_DIR"
-PREV="${INSTALL_ROOT}.previous"
-rm -rf "$PREV"
-if [ -d "$INSTALL_ROOT" ]; then
-  mv "$INSTALL_ROOT" "$PREV"
-fi
-mv "$TMPDIR_WORK/extract/gauss" "$INSTALL_ROOT"
+node - "$TMPDIR_WORK/extract/gauss" "$INSTALL_ROOT" "$BIN_DIR" "${TAG#v}" <<'NODE'
+const fs = require('node:fs');
+const { dirname, join, resolve } = require('node:path');
+const [source, installDir, binDir, version] = process.argv.slice(2).map((arg, i) => i < 3 ? resolve(arg) : arg);
+const bins = ['gauss', 'gauss-claude', 'gauss-agy'];
+const entry = (path) => fs.lstatSync(path, { throwIfNoEntry: false });
+const previous = `${installDir}.previous`;
+const stages = [];
+const moves = [];
+let preserveStages = false;
 
-for b in gauss gauss-claude gauss-agy; do
-  chmod +x "$INSTALL_ROOT/bin/$b"
-  ln -sf "$INSTALL_ROOT/bin/$b" "$BIN_DIR/$b"
-done
+function stage(parent) {
+  const path = fs.mkdtempSync(join(parent, '.gauss-install-'));
+  stages.push(path);
+  return path;
+}
+
+function move(from, to) {
+  // Rename within one filesystem, without mv's implicit “move inside directory” behavior.
+  fs.renameSync(from, to);
+  moves.push([to, from]);
+}
+
+try {
+  const manifest = join(source, 'package.json');
+  const pkg = entry(manifest)?.isFile() ? JSON.parse(fs.readFileSync(manifest, 'utf8')) : {};
+  if (!entry(source)?.isDirectory() || pkg.name !== 'gauss-harness' || pkg.version !== version ||
+      !['bin', 'src'].every(dir => entry(join(source, dir))?.isDirectory()) ||
+      !['src/cli.js', ...bins.map(b => `bin/${b}`)].every(file => entry(join(source, file))?.isFile())) {
+    throw new Error(`archive does not contain a complete Gauss ${version} app`);
+  }
+
+  const installed = entry(installDir);
+  if (installed && !installed.isDirectory()) throw new Error(`install destination is not a directory: ${installDir}`);
+  for (const b of bins) {
+    const link = join(binDir, b);
+    if (entry(link)?.isDirectory()) throw new Error(`launcher destination is a directory: ${link}`);
+  }
+  fs.mkdirSync(dirname(installDir), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  const appStage = stage(dirname(installDir));
+  const binStage = stage(binDir);
+  const candidate = join(appStage, 'app');
+  fs.cpSync(source, candidate, { recursive: true });
+  for (const b of bins) {
+    const file = join(candidate, 'bin', b);
+    fs.chmodSync(file, fs.statSync(file).mode | 0o111);
+    fs.symlinkSync(join(installDir, 'bin', b), join(binStage, b));
+  }
+
+  if (installed) {
+    if (entry(previous)) move(previous, join(appStage, 'old-rollback'));
+    move(installDir, previous);
+  }
+  move(candidate, installDir);
+  for (const b of bins) {
+    const link = join(binDir, b);
+    if (entry(link)) move(link, join(binStage, `old-${b}`));
+    move(join(binStage, b), link);
+  }
+} catch (error) {
+  console.error(`gauss install: ${error.message}`);
+  for (const [from, to] of moves.reverse()) {
+    try {
+      if (entry(to)) throw new Error(`destination is occupied: ${to}`);
+      fs.renameSync(from, to);
+    } catch (rollbackError) {
+      preserveStages = true;
+      console.error(`gauss install: cannot restore ${from} to ${to}: ${rollbackError.message}`);
+    }
+  }
+  process.exitCode = 1;
+} finally {
+  for (const path of stages) {
+    if (preserveStages) {
+      console.error(`gauss install: preserved recovery files in ${path}`);
+      continue;
+    }
+    try { fs.rmSync(path, { recursive: true, force: true }); }
+    catch (error) { console.error(`gauss install: could not clean staging directory ${path}: ${error.message}`); }
+  }
+}
+NODE
 
 echo "Installed gauss $TAG to $INSTALL_ROOT (linked in $BIN_DIR)."
