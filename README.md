@@ -84,6 +84,7 @@ Gauss is provider-neutral and sets no default provider or model. Specify a route
 # Direct APIs
 ANTHROPIC_API_KEY=... gauss --provider anthropic --model <model-id> -p "Fix failing tests"
 OPENAI_API_KEY=...    gauss --provider openai      --model <model-id> -p "Fix failing tests"
+# or, with no key, your ChatGPT plan sign-in from Steak Pi (/login -> OpenAI)
 GEMINI_API_KEY=...    gauss --provider gemini      --model <model-id> -p "Fix failing tests"
 
 # Any OpenAI-compatible endpoint (OpenRouter, local llama.cpp, vLLM, Ollama, LiteLLM)

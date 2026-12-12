@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.5.1] - 2026-12-12
+
+### Added
+- `--provider openai` at `api.openai.com` now falls back to the ChatGPT-subscription sign-in that Steak Pi stores (`openai` OAuth entry in `~/.pi/agent/auth.json`, or `$PI_CODING_AGENT_DIR/auth.json`) when no API key is configured, so a ChatGPT plan can run GPT models in Gauss with no second login. The file must be owner-only; an expired sign-in fails with a named error. The token is read-only, never logged, and never sent to a custom `--base-url`. Public export `readChatGptOAuthKey`.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added

@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createAnthropicProvider } from "../src/providers/anthropic.js";
-import { createOpenAiChatProvider, createOpenAiResponsesProvider } from "../src/providers/openai.js";
+import { createOpenAiChatProvider, createOpenAiResponsesProvider, readChatGptOAuthKey } from "../src/providers/openai.js";
+import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as joinPath } from "node:path";
 import { createGeminiProvider } from "../src/providers/gemini.js";
 import { capCacheBreakpoints, collectCacheBreakpoints } from "../src/providers/cache-control.js";
 import { BASH_TOOL } from "../src/prompt.js";
@@ -149,5 +152,25 @@ test("Gemini provider streams function calls and text", async () => {
     assert.equal(r.usage.cacheRead, 25);
   } finally {
     await srv.close();
+  }
+});
+
+test("ChatGPT sign-in: reads the owner-only Steak Pi openai oauth entry, refuses loose files and expired tokens", () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), "gauss-chatgpt-"));
+  const file = joinPath(dir, "auth.json");
+  const env = { PI_CODING_AGENT_DIR: dir };
+  try {
+    assert.equal(readChatGptOAuthKey(env), "", "no file, no key");
+    writeFileSync(file, JSON.stringify({ openai: { type: "oauth", access: "tok-live", expires: Date.now() + 600_000 } }));
+    chmodSync(file, 0o644);
+    assert.equal(readChatGptOAuthKey(env), "", "group/world-readable store is refused");
+    chmodSync(file, 0o600);
+    assert.equal(readChatGptOAuthKey(env), "tok-live");
+    writeFileSync(file, JSON.stringify({ openai: { type: "api_key", key: "sk-x" } }));
+    assert.equal(readChatGptOAuthKey(env), "", "only oauth entries qualify");
+    writeFileSync(file, JSON.stringify({ openai: { type: "oauth", access: "tok-old", expires: Date.now() - 1000 } }));
+    assert.throws(() => readChatGptOAuthKey(env), /ChatGPT sign-in expired/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
