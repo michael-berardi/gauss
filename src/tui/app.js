@@ -19,7 +19,8 @@ import {
 
 export const SLASH_COMMANDS = Object.freeze([
   ["/help", "show commands and keys"],
-  ["/model", "switch provider/model: /model <provider> <model> [effort]"],
+  ["/model", "list models for your sign-in, or switch: /model [<provider>] <model> [effort]"],
+  ["/login", "sign in with ChatGPT (GPT models on your ChatGPT plan)"],
   ["/context", "context, cache, account and transcript path"],
   ["/compact", "deterministic compaction now (no model call)"],
   ["/undo", "restore the workspace to the previous turn"],
@@ -214,6 +215,10 @@ export class GaussTui {
     this.pasteSeq = 0;
     this.lastCtrlC = 0;
     this.hint = "";
+    this.modelChoices = null; // [{ id, name, efforts }] for /model completion, filled by the session
+    // Selection list (Pi's selector pattern): a titled, filterable list shown under the composer.
+    // Typing filters, Up/Down move, Enter picks, Esc cancels. The composer is untouched while it is open.
+    this.picker = null; // { title, items: [{ label, detail, value }], query, index, resolve }
   }
 
   // ---- geometry ------------------------------------------------------------------------------
@@ -784,11 +789,108 @@ export class GaussTui {
   suggestionRows(w = this.width) {
     const P = this.P;
     const pad = w >= 6 ? "   " : " ";
+    if (this.picker) return this.pickerRows(w);
+    const args = this.argumentSuggestions();
+    if (args) {
+      return args.slice(0, 8).map(([c, d], i) => fitSegs([[pad, ""], [c.padEnd(24), i === 0 ? P.bright : P.muted], [d, P.dim]], w, P.dim));
+    }
     if (!this.buf.startsWith("/") || this.buf.includes(" ") || this.buf.includes("\n")) {
       return this.hint ? [fitSegs([[pad, ""], [this.hint, P.dim]], w, P.dim)] : [];
     }
     const matches = SLASH_COMMANDS.filter(([c]) => c.startsWith(this.buf)).slice(0, 6);
     return matches.map(([c, d], i) => fitSegs([[pad, ""], [c.padEnd(10), i === 0 ? P.bright : P.muted], [d, P.dim]], w, P.dim));
+  }
+
+  /** Show a selection list; resolves with the picked item's `value`, or null when cancelled. */
+  pick({ title, items, initial = 0, empty = "nothing to choose from" }) {
+    if (this.picker) this.picker.resolve(null);
+    return new Promise((resolve) => {
+      this.picker = { title, items, query: "", index: Math.max(0, Math.min(initial, items.length - 1)), resolve, empty };
+      this.schedule();
+    });
+  }
+
+  pickerMatches() {
+    const p = this.picker;
+    if (!p) return [];
+    const q = p.query.trim().toLowerCase();
+    if (!q) return p.items;
+    // Every query word must appear in the label or detail (Pi-style fuzzy-ish filter).
+    const words = q.split(/\s+/);
+    return p.items.filter((it) => {
+      const hay = `${it.label} ${it.detail || ""}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+  }
+
+  closePicker(value) {
+    const p = this.picker;
+    if (!p) return;
+    this.picker = null;
+    this.schedule();
+    p.resolve(value);
+  }
+
+  pickerKey(s, k) {
+    const p = this.picker;
+    const name = k.name;
+    const matches = this.pickerMatches();
+    if (name === "escape" || (k.ctrl && name === "c")) { this.closePicker(null); return; }
+    if (name === "return" || name === "enter") {
+      const it = matches[Math.min(p.index, matches.length - 1)];
+      if (it) this.closePicker(it.value);
+      return;
+    }
+    if (name === "up" || (k.ctrl && name === "p")) { p.index = matches.length ? (p.index - 1 + matches.length) % matches.length : 0; this.schedule(); return; }
+    if (name === "down" || (k.ctrl && name === "n") || name === "tab") { p.index = matches.length ? (p.index + 1) % matches.length : 0; this.schedule(); return; }
+    if (name === "backspace") { p.query = p.query.slice(0, -1); p.index = 0; this.schedule(); return; }
+    if (s && !k.ctrl && !k.meta && s.length === 1 && s >= " ") { p.query += s; p.index = 0; this.schedule(); }
+  }
+
+  pickerRows(w = this.width) {
+    const P = this.P;
+    const p = this.picker;
+    const pad = w >= 6 ? "   " : " ";
+    const matches = this.pickerMatches();
+    const rows = [fitSegs([[pad, ""], [p.title, P.bright], [p.query ? `  ${p.query}` : "  type to filter", p.query ? P.muted : P.dim]], w, P.dim)];
+    if (!matches.length) {
+      rows.push(fitSegs([[pad, ""], [p.items.length ? "no match" : p.empty, P.dim]], w, P.dim));
+    } else {
+      const max = 8;
+      const idx = Math.min(p.index, matches.length - 1);
+      const start = Math.max(0, Math.min(idx - Math.floor(max / 2), matches.length - max));
+      matches.slice(start, start + max).forEach((it, i) => {
+        const on = start + i === idx;
+        rows.push(fitSegs([[pad, ""], [on ? "› " : "  ", on ? P.bright : P.dim], [it.label.padEnd(22), on ? P.bright : P.muted], [it.detail || "", P.dim]], w, P.dim));
+      });
+    }
+    rows.push(fitSegs([[pad, ""], ["↑↓ move · Enter select · Esc cancel", P.dim]], w, P.dim));
+    return rows;
+  }
+
+  /** `/model <partial>` completion from the model list the session last loaded (`this.modelChoices`). */
+  argumentSuggestions() {
+    const m = /^\/model (\S*)$/.exec(this.buf);
+    if (!m || !Array.isArray(this.modelChoices) || !this.modelChoices.length) return null;
+    const want = m[1].toLowerCase();
+    const hits = this.modelChoices.filter((c) => c.id.toLowerCase().startsWith(want) || c.name.toLowerCase().includes(want));
+    return hits.length ? hits.map((c) => [c.id, `${c.name}${c.efforts?.length ? ` · ${c.efforts.join(", ")}` : ""}`]) : null;
+  }
+
+  /** The single command (or model) the buffer would complete to, or null when it is ambiguous or already exact. */
+  completion() {
+    if (this.buf.includes("\n")) return null;
+    const arg = /^\/model (\S+)$/.exec(this.buf);
+    if (arg && Array.isArray(this.modelChoices)) {
+      const want = arg[1].toLowerCase();
+      if (this.modelChoices.some((c) => c.id.toLowerCase() === want)) return null;
+      const hits = this.modelChoices.filter((c) => c.id.toLowerCase().startsWith(want));
+      return hits.length === 1 ? `/model ${hits[0].id}` : null;
+    }
+    if (!this.buf.startsWith("/") || this.buf.includes(" ")) return null;
+    if (SLASH_COMMANDS.some(([c]) => c === this.buf)) return null;
+    const hits = SLASH_COMMANDS.filter(([c]) => c.startsWith(this.buf));
+    return hits.length === 1 ? hits[0][0] : null;
   }
 
   liveActivityRows(w = this.width) {
@@ -1100,6 +1202,7 @@ export class GaussTui {
       else if (s) this.pasteBuf += s;
       return;
     }
+    if (this.picker) { this.pickerKey(s, k); return; }
     if (k.ctrl && name === "c") {
       if (this.busy) { this.onInterrupt(); return; }
       if (this.buf) { this.setBuf(""); this.lastCtrlC = 0; return; }
@@ -1123,10 +1226,20 @@ export class GaussTui {
     if (name === "return" || name === "enter") {
       if (k.meta || k.shift) { this.insert("\n"); return; }
       if (this.buf.endsWith("\\") && this.cur === this.buf.length) { this.setBuf(`${this.buf.slice(0, -1)}\n`); return; }
+      // A partial command with exactly one match runs that command (`/mod` -> `/model`).
+      const completed = this.completion();
+      if (completed) this.setBuf(completed);
       this.submit();
       return;
     }
     if (name === "tab") {
+      const arg = /^\/model (\S*)$/.exec(this.buf);
+      if (arg && Array.isArray(this.modelChoices)) {
+        const want = arg[1].toLowerCase();
+        const m = this.modelChoices.find((c) => c.id.toLowerCase().startsWith(want));
+        if (m) this.setBuf(`/model ${m.id} `);
+        return;
+      }
       if (this.buf.startsWith("/") && !this.buf.includes(" ")) {
         const m = SLASH_COMMANDS.find(([c]) => c.startsWith(this.buf));
         if (m) this.setBuf(`${m[0]} `);

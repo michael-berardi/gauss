@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
@@ -9,6 +10,8 @@ import { fmtTokens } from "./tui/term.js";
 import { SnapshotManager } from "./snapshot.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelContextWindow } from "./model-context.js";
 import { createProvider } from "./providers/index.js";
+import { gaussConfigDir } from "./config.js";
+import { CHATGPT_LOGIN_HINT, listChatGptModels, loginChatGpt, readChatGptCredential } from "./providers/chatgpt-auth.js";
 import { openUiTranscript } from "./ui-transcript.js";
 import { GaussTui, SLASH_COMMANDS } from "./tui/app.js";
 
@@ -18,6 +21,12 @@ import { GaussTui, SLASH_COMMANDS } from "./tui/app.js";
  */
 
 /** Providers that talk to the same kind of endpoint with the same key. */
+function openBrowser(url) {
+  const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+  const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+  try { spawn(cmd, args, { stdio: "ignore", detached: true }).unref(); } catch { /* the URL is printed too */ }
+}
+
 function providerFamily(name) {
   const key = String(name || "").toLowerCase();
   return { "openai-chat": "openai", "openai-compatible": "openai", claude: "claude-code", antigravity: "agy" }[key] || key;
@@ -134,12 +143,101 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         tui.plain(`exported ${file}`);
         return;
       }
+      case "/login": {
+        const choice = await tui.pick({
+          title: "Sign in",
+          items: [
+            { label: "ChatGPT", detail: readChatGptCredential(env) ? "signed in · sign in again" : "GPT models on your ChatGPT plan", value: "chatgpt" },
+            { label: "Claude", detail: "uses your Claude Code login (run `claude` then /login)", value: "claude" },
+            { label: "Gemini", detail: "uses your Antigravity login (run `agy`)", value: "agy" },
+          ],
+        });
+        if (choice === "claude") { tui.plain("Claude runs through your Claude Code login: run `claude`, then /login there."); return; }
+        if (choice === "agy") { tui.plain("Gemini runs through your Antigravity CLI login: run `agy` and sign in there."); return; }
+        if (choice !== "chatgpt") return;
+        tui.plain("Opening your browser to sign in with ChatGPT…");
+        await loginChatGpt({
+          env,
+          configDir: gaussConfigDir(env),
+          notify: (url) => {
+            openBrowser(url);
+            tui.plain(`If the browser did not open, visit:\n${url}`);
+          },
+        });
+        modelCache = null;
+        tui.plain("Signed in with ChatGPT. Type /model to pick a GPT model.");
+        return;
+      }
       case "/model": {
-        if (rest.length < 2) {
-          tui.plain(`current: ${agent.provider.name} / ${agent.model}${agent.effort ? ` (${agent.effort})` : ""}\nusage: /model <provider> <model> [effort]`);
-          return;
+        if (rest.length === 0) {
+          const choices = await loadModelChoices();
+          if (!choices.length) {
+            tui.note(`No models found for your sign-ins: ${CHATGPT_LOGIN_HINT}`, "warning");
+            return;
+          }
+          const current = choices.findIndex((c) => c.provider === providerFamily(agent.provider.name) && c.id === agent.model);
+          const picked = await tui.pick({
+            title: "Select model",
+            initial: current >= 0 ? current : 0,
+            items: choices.map((c) => ({ label: c.name, detail: `${c.provider} · ${c.id}${c.provider === providerFamily(agent.provider.name) && c.id === agent.model ? " · current" : ""}`, value: c })),
+          });
+          if (!picked) return;
+          let effort = agent.effort;
+          if (picked.efforts?.length) {
+            const start = picked.efforts.indexOf(agent.effort);
+            effort = await tui.pick({
+              title: `${picked.name} effort`,
+              initial: start >= 0 ? start : Math.max(0, picked.efforts.indexOf(picked.defaultEffort || "")),
+              items: picked.efforts.map((e) => ({ label: e, detail: e === picked.defaultEffort ? "default" : "", value: e })),
+            });
+            if (effort === null) return;
+          }
+          return switchModel(picked.provider, picked.id, effort);
+        }
+        if (rest.length === 1) {
+          // `/model <id>`: the provider is the one whose catalog lists it.
+          const choices = await loadModelChoices();
+          const hit = choices.find((c) => c.id.toLowerCase() === rest[0].toLowerCase());
+          if (!hit) { tui.note(`No signed-in provider offers ${rest[0]}; type /model to pick from the list.`, "warning"); return; }
+          return switchModel(hit.provider, hit.id, undefined);
         }
         const [newProv, newModel, newEffort] = rest;
+        return switchModel(newProv, newModel, newEffort);
+      }
+      default:
+        tui.note(`Unknown command: ${cmd}. Try /help.`, "warning");
+    }
+  };
+
+  let modelCache = null;
+  /** Models the current sign-ins report: the ChatGPT account catalog (GET /v1/models), the agy catalog, and the current model. */
+  async function loadModelChoices() {
+    if (modelCache && Date.now() - modelCache.at < 5 * 60_000) return modelCache.list;
+    const list = [];
+    if (readChatGptCredential(env)) {
+      try {
+        for (const m of await listChatGptModels({ env })) list.push({ provider: "openai", ...m });
+      } catch (err) {
+        tui.note(`ChatGPT models unavailable: ${describeError(err)}`, "warning");
+      }
+    }
+    try {
+      const { listAgyModelCatalog, groupAgyModels } = await import("./providers/agy/index.js");
+      for (const g of groupAgyModels(listAgyModelCatalog({ command: env.GAUSS_AGY_BIN || "agy", env, timeoutMs: 8000 }))) {
+        list.push({ provider: "agy", id: g.baseId || g.id, name: g.name, efforts: g.efforts || [], defaultEffort: null });
+      }
+    } catch { /* no agy */ }
+    // The model this session runs stays selectable even when no catalog lists it (Claude Code has none).
+    const family = providerFamily(agent.provider.name);
+    if (agent.model && !list.some((c) => c.provider === family && c.id === agent.model)) {
+      list.unshift({ provider: family, id: agent.model, name: agent.model, efforts: [], defaultEffort: null });
+    }
+    modelCache = { at: Date.now(), list };
+    tui.modelChoices = list;
+    return list;
+  }
+
+  async function switchModel(newProv, newModel, newEffort) {
         // The configured endpoint and key belong to the configured provider: another one must not get them.
         const own = providerFamily(newProv) === providerFamily(opts.provider);
         const next = createProvider(newProv, {
@@ -167,12 +265,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         model.name = newModel;
         model.effort = agent.effort;
         tui.plain(`switched to ${agent.provider.name}/${agent.model}${agent.effort ? ` (${agent.effort})` : ""}`);
-        return;
-      }
-      default:
-        tui.note(`Unknown command: ${cmd}. Try /help.`, "warning");
-    }
-  };
+  }
 
   const runTurn = async (line) => {
     ui?.user(line);

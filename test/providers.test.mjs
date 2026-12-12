@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createAnthropicProvider } from "../src/providers/anthropic.js";
 import { createOpenAiChatProvider, createOpenAiResponsesProvider, readChatGptOAuthKey } from "../src/providers/openai.js";
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { parseChatGptModels } from "../src/providers/chatgpt-auth.js";
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync, statSync, existsSync, mkdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
 import { createGeminiProvider } from "../src/providers/gemini.js";
@@ -155,22 +156,69 @@ test("Gemini provider streams function calls and text", async () => {
   }
 });
 
-test("ChatGPT sign-in: reads the owner-only Steak Pi openai oauth entry, refuses loose files and expired tokens", () => {
+test("ChatGPT sign-in: reads the owner-only Steak Pi openai oauth entry, refuses loose files, renews expiring tokens", async () => {
   const dir = mkdtempSync(joinPath(tmpdir(), "gauss-chatgpt-"));
   const file = joinPath(dir, "auth.json");
   const env = { PI_CODING_AGENT_DIR: dir };
+  const write = (v) => { writeFileSync(file, JSON.stringify(v)); chmodSync(file, 0o600); };
   try {
-    assert.equal(readChatGptOAuthKey(env), "", "no file, no key");
+    assert.equal(await readChatGptOAuthKey(env), "", "no file, no key");
     writeFileSync(file, JSON.stringify({ openai: { type: "oauth", access: "tok-live", expires: Date.now() + 600_000 } }));
     chmodSync(file, 0o644);
-    assert.equal(readChatGptOAuthKey(env), "", "group/world-readable store is refused");
+    assert.equal(await readChatGptOAuthKey(env), "", "group/world-readable store is refused");
     chmodSync(file, 0o600);
-    assert.equal(readChatGptOAuthKey(env), "tok-live");
-    writeFileSync(file, JSON.stringify({ openai: { type: "api_key", key: "sk-x" } }));
-    assert.equal(readChatGptOAuthKey(env), "", "only oauth entries qualify");
-    writeFileSync(file, JSON.stringify({ openai: { type: "oauth", access: "tok-old", expires: Date.now() - 1000 } }));
-    assert.throws(() => readChatGptOAuthKey(env), /ChatGPT sign-in expired/);
+    assert.equal(await readChatGptOAuthKey(env), "tok-live");
+    write({ openai: { type: "api_key", key: "sk-x" } });
+    assert.equal(await readChatGptOAuthKey(env), "", "only oauth entries qualify");
+
+    // Expired: renewed with the refresh token under the shared lock; other entries are kept.
+    write({ other: { type: "api_key", key: "keep" }, openai: { type: "oauth", access: "tok-old", refresh: "r1", clientId: "cid", expires: Date.now() - 1000 } });
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, body: String(init.body) });
+      return new Response(JSON.stringify({ access_token: "tok-new", refresh_token: "r2", expires_in: 3600, scope: "openid offline_access chatgpt.tokens.use.direct" }), { status: 200 });
+    };
+    assert.equal(await readChatGptOAuthKey(env, { fetchImpl }), "tok-new");
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /auth\.openai\.com\/api\/accounts\/oauth\/token$/);
+    assert.match(calls[0].body, /grant_type=refresh_token/);
+    assert.match(calls[0].body, /refresh_token=r1/);
+    assert.match(calls[0].body, /resource=https%3A%2F%2Fapi\.openai\.com%2Fv1/);
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(saved.other.key, "keep");
+    assert.equal(saved.openai.refresh, "r2", "the rotated refresh token is stored");
+    assert.equal(saved.openai.clientId, "cid");
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(existsSync(`${file}.lock`), false, "lock released");
+
+    // A refusal names how to sign in again.
+    write({ openai: { type: "oauth", access: "tok-old", refresh: "dead", clientId: "cid", expires: Date.now() - 1000 } });
+    const refuse = async () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+    await assert.rejects(readChatGptOAuthKey(env, { fetchImpl: refuse }), /refused to renew it \(invalid_grant\).*\/login/);
+    // No refresh token: named, never silent.
+    write({ openai: { type: "oauth", access: "tok-old", expires: Date.now() - 1000 } });
+    await assert.rejects(readChatGptOAuthKey(env, { fetchImpl: refuse }), /no refresh token.*\/login/);
+    // A lock held by Steak Pi is waited for; a stale one (older than 30 s) is taken over.
+    write({ openai: { type: "oauth", access: "tok-old", refresh: "r1", clientId: "cid", expires: Date.now() - 1000 } });
+    mkdirSync(`${file}.lock`);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(`${file}.lock`, old, old);
+    assert.equal(await readChatGptOAuthKey(env, { fetchImpl }), "tok-new");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("ChatGPT model catalog keeps listed models in server order with their efforts", () => {
+  const models = parseChatGptModels({ models: [
+    { slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", visibility: "list", default_reasoning_level: "medium", supported_reasoning_levels: [{ effort: "low" }, { effort: "xhigh" }, { effort: "ultra" }, { effort: "persistent" }] },
+    { slug: "hidden-one", display_name: "Hidden", visibility: "hide" },
+    { slug: "gpt-6.2-sol", visibility: "list", supported_reasoning_levels: ["low"] },
+    { display_name: "no slug" },
+  ] });
+  assert.deepEqual(models, [
+    { id: "gpt-6.3-astra", name: "GPT-6.3-Astra", efforts: ["low", "xhigh"], defaultEffort: "medium" },
+    { id: "gpt-6.2-sol", name: "gpt-6.2-sol", efforts: ["low"], defaultEffort: null },
+  ]);
+  assert.deepEqual(parseChatGptModels(null), []);
 });

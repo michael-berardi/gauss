@@ -56,7 +56,7 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
     version: false,
   };
 
-  if (argv[0] && ["ctx", "config", "trust", "doctor", "update", "sessions", "models", "usage"].includes(argv[0])) {
+  if (argv[0] && ["ctx", "config", "trust", "doctor", "update", "sessions", "models", "usage", "login"].includes(argv[0])) {
     opts.subcommand = argv[0];
     opts.subArgs = argv.slice(1);
     return opts;
@@ -299,6 +299,7 @@ Subcommands:
   gauss config get|set|path   Manage ~/.config/gauss/config.json
   gauss trust [dir]           Trust a directory for AGENTS.md / CLAUDE.md / skills
   gauss doctor                Check local runtime and Claude Code / Antigravity shims
+  gauss login                 Sign in with ChatGPT (GPT models on your ChatGPT plan; shared with Steak Pi)
   gauss models [--json]       List the models the local agy login offers (base model + effort)
   gauss usage [--json]        Show the Gemini subscription usage meter from \`agy usage\`
   gauss update [flags]        Check, install, skip, rollback, or toggle auto-updates
@@ -369,6 +370,26 @@ async function runSubcommand(sub, args, env = process.env) {
         process.stdout.write(`${d.name}  ${meta.provider || "-"}/${meta.model || "-"}  ${meta.cwd || "-"}\n`);
       }
     } catch { /* none */ }
+    return 0;
+  }
+  if (sub === "login") {
+    const { loginChatGpt } = await import("./providers/chatgpt-auth.js");
+    const { gaussConfigDir } = await import("./config.js");
+    const { spawn } = await import("node:child_process");
+    try {
+      await loginChatGpt({
+        env,
+        configDir: gaussConfigDir(env),
+        notify: (url) => {
+          if (process.platform === "darwin") { try { spawn("open", [url], { stdio: "ignore", detached: true }).unref(); } catch { /* printed below */ } }
+          process.stdout.write(`Sign in with ChatGPT in your browser. If it did not open, visit:\n${url}\n`);
+        },
+      });
+    } catch (err) {
+      process.stderr.write(`gauss login: ${String(err?.message || err)}\n`);
+      return 1;
+    }
+    process.stdout.write("Signed in with ChatGPT. Use --provider openai --model <model>, or /model in a session.\n");
     return 0;
   }
   if (sub === "models") {

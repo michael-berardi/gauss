@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.6.0] - 2026-12-12
+
+### Added
+- `/login` in a session and `gauss login` on the command line: Sign in with ChatGPT (OpenAI's documented "ChatGPT plan usage" flow: dynamic client registration, PKCE, `chatgpt.tokens.use.direct`) straight from Gauss. The sign-in is stored in the same owner-only `auth.json` entry Steak Pi uses, so one sign-in serves both.
+- `/model` with no argument opens a selection list of the models your sign-ins offer (the ChatGPT account catalog from `GET /v1/models`, the agy catalog, and the current model). Type to filter, arrows to move, Enter to pick; models with effort levels then offer an effort list. `/model <id>` picks the provider whose catalog lists the id; `/model <provider> <model> [effort]` still works.
+- A slash-command prefix with exactly one match runs on Enter (`/mo` or `/mod` runs `/model`); `/model <prefix>` completes from the loaded model list, and Tab completes too.
+
+### Fixed
+- An expired ChatGPT sign-in is renewed automatically with its refresh token instead of failing with "sign-in expired". Renewal runs under Steak Pi's own `auth.json.lock`, re-reads the file inside the lock and keeps every other entry, so Gauss and Steak Pi never revoke each other's rotated refresh tokens. A refused renewal names the cause and says to run `/login`.
+
 ## [0.5.1] - 2026-12-12
 
 ### Added
