@@ -11,7 +11,7 @@ import { SnapshotManager } from "./snapshot.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelContextWindow } from "./model-context.js";
 import { createProvider } from "./providers/index.js";
 import { gaussConfigDir } from "./config.js";
-import { CHATGPT_LOGIN_HINT, listChatGptModels, loginChatGpt, readChatGptCredential } from "./providers/chatgpt-auth.js";
+import { listChatGptModels, loginChatGpt, readChatGptCredential } from "./providers/chatgpt-auth.js";
 import { openUiTranscript } from "./ui-transcript.js";
 import { GaussTui, SLASH_COMMANDS } from "./tui/app.js";
 
@@ -164,7 +164,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
             tui.plain(`If the browser did not open, visit:\n${url}`);
           },
         });
-        modelCache = null;
+        tui.modelChoices = null;
         tui.plain("Signed in with ChatGPT. Type /model to pick a GPT model.");
         return;
       }
@@ -172,7 +172,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         if (rest.length === 0) {
           const choices = await loadModelChoices();
           if (!choices.length) {
-            tui.note(`No models found for your sign-ins: ${CHATGPT_LOGIN_HINT}`, "warning");
+            tui.note("No models found for your sign-ins. Use /login or enter /model <provider> <model> [effort] manually.", "warning");
             return;
           }
           const current = choices.findIndex((c) => c.provider === providerFamily(agent.provider.name) && c.id === agent.model);
@@ -197,7 +197,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         if (rest.length === 1) {
           // `/model <id>`: the provider is the one whose catalog lists it.
           const choices = await loadModelChoices();
-          const hit = choices.find((c) => c.id.toLowerCase() === rest[0].toLowerCase());
+          const [hit, other] = choices.filter((c) => c.id.toLowerCase() === rest[0].toLowerCase());
+          if (other) { tui.note(`Multiple providers offer ${rest[0]}; type /model to choose one.`, "warning"); return; }
           if (!hit) { tui.note(`No signed-in provider offers ${rest[0]}; type /model to pick from the list.`, "warning"); return; }
           return switchModel(hit.provider, hit.id, undefined);
         }
@@ -209,10 +210,9 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     }
   };
 
-  let modelCache = null;
-  /** Models the current sign-ins report: the ChatGPT account catalog (GET /v1/models), the agy catalog, and the current model. */
+  /** Recheck on every lookup: another CLI can sign out while this session is open. */
   async function loadModelChoices() {
-    if (modelCache && Date.now() - modelCache.at < 5 * 60_000) return modelCache.list;
+    tui.modelChoices = null;
     const list = [];
     if (readChatGptCredential(env)) {
       try {
@@ -222,17 +222,30 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       }
     }
     try {
-      const { listAgyModelCatalog, groupAgyModels } = await import("./providers/agy/index.js");
-      for (const g of groupAgyModels(listAgyModelCatalog({ command: env.GAUSS_AGY_BIN || "agy", env, timeoutMs: 8000 }))) {
-        list.push({ provider: "agy", id: g.baseId || g.id, name: g.name, efforts: g.efforts || [], defaultEffort: null });
+      const { listAgyModelCatalog, groupAgyModels, readAgyUsage } = await import("./providers/agy/index.js");
+      const probe = { command: env.GAUSS_AGY_BIN || "agy", env, timeoutMs: 8000 };
+      // A catalog alone can be stale. A parsed subscription window counts even at zero remaining.
+      if (readAgyUsage(probe).meters.some((m) => m.buckets.length)) {
+        for (const g of groupAgyModels(listAgyModelCatalog(probe))) {
+          list.push({ provider: "agy", id: g.baseId, name: g.name, efforts: g.efforts, defaultEffort: null });
+        }
       }
-    } catch { /* no agy */ }
-    // The model this session runs stays selectable even when no catalog lists it (Claude Code has none).
-    const family = providerFamily(agent.provider.name);
-    if (agent.model && !list.some((c) => c.provider === family && c.id === agent.model)) {
-      list.unshift({ provider: family, id: agent.model, name: agent.model, efforts: [], defaultEffort: null });
+    } catch (err) {
+      if (err.code !== "ENOENT") tui.note("Cannot verify Antigravity models. Check `agy usage` and `agy models`.", "warning");
     }
-    modelCache = { at: Date.now(), list };
+    // Claude Code has no catalog. Only retain its current model on a positive subscription probe.
+    if (agent.model && providerFamily(agent.provider.name) === "claude-code") {
+      const { checkClaudeAuth } = await import("./providers/claude-code/index.js");
+      const probe = checkClaudeAuth({ command: env.GAUSS_CLAUDE_CODE_COMMAND || "claude", env });
+      if (probe.ok) {
+        try {
+          const status = JSON.parse(probe.detail);
+          if (status.loggedIn === true && status.authMethod === "claude.ai") {
+            list.unshift({ provider: "claude-code", id: agent.model, name: agent.model, efforts: [], defaultEffort: null });
+          }
+        } catch { tui.note("Cannot verify Claude Code login. Check `claude auth status`.", "warning"); }
+      }
+    }
     tui.modelChoices = list;
     return list;
   }
