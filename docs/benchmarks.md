@@ -105,9 +105,9 @@ The FreeHand-design mean time is dominated by `h1` (180.54 s), which repeated in
 
 ---
 
-## 4. ParetoBench harness runs (2026-12-11)
+## 4. ParetoBench harness runs
 
-Gauss is also an arm in ParetoBench 0.9.0: on Claude Sonnet 5.5 it cost 0.49x Claude Code's list price (0.45 to 0.53), on Haiku 5.5 0.46x (0.40 to 0.52), and on DeepSeek V4.1 Flash 0.75x of stock DeepSeek Harness (0.57 to 0.95), every run correct. See [paretocybernetics.com/benchmarks](https://paretocybernetics.com/benchmarks/).
+Gauss is also an arm in ParetoBench's harness series (ParetoBench 0.9.0: Claude Sonnet 5.5, Claude Haiku 5.5 and DeepSeek V4.1 Flash, short set, two repetitions, paired on task and repetition). The current numbers are published in ParetoBench and at [paretocybernetics.com/benchmarks](https://paretocybernetics.com/benchmarks/); the ratios formerly quoted here came from an earlier series and are not repeated out of date.
 
 ---
 
