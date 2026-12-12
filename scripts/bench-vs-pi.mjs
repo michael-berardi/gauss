@@ -6,7 +6,7 @@
  * Provider-neutral: requires explicit --tasks-dir, --model, and optional --effort/--rates.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -232,14 +232,17 @@ async function runArm(arm, taskId, prompt, workDir, opts, piAgentDir) {
   let pass = false;
   let checkReason = "";
   try {
-    execFileSync("python3", [join(opts.tasksDir, "checks", "check.py"), taskId, ansFile], {
+    const verdict = execFileSync("python3", [join(opts.tasksDir, "checks", "check.py"), taskId, ansFile], {
       cwd: fixtureDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    pass = true;
+    // ParetoBench exits zero for both verdicts. Only the JSON literal true is a pass.
+    pass = verdict.trim() === "true";
+    if (!pass) checkReason = verdict.trim() === "false" ? "checker returned false" : "invalid checker output";
   } catch (err) {
-    checkReason = (err.stdout || err.stderr || err.message || "").toString().trim().slice(-200);
+    checkReason = `checker failed (${err.status ?? err.code ?? "unknown"})`;
+    if (err.stderr?.trim()) checkReason += ": " + err.stderr.trim().slice(-200);
   }
 
   rmSync(fixtureDir, { recursive: true, force: true });
@@ -273,6 +276,17 @@ async function main() {
   const opts = parseBenchArgs(process.argv.slice(2));
   const tasksMap = JSON.parse(readFileSync(join(opts.tasksDir, "tasks.json"), "utf8"));
   const taskIds = opts.tasks.length ? opts.tasks : Object.keys(tasksMap);
+  const meta = {
+    model: opts.model, effort: opts.effort, arms: opts.arms, tasks: taskIds,
+    rates: opts.rates, timeoutMs: opts.timeoutMs, startedAt: new Date().toISOString(),
+    gaussVersion: JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version,
+  };
+  // Keep full-precision evidence even if a later arm is interrupted. Reserve a fresh path before any calls.
+  const journal = opts.outFile && opts.outFile + ".jsonl";
+  if (journal) {
+    if (existsSync(opts.outFile)) throw new Error(`Output already exists: ${opts.outFile}`);
+    writeFileSync(journal, JSON.stringify({ meta }) + "\n", { flag: "wx", mode: 0o600 });
+  }
 
   const workDir = mkdtempSync(join(tmpdir(), "gauss-bench-"));
   const piAgentDir = opts.arms.includes("pi") ? setupPiAgentDir(workDir, opts.piAgentDir) : "";
@@ -287,6 +301,7 @@ async function main() {
       const order = idx % 2 === 0 ? opts.arms : [...opts.arms].reverse();
       for (const arm of order) {
         const row = await runArm(arm, taskId, prompt, workDir, opts, piAgentDir);
+        if (journal) appendFileSync(journal, JSON.stringify(row) + "\n");
         rows.push(row);
         const tag = row.pass ? "PASS" : row.ok ? `FAIL(${row.checkReason.slice(0, 40)})` : `ERR(${row.error.slice(0, 50)})`;
         process.stdout.write(
@@ -313,7 +328,8 @@ async function main() {
     }
 
     if (opts.outFile) {
-      writeFileSync(opts.outFile, `${JSON.stringify({ meta: { model: opts.model, effort: opts.effort, arms: opts.arms, tasks: taskIds, at: new Date().toISOString() }, summary, rows }, null, 2)}\n`);
+      writeFileSync(opts.outFile, JSON.stringify({ meta: { ...meta, at: new Date().toISOString() }, summary, rows }, null, 2) + "\n",
+        { flag: "wx", mode: 0o600 });
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
