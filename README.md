@@ -116,6 +116,8 @@ gauss --provider claude-code --model <model-id> --mode json --no-session -p "Fix
 
 Verify local shim readiness anytime with `gauss doctor`. Full architecture, billing guards, and flag mappings: [docs/compatibility.md](docs/compatibility.md).
 
+The Antigravity shim keeps the model and its thinking level apart, as ACP does: `--model <base>-<effort>` (for example a catalog id ending in `-high`) selects the base model and then its `thought_level`, and an effort is re-applied after a model switch. A model or effort the session does not offer is a named error (`AGY_MODEL_NOT_OFFERED` / `AGY_EFFORT_NOT_OFFERED`), never a silent fallback to agy's default model. `gauss models` lists what the local `agy` login offers (Claude models served by the Google subscription are shown as `Claude ... (Gemini)`), and `gauss usage` shows the separate **Gemini** subscription meter parsed from `agy usage` (both the `Gemini Models` and `Claude and GPT models` quota buckets), apart from any Claude Code subscription meter. `--json` is available on both.
+
 ## Programmatic SDK
 
 Gauss is also an embeddable Node.js ESM engine (`gauss-harness`) with custom multi-tool definitions, parallel tool execution, host hooks (`beforeTurn`, `beforeToolCall`, `afterToolCall`, `onTextDelta`), deterministic overflow compaction, and provider reasoning-block replay. It powers [Carl](https://github.com/michael-berardi/carl), replacing 117 packages (118.1 MB) with one zero-dependency package (0.29 MB).

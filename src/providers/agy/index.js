@@ -35,6 +35,10 @@ export function listAgyModels({ command = "agy", env = process.env } = {}) {
     .filter((l) => l && !l.startsWith("#") && !/^available/i.test(l));
 }
 
+// Structured catalog (base model + effort, Claude-via-Gemini display names) and the Gemini usage meter.
+export { AGY_EFFORT_LEVELS, parseAgyModels, listAgyModelCatalog, groupAgyModels } from "./models.js";
+export { AGY_METER_ID, AGY_METER_LABEL, parseAgyUsage, readAgyUsage, formatAgyUsageMeters } from "./usage.js";
+
 function lastUserText(messages) {
   for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === "user") return messageText(messages[i]);
   return "";

@@ -517,7 +517,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const m = JSON.parse(line);
   process.stdout.write("null\\n");
   if (m.method === "initialize") send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
-  else if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s" } });
+  else if (m.method === "session/new") send({ id: m.id, result: { sessionId: "s", configOptions: [{ id: "model", category: "model", currentValue: "m", options: [{ value: "m" }] }] } });
+  else if (m.method === "session/set_config_option") send({ id: m.id, result: {} });
   else if (m.method === "session/prompt") {
     const asked = m.params.prompt[0].text;
     send({ method: "session/update", params: { sessionId: "s" } });

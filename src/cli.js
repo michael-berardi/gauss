@@ -56,7 +56,7 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
     version: false,
   };
 
-  if (argv[0] && ["ctx", "config", "trust", "doctor", "update", "sessions"].includes(argv[0])) {
+  if (argv[0] && ["ctx", "config", "trust", "doctor", "update", "sessions", "models", "usage"].includes(argv[0])) {
     opts.subcommand = argv[0];
     opts.subArgs = argv.slice(1);
     return opts;
@@ -299,6 +299,8 @@ Subcommands:
   gauss config get|set|path   Manage ~/.config/gauss/config.json
   gauss trust [dir]           Trust a directory for AGENTS.md / CLAUDE.md / skills
   gauss doctor                Check local runtime and Claude Code / Antigravity shims
+  gauss models [--json]       List the models the local agy login offers (base model + effort)
+  gauss usage [--json]        Show the Gemini subscription usage meter from \`agy usage\`
   gauss update [flags]        Check, install, skip, rollback, or toggle auto-updates
   gauss sessions              List saved sessions
 `);
@@ -369,18 +371,65 @@ async function runSubcommand(sub, args, env = process.env) {
     } catch { /* none */ }
     return 0;
   }
+  if (sub === "models") {
+    const { listAgyModelCatalog, groupAgyModels } = await import("./providers/agy/index.js");
+    const command = env.GAUSS_AGY_BIN || "agy";
+    let catalog;
+    try {
+      catalog = listAgyModelCatalog({ command, env });
+    } catch (err) {
+      process.stderr.write(`agy models unavailable: ${String(err?.message || err).split("\n")[0]}\n`);
+      return 1;
+    }
+    const groups = groupAgyModels(catalog);
+    if (args.includes("--json")) {
+      process.stdout.write(`${JSON.stringify({ provider: "agy", groups, models: catalog }, null, 2)}\n`);
+      return 0;
+    }
+    const width = Math.max(...groups.map((g) => g.name.length), 0);
+    const lines = ["agy (Antigravity / Gemini subscription):"];
+    for (const g of groups) lines.push(`  ${g.name.padEnd(width)}  ${g.efforts.length ? g.efforts.join(", ") : "-"}`);
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return 0;
+  }
+  if (sub === "usage") {
+    const { readAgyUsage, formatAgyUsageMeters } = await import("./providers/agy/index.js");
+    const command = env.GAUSS_AGY_BIN || "agy";
+    let usage;
+    try {
+      usage = readAgyUsage({ command, env });
+    } catch (err) {
+      process.stderr.write(`agy usage unavailable: ${String(err?.message || err).split("\n")[0]}\n`);
+      return 1;
+    }
+    if (args.includes("--json")) {
+      process.stdout.write(`${JSON.stringify(usage, null, 2)}\n`);
+      return 0;
+    }
+    const lines = formatAgyUsageMeters(usage.meters);
+    process.stdout.write(`${lines.length ? lines.join("\n") : "no usage buckets reported"}\n`);
+    return 0;
+  }
   if (sub === "doctor") {
-    const [{ checkClaudeAuth }, { listAgyModels }] = await Promise.all([
+    const [{ checkClaudeAuth }, { listAgyModelCatalog, groupAgyModels, readAgyUsage, formatAgyUsageMeters }] = await Promise.all([
       import("./providers/claude-code/index.js"), import("./providers/agy/index.js"),
     ]);
     const cfg = loadConfig(env);
     const cc = checkClaudeAuth({ command: env.GAUSS_CLAUDE_CODE_COMMAND || "claude", env });
+    const agyCommand = env.GAUSS_AGY_BIN || "agy";
     let agyStatus = "not found";
     try {
-      const models = listAgyModels({ command: env.GAUSS_AGY_BIN || "agy", env });
-      agyStatus = `ok (${models.length} model(s))`;
+      const groups = groupAgyModels(listAgyModelCatalog({ command: agyCommand, env }));
+      const viaGemini = groups.filter((g) => g.viaGemini).length;
+      agyStatus = `ok (${groups.length} model(s)${viaGemini ? `, ${viaGemini} Claude via Gemini` : ""})`;
     } catch (err) {
-      agyStatus = `unavailable (${err.message.split("\n")[0]})`;
+      agyStatus = `unavailable (${String(err?.message || err).split("\n")[0]})`;
+    }
+    let agyUsageLines = [];
+    try {
+      agyUsageLines = formatAgyUsageMeters(readAgyUsage({ command: agyCommand, env }).meters, { bar: false });
+    } catch (err) {
+      agyUsageLines = [`unavailable (${String(err?.message || err).split("\n")[0]})`];
     }
     process.stdout.write([
       `gauss ${packageVersion()} (node ${process.version})`,
@@ -388,6 +437,7 @@ async function runSubcommand(sub, args, env = process.env) {
       `route:       ${cfg.provider || "(unset)"} / ${cfg.model || "(unset)"}`,
       `claude-code: ${cc.ok ? "ok" : `unavailable (${cc.detail.split("\n")[0]})`}`,
       `agy:         ${agyStatus}`,
+      ...agyUsageLines.map((line, i) => `${i === 0 ? "agy usage:  " : "            "} ${line}`),
     ].join("\n") + "\n");
     return 0;
   }
