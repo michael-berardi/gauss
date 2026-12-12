@@ -75,6 +75,64 @@ test("opencode.ai gets its session headers, by hostname alone; a user's own head
   assert.equal(seen.at(-1).headers["x-opencode-session"], seen.at(-2).headers["x-opencode-session"]);
 });
 
+test("direct Responses scopes cache affinity to the conversation and preserves host headers", async (t) => {
+  const seen = [];
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+  globalThis.fetch = async (url, { headers, body }) => {
+    seen.push({ headers, payload: JSON.parse(body) });
+    return new Response(frame({ type: "response.completed", response: { status: "completed", usage: {
+      input_tokens: 3456, input_tokens_details: { cached_tokens: 3072 }, output_tokens: 16,
+    } } }));
+  };
+  const provider = createOpenAiResponsesProvider({ apiKey: "k" });
+  const sessionId = "conversation/α";
+  const first = await provider.complete({ ...ask, sessionId });
+  const messages = [...ask.messages, { role: "assistant", content: [bash("one")] }, result("one", "done")];
+  await provider.complete({ ...ask, sessionId, messages });
+  await createOpenAiResponsesProvider({ apiKey: "k" }).complete({ ...ask, sessionId, messages: [...messages, user("next")] });
+  const affinity = seen[0].headers.session_id;
+  assert.match(affinity, /^[a-f0-9]{64}$/);
+  for (const [i, { headers, payload }] of seen.entries()) {
+    assert.equal(headers.session_id, affinity);
+    assert.equal(headers["x-client-request-id"], undefined);
+    assert.equal(payload.store, false);
+    if (i) assert.deepEqual(payload.input.slice(0, seen[i - 1].payload.input.length), seen[i - 1].payload.input);
+  }
+  assert.equal(seen[1].payload.input.at(-1).type, "function_call_output");
+  assert.equal(first.usage.input, 384);
+  assert.equal(first.usage.cacheRead, 3072);
+  await provider.complete({ ...ask, sessionId: "conversation/β" });
+  assert.notEqual(seen.at(-1).headers.session_id, affinity);
+  await provider.complete(ask);
+  assert.equal(seen.at(-1).headers.session_id, undefined);
+
+  const own = { Session_Id: "host", "X-Client-Request-Id": "request" };
+  await createOpenAiResponsesProvider({ apiKey: "k", headers: async () => own }).complete({ ...ask, sessionId });
+  const headers = seen.at(-1).headers;
+  assert.equal(headers.Session_Id, "host");
+  assert.equal(headers["X-Client-Request-Id"], "request");
+  assert.equal(headers.session_id, undefined);
+  assert.equal(headers["x-client-request-id"], undefined);
+});
+
+test("Responses affinity stays off Chat Completions and other endpoints", async (t) => {
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+  const seen = [];
+  globalThis.fetch = async (url, { headers }) => { seen.push(headers); return new Response("no", { status: 400 }); };
+  for (const provider of [
+    createOpenAiChatProvider({ apiKey: "k" }),
+    ...["https://api.example.com/v1", "https://api.openai.com.other/v1", "https://other.openai.com/v1",
+      "https://chatgpt.com/backend-api", "http://api.openai.com/v1", "https://api.openai.com/custom"]
+      .map((baseUrl) => createOpenAiResponsesProvider({ apiKey: "k", baseUrl })),
+  ]) {
+    await assert.rejects(provider.complete({ ...ask, sessionId: "sess" }), { status: 400 });
+    assert.equal(seen.at(-1).session_id, undefined);
+    assert.equal(seen.at(-1)["x-client-request-id"], undefined);
+  }
+});
+
 test("the agent names its session to the provider", async () => {
   let got;
   const provider = { name: "mock", async complete(req) { got = req.sessionId; return { content: [{ type: "text", text: "ok" }], usage: {} }; } };
