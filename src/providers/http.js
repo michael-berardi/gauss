@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /** Shared HTTP behaviour of the direct API providers. */
 
 const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504, 529]);
@@ -63,17 +65,20 @@ export async function fetchRetry(url, init, { maxRetries = 0, label = "API", del
   }
 }
 
-/**
- * Headers a host asks of every client to keep one conversation on one backend (and so on its prompt cache). Chosen by
- * hostname alone; a header the user set, in any letter case, stands.
- */
-export function withHostHeaders(endpoint, headers, sessionId) {
+/** Preserve caller headers in any casing. Only OpenCode uses a provider-wide fallback for unnamed sessions. */
+export function withHostHeaders(endpoint, headers, sessionId, fallbackSessionId) {
+  const set = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
+  if (endpoint === "https://api.openai.com/v1/responses") {
+    // On direct ChatGPT-plan Responses requests, session_id alone enabled reuse across tool turns.
+    // A host may use private or non-ASCII conversation names. Keep those out of the header.
+    if (typeof sessionId !== "string" || !sessionId || set.has("session_id")) return headers;
+    return { ...headers, session_id: createHash("sha256").update(sessionId).digest("hex") };
+  }
   let host = "";
   try { host = new URL(endpoint).hostname.toLowerCase(); } catch { return headers; }
   if (host !== "opencode.ai" && !host.endsWith(".opencode.ai")) return headers;
-  const set = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
   const out = { ...headers };
-  if (!set.has("x-opencode-session")) out["x-opencode-session"] = sessionId;
+  if (!set.has("x-opencode-session")) out["x-opencode-session"] = sessionId || fallbackSessionId;
   if (!set.has("x-opencode-client")) out["x-opencode-client"] = "gauss";
   return out;
 }

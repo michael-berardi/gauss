@@ -216,7 +216,7 @@ export function createOpenAiChatProvider({
         payload.reasoning_effort = effort;
       }
 
-      const headers = withHostHeaders(endpoint, { "content-type": "application/json", ...await resolveHeaders(extraHeaders, resolvedKey) }, sessionId || clientSession);
+      const headers = withHostHeaders(endpoint, { "content-type": "application/json", ...await resolveHeaders(extraHeaders, resolvedKey) }, sessionId, clientSession);
       if (resolvedKey && !headers.authorization && !headers.Authorization) {
         headers.authorization = `Bearer ${resolvedKey}`;
       }
@@ -420,7 +420,7 @@ export function createOpenAiResponsesProvider({
         payload.reasoning = { effort };
       }
 
-      const headers = withHostHeaders(endpoint, { "content-type": "application/json", ...await resolveHeaders(extraHeaders, resolvedKey) }, sessionId || clientSession);
+      const headers = withHostHeaders(endpoint, { "content-type": "application/json", ...await resolveHeaders(extraHeaders, resolvedKey) }, sessionId, clientSession);
       if (resolvedKey && !headers.authorization && !headers.Authorization) {
         headers.authorization = `Bearer ${resolvedKey}`;
       }
