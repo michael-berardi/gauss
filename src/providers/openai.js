@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { BAD_TOOL_INPUT, incompleteStreamError, readBody, resolveHeaders } from "./anthropic.js";
 import { contentBlocks, toJsonBody, toolText } from "./content.js";
 import { fetchRetry, withHostHeaders } from "./http.js";
@@ -15,6 +18,30 @@ async function resolveApiKey(apiKeyOpt, apiKeyEnv, env) {
   if (typeof apiKeyOpt === "function") return String((await apiKeyOpt()) || "");
   if (typeof apiKeyOpt === "string" && apiKeyOpt) return apiKeyOpt;
   return apiKeyEnv ? String(env[apiKeyEnv] || "") : "";
+}
+
+/**
+ * ChatGPT-subscription sign-in (Steak Pi's `/login` -> OpenAI) for the Responses provider at
+ * api.openai.com only: the OAuth access token Steak Pi stores under `openai` in its auth.json.
+ * Read-only, owner-only file, never sent to a custom base URL, never logged. Returns "" when
+ * there is no such sign-in; throws a named error when the sign-in exists but has expired.
+ */
+export function readChatGptOAuthKey(env = process.env, now = Date.now()) {
+  const dir = env.PI_CODING_AGENT_DIR?.trim() || join(env.HOME || homedir(), ".pi", "agent");
+  const file = join(dir, "auth.json");
+  let entry;
+  try {
+    const st = statSync(file);
+    if (!st.isFile() || (st.mode & 0o077) !== 0 || (typeof process.getuid === "function" && st.uid !== process.getuid())) return "";
+    entry = JSON.parse(readFileSync(file, "utf8"))?.openai;
+  } catch {
+    return "";
+  }
+  if (!entry || entry.type !== "oauth" || typeof entry.access !== "string" || !entry.access) return "";
+  if (typeof entry.expires === "number" && entry.expires <= now + 30_000) {
+    throw new Error("ChatGPT sign-in expired: run `steak-pi`, then /login and choose OpenAI, or set OPENAI_API_KEY.");
+  }
+  return entry.access;
 }
 
 function httpError(prefix, status, body, key) {
@@ -385,7 +412,8 @@ export function createOpenAiResponsesProvider({
   return {
     name: "openai",
     async complete({ systemPrompt, messages, tools, model, effort, maxOutputTokens, sessionId, signal, onDelta, onNotice }) {
-      const resolvedKey = await resolveApiKey(apiKey, apiKeyEnv, env);
+      let resolvedKey = await resolveApiKey(apiKey, apiKeyEnv, env);
+      if (!resolvedKey && endpoint.startsWith("https://api.openai.com/")) resolvedKey = readChatGptOAuthKey(env);
       const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\b/i.test(endpoint);
       if (!resolvedKey && !isLocal) {
         throw new Error(`OpenAI API key missing: set ${apiKeyEnv || "OPENAI_API_KEY"} (or pass --api-key-env).`);
