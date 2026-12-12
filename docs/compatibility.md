@@ -12,7 +12,7 @@ Gauss provides compatibility in **both directions**:
 
 - Starts a private loopback HTTP turn-relay on `127.0.0.1` (ephemeral port, random per-session path prefix, rejects browser `Origin` headers).
 - Spawns the official `claude` CLI (`--input-format stream-json --output-format stream-json --tools "" --max-turns 1 --setting-sources "" --strict-mcp-config`) with an inert MCP inventory advertising only Gauss's `bash` tool.
-- The relay forwards **exactly one** Anthropic Messages request per harness turn (rejecting any secondary recovery attempt with HTTP `400`), rewrites `messages` to Gauss's canonical conversation while keeping Claude Code's static initial prefix identical for ~95%+ prompt-cache hits, aligns `cache_control` TTLs (preserving `1h` TTL prefixes) and enforces Anthropic's 4-breakpoint limit.
+- The relay forwards **exactly one** Anthropic Messages request per harness turn (rejecting any secondary recovery attempt with HTTP `400`), rewrites `messages` to Gauss's canonical conversation while keeping Claude Code's static initial prefix identical for cache reuse, aligns `cache_control` TTLs (preserving `1h` TTL prefixes) and enforces Anthropic's 4-breakpoint limit.
 - Pre-warms the next `claude` process in the background while `bash` runs so multi-turn spawn overhead is hidden behind tool execution.
 
 ### Safety & billing guards

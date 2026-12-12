@@ -11,16 +11,14 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 - **Zero mandatory tool-description tax**: FreeHand requires a ~180-word `description` parameter on every `bash` call, burning schema input tokens and per-call output tokens. Gauss drops it.
 - **Turn-1 workspace metadata header**: One passive `cwd` + top-level entry line in Turn 1 (zero file reads, system prompt stays byte-for-byte cache-immutable) eliminates the wasted Turn-1 `ls` round-trip.
 - **Concurrent parallel `bash` execution**: When a model emits multiple `bash` calls in a turn, Gauss executes them in parallel using fast non-login bash (`--noprofile --norc`) with deterministic process-group timeout kills and zero `$ command` output echo.
-- **Zero-LLM-cost deterministic compaction + `gauss ctx`**: Models can prune their own `transcript.json` directly or in one safe shell command (`gauss ctx stat|prune|drop`), and overflow compaction collapses old tool outputs deterministically in <5 ms before ever spending an API call.
+- **Zero-LLM-cost deterministic compaction + `gauss ctx`**: Models can prune their own `transcript.json` directly or in one safe shell command (`gauss ctx stat|prune|drop`), and overflow compaction collapses old tool outputs deterministically without an API call.
 - **First-class Claude Code & Antigravity compatibility shims**: Run Gauss on your existing `claude` CLI subscription login (`--provider claude-code` / `gauss-claude`) or `agy` CLI login via ACP loopback MCP bridge (`--provider agy` / `gauss-agy`), plus direct Anthropic, OpenAI Responses, OpenAI-compatible Chat Completions, and Gemini APIs.
 - **Calm, readable TUI**: Markdown replies, collapsed command bursts with exit status and timing, a live status band with context/cache/cost, multi-line composer and slash-command completion, in a muted neutral palette.
-- **Zero runtime dependencies & embeddable SDK**: Pure Node.js >= 22 ESM, starts in ~130 ms, strictly provider-neutral (no built-in default models, fallbacks, or vendor preferences). Also ships as the programmatic `gauss-harness` SDK (multi-tool execution, host hooks, and reasoning replay) powering [Carl](https://github.com/michael-berardi/carl).
+- **Zero runtime dependencies & embeddable SDK**: Pure Node.js >= 22 ESM, strictly provider-neutral (no built-in default models, fallbacks, or vendor preferences). Also ships as the programmatic `gauss-harness` SDK (multi-tool execution, host hooks, and reasoning replay) powering [Carl](https://github.com/michael-berardi/carl).
 
-## Benchmark results
+## Benchmarks
 
-**Gauss 0.6.0 has a partial Sonnet 5.5 comparison.** The run stopped after 8 of 20 tasks had results for both Gauss and Steak Pi. Those eight tasks (`t1` through `t8`) averaged 9.68 seconds and $0.00755 in estimated token cost for Gauss, versus 11.98 seconds and $0.01848 for Steak Pi. None of the twelve hard tasks had a complete pair.
-
-The original runner counted a checker exit code of zero as a pass even when the checker printed `false`. Only `t6` could be rechecked for both tools. The time and cost figures describe the recorded work, with no claim of equal accuracy. See the [measurements, limitations and reproduction steps](docs/benchmarks.md).
+There is no verified comparison for 0.6.1. The previous run stopped early, and its checker could count incorrect answers as passes. See the [run record and limitations](docs/benchmarks.md).
 
 ## Install
 
@@ -102,7 +100,7 @@ Gauss runs shell commands directly with your local user permissions and has **no
 
 ## Updates
 
-Interactive sessions print a short notice on stderr when a newer stable release exists. Run `gauss update` to install it, `gauss update --skip` to hide that version, or `gauss update --auto on` to enable opt-in automatic updates (off by default). Details, `--check` exit codes, and rollback: [docs/updates.md](docs/updates.md).
+Interactive sessions print a short notice on stderr when a newer stable release exists. Run `gauss update` to install it or `gauss update --skip` to skip that version. Direct installer users can enable post-session updates with `gauss update --auto on` (off by default). Source checkouts are never overwritten. Details, `--check` exit codes, and rollback: [docs/updates.md](docs/updates.md).
 
 ## Privacy
 

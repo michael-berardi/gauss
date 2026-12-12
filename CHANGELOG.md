@@ -2,6 +2,14 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.6.1] - 2026-12-12
+
+### Fixed
+- Direct OpenAI Responses requests keep a stable cache key within each session. Caller-supplied headers still take precedence.
+- The model picker filters out signed-out providers and asks you to disambiguate an ID offered by multiple providers.
+- The benchmark runner now checks both command success and the verdict printed by the checker. It saves each measurement as it finishes. Prior comparisons have been withdrawn.
+- `gauss update` now installs verified direct releases and offers opt-in automatic updates after sessions. Global npm and Homebrew upgrades go through the matching manager. Checkouts and project dependencies are not replaced. Rollback cleanup allows parallel sessions, while installs and rollbacks require an idle installation.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

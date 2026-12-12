@@ -463,11 +463,14 @@ async function runSubcommand(sub, args, env = process.env) {
     return 0;
   }
   if (sub === "update") {
-    const { checkForUpdate, defaultInstallDir, rollbackInstall, setAutoUpdate, setSkippedVersion } = await import("./updates.js");
-    if (args.includes("--auto")) {
-      const idx = args.indexOf("--auto");
-      const mode = args[idx + 1] || "status";
+    const { checkForUpdate, setAutoUpdate, setSkippedVersion } = await import("./updates.js");
+    const { installKind, installRelease, rollback } = await import("./update-install.js");
+    const kind = installKind(env);
+    if (args[0] === "--auto" && args.length <= 2) {
+      const mode = args[1] || "status";
+      if (!["on", "off", "status"].includes(mode)) throw new Error("Expected --auto on|off|status");
       if (mode === "on") {
+        if (kind !== "direct") throw new Error("Automatic updates require a direct Gauss installation.");
         setAutoUpdate(true, env);
         process.stdout.write("automatic updates: on\n");
         return 0;
@@ -478,17 +481,24 @@ async function runSubcommand(sub, args, env = process.env) {
         return 0;
       }
       const cfg = loadConfig(env);
-      process.stdout.write(`automatic updates: ${cfg.updates?.auto ? "on" : "off"}\n`);
+      process.stdout.write(`automatic updates: ${cfg.updates?.auto === true && kind === "direct" ? "on" : "off"}\n`);
       return 0;
     }
-    if (args.includes("--rollback")) {
-      rollbackInstall(defaultInstallDir(env), env);
+    if (args.length && (args.length !== 1 || !["--check", "--skip", "--rollback"].includes(args[0]))) {
+      throw new Error("Usage: gauss update [--check|--skip|--rollback|--auto on|off|status]");
+    }
+    if (args[0] === "--rollback") {
+      rollback(env);
       process.stdout.write("rolled back to previous version\n");
       return 0;
     }
     const res = await checkForUpdate({ force: true, env });
+    if (!res.ok) {
+      process.stderr.write(`update check failed: ${res.error}\n`);
+      return 1;
+    }
     if (args.includes("--skip")) {
-      if (!res.latest) {
+      if (!res.available) {
         process.stderr.write("No newer release found to skip.\n");
         return 1;
       }
@@ -497,10 +507,6 @@ async function runSubcommand(sub, args, env = process.env) {
       return 0;
     }
     if (args.includes("--check")) {
-      if (!res.ok) {
-        process.stderr.write(`update check failed: ${res.error}\n`);
-        return 1;
-      }
       if (res.available) {
         process.stdout.write(`update available: ${res.current} -> ${res.latest}\n`);
         return 10;
@@ -508,18 +514,33 @@ async function runSubcommand(sub, args, env = process.env) {
       process.stdout.write(`up to date (${res.current})\n`);
       return 0;
     }
-    if (!res.ok) {
-      process.stderr.write(`update check failed: ${res.error}\n`);
-      return 1;
-    }
     if (!res.available) {
       process.stdout.write(`gauss ${res.current} is already up to date.\n`);
       return 0;
     }
     process.stdout.write(`gauss ${res.current} -> ${res.latest}\n`);
-    if (res.notes) process.stdout.write(`${res.notes.split("\n").slice(0, 6).join("\n")}\n`);
-    process.stdout.write("Run `curl -fsSL https://raw.githubusercontent.com/michael-berardi/gauss/main/scripts/install.sh | sh` or `npm install -g gauss-harness@latest` to install.\n");
-    return 0;
+    if (res.notes) process.stdout.write(`${res.notes.split("\n").slice(0, 6).join("\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "")}\n`);
+    if (!["direct", "npm", "brew"].includes(kind)) throw new Error("Update this checkout or managed package using its original installation method.");
+    if (kind !== "direct") process.stdout.write(`Using ${kind} to update Gauss.\n`);
+    const tty = process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY;
+    const input = tty && (await import("node:readline")).createInterface({ input: process.stdin, terminal: false });
+    const lines = input && input[Symbol.asyncIterator]();
+    async function confirm(prompt, defaultYes) {
+      process.stdout.write(prompt);
+      const { value, done } = await lines.next();
+      return !done && (/^y(es)?$/i.test(value.trim()) || (defaultYes && !value.trim()));
+    }
+    try {
+      if (tty && !await confirm(`Install ${res.latest} now? [Y/n] `, true)) return 0;
+      await installRelease(res, env);
+      process.stdout.write("Gauss updated for the next launch.\n");
+      if (tty && kind === "direct" && loadConfig(env).updates.auto === undefined) {
+        setAutoUpdate(await confirm("Install future updates automatically? [y/N] ", false), env);
+      }
+      return 0;
+    } finally {
+      if (input) input.close();
+    }
   }
   return 2;
 }
@@ -544,18 +565,30 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
     return await runSubcommand(opts.subcommand, opts.subArgs, env);
   }
 
+  // Protect provider loading and session initialization as well as the turn.
+  const { startSession } = await import("./update-install.js");
+  const endSession = await startSession(env);
+  try {
+    return await runSession(opts, env, endSession);
+  } finally {
+    endSession();
+  }
+}
+
+async function runSession(opts, env, endSession) {
   const [
     { GaussAgent, newSessionId },
     { createProvider },
     { loadWorkspaceContext },
     { emitStreamJsonEvent, formatClaudeJson, formatPiAgentEnd },
-    { checkForUpdate, cleanupStaleRollback, defaultInstallDir, formatUpdateNotice, recordNoticeShown, shouldCheckAutomatically, shouldShowNotice },
+    { checkForUpdate, formatUpdateNotice, recordNoticeShown, shouldCheckAutomatically, shouldShowNotice },
+    { installKind, pruneRollback, queueAutoUpdate },
     { resolveModelContextWindow },
   ] = await Promise.all([
-    import("./agent.js"), import("./providers/index.js"), import("./compat/workspace.js"), import("./compat/formats.js"), import("./updates.js"), import("./model-context.js"),
+    import("./agent.js"), import("./providers/index.js"), import("./compat/workspace.js"), import("./compat/formats.js"), import("./updates.js"), import("./update-install.js"), import("./model-context.js"),
   ]);
 
-  cleanupStaleRollback(defaultInstallDir(env));
+  pruneRollback(env);
 
   const cfg = loadConfig(env);
   const resolvedProvider = opts.provider || cfg.provider;
@@ -658,8 +691,15 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
 
   if (resuming) agent.loadSession();
 
+  const runningVersion = packageVersion();
   // Headless print mode
   if (opts.print || opts.prompt) {
+    const code = await runHeadless();
+    if (code === 0) pruneRollback(env, runningVersion);
+    return code;
+  }
+
+  async function runHeadless() {
     let promptText = opts.prompt;
     if (!promptText && !process.stdin.isTTY) {
       const stdinText = (await readStdinAll()).trim();
@@ -739,12 +779,13 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
 
   const { runInteractive } = await import("./interactive.js");
   await runInteractive({ agent, opts: resolved, env });
-
+  pruneRollback(env, runningVersion);
   if (updateNoticePromise) {
+    endSession(); // Release before dispatching the detached installer.
     const upd = await Promise.race([updateNoticePromise, new Promise((r) => setTimeout(() => r(null), 500))]);
-    if (upd?.available && shouldShowNotice({ latest: upd.latest, env })) {
+    if (upd?.ok && upd.available && !await queueAutoUpdate(upd, env) && shouldShowNotice({ latest: upd.latest, env })) {
       recordNoticeShown(upd.latest, { env });
-      process.stderr.write(`\n${formatUpdateNotice({ latest: upd.latest, current: upd.current })}\n`);
+      process.stderr.write(`\n${formatUpdateNotice({ latest: upd.latest, current: upd.current, installKind: installKind(env) })}\n`);
     }
   }
   return 0;
