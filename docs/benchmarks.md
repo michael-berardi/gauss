@@ -1,12 +1,12 @@
 # Benchmarks
 
-Measured **2026-12-11** on **Gauss 0.5.0** against **Steak Pi 0.50.8** (Pi 1.0.4) over the **Claude Code 2.1.346** subscription login, one machine. Every comparison was executed as a **paired, interleaved A/B run** on identical fresh fixtures with hidden deterministic checkers (`scripts/bench-vs-pi.mjs`). Arm order alternated on every task to cancel temporal and API-latency drift. These replace the numbers measured on Gauss 0.4.2 against Steak Pi 0.50.2.
+Measured **2026-12-11** on **Gauss 0.5.0** against **Steak Pi 0.50.8** (Pi 1.0.4) over the **Claude Code 2.1.346** subscription login, one machine. Every comparison was executed as a **paired, interleaved A/B run** on identical fresh fixtures with hidden deterministic checkers (`scripts/bench-vs-pi.mjs`). Arm order alternated on every task to cancel temporal and API-latency drift. These replace the previous run's numbers.
 
 Costs are list-price token estimates (for apples-to-apples harness comparison, not subscription billing):
 - Claude Sonnet 5.5 rates: input `$2/M`, cache read `$0.10/M`, cache write `$2.50/M`, output `$10/M`.
 - Claude Opus 5.5 rates: input `$15/M`, cache read `$1.50/M`, cache write `$18.75/M`, output `$75/M`.
 
-Wall-clock time on a shared subscription route is noisy: the same suite measured 0.66× Steak Pi's time on 2026-12-09, 1.03× on 2026-12-11 with Gauss 0.4.2, and 0.82× on 2026-12-11 with Gauss 0.5.0. Treat time as indicative; the cost ratio (about 0.44×) reproduced every day.
+Wall-clock time on a shared subscription route is noisy: the same suite measured 0.66× Steak Pi's time on 2026-12-09, 1.03× on an earlier run on 2026-12-11, and 0.82× in this run. Treat time as indicative; the cost ratio (about 0.44×) reproduced every day.
 
 ## What ran, and what changed from stock
 
