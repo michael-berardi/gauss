@@ -127,6 +127,13 @@ test("verified install refuses checksum mismatch, performs atomic swap, rolls ba
     }), /Checksum verification failed/);
     assert.equal(readFileSync(join(installDir, "ver.txt"), "utf8"), "1.0.0");
 
+    // A swap error after moving the old directory restores it before propagating.
+    assert.throws(() => installVerifiedRelease({
+      extract: () => {}, archivePath: archive, expectedSha256: realHash, installDir,
+    }), /ENOENT/);
+    assert.equal(readFileSync(join(installDir, "ver.txt"), "utf8"), "1.0.0");
+    assert.equal(existsSync(`${installDir}.previous`), false);
+
     // Valid checksum swaps atomically and retains rollback
     installVerifiedRelease({ sourceDir: v2Src, archivePath: archive, expectedSha256: realHash, installDir, env });
     assert.equal(readFileSync(join(installDir, "ver.txt"), "utf8"), "2.0.0");
@@ -146,6 +153,8 @@ test("verified install refuses checksum mismatch, performs atomic swap, rolls ba
     // Log stays bounded under MAX_LOG_BYTES
     const bigLine = "x".repeat(40_000);
     for (let i = 0; i < 10; i++) appendBoundedLog(bigLine, env);
+    assert.ok(readFileSync(updateLogFile(env)).length <= MAX_LOG_BYTES);
+    appendBoundedLog("☃".repeat(MAX_LOG_BYTES), env);
     assert.ok(readFileSync(updateLogFile(env)).length <= MAX_LOG_BYTES);
   } finally {
     rmSync(dir, { recursive: true, force: true });
