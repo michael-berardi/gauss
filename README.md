@@ -49,7 +49,7 @@ This is not stock FreeHand: no installable official release was available, so `s
 
 Cheaper on 5/6 tasks, faster on 6/6. The FreeHand-design mean time is dominated by one task (`h1`, 180 s, reproduced in two runs); on the other five tasks the arms are within a few seconds (median 14.15 s vs 11.78 s).
 
-Time on a shared subscription route is noisy (the Sonnet suite measured 0.66× Steak Pi's time on 2026-12-09, 1.03× on 2026-12-11 and 0.82× on 2026-12-11 with Gauss 0.5.0); the cost ratio reproduced. Full per-task breakdowns and reproduction commands: [docs/benchmarks.md](docs/benchmarks.md).
+Time on a shared subscription route is noisy (the Sonnet suite measured 0.66× Steak Pi's time on 2026-12-09, 1.03× on an earlier run and 0.82× here); the cost ratio reproduced. Full per-task breakdowns and reproduction commands: [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Install
 
