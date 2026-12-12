@@ -515,3 +515,55 @@ test("virtual terminal: short 46x6 pane where live region reaches row 0 never le
   assert.equal(all.filter((l) => l.includes("⊘ Interrupted sleep 10")).length, 1);
   tui.close();
 });
+
+test("a partial command with one match runs on Enter (/mod -> /model); ambiguous or exact input is sent as typed", () => {
+  const queue = [];
+  const tui = new GaussTui({ input: new PassThrough(), output: new PassThrough(), env: {}, model: {}, onSubmit() {}, onInterrupt() {}, onExit() {} });
+  tui.setBuf("/mod");
+  tui.key("\r", { name: "return" });
+  assert.deepEqual(tui.queue, ["/model"]);
+  tui.setBuf("/lo");
+  tui.key("\r", { name: "return" });
+  assert.deepEqual(tui.queue, ["/model", "/login"]);
+  tui.setBuf("/model");
+  tui.key("\r", { name: "return" });
+  assert.equal(tui.queue[2], "/model");
+  tui.setBuf("/c"); // /context, /compact, /clear: ambiguous, sent as typed
+  tui.key("\r", { name: "return" });
+  assert.equal(tui.queue[3], "/c");
+  tui.modelChoices = [{ id: "gpt-6.3-astra", name: "GPT-6.3-Astra" }, { id: "gpt-6.2-sol", name: "GPT-6.2-Sol" }];
+  tui.setBuf("/model gpt-6.3");
+  tui.key("\r", { name: "return" });
+  assert.equal(tui.queue[4], "/model gpt-6.3-astra");
+  void queue;
+});
+
+test("selection list: type to filter, arrows move, Enter picks, Esc cancels, composer untouched", async () => {
+  const out = new PassThrough();
+  out.columns = 80;
+  const tui = new GaussTui({ input: new PassThrough(), output: out, env: { NO_COLOR: "1" }, model: {}, onSubmit() {}, onInterrupt() {}, onExit() {} });
+  tui.setBuf("draft");
+  const items = [
+    { label: "GPT-6.3-Astra", detail: "openai · gpt-6.3-astra", value: "a" },
+    { label: "GPT-6.2-Sol", detail: "openai · gpt-6.2-sol", value: "b" },
+    { label: "Gemini 4 Neon", detail: "agy", value: "c" },
+  ];
+  let picked = tui.pick({ title: "Select model", items });
+  assert.match(plain(tui.suggestionRows(80)).join("\n"), /Select model[\s\S]*› GPT-6\.3-Astra[\s\S]*Enter select/);
+  tui.key(undefined, { name: "down" });
+  tui.key("\r", { name: "return" });
+  assert.equal(await picked, "b");
+  assert.equal(tui.buf, "draft");
+  assert.deepEqual(tui.queue, [], "Enter in the list never submits the composer");
+
+  picked = tui.pick({ title: "Select model", items });
+  for (const ch of "neon") tui.key(ch, { name: ch });
+  assert.deepEqual(tui.pickerMatches().map((i) => i.value), ["c"]);
+  tui.key("\r", { name: "return" });
+  assert.equal(await picked, "c");
+
+  picked = tui.pick({ title: "Select model", items });
+  tui.key(undefined, { name: "escape" });
+  assert.equal(await picked, null);
+  assert.equal(tui.picker, null);
+});
