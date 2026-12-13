@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.8.0] - 2026-12-13
+
+### Added
+- Non-blocking in-TUI update banner (`↑ Update available: Gauss <new> (you have <cur>) · run /update`) rendered directly above the status band and prompt composer whenever a newer non-skipped release is available.
+- Seamless `/update` slash command inside interactive sessions (`/update` picker with **Update now**, **Skip**, and **Remind me later**, plus `/update now`, `/update check`, `/update skip`, and `/update auto on|off|status`). Updating from inside TUI cleanly closes the session, releases the active-session lock, and runs the verified updater directly in the same terminal.
+
 ## [0.7.0] - 2026-12-13
 
 ### Added

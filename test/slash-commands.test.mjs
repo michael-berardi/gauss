@@ -314,3 +314,38 @@ test("config directories respect env.HOME and /thinking respects live provider.o
   assert.match(out, /thinking: high/);
   assert.equal(agent.effort, "high");
 });
+
+test("TUI renders update banner above the prompt band and /update skip dismisses it cleanly", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const agent = new GaussAgent({ provider: makeFakeProvider(["ok"]), model: "demo", cwd: dir, persistSession: false, env });
+  const vt = new VirtualTerm(110, 30);
+  const { input, output } = makeTtyPair(vt);
+  const updateCheck = Promise.resolve({
+    ok: true,
+    current: "0.7.0",
+    latest: "9.9.9",
+    available: true,
+    notes: "Bug fixes",
+  });
+  const done = runInteractive({ agent, opts: {}, input, output, env, updateCheck });
+  try {
+    for (let i = 0; i < 100 && !/Update available: Gauss 9\.9\.9/.test(vt.screenLines().join("\n")); i++) await wait(20);
+    const frame = vt.screenLines().join("\n");
+    const bannerIdx = frame.indexOf("Update available: Gauss 9.9.9");
+    const composerIdx = frame.indexOf("╰─");
+    assert.ok(bannerIdx >= 0, `expected update banner in TUI frame:\n${frame}`);
+    assert.ok(composerIdx > bannerIdx, "update banner must appear above the prompt composer");
+    assert.match(frame, /you have 0\.7\.0/);
+
+    input.write("/update skip\r");
+    for (let i = 0; i < 100 && !/Skipped Gauss 9\.9\.9/.test(vt.allLines().join("\n")); i++) await wait(20);
+    const afterSkip = vt.screenLines().join("\n");
+    assert.doesNotMatch(afterSkip, /Update available: Gauss 9\.9\.9/, "banner clears after /update skip");
+    const cfg = JSON.parse(readFileSync(join(dir, "config", "config.json"), "utf8"));
+    assert.equal(cfg.updates.skippedVersion, "9.9.9");
+  } finally {
+    input.write("\x03\x03\x03");
+    const outcome = await done;
+    assert.equal(outcome.suppressExitNotice, true);
+  }
+});
