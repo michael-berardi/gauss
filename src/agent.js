@@ -8,7 +8,7 @@ import { TranscriptStore, estimateTokens } from "./transcript.js";
 import { compactDeterministic, compactOverflow } from "./compact.js";
 import { addTurnUsage, emptyUsage, formatMeterLine } from "./meter.js";
 import { DEFAULT_CONTEXT_WINDOW, lookupModelContextWindow, recordLearnedContextWindow } from "./model-context.js";
-import { DEFAULT_MAX_TURNS, sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
+import { DEFAULT_MAX_TURNS, isValidSessionId, sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
 import { finishGuardSettings, finishVerdict, isTodoTool, normalizeTodos, openTodos, textOf, todosOfDetails, todosOfPhases, usageTokensOf } from "./finish-guard.js";
 import { toolText } from "./providers/content.js";
 
@@ -471,6 +471,76 @@ export class GaussAgent {
     if (this.provider?.stateful) {
       await this.provider.close?.();
     }
+  }
+
+  /** Start a fresh session, preserving the previous session's files on disk when persisted. */
+  async newSession(sessionId = newSessionId()) {
+    if (!isValidSessionId(sessionId)) throw new Error(`Invalid session ID: ${sessionId}`);
+    if (this.persistSession) this.saveMeta();
+    if (this.provider?.stateful) {
+      await this.provider.close?.();
+    }
+    if (this._tempOut) {
+      try { rmSync(this.outDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    this.sessionId = sessionId;
+    this.sessionDir = resolveSessionDir(sessionId, this.env);
+    this.outDir = this._tempOut ? join(tmpdir(), `gauss-out-${randomBytes(8).toString("hex")}`) : join(this.sessionDir, "out");
+    this.metaFile = join(this.sessionDir, "meta.json");
+    if (this.persistSession) {
+      mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
+      mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
+    }
+    this.transcript = new TranscriptStore(this.sessionDir);
+    this.usage = emptyUsage();
+    this.lastContextTokens = 0;
+    this.lastCachedPct = 0;
+    this._lastCompactionTokens = 0;
+    this._lastCompactionMsgCount = 0;
+    this.pendingNotes = [];
+    this.steeredQueue = [];
+    this.finishGuardPushes = 0;
+    this._finishTodos = [];
+    this.startedAt = Date.now();
+    if (this.persistSession) {
+      this._saveTranscript({ good: true });
+      this.saveMeta();
+    }
+    return this.sessionId;
+  }
+
+  /** Switch this agent to an existing persisted session on disk, preserving the current one. */
+  async switchSession(sessionId) {
+    if (!this.persistSession) return { ok: false, reason: "session persistence is disabled (--no-session)" };
+    if (!isValidSessionId(sessionId)) return { ok: false, reason: `invalid session id: ${sessionId}` };
+    const targetDir = resolveSessionDir(sessionId, this.env);
+    let isDir = false;
+    try { isDir = statSync(targetDir).isDirectory(); } catch { isDir = false; }
+    if (!isDir || (!existsSync(join(targetDir, "transcript.json")) && !existsSync(join(targetDir, "meta.json")))) {
+      return { ok: false, reason: `session not found: ${sessionId}` };
+    }
+    this.saveMeta();
+    if (this.provider?.stateful) {
+      await this.provider.close?.();
+    }
+    this.sessionId = sessionId;
+    this.sessionDir = targetDir;
+    this.outDir = join(targetDir, "out");
+    this.metaFile = join(targetDir, "meta.json");
+    mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
+    this.transcript = new TranscriptStore(this.sessionDir);
+    this.usage = emptyUsage();
+    this.lastContextTokens = 0;
+    this.lastCachedPct = 0;
+    this._lastCompactionTokens = 0;
+    this._lastCompactionMsgCount = 0;
+    this.pendingNotes = [];
+    this.steeredQueue = [];
+    this.finishGuardPushes = 0;
+    this._finishTodos = [];
+    this.startedAt = Date.now();
+    const loaded = this.loadSession();
+    return { ok: true, loaded, sessionId: this.sessionId, messages: this.transcript.messages.length, meta: readJsonSafe(this.metaFile, null) };
   }
 
   async runTurn(userText, { signal, images = [] } = {}) {

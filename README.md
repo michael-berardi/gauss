@@ -61,7 +61,7 @@ GEMINI_API_KEY=...    gauss --provider gemini      --model <model-id> -p "Fix fa
 # Any OpenAI-compatible endpoint (OpenRouter, local llama.cpp, vLLM, Ollama, LiteLLM)
 gauss --provider openai-chat --base-url http://127.0.0.1:8080/v1 --model <model-id>
 
-# Interactive session (with /model, /login, /context, /compact, /undo, /export)
+# Interactive session (with /new, /resume, /model, /thinking, /login, /logout, /session, /context, /compact, /copy, /undo, /export, /clear)
 # /model with no argument lists the models your sign-ins offer: pick with the arrows and Enter.
 # A unique command prefix runs on Enter: /mo -> /model.
 gauss --provider claude-code --model <model-id>

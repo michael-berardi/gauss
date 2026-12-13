@@ -1,0 +1,243 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { setTimeout as wait } from "node:timers/promises";
+import { GaussAgent } from "../src/agent.js";
+import { runInteractive } from "../src/interactive.js";
+import { runMain } from "../src/cli.js";
+import { authFile, readChatGptCredential } from "../src/providers/chatgpt-auth.js";
+import { SLASH_COMMANDS } from "../src/tui/app.js";
+import { VirtualTerm, makeTtyPair } from "./vterm.mjs";
+
+function makeEnv(t) {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-slash-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = {
+    HOME: dir,
+    NO_COLOR: "1",
+    GAUSS_STATE_DIR: join(dir, "state"),
+    GAUSS_CONFIG_DIR: join(dir, "config"),
+    PI_CODING_AGENT_DIR: join(dir, "pi-agent"),
+  };
+  return { dir, env };
+}
+
+function makeFakeProvider(replies = ["hello from model"]) {
+  let idx = 0;
+  let closes = 0;
+  return {
+    name: "fake",
+    stateful: true,
+    get closes() { return closes; },
+    async close() { closes += 1; },
+    async complete({ onDelta }) {
+      const text = replies[Math.min(idx++, replies.length - 1)];
+      onDelta?.({ kind: "text", text });
+      return {
+        content: [{ type: "thinking", thinking: "internal" }, { type: "text", text }],
+        usage: { input: 120, output: 30, cacheRead: 40, cacheWrite: 0 },
+      };
+    },
+  };
+}
+
+async function runCommands({ agent, env, commands, opts = {}, copyClipboard }) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let text = "";
+  output.on("data", (d) => { text += d; });
+  const done = runInteractive({ agent, opts, input, output, env, copyClipboard });
+  input.end(commands.join("\n") + "\n");
+  await done;
+  return text;
+}
+
+test("/help lists all essential slash commands including /new, /resume, /thinking, /logout, /session, /copy", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const agent = new GaussAgent({ provider: makeFakeProvider(), model: "demo", cwd: dir, persistSession: false, env });
+  const out = await runCommands({ agent, env, commands: ["/help"] });
+  for (const cmd of ["/new", "/resume", "/model", "/thinking", "/login", "/logout", "/session", "/context", "/compact", "/copy", "/undo", "/export", "/clear", "/quit"]) {
+    assert.ok(SLASH_COMMANDS.some(([c]) => c === cmd), `${cmd} should be in SLASH_COMMANDS`);
+    assert.ok(out.includes(cmd), `/help output should include ${cmd}`);
+  }
+});
+
+test("/new starts a fresh session, preserves the previous session on disk, and resets usage and stateful provider", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const provider = makeFakeProvider(["first reply", "second reply"]);
+  const agent = new GaussAgent({ provider, model: "demo", cwd: dir, persistSession: true, env });
+  const firstId = agent.sessionId;
+  const firstDir = agent.sessionDir;
+
+  const out = await runCommands({ agent, env, commands: ["hi there", "/new", "/session"] });
+  assert.notEqual(agent.sessionId, firstId, "sessionId should change on /new");
+  assert.match(out, new RegExp(`started new session ${agent.sessionId}`));
+  assert.equal(agent.transcript.messages.length, 0);
+  assert.equal(agent.usage.input, 0);
+  assert.equal(agent.lastContextTokens, 0);
+  assert.ok(provider.closes >= 1, "stateful provider should close on /new");
+
+  // Previous session remains intact on disk.
+  const oldTranscript = JSON.parse(readFileSync(join(firstDir, "transcript.json"), "utf8"));
+  const oldMsgs = Array.isArray(oldTranscript) ? oldTranscript : oldTranscript.messages;
+  assert.ok(oldMsgs.length >= 2, "previous session transcript must be preserved on disk");
+  assert.ok(existsSync(join(firstDir, "meta.json")));
+});
+
+test("/resume switches back to a saved session by exact id, unique prefix, or interactive picker", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const provider = makeFakeProvider(["alpha reply", "beta reply"]);
+  const agent = new GaussAgent({ provider, model: "demo", cwd: dir, persistSession: true, env });
+  const firstId = agent.sessionId;
+
+  // Create two distinct saved sessions.
+  await runCommands({ agent, env, commands: ["first turn", "/new", "second turn"] });
+  const secondId = agent.sessionId;
+  assert.notEqual(secondId, firstId);
+  assert.equal(agent.transcript.messages.length, 2);
+
+  // Resume the first session by exact ID.
+  let out = await runCommands({ agent, env, commands: [`/resume ${firstId}`] });
+  assert.equal(agent.sessionId, firstId);
+  assert.match(out, new RegExp(`resumed ${firstId} \\(2 msgs\\)`));
+  assert.equal(agent.transcript.messages.length, 2);
+
+  // Resume the second session via unique prefix.
+  const suffix = secondId.slice(-8);
+  const prefix = secondId.slice(0, secondId.indexOf("-") + 5);
+  const uniqueArg = firstId.startsWith(prefix) ? secondId : prefix;
+  out = await runCommands({ agent, env, commands: [`/resume ${uniqueArg}`, `/resume ${secondId}`] });
+  assert.equal(agent.sessionId, secondId);
+  assert.match(out, new RegExp(`resumed ${secondId}`));
+  assert.match(out, new RegExp(`already on session ${secondId}`));
+  void suffix;
+
+  // Missing session fails cleanly without altering the current session.
+  out = await runCommands({ agent, env, commands: ["/resume 20990101000000-deadbeef"] });
+  assert.match(out, /session not found/i);
+  assert.equal(agent.sessionId, secondId);
+
+  // Interactive picker with `/resume` (no argument) in a live TTY.
+  const vt = new VirtualTerm(120, 30);
+  const { input, output } = makeTtyPair(vt);
+  const done = runInteractive({ agent, opts: {}, input, output, env });
+  try {
+    input.write("/resume\r");
+    for (let i = 0; i < 100 && !/Resume session/.test(vt.raw); i++) await wait(20);
+    assert.match(vt.raw, /Resume session/);
+    // Filter to firstId and press Enter.
+    input.write(firstId + "\r");
+    for (let i = 0; i < 100 && agent.sessionId !== firstId; i++) await wait(20);
+    assert.equal(agent.sessionId, firstId);
+  } finally {
+    input.write("\x03\x03\x03");
+    await done;
+  }
+});
+
+test("/resume warns cleanly when --no-session is active", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const agent = new GaussAgent({ provider: makeFakeProvider(), model: "demo", cwd: dir, persistSession: false, env });
+  const out = await runCommands({ agent, env, commands: ["/resume"] });
+  assert.match(out, /persistence is disabled/i);
+});
+
+test("/thinking and /effort update effort directly, reject invalid levels, and support the interactive picker", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const agent = new GaussAgent({ provider: makeFakeProvider(), model: "demo", cwd: dir, persistSession: true, env });
+
+  const out = await runCommands({
+    agent,
+    env,
+    commands: ["/thinking high", "/effort medium", "/thinking off", "/effort none", "/thinking bogus"],
+  });
+  assert.match(out, /thinking: high/);
+  assert.match(out, /thinking: medium/);
+  assert.match(out, /thinking: off/);
+  assert.match(out, /Unknown thinking level "bogus"/);
+  assert.equal(agent.effort, "");
+
+  // Interactive picker via `/thinking` with no argument.
+  const vt = new VirtualTerm(100, 30);
+  const { input, output } = makeTtyPair(vt);
+  const done = runInteractive({ agent, opts: {}, input, output, env });
+  try {
+    input.write("/thinking\r");
+    for (let i = 0; i < 100 && !/Thinking effort/.test(vt.raw); i++) await wait(20);
+    assert.match(vt.raw, /Thinking effort/);
+    input.write("xhigh\r");
+    for (let i = 0; i < 100 && agent.effort !== "xhigh"; i++) await wait(20);
+    assert.equal(agent.effort, "xhigh");
+    const meta = JSON.parse(readFileSync(agent.metaFile, "utf8"));
+    assert.equal(meta.effort, "xhigh");
+  } finally {
+    input.write("\x03\x03\x03");
+    await done;
+  }
+});
+
+test("/copy copies the last assistant text (excluding thinking blocks) and handles empty or failing clipboard", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const copied = [];
+  const agent = new GaussAgent({ provider: makeFakeProvider(["Final answer line 1\nline 2"]), model: "demo", cwd: dir, persistSession: false, env });
+
+  // Before any reply.
+  let out = await runCommands({ agent, env, commands: ["/copy"], copyClipboard: (text) => { copied.push(text); return { ok: true }; } });
+  assert.match(out, /No assistant reply to copy/i);
+  assert.equal(copied.length, 0);
+
+  // After a reply.
+  out = await runCommands({ agent, env, commands: ["say hi", "/copy"], copyClipboard: (text) => { copied.push(text); return { ok: true }; } });
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0], "Final answer line 1\nline 2");
+  assert.match(out, /copied last reply \(26 chars\)/);
+
+  // Clipboard error reported cleanly.
+  out = await runCommands({ agent, env, commands: ["/copy"], copyClipboard: () => ({ ok: false, reason: "no clipboard tool found" }) });
+  assert.match(out, /Could not copy to clipboard: no clipboard tool found/);
+});
+
+test("/session prints session id, cwd, model, messages, context, usage, and transcript path", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const agent = new GaussAgent({ provider: makeFakeProvider(["ok"]), model: "demo-model", effort: "high", cwd: dir, persistSession: true, env });
+  const out = await runCommands({ agent, env, commands: ["ping", "/session"] });
+  assert.match(out, new RegExp(`session:\s+${agent.sessionId}`));
+  assert.match(out, /model:\s+fake\/demo-model \(high\)/);
+  assert.match(out, /messages:\s+2/);
+  assert.match(out, /usage:\s+/);
+  assert.match(out, /transcript:/);
+});
+
+test("/logout and `gauss logout` remove only the ChatGPT OAuth credential under lock, preserving other providers", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const file = authFile(env);
+  mkdirSync(join(dir, "pi-agent"), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify({
+    openai: { type: "oauth", access: "tok-123", refresh: "ref-123", expires: Date.now() + 3600_000 },
+    other: { type: "api_key", key: "keep-me" },
+  }, null, 2), { mode: 0o600 });
+
+  assert.ok(readChatGptCredential(env));
+  const agent = new GaussAgent({ provider: makeFakeProvider(), model: "demo", cwd: dir, persistSession: false, env });
+  const out = await runCommands({ agent, env, commands: ["/logout chatgpt", "/logout chatgpt", "/logout claude", "/logout gemini"] });
+  assert.match(out, /Signed out of ChatGPT\./);
+  assert.match(out, /Not signed in to ChatGPT\./);
+  assert.match(out, /Claude Code login/);
+  assert.match(out, /Antigravity CLI login/);
+  assert.equal(readChatGptCredential(env), null);
+  const remaining = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(remaining, { other: { type: "api_key", key: "keep-me" } });
+
+  // Also test `gauss logout` CLI subcommand.
+  writeFileSync(file, JSON.stringify({
+    openai: { type: "oauth", access: "tok-456", refresh: "ref-456", expires: Date.now() + 3600_000 },
+    other: { type: "api_key", key: "still-here" },
+  }, null, 2), { mode: 0o600 });
+  const code = await runMain(["logout"], { env });
+  assert.equal(code, 0);
+  assert.equal(readChatGptCredential(env), null);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { other: { type: "api_key", key: "still-here" } });
+});

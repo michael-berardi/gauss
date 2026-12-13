@@ -522,19 +522,31 @@ test("a partial command with one match runs on Enter (/mod -> /model); ambiguous
   tui.setBuf("/mod");
   tui.key("\r", { name: "return" });
   assert.deepEqual(tui.queue, ["/model"]);
-  tui.setBuf("/lo");
+  tui.setBuf("/n");
   tui.key("\r", { name: "return" });
-  assert.deepEqual(tui.queue, ["/model", "/login"]);
+  assert.deepEqual(tui.queue, ["/model", "/new"]);
+  tui.setBuf("/logi");
+  tui.key("\r", { name: "return" });
+  assert.equal(tui.queue[2], "/login");
+  tui.setBuf("/logo");
+  tui.key("\r", { name: "return" });
+  assert.equal(tui.queue[3], "/logout");
+  tui.setBuf("/lo"); // /login and /logout: ambiguous, sent as typed
+  tui.key("\r", { name: "return" });
+  assert.equal(tui.queue[4], "/lo");
   tui.setBuf("/model");
   tui.key("\r", { name: "return" });
-  assert.equal(tui.queue[2], "/model");
-  tui.setBuf("/c"); // /context, /compact, /clear: ambiguous, sent as typed
+  assert.equal(tui.queue[5], "/model");
+  tui.setBuf("/c"); // /context, /compact, /copy, /clear: ambiguous, sent as typed
   tui.key("\r", { name: "return" });
-  assert.equal(tui.queue[3], "/c");
+  assert.equal(tui.queue[6], "/c");
+  tui.setBuf("/thinking h");
+  tui.key("\r", { name: "return" });
+  assert.equal(tui.queue[7], "/thinking high");
   tui.modelChoices = [{ id: "gpt-6.3-astra", name: "GPT-6.3-Astra" }, { id: "gpt-6.2-sol", name: "GPT-6.2-Sol" }];
   tui.setBuf("/model gpt-6.3");
   tui.key("\r", { name: "return" });
-  assert.equal(tui.queue[4], "/model gpt-6.3-astra");
+  assert.equal(tui.queue[8], "/model gpt-6.3-astra");
   void queue;
 });
 

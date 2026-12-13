@@ -64,6 +64,18 @@ function readStore(file) {
   }
 }
 
+/** Remove the saved ChatGPT OAuth credential under Steak Pi's lock, leaving other providers untouched. */
+export async function logoutChatGpt({ env = process.env } = {}) {
+  const file = authFile(env);
+  return withAuthLock(env, async () => {
+    const store = readStore(file);
+    if (!store.openai || store.openai.type !== "oauth") return false;
+    delete store.openai;
+    writeStoreAtomic(file, store);
+    return true;
+  });
+}
+
 /** The `openai` OAuth entry, or null. Never throws for a missing or foreign-shaped entry. */
 export function readChatGptCredential(env = process.env) {
   const file = authFile(env);
