@@ -8,7 +8,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { binDirPath, loadConfig, packageVersion, readJsonSafe, repoSlug, writeJsonAtomic } from "./config.js";
+import { binDirPath, homeDir, loadConfig, packageVersion, readJsonSafe, repoSlug, writeJsonAtomic } from "./config.js";
 import {
   USER_AGENT, appendBoundedLog, cleanupStaleRollback, defaultInstallDir, installVerifiedRelease,
   isStrictlyNewer, logCleanupFailure, parseSha256Sums, retiredSlots, retryRetired, rollbackInstall,
@@ -35,7 +35,7 @@ export function installKind(env) {
       const shim = readFileSync(join(dir, "gauss.cmd"), "utf8");
       if (shim.includes(`node "${join(target, "bin", "gauss")}" %*`)) return "direct";
     } else {
-      const shim = join(env.GAUSS_BIN_DIR || join(homedir(), ".local", "bin"), "gauss");
+      const shim = join(env.GAUSS_BIN_DIR || join(homeDir(env), ".local", "bin"), "gauss");
       if (lstatSync(shim).isSymbolicLink() && realpathSync(shim) === join(root, "bin", "gauss")) return "direct";
     }
   } catch { /* Missing launcher or unknown layout: never guess ownership. */ }

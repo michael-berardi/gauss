@@ -6,7 +6,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  gaussCacheDir, loadConfig, packageVersion, readJsonSafe,
+  gaussCacheDir, homeDir, loadConfig, packageVersion, readJsonSafe,
   repoSlug, saveConfigPatch, writeJsonAtomic,
 } from "./config.js";
 
@@ -391,5 +391,5 @@ export function defaultInstallDir(env = process.env) {
   // Match scripts/install.sh and install.ps1. Session data overrides are not install paths.
   if (env.GAUSS_INSTALL_DIR) return resolve(env.GAUSS_INSTALL_DIR);
   return process.platform === "win32" ? join(env.LOCALAPPDATA, "Gauss", "app")
-    : join(homedir(), ".local", "share", "gauss", "app");
+    : join(homeDir(env), ".local", "share", "gauss", "app");
 }

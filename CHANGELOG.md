@@ -2,6 +2,18 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.7.0] - 2026-12-13
+
+### Added
+- Interactive slash commands `/new`, `/resume`, `/thinking` (`/effort`), `/copy`, `/session`, and `/logout`, plus `gauss logout`, case-insensitive slash-command matching, prompt previews in the `/resume` picker, and overflow hints on `/` completion.
+- Async Antigravity catalog and usage probes (`listAgyModelCatalogAsync`, `readAgyUsageAsync`) and `provider.offeredEfforts` on live Antigravity ACP sessions.
+
+### Fixed
+- `/model` now probes `agy usage` and `agy models` asynchronously in parallel with a 20s timeout and a non-blocking `Loading models…` status hint instead of freezing the TUI event loop sequentially with an 8s timeout.
+- Mid-session `/thinking` (and model/effort updates) now propagate to live Antigravity ACP sessions via `session/set_config_option`; `/thinking` validates against the active session's offered thought levels and keeps the live ACP session open if an unsupported level is rejected.
+- `GAUSS_AGY_TRANSPORT=headless` now invokes `agy` with `--output-format stream-json -p=<prompt>` and parses native `agy` `event` (`init`, `step_update`, `result`) NDJSON streams, preserving multi-turn `--conversation` continuity and surfacing `ERROR` results cleanly.
+- `gaussConfigDir`, `gaussCacheDir`, `gaussDataDir`, `defaultInstallDir`, and `installKind` now honor `env.HOME` / `env.USERPROFILE` instead of bypassing custom environments with `os.homedir()`.
+
 ## [0.6.2] - 2026-12-12
 
 ### Fixed

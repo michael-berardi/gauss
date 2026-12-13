@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 
 /**
  * `agy models` catalog parsing.
@@ -81,6 +81,22 @@ export function listAgyModelCatalog({ command = "agy", env = process.env, timeou
     stdio: ["ignore", "pipe", "pipe"],
   });
   return parseAgyModels(out);
+}
+
+/** Run `agy models` asynchronously so interactive UIs never block the event loop. */
+export function listAgyModelCatalogAsync({ command = "agy", env = process.env, timeoutMs = 20_000, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(command, ["models"], {
+      env,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      signal,
+    }, (err, stdout) => {
+      if (err) reject(err);
+      else resolve(parseAgyModels(stdout));
+    });
+  });
 }
 
 /**

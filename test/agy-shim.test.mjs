@@ -89,12 +89,25 @@ if (mode === "acp") {
     }
   }
 } else {
-  // Headless stream-json fallback
-  for await (const line of rl) {
-    if (!line.trim()) continue;
-    process.stdout.write(JSON.stringify({ type: "assistant", conversation_id: "conv-9", message: { content: [{ type: "text", text: "Headless OK" }] } }) + "\\n");
-    process.stdout.write(JSON.stringify({ type: "result", usage: { input_tokens: 50, output_tokens: 6 } }) + "\\n");
+  // Headless stream-json fallback: enforce real agy CLI contract (reject bare -p before flags, read -p=<prompt>)
+  const argv = process.argv.slice(2);
+  const bareP = argv.indexOf("-p");
+  if (bareP >= 0 && argv[bareP + 1]?.startsWith("--")) {
+    process.stderr.write("Error: -p took " + JSON.stringify(argv[bareP + 1]) + " as its prompt\\n");
+    process.exit(2);
   }
+  const pArg = argv.find((a) => a.startsWith("-p="));
+  const prompt = pArg ? pArg.slice(3) : "";
+  const convIdx = argv.indexOf("--conversation");
+  const conv = convIdx >= 0 ? argv[convIdx + 1] : "conv-9";
+  if (prompt.includes("TRIGGER_ERROR")) {
+    process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id: conv, status: "ERROR", response: "", error: "simulated headless failure" } }) + "\\n");
+    process.exit(0);
+  }
+  const reply = convIdx >= 0 ? "Headless Followup OK" : "Headless OK";
+  process.stdout.write(JSON.stringify({ event: "init", conversation_id: conv, init: { model: "test-agy-model" } }) + "\\n");
+  process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: conv, step_type: "agent_response", text_delta: reply } }) + "\\n");
+  process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id: conv, status: "SUCCESS", response: reply, usage: { input_tokens: 50, cache_read_tokens: 10, output_tokens: 6, thinking_tokens: 4 } } }) + "\\n");
 }
 `);
   chmodSync(fakeAgy, 0o755);
@@ -109,13 +122,18 @@ if (mode === "acp") {
     assert.equal(res.usage.tools, 1);
     assert.equal(res.usage.input, 80);
 
-    // 2. Headless fallback transport
+    // 2. Headless fallback transport (native agy event stream, multi-turn --conversation, and error handling)
     const headlessProvider = createAgyProvider({ command: fakeAgy, transport: "headless" });
-    const agent2 = new GaussAgent({ provider: headlessProvider, model: "test-agy-model", cwd: dir, sessionDir: join(dir, "s2") });
-    const res2 = await agent2.runTurn("Test headless");
-    await agent2.close();
+    const agent2 = new GaussAgent({ provider: headlessProvider, model: "test-agy-model", effort: "high", cwd: dir, sessionDir: join(dir, "s2") });
+    const res2 = await agent2.runTurn("-Test headless leading dash");
     assert.equal(res2.text, "Headless OK");
     assert.equal(res2.usage.input, 50);
+    assert.equal(res2.usage.cacheRead, 10);
+    assert.equal(res2.usage.reasoning, 4);
+    const res3 = await agent2.runTurn("Followup turn");
+    assert.equal(res3.text, "Headless Followup OK");
+    await assert.rejects(() => agent2.runTurn("TRIGGER_ERROR"), /simulated headless failure/);
+    await agent2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

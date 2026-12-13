@@ -17,22 +17,26 @@ export function isValidSessionId(id) {
   return typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) && !id.includes("..");
 }
 
+export function homeDir(env = process.env) {
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+}
+
 export function gaussConfigDir(env = process.env) {
   if (env.GAUSS_CONFIG_DIR?.trim()) return resolve(env.GAUSS_CONFIG_DIR.trim());
   const xdg = env.XDG_CONFIG_HOME?.trim();
-  return xdg ? join(xdg, "gauss") : join(homedir(), ".config", "gauss");
+  return xdg ? join(xdg, "gauss") : join(homeDir(env), ".config", "gauss");
 }
 
 export function gaussCacheDir(env = process.env) {
   if (env.GAUSS_CACHE_DIR?.trim()) return resolve(env.GAUSS_CACHE_DIR.trim());
   const xdg = env.XDG_CACHE_HOME?.trim();
-  return xdg ? join(xdg, "gauss") : join(homedir(), ".cache", "gauss");
+  return xdg ? join(xdg, "gauss") : join(homeDir(env), ".cache", "gauss");
 }
 
 export function gaussDataDir(env = process.env) {
   if (env.GAUSS_DATA_DIR?.trim()) return resolve(env.GAUSS_DATA_DIR.trim());
   const xdg = env.XDG_DATA_HOME?.trim();
-  return xdg ? join(xdg, "gauss") : join(homedir(), ".local", "share", "gauss");
+  return xdg ? join(xdg, "gauss") : join(homeDir(env), ".local", "share", "gauss");
 }
 
 export function sessionsRoot(env = process.env) {
