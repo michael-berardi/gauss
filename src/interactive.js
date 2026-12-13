@@ -1,19 +1,20 @@
 import { randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { extractAssistantText } from "./agent.js";
 import { describeError } from "./errors.js";
 import { fmtCount } from "./meter.js";
 import { fmtTokens } from "./tui/term.js";
 import { SnapshotManager } from "./snapshot.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelContextWindow } from "./model-context.js";
 import { createProvider } from "./providers/index.js";
-import { gaussConfigDir } from "./config.js";
-import { listChatGptModels, loginChatGpt, readChatGptCredential } from "./providers/chatgpt-auth.js";
+import { gaussConfigDir, readJsonSafe, sessionsRoot } from "./config.js";
+import { listChatGptModels, loginChatGpt, logoutChatGpt, readChatGptCredential } from "./providers/chatgpt-auth.js";
 import { openUiTranscript } from "./ui-transcript.js";
-import { GaussTui, SLASH_COMMANDS } from "./tui/app.js";
+import { GaussTui, SLASH_COMMANDS, THINKING_LEVELS } from "./tui/app.js";
 
 /**
  * Interactive session: wires the agent loop to the Gauss TUI (src/tui/app.js) and the optional
@@ -32,10 +33,62 @@ function providerFamily(name) {
   return { "openai-chat": "openai", "openai-compatible": "openai", claude: "claude-code", antigravity: "agy" }[key] || key;
 }
 
-export async function runInteractive({ agent, opts, input = process.stdin, output = process.stdout, env = process.env }) {
+function copyToClipboard(text) {
+  const candidates = process.platform === "darwin"
+    ? [["pbcopy", []]]
+    : process.platform === "win32"
+      ? [["clip", []]]
+      : [["wl-copy", []], ["xclip", ["-selection", "clipboard"]], ["xsel", ["--clipboard", "--input"]]];
+  let lastReason = "no clipboard tool found";
+  for (const [cmd, args] of candidates) {
+    const res = spawnSync(cmd, args, { input: text, encoding: "utf8", timeout: 5000 });
+    if (!res.error && res.status === 0) return { ok: true };
+    if (res.error?.code !== "ENOENT") {
+      lastReason = (res.stderr || res.error?.message || `${cmd} exited ${res.status}`).trim();
+    }
+  }
+  return { ok: false, reason: lastReason };
+}
+
+function listSavedSessions({ env = process.env, cwd = process.cwd(), currentSessionId = "", limit = 30 } = {}) {
+  const root = sessionsRoot(env);
+  const absCwd = resolve(cwd);
+  let dirs = [];
+  try {
+    dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory());
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const d of dirs) {
+    const dir = join(root, d.name);
+    const meta = readJsonSafe(join(dir, "meta.json"), null);
+    let mtime = 0;
+    try { mtime = statSync(dir).mtimeMs; } catch { /* ignore */ }
+    const updatedMs = (meta?.updatedAt && Date.parse(meta.updatedAt)) || mtime;
+    const sameCwd = Boolean(meta?.cwd && resolve(meta.cwd) === absCwd);
+    rows.push({
+      id: d.name,
+      cwd: meta?.cwd || "",
+      sameCwd,
+      provider: meta?.provider || "",
+      model: meta?.model || "",
+      updatedMs,
+      current: d.name === currentSessionId,
+    });
+  }
+  rows.sort((a, b) => Number(b.sameCwd) - Number(a.sameCwd) || b.updatedMs - a.updatedMs || b.id.localeCompare(a.id));
+  return rows.slice(0, limit).map((r) => {
+    const tr = readJsonSafe(join(root, r.id, "transcript.json"), null);
+    const messages = Array.isArray(tr) ? tr.length : Array.isArray(tr?.messages) ? tr.messages.length : 0;
+    return { ...r, messages };
+  });
+}
+
+export async function runInteractive({ agent, opts, input = process.stdin, output = process.stdout, env = process.env, copyClipboard = copyToClipboard }) {
   // A session that is not kept leaves nothing behind: its undo snapshots go when it ends.
   const tempSnapshots = agent.persistSession ? "" : join(tmpdir(), `gauss-undo-${randomBytes(8).toString("hex")}`);
-  const snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
+  let snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
   const ui = openUiTranscript({ env, cwd: agent.cwd });
   let activeAbort = null;
   let draining = false;
@@ -124,6 +177,142 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         const res = snapshots.undo();
         if (res.ok) tui.plain(`restored snapshot #${res.restored.id} (${res.restored.at})\nto take that back: git restore --source=${res.undone} :/`);
         else tui.note(res.reason, "warning");
+        return;
+      }
+      case "/new": {
+        const nextId = await agent.newSession();
+        snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
+        tui.phase = "ready";
+        tui.plain(agent.persistSession ? `started new session ${nextId}` : "started new session");
+        return;
+      }
+      case "/resume": {
+        if (!agent.persistSession) {
+          tui.note("Session persistence is disabled (--no-session).", "warning");
+          return;
+        }
+        const sessions = listSavedSessions({ env, cwd: agent.cwd, currentSessionId: agent.sessionId });
+        const resumeById = async (targetId) => {
+          if (targetId === agent.sessionId) {
+            tui.plain(`already on session ${targetId}`);
+            return;
+          }
+          const res = await agent.switchSession(targetId);
+          if (!res.ok) { tui.note(res.reason, "warning"); return; }
+          snapshots = new SnapshotManager(agent.cwd, agent.sessionDir);
+          tui.phase = "ready";
+          const msgLabel = `${res.messages} ${res.messages === 1 ? "msg" : "msgs"}`;
+          tui.plain(`resumed ${res.sessionId} (${msgLabel})`);
+        };
+        if (rest.length === 0) {
+          if (!sessions.length) { tui.note("No saved sessions found.", "warning"); return; }
+          const currentIdx = sessions.findIndex((s) => s.current);
+          const picked = await tui.pick({
+            title: "Resume session",
+            initial: currentIdx >= 0 ? currentIdx : 0,
+            items: sessions.map((s) => {
+              const route = s.provider && s.model ? `${s.provider}/${s.model}` : s.model || s.provider || "";
+              const parts = [
+                `${s.messages} ${s.messages === 1 ? "msg" : "msgs"}`,
+                route,
+                !s.sameCwd && s.cwd ? s.cwd : "",
+                s.current ? "current" : "",
+              ].filter(Boolean);
+              return { label: s.id, detail: parts.join(" · "), value: s.id };
+            }),
+          });
+          if (!picked) return;
+          return resumeById(picked);
+        }
+        const want = rest[0];
+        const exact = sessions.find((s) => s.id === want);
+        if (exact) return resumeById(exact.id);
+        const prefixHits = sessions.filter((s) => s.id.toLowerCase().startsWith(want.toLowerCase()));
+        if (prefixHits.length > 1) {
+          tui.note(`Multiple sessions match "${want}"; type /resume to pick one.`, "warning");
+          return;
+        }
+        return resumeById(prefixHits.length === 1 ? prefixHits[0].id : want);
+      }
+      case "/thinking":
+      case "/effort": {
+        const applyThinking = (raw) => {
+          const norm = String(raw || "").trim().toLowerCase();
+          if (norm !== "none" && !THINKING_LEVELS.includes(norm)) {
+            tui.note(`Unknown thinking level "${raw}". Valid: ${THINKING_LEVELS.join(", ")}`, "warning");
+            return;
+          }
+          agent.effort = norm === "off" || norm === "none" ? "" : norm;
+          model.effort = agent.effort;
+          agent.saveMeta();
+          tui.plain(`thinking: ${agent.effort || "off"}`);
+        };
+        if (rest.length > 0) {
+          applyThinking(rest[0]);
+          return;
+        }
+        const currentModel = Array.isArray(tui.modelChoices)
+          ? tui.modelChoices.find((c) => c.provider === providerFamily(agent.provider.name) && c.id === agent.model)
+          : null;
+        const offered = currentModel?.efforts?.length
+          ? ["off", ...currentModel.efforts.map((e) => (e === "none" ? "off" : e))].filter((v, i, a) => a.indexOf(v) === i)
+          : [...THINKING_LEVELS];
+        const cur = agent.effort || "off";
+        const picked = await tui.pick({
+          title: "Thinking effort",
+          initial: Math.max(0, offered.indexOf(cur)),
+          items: offered.map((l) => ({ label: l, detail: l === cur ? "current" : "", value: l })),
+        });
+        if (picked !== null) applyThinking(picked);
+        return;
+      }
+      case "/session": {
+        const pct = agent.contextWindow ? Math.round((agent.lastContextTokens / agent.contextWindow) * 100) : 0;
+        const msgs = agent.transcript.messages.length;
+        const acct = agent.provider.account?.label ? ` · ${agent.provider.account.label}` : "";
+        tui.plain([
+          `session:    ${agent.sessionId}${agent.persistSession ? "" : " (ephemeral)"}`,
+          `cwd:        ${agent.cwd}`,
+          `model:      ${agent.provider.name}/${agent.model}${agent.effort ? ` (${agent.effort})` : ""}${acct}`,
+          `messages:   ${msgs}`,
+          `context:    ${pct}% (${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)}, ${agent.lastCachedPct}% cached)`,
+          `usage:      ${fmtTokens(agent.usage.input)} in · ${fmtTokens(agent.usage.output)} out · $${agent.usage.costUsd.toFixed(4)}`,
+          `transcript: ${agent.transcript.file}`,
+        ].join("\n"));
+        return;
+      }
+      case "/copy": {
+        let lastText = "";
+        for (let i = agent.transcript.messages.length - 1; i >= 0; i--) {
+          const m = agent.transcript.messages[i];
+          if (m?.role !== "assistant") continue;
+          const text = extractAssistantText(m.content).trim();
+          if (text) { lastText = text; break; }
+        }
+        if (!lastText) { tui.note("No assistant reply to copy yet.", "warning"); return; }
+        const res = copyClipboard(lastText);
+        if (res.ok) tui.plain(`copied last reply (${lastText.length} chars)`);
+        else tui.note(`Could not copy to clipboard: ${res.reason}`, "warning");
+        return;
+      }
+      case "/logout": {
+        let choice = rest[0]?.toLowerCase() || null;
+        if (!choice) {
+          choice = await tui.pick({
+            title: "Sign out",
+            items: [
+              { label: "ChatGPT", detail: readChatGptCredential(env) ? "signed in · remove saved credential" : "not signed in", value: "chatgpt" },
+              { label: "Claude", detail: "uses your Claude Code login (run `claude` then /logout)", value: "claude" },
+              { label: "Gemini", detail: "uses your Antigravity login (sign out through `agy`)", value: "agy" },
+            ],
+          });
+        }
+        if (choice === "claude") { tui.plain("Claude uses your Claude Code login: run `claude`, then /logout there."); return; }
+        if (choice === "agy" || choice === "gemini") { tui.plain("Gemini uses your Antigravity CLI login: sign out through `agy`."); return; }
+        if (choice !== "chatgpt") return;
+        const removed = await logoutChatGpt({ env });
+        tui.modelChoices = null;
+        tui.plain(removed ? "Signed out of ChatGPT." : "Not signed in to ChatGPT.");
         return;
       }
       case "/clear":

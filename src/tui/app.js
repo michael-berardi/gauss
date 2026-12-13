@@ -19,15 +19,23 @@ import {
 
 export const SLASH_COMMANDS = Object.freeze([
   ["/help", "show commands and keys"],
+  ["/new", "start a new session"],
+  ["/resume", "resume a saved session: /resume [id]"],
   ["/model", "list models for your sign-in, or switch: /model [<provider>] <model> [effort]"],
+  ["/thinking", "set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]"],
   ["/login", "sign in with ChatGPT (GPT models on your ChatGPT plan)"],
+  ["/logout", "sign out of ChatGPT"],
+  ["/session", "show session info, usage and transcript path"],
   ["/context", "context, cache, account and transcript path"],
   ["/compact", "deterministic compaction now (no model call)"],
+  ["/copy", "copy the last assistant reply to the clipboard"],
   ["/undo", "restore the workspace to the previous turn"],
   ["/export", "export the conversation to Markdown"],
-  ["/clear", "clear the conversation"],
+  ["/clear", "clear the current conversation"],
   ["/quit", "exit"],
 ]);
+
+export const THINKING_LEVELS = Object.freeze(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 const FRAME_MS = 33;
 /** While a window edge is dragged, redraw when it rests: every step would replay the whole conversation. */
@@ -868,8 +876,14 @@ export class GaussTui {
     return rows;
   }
 
-  /** `/model <partial>` completion from the model list the session last loaded (`this.modelChoices`). */
+  /** `/model <partial>` and `/thinking <partial>` completion. */
   argumentSuggestions() {
+    const t = /^\/(thinking|effort) (\S*)$/.exec(this.buf);
+    if (t) {
+      const want = t[2].toLowerCase();
+      const hits = THINKING_LEVELS.filter((l) => l.startsWith(want));
+      return hits.length ? hits.map((l) => [l, l === (this.model?.effort || "off") ? "current" : ""]) : null;
+    }
     const m = /^\/model (\S*)$/.exec(this.buf);
     if (!m || !Array.isArray(this.modelChoices) || !this.modelChoices.length) return null;
     const want = m[1].toLowerCase();
@@ -877,9 +891,16 @@ export class GaussTui {
     return hits.length ? hits.map((c) => [c.id, `${c.name}${c.efforts?.length ? ` · ${c.efforts.join(", ")}` : ""}`]) : null;
   }
 
-  /** The single command (or model) the buffer would complete to, or null when it is ambiguous or already exact. */
+  /** The single command (or argument) the buffer would complete to, or null when it is ambiguous or already exact. */
   completion() {
     if (this.buf.includes("\n")) return null;
+    const t = /^\/(thinking|effort) (\S+)$/.exec(this.buf);
+    if (t) {
+      const want = t[2].toLowerCase();
+      if (THINKING_LEVELS.includes(want)) return null;
+      const hits = THINKING_LEVELS.filter((l) => l.startsWith(want));
+      return hits.length === 1 ? `/${t[1]} ${hits[0]}` : null;
+    }
     const arg = /^\/model (\S+)$/.exec(this.buf);
     if (arg && Array.isArray(this.modelChoices)) {
       const want = arg[1].toLowerCase();
@@ -1233,6 +1254,13 @@ export class GaussTui {
       return;
     }
     if (name === "tab") {
+      const t = /^\/(thinking|effort) (\S*)$/.exec(this.buf);
+      if (t) {
+        const want = t[2].toLowerCase();
+        const l = THINKING_LEVELS.find((x) => x.startsWith(want));
+        if (l) this.setBuf(`/${t[1]} ${l}`);
+        return;
+      }
       const arg = /^\/model (\S*)$/.exec(this.buf);
       if (arg && Array.isArray(this.modelChoices)) {
         const want = arg[1].toLowerCase();

@@ -56,7 +56,7 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
     version: false,
   };
 
-  if (argv[0] && ["ctx", "config", "trust", "doctor", "update", "sessions", "models", "usage", "login"].includes(argv[0])) {
+  if (argv[0] && ["ctx", "config", "trust", "doctor", "update", "sessions", "models", "usage", "login", "logout"].includes(argv[0])) {
     opts.subcommand = argv[0];
     opts.subArgs = argv.slice(1);
     return opts;
@@ -300,6 +300,7 @@ Subcommands:
   gauss trust [dir]           Trust a directory for AGENTS.md / CLAUDE.md / skills
   gauss doctor                Check local runtime and Claude Code / Antigravity shims
   gauss login                 Sign in with ChatGPT (GPT models on your ChatGPT plan; shared with Steak Pi)
+  gauss logout                Sign out of ChatGPT (removes only the saved ChatGPT OAuth credential)
   gauss models [--json]       List the models the local agy login offers (base model + effort)
   gauss usage [--json]        Show the Gemini subscription usage meter from \`agy usage\`
   gauss update [flags]        Check, install, skip, rollback, or toggle auto-updates
@@ -391,6 +392,17 @@ async function runSubcommand(sub, args, env = process.env) {
     }
     process.stdout.write("Signed in with ChatGPT. Use --provider openai --model <model>, or /model in a session.\n");
     return 0;
+  }
+  if (sub === "logout") {
+    const { logoutChatGpt } = await import("./providers/chatgpt-auth.js");
+    try {
+      const removed = await logoutChatGpt({ env });
+      process.stdout.write(removed ? "Signed out of ChatGPT.\n" : "Not signed in to ChatGPT.\n");
+      return 0;
+    } catch (err) {
+      process.stderr.write(`gauss logout: ${String(err?.message || err)}\n`);
+      return 1;
+    }
   }
   if (sub === "models") {
     const { listAgyModelCatalog, groupAgyModels } = await import("./providers/agy/index.js");
