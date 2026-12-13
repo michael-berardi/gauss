@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { setTimeout as wait } from "node:timers/promises";
 import { GaussAgent } from "../src/agent.js";
 import { runInteractive } from "../src/interactive.js";
-import { runMain } from "../src/cli.js";
+import { runCli } from "../src/cli.js";
 import { authFile, readChatGptCredential } from "../src/providers/chatgpt-auth.js";
 import { SLASH_COMMANDS } from "../src/tui/app.js";
 import { VirtualTerm, makeTtyPair } from "./vterm.mjs";
@@ -204,7 +204,7 @@ test("/session prints session id, cwd, model, messages, context, usage, and tran
   const { dir, env } = makeEnv(t);
   const agent = new GaussAgent({ provider: makeFakeProvider(["ok"]), model: "demo-model", effort: "high", cwd: dir, persistSession: true, env });
   const out = await runCommands({ agent, env, commands: ["ping", "/session"] });
-  assert.match(out, new RegExp(`session:\s+${agent.sessionId}`));
+  assert.match(out, new RegExp(`session:\\s+${agent.sessionId}`));
   assert.match(out, /model:\s+fake\/demo-model \(high\)/);
   assert.match(out, /messages:\s+2/);
   assert.match(out, /usage:\s+/);
@@ -236,8 +236,64 @@ test("/logout and `gauss logout` remove only the ChatGPT OAuth credential under 
     openai: { type: "oauth", access: "tok-456", refresh: "ref-456", expires: Date.now() + 3600_000 },
     other: { type: "api_key", key: "still-here" },
   }, null, 2), { mode: 0o600 });
-  const code = await runMain(["logout"], { env });
+  const code = await runCli(["logout"], { env });
   assert.equal(code, 0);
   assert.equal(readChatGptCredential(env), null);
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { other: { type: "api_key", key: "still-here" } });
+});
+
+test("/resume picker shows prompt previews (stripping [env] header), skips empty sessions, never collides label into detail, and shows last exchange on resume", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const provider = makeFakeProvider(["Calculator answer here", "Auth answer here"]);
+  const agent = new GaussAgent({ provider, model: "demo", cwd: dir, persistSession: true, env });
+  const firstId = agent.sessionId;
+
+  // Turn 1 in session 1, /new (session 2 with a turn), /new (session 3 left empty).
+  await runCommands({ agent, env, commands: ["Build a calculator app", "/new", "Refactor auth flow", "/new"] });
+  const emptyId = agent.sessionId;
+  assert.equal(agent.transcript.messages.length, 0);
+
+  const vt = new VirtualTerm(120, 30);
+  const { input, output } = makeTtyPair(vt);
+  const done = runInteractive({ agent, opts: {}, input, output, env });
+  try {
+    input.write("/resume\r");
+    for (let i = 0; i < 100 && !/Resume session/.test(vt.raw); i++) await wait(20);
+    assert.match(vt.raw, /Build a calculator app/);
+    assert.match(vt.raw, /Refactor auth flow/);
+    assert.doesNotMatch(vt.raw, /\[env cwd=/, "workspace header must not leak into /resume preview");
+    assert.doesNotMatch(vt.raw, new RegExp(emptyId), "empty 0-msg session should be hidden from /resume picker when non-empty sessions exist");
+    // Filter by prompt text ("calculator") and press Enter!
+    input.write("calculator\r");
+    for (let i = 0; i < 100 && agent.sessionId !== firstId; i++) await wait(20);
+    assert.equal(agent.sessionId, firstId);
+    for (let i = 0; i < 50 && !/last reply:/.test(vt.raw); i++) await wait(20);
+    assert.match(vt.raw, /last prompt: Build a calculator app/);
+    assert.match(vt.raw, /last reply:\s+Calculator answer here/);
+    assert.ok(agent.lastCachedPct > 0, "lastCachedPct should be restored from meta.json on /resume");
+  } finally {
+    input.write("\x03\x03\x03");
+    await done;
+  }
+});
+
+test("slash commands accept mixed/uppercase input and '/' suggestions note hidden commands", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const agent = new GaussAgent({ provider: makeFakeProvider(["ok"]), model: "demo", cwd: dir, persistSession: false, env });
+  const out = await runCommands({ agent, env, commands: ["/Thinking HIGH", "/NEW", "/Session"] });
+  assert.match(out, /thinking: high/);
+  assert.match(out, /started new session/);
+  assert.match(out, /model:\s+fake\/demo \(high\)/);
+
+  const vt = new VirtualTerm(100, 30);
+  const { input, output } = makeTtyPair(vt);
+  const done = runInteractive({ agent, opts: {}, input, output, env });
+  try {
+    input.write("/");
+    for (let i = 0; i < 50 && !/more \(type to filter/.test(vt.raw); i++) await wait(20);
+    assert.match(vt.raw, /… \d+ more \(type to filter or \/help\)/);
+  } finally {
+    input.write("\x03\x03\x03");
+    await done;
+  }
 });
