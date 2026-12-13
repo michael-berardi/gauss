@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { setTimeout as wait } from "node:timers/promises";
+import { gaussCacheDir, gaussConfigDir, gaussDataDir } from "../src/config.js";
 import { GaussAgent } from "../src/agent.js";
 import { runInteractive } from "../src/interactive.js";
 import { runCli } from "../src/cli.js";
@@ -18,7 +19,7 @@ function makeEnv(t) {
   const env = {
     HOME: dir,
     NO_COLOR: "1",
-    GAUSS_STATE_DIR: join(dir, "state"),
+    GAUSS_DATA_DIR: join(dir, "data"),
     GAUSS_CONFIG_DIR: join(dir, "config"),
     PI_CODING_AGENT_DIR: join(dir, "pi-agent"),
   };
@@ -296,4 +297,20 @@ test("slash commands accept mixed/uppercase input and '/' suggestions note hidde
     input.write("\x03\x03\x03");
     await done;
   }
+});
+
+test("config directories respect env.HOME and /thinking respects live provider.offeredEfforts", async (t) => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "gauss-home-"));
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }));
+  const minimalEnv = { HOME: fakeHome };
+  assert.equal(gaussConfigDir(minimalEnv), join(fakeHome, ".config", "gauss"));
+  assert.equal(gaussCacheDir(minimalEnv), join(fakeHome, ".cache", "gauss"));
+  assert.equal(gaussDataDir(minimalEnv), join(fakeHome, ".local", "share", "gauss"));
+
+  const provider = { ...makeFakeProvider(["ok"]), offeredEfforts: ["low", "medium", "high"] };
+  const agent = new GaussAgent({ provider, model: "demo", effort: "medium", cwd: fakeHome, persistSession: false, env: minimalEnv });
+  const out = await runCommands({ agent, env: minimalEnv, commands: ["/thinking max", "/thinking high"] });
+  assert.match(out, /not offered by demo.*off, low, medium, high/i);
+  assert.match(out, /thinking: high/);
+  assert.equal(agent.effort, "high");
 });

@@ -294,7 +294,9 @@ export class AgyAcpSession {
     this.failed = false;
     this.stderr = "";
     this.declaredTools = new Set();
-    this.options = { modelOptionId: null, effortOptionId: null, models: [], efforts: [], contextWindow: 0 };
+    this.options = { modelOptionId: null, effortOptionId: null, models: [], efforts: [], modelCurrent: "", effortCurrent: "", contextWindow: 0 };
+    this._configInitialized = false;
+    this._lastRequestedEffort = "";
   }
 
   _send(obj) {
@@ -444,11 +446,25 @@ export class AgyAcpSession {
     this.options = parseConfigOptions(created.configOptions);
     if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
 
+    await this.applyConfig({ model, effort, signal });
+  }
+
+  /**
+   * Apply model and/or thinking-effort selection to the live ACP session.
+   * Safe to call both on session startup and before subsequent prompts when `/thinking`
+   * or a host router changes the active effort or model mid-session.
+   */
+  async applyConfig({ model, effort, signal } = {}) {
+    if (!this.sessionId) return;
     // Resolve before switching anything: an unsupported model or effort must refuse, never leave agy on its default.
     const modelSelection = acpModelSelection(this.options, model);
     const effortBeforeSwitch = this.options.effortCurrent;
+    const isInitial = !this._configInitialized;
+    const needModelSwitch = Boolean(
+      modelSelection && (isInitial || modelSelection.value !== this.options.modelCurrent),
+    );
 
-    if (modelSelection) {
+    if (needModelSwitch) {
       const resp = await this._request("session/set_config_option", {
         sessionId: this.sessionId,
         configId: this.options.modelOptionId,
@@ -457,13 +473,24 @@ export class AgyAcpSession {
       if (Array.isArray(resp?.configOptions)) {
         this.options = parseConfigOptions(resp.configOptions);
         if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
+      } else {
+        this.options.modelCurrent = modelSelection.value;
       }
     }
 
-    // Re-pick effort after a model switch (a new model may reset thought_level) and honor an effort suffix.
-    const desiredEffort = effort || modelSelection?.effort || (modelSelection ? effortBeforeSwitch : "");
+    // Re-pick effort after a model switch (a new model may reset thought_level), honor an effort suffix,
+    // and propagate `/thinking off` (non-empty -> empty transition) to the lowest offered level.
+    const requestedEffort = String(effort ?? "").trim();
+    const clearedEffort = !isInitial && Boolean(this._lastRequestedEffort) && !requestedEffort && !modelSelection?.effort;
+    const desiredEffort = requestedEffort
+      || modelSelection?.effort
+      || (clearedEffort ? "off" : "")
+      || (needModelSwitch ? effortBeforeSwitch : "");
     const effortSelection = acpEffortSelection(this.options, desiredEffort);
-    if (effortSelection) {
+    const needEffortSwitch = Boolean(
+      effortSelection && (isInitial || needModelSwitch || effortSelection.value !== this.options.effortCurrent),
+    );
+    if (needEffortSwitch) {
       const resp = await this._request("session/set_config_option", {
         sessionId: this.sessionId,
         configId: this.options.effortOptionId,
@@ -472,8 +499,13 @@ export class AgyAcpSession {
       if (Array.isArray(resp?.configOptions)) {
         this.options = parseConfigOptions(resp.configOptions);
         if (this.options.contextWindow > 0) this.contextWindow = this.options.contextWindow;
+      } else {
+        this.options.effortCurrent = effortSelection.value;
       }
     }
+
+    this._lastRequestedEffort = requestedEffort;
+    this._configInitialized = true;
   }
 
   _onRpcMessage(msg) {

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
 /**
- * Headless Antigravity CLI fallback (`agy --input-format stream-json --output-format stream-json`).
+ * Headless Antigravity CLI fallback (`agy --output-format stream-json -p=<prompt>`).
  * Used when `GAUSS_AGY_TRANSPORT=headless` or when ACP is unavailable.
  * Never passes `--dangerously-skip-permissions`.
  */
@@ -19,24 +19,26 @@ function killGroup(child) {
 
 export async function runAgyHeadless({ command = "agy", model, effort, prompt, conversationId, cwd, env = process.env, signal, onDelta }) {
   const args = [
-    "-p",
-    "--input-format", "stream-json",
     "--output-format", "stream-json",
   ];
   if (model) args.push("--model", model);
   if (effort && effort !== "off" && effort !== "none") args.push("--effort", effort);
   if (conversationId) args.push("--conversation", conversationId);
+  // Attach the prompt directly to `-p=` so flags are never misparsed as the prompt
+  // and prompts starting with `-` are never misparsed as flags.
+  args.push(`-p=${String(prompt ?? "")}`);
 
   const child = spawn(command, args, {
     cwd,
     env: { ...env },
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",
     windowsHide: true,
   });
 
   let stderr = "";
   let text = "";
+  let resultError = "";
   let nextConversationId = conversationId || "";
   const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
 
@@ -53,7 +55,34 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
     try { ev = JSON.parse(line); } catch { return; }
     if (ev.conversation_id) nextConversationId = ev.conversation_id;
     if (ev.session_id) nextConversationId = ev.session_id;
-    if (ev.type === "assistant" && ev.message?.content) {
+
+    // Native `agy --output-format stream-json` events (`event`: init | step_update | result)
+    if (ev.event === "init") {
+      if (ev.init?.conversation_id) nextConversationId = ev.init.conversation_id;
+    } else if (ev.event === "step_update" && ev.step_update) {
+      const su = ev.step_update;
+      if (su.conversation_id) nextConversationId = su.conversation_id;
+      if (typeof su.thinking_delta === "string" && su.thinking_delta) {
+        onDelta?.({ kind: "thinking", text: su.thinking_delta });
+      }
+      if (su.step_type === "agent_response" && typeof su.text_delta === "string" && su.text_delta) {
+        text += su.text_delta;
+        onDelta?.({ kind: "text", text: su.text_delta });
+      }
+    } else if (ev.event === "result" && ev.result) {
+      const r = ev.result;
+      if (r.conversation_id) nextConversationId = r.conversation_id;
+      if (r.status === "ERROR" || r.error) {
+        resultError = String(r.error || "agy headless returned ERROR");
+      }
+      if (typeof r.response === "string" && !text) text = r.response;
+      const u = r.usage || {};
+      usage.input = u.input_tokens ?? u.inputTokens ?? usage.input;
+      usage.cacheRead = u.cache_read_tokens ?? u.cache_read_input_tokens ?? u.cachedTokens ?? usage.cacheRead;
+      usage.output = u.output_tokens ?? u.outputTokens ?? usage.output;
+      usage.reasoning = u.thinking_tokens ?? u.reasoning_tokens ?? usage.reasoning;
+    } else if (ev.type === "assistant" && ev.message?.content) {
+      // Legacy Claude-style stream-json frames (kept for compatibility with older fixtures)
       const blocks = Array.isArray(ev.message.content) ? ev.message.content : [{ type: "text", text: String(ev.message.content) }];
       for (const b of blocks) {
         if (b?.type === "text" && b.text) {
@@ -73,10 +102,6 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
     }
   });
 
-  const frame = `${JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: prompt }] } })}\n`;
-  child.stdin.write(frame);
-  child.stdin.end();
-
   const exitCode = await new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("close", resolve);
@@ -84,6 +109,9 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
   signal?.removeEventListener("abort", onAbort);
   rl.close();
 
+  if (resultError && !text) {
+    throw new Error(`agy headless error: ${resultError}`);
+  }
   if (exitCode !== 0 && !text) {
     throw new Error(`agy headless exited (${exitCode})${stderr.trim() ? `: ${stderr.trim().slice(-400)}` : ""}`);
   }

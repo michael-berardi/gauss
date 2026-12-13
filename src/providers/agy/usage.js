@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { agyBucketSlug } from "./models.js";
 
 /**
@@ -80,6 +80,22 @@ export function readAgyUsage({ command = "agy", env = process.env, timeoutMs = 2
     stdio: ["ignore", "pipe", "pipe"],
   });
   return parseAgyUsage(out);
+}
+
+/** Run `agy usage` asynchronously so interactive UIs never block the event loop. */
+export function readAgyUsageAsync({ command = "agy", env = process.env, timeoutMs = 20_000, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(command, ["usage"], {
+      env,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      signal,
+    }, (err, stdout) => {
+      if (err) reject(err);
+      else resolve(parseAgyUsage(stdout));
+    });
+  });
 }
 
 function meterBar(usedPct, width = 10) {

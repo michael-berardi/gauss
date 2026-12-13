@@ -36,8 +36,8 @@ export function listAgyModels({ command = "agy", env = process.env } = {}) {
 }
 
 // Structured catalog (base model + effort, Claude-via-Gemini display names) and the Gemini usage meter.
-export { AGY_EFFORT_LEVELS, parseAgyModels, listAgyModelCatalog, groupAgyModels } from "./models.js";
-export { AGY_METER_ID, AGY_METER_LABEL, parseAgyUsage, readAgyUsage, formatAgyUsageMeters } from "./usage.js";
+export { AGY_EFFORT_LEVELS, parseAgyModels, listAgyModelCatalog, listAgyModelCatalogAsync, groupAgyModels } from "./models.js";
+export { AGY_METER_ID, AGY_METER_LABEL, parseAgyUsage, readAgyUsage, readAgyUsageAsync, formatAgyUsageMeters } from "./usage.js";
 
 function lastUserText(messages) {
   for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === "user") return messageText(messages[i]);
@@ -112,12 +112,18 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
     stateful: true,
     maxToolTimeoutS: effectiveMaxToolTimeoutS,
     get contextWindow() { return session?.contextWindow || 0; },
+    get offeredEfforts() {
+      const list = session?.options?.efforts;
+      if (!Array.isArray(list) || !list.length) return null;
+      const values = list.map((e) => String(e?.value ?? e?.id ?? "")).filter(Boolean);
+      return values.length ? values : null;
+    },
     getToolDeadline(toolUseId) { return session?.getToolDeadline?.(toolUseId) || 0; },
 
     async complete({ systemPrompt, messages, tools, model, effort, cwd, signal, onDelta, onNotice }) {
       if (mode === "headless") {
         const { runAgyHeadless } = await import("./headless.js");
-        const prompt = lastUserText(messages);
+        const prompt = headlessConvId ? lastUserText(messages) : buildAgyPrompt(messages, 0);
         const res = await runAgyHeadless({
           command: agyBin,
           model,
@@ -143,7 +149,11 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
             onNotice?.(`Antigravity MCP transport failed (${mcpReason}); reopened ACP session to continue.`);
           }
         }
-        if (!session) await open({ model, effort, cwd, tools, systemPrompt, signal });
+        let justOpened = false;
+        if (!session) {
+          await open({ model, effort, cwd, tools, systemPrompt, signal });
+          justOpened = true;
+        }
 
         try {
           let delivered = session.deliverToolResults(messages);
@@ -151,6 +161,7 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
             const mcpReason = session.mcpFailureReason || "MCP bridge closed before delivering tool results";
             await drop();
             await open({ model, effort, cwd, tools, systemPrompt, signal });
+            justOpened = true;
             onNotice?.(`Antigravity MCP transport failed (${mcpReason}); reopened ACP session to continue.`);
             delivered = 0;
           }
@@ -161,6 +172,10 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
             if (session.poisoned || session.closed || session.failed || session.mcpFailed || session.promptInFlight) {
               await drop();
               await open({ model, effort, cwd, tools, systemPrompt, signal });
+              justOpened = true;
+            }
+            if (!justOpened) {
+              await session.applyConfig({ model, effort, signal });
             }
             session.beginPrompt(buildAgyPrompt(messages, seen), { signal });
           }
@@ -179,6 +194,18 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
           seen = messages.length + 1; // everything sent plus this reply
           return step;
         } catch (err) {
+          // A pre-prompt selection rejection (e.g. invalid `/thinking` level) leaves the live ACP session healthy.
+          if (
+            err?.name === "AgySelectionError"
+            && session
+            && !session.promptInFlight
+            && !session.poisoned
+            && !session.closed
+            && !session.failed
+            && !session.mcpFailed
+          ) {
+            throw err;
+          }
           const recoverableMcp = Boolean(err?.mcpTransportFailure || session?.mcpFailed) && !signal?.aborted;
           // Stopped or broken mid-prompt: parked calls and queued events of that prompt must not leak into the next turn.
           await drop();

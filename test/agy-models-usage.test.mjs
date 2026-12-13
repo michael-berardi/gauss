@@ -158,12 +158,34 @@ for await (const line of rl) {
     const provider = createAgyProvider({ command: fakeAgy, transport: "acp" });
     const agent = new GaussAgent({ provider, model: "claude-opus-5-5-high", cwd: dir, sessionDir: join(dir, "s1") });
     const res = await agent.runTurn("which model");
-    await agent.close();
     assert.equal(res.text, "ran:claude-opus-5-5:high");
+    assert.deepEqual(provider.offeredEfforts, ["low", "medium", "high"]);
+
+    // Mid-session effort change (e.g. `/thinking medium`, then `/thinking off` -> empty effort) must propagate via session/set_config_option
+    agent.effort = "medium";
+    const res2 = await agent.runTurn("after medium");
+    assert.equal(res2.text, "ran:claude-opus-5-5:medium");
+
+    // Unsupported mid-session effort must refuse without dropping the live ACP session
+    agent.effort = "xhigh";
+    await assert.rejects(() => agent.runTurn("bad effort"), (err) => err.code === "AGY_EFFORT_NOT_OFFERED");
+    assert.deepEqual(provider.offeredEfforts, ["low", "medium", "high"], "live ACP session stays open after pre-prompt selection rejection");
+
+    // Clearing effort (`/thinking off`) maps to the lowest offered level on a base model
+    agent.model = "claude-opus-5-5";
+    agent.effort = "";
+    const res3 = await agent.runTurn("after off");
+    assert.equal(res3.text, "ran:claude-opus-5-5:low");
+
+    await agent.close();
     assert.deepEqual(readFileSync(logFile, "utf8").trim().split("\n"), [
       "model=claude-opus-5-5",
       "thought_level=high",
       "prompt=claude-opus-5-5:high",
+      "thought_level=medium",
+      "prompt=claude-opus-5-5:medium",
+      "thought_level=low",
+      "prompt=claude-opus-5-5:low",
     ]);
 
     writeFileSync(logFile, "");

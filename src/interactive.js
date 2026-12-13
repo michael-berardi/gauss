@@ -137,6 +137,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   const ui = openUiTranscript({ env, cwd: agent.cwd });
   let activeAbort = null;
   let draining = false;
+  let exiting = false;
+  const sessionAbort = new AbortController();
   let resolveExit;
   const exited = new Promise((r) => { resolveExit = r; });
 
@@ -157,6 +159,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     if (activeAbort && !activeAbort.signal.aborted) activeAbort.abort(new Error("Interrupted by user"));
   };
   const exit = () => {
+    exiting = true;
+    sessionAbort.abort();
     interrupt();
     tui.queue.length = 0;
     resolveExit();
@@ -296,10 +300,24 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       }
       case "/thinking":
       case "/effort": {
+        const providerOffered = Array.isArray(agent.provider?.offeredEfforts) && agent.provider.offeredEfforts.length
+          ? agent.provider.offeredEfforts.map((e) => String(e).toLowerCase())
+          : null;
+        const currentModel = Array.isArray(tui.modelChoices)
+          ? tui.modelChoices.find((c) => c.provider === providerFamily(agent.provider.name) && c.id === agent.model)
+          : null;
+        const knownEfforts = providerOffered || (currentModel?.efforts?.length ? currentModel.efforts : null);
+        const offered = knownEfforts
+          ? ["off", ...knownEfforts.map((e) => (e === "none" ? "off" : e))].filter((v, i, a) => a.indexOf(v) === i)
+          : [...THINKING_LEVELS];
         const applyThinking = (raw) => {
           const norm = String(raw || "").trim().toLowerCase();
           if (norm !== "none" && !THINKING_LEVELS.includes(norm)) {
             tui.note(`Unknown thinking level "${raw}". Valid: ${THINKING_LEVELS.join(", ")}`, "warning");
+            return;
+          }
+          if (providerOffered && norm !== "off" && norm !== "none" && !providerOffered.includes(norm)) {
+            tui.note(`Thinking level "${raw}" is not offered by ${agent.model}. Offered: ${offered.join(", ")}`, "warning");
             return;
           }
           agent.effort = norm === "off" || norm === "none" ? "" : norm;
@@ -311,12 +329,6 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           applyThinking(rest[0]);
           return;
         }
-        const currentModel = Array.isArray(tui.modelChoices)
-          ? tui.modelChoices.find((c) => c.provider === providerFamily(agent.provider.name) && c.id === agent.model)
-          : null;
-        const offered = currentModel?.efforts?.length
-          ? ["off", ...currentModel.efforts.map((e) => (e === "none" ? "off" : e))].filter((v, i, a) => a.indexOf(v) === i)
-          : [...THINKING_LEVELS];
         const cur = agent.effort || "off";
         const picked = await tui.pick({
           title: "Thinking effort",
@@ -418,6 +430,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       case "/model": {
         if (rest.length === 0) {
           const choices = await loadModelChoices();
+          if (exiting) return;
           if (!choices.length) {
             tui.note("No models found for your sign-ins. Use /login or enter /model <provider> <model> [effort] manually.", "warning");
             return;
@@ -460,37 +473,60 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   /** Recheck on every lookup: another CLI can sign out while this session is open. */
   async function loadModelChoices() {
     tui.modelChoices = null;
-    const list = [];
-    if (readChatGptCredential(env)) {
-      try {
-        for (const m of await listChatGptModels({ env })) list.push({ provider: "openai", ...m });
-      } catch (err) {
-        tui.note(`ChatGPT models unavailable: ${describeError(err)}`, "warning");
-      }
+    const prevHint = tui.hint;
+    if (tui.live) {
+      tui.hint = "Loading models…";
+      tui.schedule();
     }
+    const list = [];
     try {
-      const { listAgyModelCatalog, groupAgyModels, readAgyUsage } = await import("./providers/agy/index.js");
-      const probe = { command: env.GAUSS_AGY_BIN || "agy", env, timeoutMs: 8000 };
-      // A catalog alone can be stale. A parsed subscription window counts even at zero remaining.
-      if (readAgyUsage(probe).meters.some((m) => m.buckets.length)) {
-        for (const g of groupAgyModels(listAgyModelCatalog(probe))) {
-          list.push({ provider: "agy", id: g.baseId, name: g.name, efforts: g.efforts, defaultEffort: null });
+      if (readChatGptCredential(env)) {
+        try {
+          for (const m of await listChatGptModels({ env })) list.push({ provider: "openai", ...m });
+        } catch (err) {
+          if (!exiting) tui.note(`ChatGPT models unavailable: ${describeError(err)}`, "warning");
         }
       }
-    } catch (err) {
-      if (err.code !== "ENOENT") tui.note("Cannot verify Antigravity models. Check `agy usage` and `agy models`.", "warning");
-    }
-    // Claude Code has no catalog. Only retain its current model on a positive subscription probe.
-    if (agent.model && providerFamily(agent.provider.name) === "claude-code") {
-      const { checkClaudeAuth } = await import("./providers/claude-code/index.js");
-      const probe = checkClaudeAuth({ command: env.GAUSS_CLAUDE_CODE_COMMAND || "claude", env });
-      if (probe.ok) {
+      if (!exiting) {
         try {
-          const status = JSON.parse(probe.detail);
-          if (status.loggedIn === true && status.authMethod === "claude.ai") {
-            list.unshift({ provider: "claude-code", id: agent.model, name: agent.model, efforts: [], defaultEffort: null });
+          const { listAgyModelCatalogAsync, groupAgyModels, readAgyUsageAsync } = await import("./providers/agy/index.js");
+          const probe = { command: env.GAUSS_AGY_BIN || "agy", env, timeoutMs: 20_000, signal: sessionAbort.signal };
+          // Run usage and catalog probes in parallel asynchronously so the TUI never freezes.
+          // A catalog alone can be stale; a parsed subscription window counts even at zero remaining.
+          const [usageRes, catalogRes] = await Promise.allSettled([
+            readAgyUsageAsync(probe),
+            listAgyModelCatalogAsync(probe),
+          ]);
+          if (usageRes.status === "rejected") throw usageRes.reason;
+          if (usageRes.value.meters.some((m) => m.buckets.length)) {
+            if (catalogRes.status === "rejected") throw catalogRes.reason;
+            for (const g of groupAgyModels(catalogRes.value)) {
+              list.push({ provider: "agy", id: g.baseId, name: g.name, efforts: g.efforts, defaultEffort: null });
+            }
           }
-        } catch { tui.note("Cannot verify Claude Code login. Check `claude auth status`.", "warning"); }
+        } catch (err) {
+          if (!exiting && err?.code !== "ENOENT" && err?.name !== "AbortError") {
+            tui.note("Cannot verify Antigravity models. Check `agy usage` and `agy models`.", "warning");
+          }
+        }
+      }
+      // Claude Code has no catalog. Only retain its current model on a positive subscription probe.
+      if (!exiting && agent.model && providerFamily(agent.provider.name) === "claude-code") {
+        const { checkClaudeAuth } = await import("./providers/claude-code/index.js");
+        const probe = checkClaudeAuth({ command: env.GAUSS_CLAUDE_CODE_COMMAND || "claude", env });
+        if (probe.ok) {
+          try {
+            const status = JSON.parse(probe.detail);
+            if (status.loggedIn === true && status.authMethod === "claude.ai") {
+              list.unshift({ provider: "claude-code", id: agent.model, name: agent.model, efforts: [], defaultEffort: null });
+            }
+          } catch { tui.note("Cannot verify Claude Code login. Check `claude auth status`.", "warning"); }
+        }
+      }
+    } finally {
+      if (tui.live && tui.hint === "Loading models…") {
+        tui.hint = prevHint;
+        tui.schedule();
       }
     }
     tui.modelChoices = list;
