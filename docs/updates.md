@@ -11,6 +11,16 @@ Gauss notifies interactive terminal users when a newer stable release is availab
 - **Automatic silence**: Disabled automatically when stdin, stdout or stderr is not a TTY, when `CI` is set, during print/headless runs (`-p`), when JSON output is requested, or when opted out.
 - **Stable releases only**: Strictly newer `x.y.z` tags only; drafts, prereleases, and unparseable tags are ignored.
 
+## In-session TUI banner and `/update`
+
+When a newer stable release is available during an interactive terminal session (and not skipped), Gauss shows a single non-blocking update line directly above the prompt status band:
+
+```text
+↑ Update available: Gauss 0.7.1 (you have 0.7.0) · run /update
+```
+
+Type `/update` inside the session to pick **Update now**, **Skip**, or **Remind me later** (or run `/update now`, `/update check`, `/update skip`, `/update auto on|off|status`). Choosing **Update now** closes the session, releases the active-session lock, and runs the verified updater directly in the same terminal.
+
 ## Commands
 
 ```sh

@@ -790,9 +790,13 @@ async function runSession(opts, env, endSession) {
   }
 
   const { runInteractive } = await import("./interactive.js");
-  await runInteractive({ agent, opts: resolved, env });
+  const sessionOutcome = await runInteractive({ agent, opts: resolved, env, updateCheck: updateNoticePromise });
   pruneRollback(env, runningVersion);
-  if (updateNoticePromise) {
+  if (sessionOutcome?.runUpdate) {
+    endSession(); // Release before installing the update in the same terminal.
+    return await runSubcommand("update", sessionOutcome.updateArgs || [], env);
+  }
+  if (updateNoticePromise && !sessionOutcome?.suppressExitNotice) {
     endSession(); // Release before dispatching the detached installer.
     const upd = await Promise.race([updateNoticePromise, new Promise((r) => setTimeout(() => r(null), 500))]);
     if (upd?.ok && upd.available && !await queueAutoUpdate(upd, env) && shouldShowNotice({ latest: upd.latest, env })) {

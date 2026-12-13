@@ -86,6 +86,16 @@ export function formatUpdateNotice({ latest, current, installKind = "direct" }) 
   ].join("\n");
 }
 
+export function tuiUpdateAction({ latest, installKind = "direct" } = {}) {
+  if (["direct", "npm", "brew"].includes(installKind)) return "run /update";
+  return latest ? `update to ${latest} via your install method` : "update via your install method";
+}
+
+export function isUpdateSkipped({ latest, env = process.env } = {}) {
+  if (!latest) return false;
+  return loadConfig(env).updates?.skippedVersion === latest;
+}
+
 export async function fetchLatestRelease({ slug = repoSlug(), apiBase = "https://api.github.com", timeoutMs = 4000, fetchImpl = fetch } = {}) {
   if (!slug) throw new Error("No GitHub repository configured in package.json");
   const url = `${apiBase.replace(/\/+$/, "")}/repos/${slug}/releases/latest`;

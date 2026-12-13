@@ -31,6 +31,7 @@ export const SLASH_COMMANDS = Object.freeze([
   ["/copy", "copy the last assistant reply to the clipboard"],
   ["/undo", "restore the workspace to the previous turn"],
   ["/export", "export the conversation to Markdown"],
+  ["/update", "check for or install a Gauss update"],
   ["/clear", "clear the current conversation"],
   ["/quit", "exit"],
 ]);
@@ -224,6 +225,7 @@ export class GaussTui {
     this.lastCtrlC = 0;
     this.hint = "";
     this.modelChoices = null; // [{ id, name, efforts }] for /model completion, filled by the session
+    this.updateNotice = null; // { current, latest, action } shown above the band when a newer release exists
     // Selection list (Pi's selector pattern): a titled, filterable list shown under the composer.
     // Typing filters, Up/Down move, Enter picks, Esc cancels. The composer is untouched while it is open.
     this.picker = null; // { title, items: [{ label, detail, value }], query, index, resolve }
@@ -932,6 +934,24 @@ export class GaussTui {
     return hits.length === 1 ? hits[0][0] : null;
   }
 
+  setUpdateNotice(notice) {
+    this.updateNotice = notice && notice.latest ? notice : null;
+    this.schedule();
+  }
+
+  updateBannerRows(w = this.width) {
+    const u = this.updateNotice;
+    if (!u?.latest) return [];
+    const P = this.P;
+    const action = u.action || "run /update";
+    return [fitSegs([
+      ["↑ ", P.accent],
+      [`Update available: Gauss ${u.latest}`, P.bright],
+      [u.current ? ` (you have ${u.current})` : "", P.muted],
+      [` · ${action}`, P.dim],
+    ], w, P.dim)];
+  }
+
   liveActivityRows(w = this.width) {
     const P = this.P;
     const rows = [];
@@ -1053,15 +1073,16 @@ export class GaussTui {
     }
 
     let act = this.liveActivityRows(width);
+    let upd = this.updateBannerRows(width);
     const band = this.bandRows(width);
     let { rows: comp, cursor } = this.composerRows(width);
     let sugg = this.suggestionRows(width);
     let leadGap = this.log.length > 0 && !this.lastCommittedBlank ? 1 : 0;
 
     // Fit the live region strictly within `height` rows so writing it can never scroll live rows into history.
-    const totalNeeded = () => leadGap + act.length + (act.length ? 1 : 0) + band.length + comp.length + sugg.length;
+    const totalNeeded = () => leadGap + act.length + (act.length ? 1 : 0) + upd.length + band.length + comp.length + sugg.length;
     if (totalNeeded() > height && act.length > 0) {
-      const fixed = leadGap + band.length + comp.length + sugg.length + 1;
+      const fixed = leadGap + upd.length + band.length + comp.length + sugg.length + 1;
       const keep = Math.max(0, height - fixed);
       act = keep > 0 ? act.slice(act.length - keep) : [];
     }
@@ -1075,12 +1096,14 @@ export class GaussTui {
       comp = comp.slice(start, start + maxComp);
       cursor = { row: cursor.row - start, col: cursor.col };
     }
+    if (totalNeeded() > height && upd.length > 0) upd = [];
     if (totalNeeded() > height && leadGap > 0) leadGap = 0;
 
     const rawRows = [
       ...(leadGap ? [[]] : []),
       ...act,
       ...(act.length ? [[]] : []),
+      ...upd,
       ...band,
       ...comp,
       ...sugg,
@@ -1091,7 +1114,7 @@ export class GaussTui {
     const rowPhys = rowWidths.map((rw) => physRows(rw, cols));
     const newLivePhys = rowPhys.reduce((a, b) => a + b, 0);
 
-    const cursorRow = leadGap + act.length + (act.length ? 1 : 0) + band.length + cursor.row;
+    const cursorRow = leadGap + act.length + (act.length ? 1 : 0) + upd.length + band.length + cursor.row;
     let cursorPhys = 0;
     for (let i = 0; i < cursorRow && i < rowPhys.length; i++) cursorPhys += rowPhys[i];
 

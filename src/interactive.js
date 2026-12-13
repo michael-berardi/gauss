@@ -130,7 +130,7 @@ function listSavedSessions({ env = process.env, cwd = process.cwd(), currentSess
   });
 }
 
-export async function runInteractive({ agent, opts, input = process.stdin, output = process.stdout, env = process.env, copyClipboard = copyToClipboard }) {
+export async function runInteractive({ agent, opts, input = process.stdin, output = process.stdout, env = process.env, copyClipboard = copyToClipboard, updateCheck = null }) {
   // A session that is not kept leaves nothing behind: its undo snapshots go when it ends.
   const tempSnapshots = agent.persistSession ? "" : join(tmpdir(), `gauss-undo-${randomBytes(8).toString("hex")}`);
   let snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
@@ -138,6 +138,9 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   let activeAbort = null;
   let draining = false;
   let exiting = false;
+  let pendingUpdateRun = null;
+  let suppressExitNotice = false;
+  let latestUpdate = null;
   const sessionAbort = new AbortController();
   let resolveExit;
   const exited = new Promise((r) => { resolveExit = r; });
@@ -402,6 +405,118 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         tui.plain(`exported ${file}`);
         return;
       }
+      case "/update": {
+        const { checkForUpdate, isUpdateSkipped, recordNoticeShown, setAutoUpdate, setSkippedVersion, tuiUpdateAction } = await import("./updates.js");
+        const { installKind } = await import("./update-install.js");
+        const kind = installKind(env);
+        const sub = (rest[0] || "").toLowerCase();
+        if (sub === "auto") {
+          const mode = (rest[1] || "status").toLowerCase();
+          if (!["on", "off", "status"].includes(mode)) {
+            tui.note("Usage: /update auto [on|off|status]", "warning");
+            return;
+          }
+          if (mode === "status") {
+            const { loadConfig } = await import("./config.js");
+            const cfg = loadConfig(env);
+            tui.plain(`automatic updates: ${cfg.updates?.auto === true && kind === "direct" ? "on" : "off"}`);
+            return;
+          }
+          if (mode === "on" && kind !== "direct") {
+            tui.note("Automatic updates require a direct Gauss installation.", "warning");
+            return;
+          }
+          setAutoUpdate(mode === "on", env);
+          tui.plain(`automatic updates: ${mode}`);
+          return;
+        }
+
+        const prevHint = tui.hint;
+        if (tui.live) {
+          tui.hint = "Checking for updates…";
+          tui.schedule();
+        }
+        let res;
+        try {
+          res = (sub === "" || sub === "now" || sub === "install" || sub === "skip") && latestUpdate?.ok
+            ? latestUpdate
+            : await checkForUpdate({ force: true, env });
+        } finally {
+          if (tui.live && tui.hint === "Checking for updates…") {
+            tui.hint = prevHint;
+            tui.schedule();
+          }
+        }
+        if (exiting) return;
+        if (!res?.ok) {
+          tui.note(`Update check failed: ${res?.error || "unknown error"}`, "warning");
+          return;
+        }
+        latestUpdate = res;
+        if (!res.available) {
+          tui.setUpdateNotice(null);
+          tui.plain(`Gauss ${res.current} is already up to date.`);
+          return;
+        }
+        if (!isUpdateSkipped({ latest: res.latest, env })) {
+          tui.setUpdateNotice({ current: res.current, latest: res.latest, installKind: kind, action: tuiUpdateAction({ latest: res.latest, installKind: kind }) });
+        }
+        if (sub === "check") {
+          tui.plain(`Update available: Gauss ${res.current} -> ${res.latest} (${tuiUpdateAction({ latest: res.latest, installKind: kind })})`);
+          return;
+        }
+        if (sub === "skip") {
+          setSkippedVersion(res.latest, env);
+          suppressExitNotice = true;
+          tui.setUpdateNotice(null);
+          tui.plain(`Skipped Gauss ${res.latest}.`);
+          return;
+        }
+        const canInstall = ["direct", "npm", "brew"].includes(kind);
+        const startInstall = () => {
+          if (!canInstall) {
+            tui.note(`Update this checkout or managed package using its original installation method (Gauss ${res.latest}).`, "warning");
+            return;
+          }
+          suppressExitNotice = true;
+          pendingUpdateRun = { updateArgs: [] };
+          tui.plain(`Updating Gauss ${res.current} -> ${res.latest}…`);
+          exit();
+        };
+        if (sub === "now" || sub === "install") {
+          startInstall();
+          return;
+        }
+        if (sub) {
+          tui.note("Usage: /update [now|check|skip|auto on|off|status]", "warning");
+          return;
+        }
+        const installDetail = kind === "npm" ? `npm install -g gauss-harness@${res.latest}`
+          : kind === "brew" ? "brew upgrade gauss"
+          : kind === "direct" ? "verify & install now"
+          : "manual install required";
+        const picked = await tui.pick({
+          title: `Update available: Gauss ${res.latest} (you have ${res.current})`,
+          items: [
+            ...(canInstall ? [{ label: `Update now to Gauss ${res.latest}`, detail: installDetail, value: "now" }] : []),
+            { label: `Skip Gauss ${res.latest}`, detail: "hide until a newer release", value: "skip" },
+            { label: "Remind me later", detail: "dismiss for this session", value: "later" },
+          ],
+        });
+        if (picked === "now") {
+          startInstall();
+        } else if (picked === "skip") {
+          setSkippedVersion(res.latest, env);
+          suppressExitNotice = true;
+          tui.setUpdateNotice(null);
+          tui.plain(`Skipped Gauss ${res.latest}.`);
+        } else if (picked === "later") {
+          recordNoticeShown(res.latest, { env });
+          suppressExitNotice = true;
+          tui.setUpdateNotice(null);
+        }
+        return;
+      }
       case "/login": {
         const choice = await tui.pick({
           title: "Sign in",
@@ -624,6 +739,29 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   const account = agent.provider.account?.label;
   tui.start({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account });
 
+  if (updateCheck && tui.live) {
+    Promise.resolve(updateCheck).then(async (upd) => {
+      if (exiting || !upd?.ok || !upd.available) return;
+      latestUpdate = upd;
+      const { isUpdateSkipped, tuiUpdateAction, updateCacheFile } = await import("./updates.js");
+      if (exiting || isUpdateSkipped({ latest: upd.latest, env })) return;
+      const { installKind } = await import("./update-install.js");
+      const { loadConfig, readJsonSafe } = await import("./config.js");
+      const kind = installKind(env);
+      const cfg = loadConfig(env);
+      const cached = readJsonSafe(updateCacheFile(env), {});
+      // When automatic updates are enabled and have not failed for this release, exit handles it silently.
+      if (cfg.updates?.auto === true && kind === "direct" && cached.autoFailedVersion !== upd.latest) return;
+      if (exiting) return;
+      tui.setUpdateNotice({
+        current: upd.current,
+        latest: upd.latest,
+        installKind: kind,
+        action: tuiUpdateAction({ latest: upd.latest, installKind: kind }),
+      });
+    }).catch(() => {});
+  }
+
   if (!tui.live) {
     // Piped input: one message per line, then exit at end of input.
     const rl = createInterface({ input, crlfDelay: Infinity });
@@ -640,4 +778,9 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   ui?.close();
   if (tempSnapshots) rmSync(tempSnapshots, { recursive: true, force: true });
   await agent.close();
+  return {
+    runUpdate: Boolean(pendingUpdateRun),
+    updateArgs: pendingUpdateRun?.updateArgs || [],
+    suppressExitNotice,
+  };
 }

@@ -778,3 +778,11 @@ test("locking: session is protected before provider imports and released even on
   assert.match(result.stderr, /fixture initialization failure/);
   assert.deepEqual(readdirSync(dirname(f.app)), ["app"]);
 });
+
+test("in-session /update now releases the session lock and installs the verified release seamlessly", t => {
+  const f = fixture(t);
+  const result = f.run(session, { input: "/update now\n" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Gauss updated for the next launch/);
+  assert.equal(f.version(), latest);
+});
