@@ -50,6 +50,46 @@ function copyToClipboard(text) {
   return { ok: false, reason: lastReason };
 }
 
+function formatRelTime(ms, now = Date.now()) {
+  if (!ms || !Number.isFinite(ms)) return "";
+  const sec = Math.max(0, Math.floor((now - ms) / 1000));
+  if (sec < 60) return "just now";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 48) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+
+function userMessageText(msg) {
+  if (!msg || msg.role !== "user") return "";
+  const raw = typeof msg.content === "string"
+    ? [msg.content]
+    : Array.isArray(msg.content)
+      ? msg.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text)
+      : [];
+  const cleaned = raw
+    .map((t) => t.replace(/^\[env [^\n]*\]\s*/i, "").trim())
+    .filter(Boolean)
+    .join(" ");
+  return cleaned.replace(/\s+/g, " ").trim();
+}
+
+function assistantCopyText(msg) {
+  if (!msg || msg.role !== "assistant") return "";
+  if (typeof msg.content === "string") return msg.content.trim();
+  if (!Array.isArray(msg.content)) return "";
+  const parts = msg.content
+    .filter((b) => b && b.type === "text" && typeof b.text === "string" && b.text.trim())
+    .map((b) => b.text);
+  return parts.length > 1 ? parts.join("\n\n").trim() : extractAssistantText(msg.content).trim();
+}
+
+function clipOneLine(text, max = 90) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
 function listSavedSessions({ env = process.env, cwd = process.cwd(), currentSessionId = "", limit = 30 } = {}) {
   const root = sessionsRoot(env);
   const absCwd = resolve(cwd);
@@ -80,8 +120,13 @@ function listSavedSessions({ env = process.env, cwd = process.cwd(), currentSess
   rows.sort((a, b) => Number(b.sameCwd) - Number(a.sameCwd) || b.updatedMs - a.updatedMs || b.id.localeCompare(a.id));
   return rows.slice(0, limit).map((r) => {
     const tr = readJsonSafe(join(root, r.id, "transcript.json"), null);
-    const messages = Array.isArray(tr) ? tr.length : Array.isArray(tr?.messages) ? tr.messages.length : 0;
-    return { ...r, messages };
+    const msgs = Array.isArray(tr) ? tr : Array.isArray(tr?.messages) ? tr.messages : [];
+    let preview = "";
+    for (const m of msgs) {
+      const t = userMessageText(m);
+      if (t) { preview = clipOneLine(t, 48); break; }
+    }
+    return { ...r, messages: msgs.length, preview };
   });
 }
 
@@ -148,7 +193,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   };
 
   const slash = async (line) => {
-    const [cmd, ...rest] = line.trim().split(/\s+/);
+    const [rawCmd, ...rest] = line.trim().split(/\s+/);
+    const cmd = rawCmd.toLowerCase();
     switch (cmd) {
       case "/help":
         tui.plain([
@@ -202,23 +248,37 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           snapshots = new SnapshotManager(agent.cwd, agent.sessionDir);
           tui.phase = "ready";
           const msgLabel = `${res.messages} ${res.messages === 1 ? "msg" : "msgs"}`;
-          tui.plain(`resumed ${res.sessionId} (${msgLabel})`);
+          const lines = [`resumed ${res.sessionId} (${msgLabel})`];
+          let lastUser = "";
+          let lastAssistant = "";
+          for (let i = agent.transcript.messages.length - 1; i >= 0 && (!lastUser || !lastAssistant); i--) {
+            const m = agent.transcript.messages[i];
+            if (!lastAssistant && m?.role === "assistant") lastAssistant = clipOneLine(assistantCopyText(m), 96);
+            if (!lastUser && m?.role === "user") lastUser = clipOneLine(userMessageText(m), 96);
+          }
+          if (lastUser) lines.push(`last prompt: ${lastUser}`);
+          if (lastAssistant) lines.push(`last reply:  ${lastAssistant}`);
+          tui.plain(lines.join("\n"));
         };
         if (rest.length === 0) {
-          if (!sessions.length) { tui.note("No saved sessions found.", "warning"); return; }
-          const currentIdx = sessions.findIndex((s) => s.current);
+          const nonEmpty = sessions.filter((s) => s.messages > 0);
+          const list = nonEmpty.length ? nonEmpty : sessions;
+          if (!list.length) { tui.note("No saved sessions found.", "warning"); return; }
+          const currentIdx = list.findIndex((s) => s.current);
           const picked = await tui.pick({
             title: "Resume session",
             initial: currentIdx >= 0 ? currentIdx : 0,
-            items: sessions.map((s) => {
+            items: list.map((s) => {
               const route = s.provider && s.model ? `${s.provider}/${s.model}` : s.model || s.provider || "";
               const parts = [
+                formatRelTime(s.updatedMs),
                 `${s.messages} ${s.messages === 1 ? "msg" : "msgs"}`,
                 route,
+                s.preview ? s.id : "",
                 !s.sameCwd && s.cwd ? s.cwd : "",
                 s.current ? "current" : "",
               ].filter(Boolean);
-              return { label: s.id, detail: parts.join(" · "), value: s.id };
+              return { label: s.preview || s.id, detail: parts.join(" · "), value: s.id };
             }),
           });
           if (!picked) return;
@@ -276,7 +336,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           `model:      ${agent.provider.name}/${agent.model}${agent.effort ? ` (${agent.effort})` : ""}${acct}`,
           `messages:   ${msgs}`,
           `context:    ${pct}% (${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)}, ${agent.lastCachedPct}% cached)`,
-          `usage:      ${fmtTokens(agent.usage.input)} in · ${fmtTokens(agent.usage.output)} out · $${agent.usage.costUsd.toFixed(4)}`,
+          `usage:      ${fmtTokens(agent.usage.input)} in${agent.usage.cacheRead ? ` · ${fmtTokens(agent.usage.cacheRead)} cache` : ""} · ${fmtTokens(agent.usage.output)} out · $${agent.usage.costUsd.toFixed(4)}`,
           `transcript: ${agent.transcript.file}`,
         ].join("\n"));
         return;
@@ -284,9 +344,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       case "/copy": {
         let lastText = "";
         for (let i = agent.transcript.messages.length - 1; i >= 0; i--) {
-          const m = agent.transcript.messages[i];
-          if (m?.role !== "assistant") continue;
-          const text = extractAssistantText(m.content).trim();
+          const text = assistantCopyText(agent.transcript.messages[i]);
           if (text) { lastText = text; break; }
         }
         if (!lastText) { tui.note("No assistant reply to copy yet.", "warning"); return; }
@@ -508,7 +566,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     try {
       while (tui.queue.length) {
         const line = tui.queue.shift();
-        if (line === "/quit" || line === "/exit") { exit(); break; }
+        const lowerLine = line.trim().toLowerCase();
+        if (lowerLine === "/quit" || lowerLine === "/exit") { exit(); break; }
         if (line.startsWith("/")) {
           try { await slash(line); } catch (err) { tui.note(describeError(err), "error", "!"); }
         } else {

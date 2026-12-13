@@ -251,6 +251,7 @@ export class GaussAgent {
     if (meta && typeof meta === "object") {
       if (meta.usage) this.usage = { ...emptyUsage(), ...meta.usage };
       if (meta.lastContextTokens) this.lastContextTokens = Number(meta.lastContextTokens);
+      if (meta.lastCachedPct) this.lastCachedPct = Number(meta.lastCachedPct);
     }
     this._finishTodos = (ok && normalizeTodos(meta?.todos)) || [];
     if (ok) this.transcript.repairToolPairs();
@@ -270,6 +271,7 @@ export class GaussAgent {
       updatedAt: new Date().toISOString(),
       usage: this.usage,
       lastContextTokens: this.lastContextTokens,
+      lastCachedPct: this.lastCachedPct,
       ...(openTodos(this._finishTodos).length > 0 ? { todos: this._finishTodos } : {}),
     });
   }

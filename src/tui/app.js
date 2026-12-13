@@ -805,8 +805,14 @@ export class GaussTui {
     if (!this.buf.startsWith("/") || this.buf.includes(" ") || this.buf.includes("\n")) {
       return this.hint ? [fitSegs([[pad, ""], [this.hint, P.dim]], w, P.dim)] : [];
     }
-    const matches = SLASH_COMMANDS.filter(([c]) => c.startsWith(this.buf)).slice(0, 6);
-    return matches.map(([c, d], i) => fitSegs([[pad, ""], [c.padEnd(10), i === 0 ? P.bright : P.muted], [d, P.dim]], w, P.dim));
+    const want = this.buf.toLowerCase();
+    const all = SLASH_COMMANDS.filter(([c]) => c.startsWith(want));
+    const shown = all.slice(0, 6);
+    const rows = shown.map(([c, d], i) => fitSegs([[pad, ""], [c.padEnd(10), i === 0 ? P.bright : P.muted], [d, P.dim]], w, P.dim));
+    if (all.length > shown.length) {
+      rows.push(fitSegs([[pad, ""], [`… ${all.length - shown.length} more (type to filter or /help)`, P.dim]], w, P.dim));
+    }
+    return rows;
   }
 
   /** Show a selection list; resolves with the picked item's `value`, or null when cancelled. */
@@ -867,9 +873,20 @@ export class GaussTui {
       const max = 8;
       const idx = Math.min(p.index, matches.length - 1);
       const start = Math.max(0, Math.min(idx - Math.floor(max / 2), matches.length - max));
-      matches.slice(start, start + max).forEach((it, i) => {
+      const slice = matches.slice(start, start + max);
+      const maxLabelW = Math.max(12, Math.min(34, Math.floor((w - pad.length - 4) * 0.45)));
+      const labelW = Math.min(maxLabelW, Math.max(22, ...slice.map((it) => strWidth(it.label))));
+      slice.forEach((it, i) => {
         const on = start + i === idx;
-        rows.push(fitSegs([[pad, ""], [on ? "› " : "  ", on ? P.bright : P.dim], [it.label.padEnd(22), on ? P.bright : P.muted], [it.detail || "", P.dim]], w, P.dim));
+        const lbl = cut(it.label, labelW);
+        const gap = Math.max(2, labelW - strWidth(lbl) + 2);
+        rows.push(fitSegs([
+          [pad, ""],
+          [on ? "› " : "  ", on ? P.bright : P.dim],
+          [lbl, on ? P.bright : P.muted],
+          [it.detail ? " ".repeat(gap) : "", ""],
+          [it.detail || "", P.dim],
+        ], w, P.dim));
       });
     }
     rows.push(fitSegs([[pad, ""], ["↑↓ move · Enter select · Esc cancel", P.dim]], w, P.dim));
@@ -894,14 +911,14 @@ export class GaussTui {
   /** The single command (or argument) the buffer would complete to, or null when it is ambiguous or already exact. */
   completion() {
     if (this.buf.includes("\n")) return null;
-    const t = /^\/(thinking|effort) (\S+)$/.exec(this.buf);
+    const t = /^\/(thinking|effort) (\S+)$/i.exec(this.buf);
     if (t) {
       const want = t[2].toLowerCase();
       if (THINKING_LEVELS.includes(want)) return null;
       const hits = THINKING_LEVELS.filter((l) => l.startsWith(want));
-      return hits.length === 1 ? `/${t[1]} ${hits[0]}` : null;
+      return hits.length === 1 ? `/${t[1].toLowerCase()} ${hits[0]}` : null;
     }
-    const arg = /^\/model (\S+)$/.exec(this.buf);
+    const arg = /^\/model (\S+)$/i.exec(this.buf);
     if (arg && Array.isArray(this.modelChoices)) {
       const want = arg[1].toLowerCase();
       if (this.modelChoices.some((c) => c.id.toLowerCase() === want)) return null;
@@ -909,8 +926,9 @@ export class GaussTui {
       return hits.length === 1 ? `/model ${hits[0].id}` : null;
     }
     if (!this.buf.startsWith("/") || this.buf.includes(" ")) return null;
-    if (SLASH_COMMANDS.some(([c]) => c === this.buf)) return null;
-    const hits = SLASH_COMMANDS.filter(([c]) => c.startsWith(this.buf));
+    const want = this.buf.toLowerCase();
+    if (SLASH_COMMANDS.some(([c]) => c === want)) return null;
+    const hits = SLASH_COMMANDS.filter(([c]) => c.startsWith(want));
     return hits.length === 1 ? hits[0][0] : null;
   }
 
@@ -1269,7 +1287,8 @@ export class GaussTui {
         return;
       }
       if (this.buf.startsWith("/") && !this.buf.includes(" ")) {
-        const m = SLASH_COMMANDS.find(([c]) => c.startsWith(this.buf));
+        const want = this.buf.toLowerCase();
+        const m = SLASH_COMMANDS.find(([c]) => c.startsWith(want));
         if (m) this.setBuf(`${m[0]} `);
       }
       return;
