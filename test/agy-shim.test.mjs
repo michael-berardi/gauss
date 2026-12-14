@@ -862,3 +862,165 @@ test("agy MCP bridge answers resources/list and resources/templates/list with em
     await bridge.close();
   }
 });
+
+test("agy MCP bridge handles client notifications, prompts/list, resources/read, pending tool change detection, and retired load_tools", async () => {
+  const { createMcpBridge } = await import("../src/providers/agy/mcp-bridge.js");
+  const loadTool = { name: "load_tools", description: "Load tools", parameters: { type: "object", properties: {} } };
+  const bashTool = { name: "bash", description: "Run shell", parameters: { type: "object", properties: { command: { type: "string" } } } };
+  const todoTool = { name: "todo", description: "Plan tracker", parameters: { type: "object", properties: { op: { type: "string" } } } };
+  const bridge = createMcpBridge({ tools: [bashTool, loadTool], onCall: async () => ({ text: "ok" }) });
+  const started = await bridge.start();
+  const headers = {
+    "Content-Type": "application/json",
+    ...Object.fromEntries(started.headers.map((h) => [h.name, h.value])),
+  };
+  const rpc = async (method, params = {}, id = 1, extraHeaders = {}) => {
+    const body = id === undefined ? { jsonrpc: "2.0", method, params } : { jsonrpc: "2.0", id, method, params };
+    return fetch(started.url, { method: "POST", headers: { ...headers, ...extraHeaders }, body: JSON.stringify(body) });
+  };
+  try {
+    assert.equal(bridge.hasPendingToolListChange(), false);
+    const list1 = await (await rpc("tools/list", {}, 1)).json();
+    assert.deepEqual(list1.result.tools.map((t) => t.name), ["bash", "load_tools"]);
+    assert.equal(bridge.hasPendingToolListChange(), false);
+
+    // Client notifications (like agy's notifications/roots/list_changed) must never return -32601
+    const n1 = await (await rpc("notifications/roots/list_changed", {}, undefined)).json();
+    assert.equal(n1.error, undefined);
+    const n2 = await (await rpc("notifications/progress", { progress: 1 }, undefined)).json();
+    assert.equal(n2.error, undefined);
+
+    // Standard discovery & resource reads answer cleanly
+    const p1 = await (await rpc("prompts/list", {}, 2)).json();
+    assert.deepEqual(p1.result, { prompts: [] });
+    const rr1 = await (await rpc("resources/read", { uri: "file:///nope" }, 3)).json();
+    assert.deepEqual(rr1.result, { contents: [] });
+
+    // Expanding tools marks pending change until tools/list or SSE list_changed runs
+    bridge.setTools([bashTool, todoTool]);
+    assert.equal(bridge.hasPendingToolListChange(), true);
+
+    // Retired load_tools call succeeds idempotently and pushes notifications/tools/list_changed over SSE
+    const retiredRes = await rpc("tools/call", { name: "load_tools", arguments: {} }, 4, { Accept: "text/event-stream, application/json" });
+    const sse = await retiredRes.text();
+    assert.match(sse, /notifications\/tools\/list_changed/);
+    assert.match(sse, /Tools already loaded: todo/);
+    assert.equal(bridge.hasPendingToolListChange(), false);
+
+    // Non-loader unknown tool still fails with -32602
+    const bad = await (await rpc("tools/call", { name: "run_command", arguments: {} }, 5)).json();
+    assert.equal(bad.error?.code, -32602);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("agy ACP provider reopens session when tools expand between turns and recovers once on stale 404 entity error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-reopen-"));
+  const stateFile = join(dir, "state.json");
+  const fakeAgy = join(dir, "fake-agy.mjs");
+  writeFileSync(stateFile, JSON.stringify({ starts: 0, listedPerStart: [] }));
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const stateFile = ${JSON.stringify(stateFile)};
+const state = JSON.parse(readFileSync(stateFile, "utf8"));
+state.starts += 1;
+const startNo = state.starts;
+writeFileSync(stateFile, JSON.stringify(state));
+
+let mcp = null;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+async function mcpPost(method, params = {}) {
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  for (const h of mcp.headers || []) headers[h.name] = h.value;
+  const r = await fetch(mcp.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  return r.json();
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+  } else if (msg.method === "session/new") {
+    mcp = msg.params.mcpServers[0];
+    const listed = await mcpPost("tools/list");
+    const st = JSON.parse(readFileSync(stateFile, "utf8"));
+    st.listedPerStart.push((listed.result?.tools || []).map((t) => t.name));
+    writeFileSync(stateFile, JSON.stringify(st));
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "sess-" + startNo,
+        configOptions: [{ id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] }],
+      },
+    });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    const text = (msg.params?.prompt || []).map((p) => p.text || "").join(" ");
+    if (text.includes("TRIGGER_404") && startNo === 2) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "NOT_FOUND (code 404): Requested entity was not found." } });
+      return;
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-" + startNo, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok-start-" + startNo } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const provider = createAgyProvider({ command: fakeAgy, transport: "acp" });
+  const bashTool = { name: "bash", description: "Run shell", parameters: { type: "object", properties: { command: { type: "string" } } } };
+  const loadTool = { name: "load_tools", description: "Load", parameters: { type: "object", properties: {} } };
+  const todoTool = { name: "todo", description: "Todo", parameters: { type: "object", properties: { op: { type: "string" } } } };
+  const notices = [];
+  try {
+    // Turn 1: initial minimal toolset [bash, load_tools]
+    const r1 = await provider.complete({
+      systemPrompt: "test",
+      messages: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+      tools: [bashTool, loadTool],
+      model: "gemini-4-neon",
+      cwd: dir,
+      onNotice: (n) => notices.push(n),
+    });
+    assert.equal(r1.content[0].text, "ok-start-1");
+
+    // Turn 2: tools expanded between turns to [bash, todo] -> must reopen ACP session so agy lists todo,
+    // AND this prompt triggers a stale 404 on start #2 -> must recover cleanly on start #3!
+    const r2 = await provider.complete({
+      systemPrompt: "test",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+        { role: "assistant", content: [{ type: "text", text: "ok-start-1" }] },
+        { role: "user", content: [{ type: "text", text: "Turn 2 TRIGGER_404" }] },
+      ],
+      tools: [bashTool, todoTool],
+      model: "gemini-4-neon",
+      cwd: dir,
+      onNotice: (n) => notices.push(n),
+    });
+    assert.equal(r2.content[0].text, "ok-start-3");
+    assert.ok(notices.some((n) => /ACP session lost/i.test(n)), "should emit stale session recovery notice");
+
+    const { readFileSync: readState } = await import("node:fs");
+    const finalState = JSON.parse(readState(stateFile, "utf8"));
+    assert.equal(finalState.starts, 3);
+    assert.deepEqual(finalState.listedPerStart, [
+      ["bash", "load_tools"],
+      ["bash", "todo"],
+      ["bash", "todo"],
+    ]);
+  } finally {
+    await provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

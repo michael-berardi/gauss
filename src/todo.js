@@ -33,7 +33,7 @@ export const TODO_TOOL_SCHEMA = Object.freeze({
       },
       list: {
         type: "array",
-        description: "For init: array of { phase, items } phases",
+        description: "For init: array of { phase, items } phases (if an MCP bridge drops nested array objects, pass listJson instead)",
         items: {
           type: "object",
           properties: {
@@ -42,6 +42,10 @@ export const TODO_TOOL_SCHEMA = Object.freeze({
           },
           required: ["phase", "items"],
         },
+      },
+      listJson: {
+        type: "string",
+        description: "Optional JSON-encoded array of { phase, items } objects for init (fallback when a tool bridge drops nested array objects)",
       },
       phase: { type: "string", description: "Target phase name (for append, phase-level done/drop/rm, or disambiguating task)" },
       task: { type: "string", description: "Target task text (exact, unique prefix, or unique substring)" },
@@ -228,6 +232,10 @@ const TODO_OP_ALIASES = Object.freeze({
   status: "view",
   read: "view",
   ls: "view",
+  set: "init",
+  create: "init",
+  replace: "init",
+  plan: "init",
   complete: "done",
   completed: "done",
   finish: "done",
@@ -238,12 +246,80 @@ const TODO_OP_ALIASES = Object.freeze({
   del: "rm",
 });
 
+function extractItemText(x) {
+  if (typeof x === "string") return x.trim();
+  if (x && typeof x === "object" && !Array.isArray(x)) {
+    const raw = x.text ?? x.task ?? x.title ?? x.content ?? x.label ?? x.name ?? "";
+    return typeof raw === "string" ? raw.trim() : "";
+  }
+  return "";
+}
+
+function parseStringList(value) {
+  if (Array.isArray(value)) return value.map(extractItemText).filter(Boolean);
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return parsed.map(extractItemText).filter(Boolean);
+      } catch { /* fall through to single item */ }
+    }
+    return [trimmed];
+  }
+  const single = extractItemText(value);
+  return single ? [single] : [];
+}
+
+function taskArgOf(input) {
+  return input?.task ?? input?.item ?? input?.text;
+}
+
+function parseInitList(input) {
+  const primary = input?.list !== undefined ? input.list : input?.phases;
+  const hasUsableList = Array.isArray(primary)
+    && primary.length > 0
+    && !primary.some((e) => !e || typeof e !== "object" || Array.isArray(e));
+  let raw = hasUsableList
+    ? primary
+    : (typeof input?.listJson === "string" && input.listJson.trim() ? input.listJson : primary);
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) throw new Error("todo init: `list` must be a non-empty array of { phase, items }");
+    try {
+      raw = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(`todo init: invalid JSON in list/listJson: ${err?.message || err}`);
+    }
+  }
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error("todo init: `list` must be a non-empty array of { phase, items } (or pass `listJson` as a JSON-encoded string)");
+  }
+  const badIndices = [];
+  raw.forEach((entry, idx) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) badIndices.push(idx);
+  });
+  if (badIndices.length > 0) {
+    throw new Error(
+      `todo init: \`list\` contains ${badIndices.length} null/invalid entry(s) (indices: ${badIndices.join(", ")}). `
+      + `If your MCP bridge dropped nested objects from the array, pass \`listJson\` as a JSON-encoded string (e.g. listJson: "[{\\"phase\\":\\"P1\\",\\"items\\":[\\"step 1\\"]}]").`
+    );
+  }
+  return raw;
+}
+
 function resolveTodoOp(input) {
   const raw = String(input?.op ?? input?.action ?? "").trim().toLowerCase();
   if (!raw) {
+    if (input && (input.list !== undefined || input.listJson !== undefined || input.phases !== undefined) && taskArgOf(input) === undefined) {
+      return { op: "init", raw: "" };
+    }
     const hasMutationArg = input && (
       input.list !== undefined
-      || input.task !== undefined
+      || input.listJson !== undefined
+      || input.phases !== undefined
+      || taskArgOf(input) !== undefined
       || input.items !== undefined
       || input.phase !== undefined
       || input.reason !== undefined
@@ -272,15 +348,11 @@ export function applyTodoOp(state, input) {
       return { state: next, output: renderTodoText(next) };
 
     case "init": {
-      if (!Array.isArray(input?.list) || input.list.length === 0) {
-        throw new Error("todo init: `list` must be a non-empty array of { phase, items }");
-      }
-      const parsed = input.list.map((entry) => {
-        const title = String(entry?.phase || entry?.title || "").trim();
+      const rawList = parseInitList(input);
+      const parsed = rawList.map((entry) => {
+        const title = String(entry?.phase || entry?.title || entry?.name || "").trim();
         if (!title) throw new Error("todo init: each entry needs a non-empty `phase`");
-        const items = Array.isArray(entry?.items)
-          ? entry.items.map((x) => String(x || "").trim()).filter(Boolean).map((text) => ({ text, status: "pending" }))
-          : [];
+        const items = parseStringList(entry?.items ?? entry?.tasks).map((text) => ({ text, status: "pending" }));
         if (items.length === 0) throw new Error(`todo init: phase "${title}" needs at least one item`);
         return { title, items };
       });
@@ -293,9 +365,10 @@ export function applyTodoOp(state, input) {
     }
 
     case "append": {
-      const items = Array.isArray(input?.items)
-        ? input.items.map((x) => String(x || "").trim()).filter(Boolean)
-        : (input?.task ? [String(input.task).trim()] : []);
+      const singleTask = taskArgOf(input);
+      const items = input?.items !== undefined
+        ? parseStringList(input.items)
+        : (singleTask ? [String(singleTask).trim()].filter(Boolean) : []);
       if (items.length === 0) throw new Error("todo append: provide `items` or `task`");
       let phase = input?.phase ? findPhase(next, input.phase) : next.phases.at(-1);
       if (!phase) {
@@ -308,8 +381,10 @@ export function applyTodoOp(state, input) {
     }
 
     case "start": {
-      const bulk = Array.isArray(input?.items) && input.items.length > 0 && !input?.task;
-      const targets = bulk ? input.items : [input?.task];
+      const singleTask = taskArgOf(input);
+      const bulkItems = input?.items !== undefined ? parseStringList(input.items) : [];
+      const bulk = bulkItems.length > 0 && !singleTask;
+      const targets = bulk ? bulkItems : [singleTask];
       const hits = targets.map((t) => findItem(next, t, bulk ? undefined : input?.phase));
       const activeSet = new Set(hits.map((h) => h.item));
       for (const p of next.phases) {
@@ -325,14 +400,16 @@ export function applyTodoOp(state, input) {
     }
 
     case "done": {
-      const bulk = Array.isArray(input?.items) && input.items.length > 0 && !input?.task;
+      const singleTask = taskArgOf(input);
+      const bulkItems = input?.items !== undefined ? parseStringList(input.items) : [];
+      const bulk = bulkItems.length > 0 && !singleTask;
       if (bulk) {
-        const hits = input.items.map((t) => findItem(next, t));
+        const hits = bulkItems.map((t) => findItem(next, t));
         for (const h of hits) {
           h.item.status = "done";
           delete h.item.reason;
         }
-      } else if (!input?.task && input?.phase) {
+      } else if (!singleTask && input?.phase) {
         const phase = findPhase(next, input.phase);
         if (!phase) throw new Error(`todo: unknown phase "${input.phase}"`);
         for (const it of phase.items) {
@@ -340,19 +417,19 @@ export function applyTodoOp(state, input) {
           delete it.reason;
         }
       } else {
-        const hit = findItemOrNull(next, input?.task, input?.phase);
+        const hit = findItemOrNull(next, singleTask, input?.phase);
         if (hit) {
           hit.item.status = "done";
           delete hit.item.reason;
-        } else if (!input?.phase && input?.task) {
-          const phase = findPhase(next, input.task);
-          if (!phase) throw new Error(`todo: task not found: "${input.task}"`);
+        } else if (!input?.phase && singleTask) {
+          const phase = findPhase(next, singleTask);
+          if (!phase) throw new Error(`todo: task not found: "${singleTask}"`);
           for (const it of phase.items) {
             it.status = "done";
             delete it.reason;
           }
         } else {
-          throw new Error(`todo: task not found: "${input?.task || ""}"`);
+          throw new Error(`todo: task not found: "${singleTask || ""}"`);
         }
       }
       promoteNext(next);
@@ -361,8 +438,10 @@ export function applyTodoOp(state, input) {
 
     case "block":
     case "unblock": {
-      const bulk = Array.isArray(input?.items) && input.items.length > 0 && !input?.task;
-      const targets = bulk ? input.items : [input?.task];
+      const singleTask = taskArgOf(input);
+      const bulkItems = input?.items !== undefined ? parseStringList(input.items) : [];
+      const bulk = bulkItems.length > 0 && !singleTask;
+      const targets = bulk ? bulkItems : [singleTask];
       const hits = targets.map((t) => findItem(next, t, bulk ? undefined : input?.phase));
       const reason = op === "block" ? normalizeReason(input?.reason) : undefined;
       for (const h of hits) {
@@ -381,28 +460,30 @@ export function applyTodoOp(state, input) {
 
     case "drop":
     case "rm": {
-      const bulk = Array.isArray(input?.items) && input.items.length > 0 && !input?.task;
+      const singleTask = taskArgOf(input);
+      const bulkItems = input?.items !== undefined ? parseStringList(input.items) : [];
+      const bulk = bulkItems.length > 0 && !singleTask;
       if (bulk) {
         // Resolve every target up front so errors leave state untouched; splice sequentially.
-        for (const t of input.items) findItem(next, t);
-        for (const t of input.items) {
+        for (const t of bulkItems) findItem(next, t);
+        for (const t of bulkItems) {
           const h = findItem(next, t);
           h.phase.items.splice(h.index, 1);
         }
-      } else if (!input?.task && input?.phase) {
+      } else if (!singleTask && input?.phase) {
         const phase = findPhase(next, input.phase);
         if (!phase) throw new Error(`todo: unknown phase "${input.phase}"`);
         phase.items = [];
       } else {
-        const hit = findItemOrNull(next, input?.task, input?.phase);
+        const hit = findItemOrNull(next, singleTask, input?.phase);
         if (hit) {
           hit.phase.items.splice(hit.index, 1);
-        } else if (!input?.phase && input?.task) {
-          const phase = findPhase(next, input.task);
-          if (!phase) throw new Error(`todo: task not found: "${input.task}"`);
+        } else if (!input?.phase && singleTask) {
+          const phase = findPhase(next, singleTask);
+          if (!phase) throw new Error(`todo: task not found: "${singleTask}"`);
           phase.items = [];
         } else {
-          throw new Error(`todo: task not found: "${input?.task || ""}"`);
+          throw new Error(`todo: task not found: "${singleTask || ""}"`);
         }
       }
       if (!next.phases.some((p) => p.items.length > 0)) next.phases = [];

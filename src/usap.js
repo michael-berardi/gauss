@@ -178,7 +178,12 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
   }
 
   function parseTasks(input) {
-    let raw = input?.tasks !== undefined ? input.tasks : input?.tasksJson;
+    const hasUsableTasks = Array.isArray(input?.tasks)
+      && input.tasks.length > 0
+      && !input.tasks.some((item) => item === null || item === undefined);
+    let raw = hasUsableTasks
+      ? input.tasks
+      : (typeof input?.tasksJson === "string" && input.tasksJson.trim() ? input.tasksJson : input?.tasks);
     if (typeof raw === "string") {
       const trimmed = raw.trim();
       if (!trimmed) throw new Error("usap_subagents: `tasks` must be a non-empty array");

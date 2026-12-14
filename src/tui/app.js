@@ -524,7 +524,11 @@ export class GaussTui {
 
   _formatToolLabel({ name, command, args }) {
     if (command) return String(command);
-    if (name === "todo") return `todo ${args?.op || args?.action || "view"}${args?.task ? ` "${oneLine(args.task).slice(0, 40)}"` : ""}`;
+    if (name === "todo") {
+      const todoOp = args?.op || args?.action || (args?.list || args?.listJson || args?.phases ? "init" : "view");
+      const todoTask = args?.task || args?.item || args?.text || "";
+      return `todo ${todoOp}${todoTask ? ` "${oneLine(todoTask).slice(0, 40)}"` : ""}`;
+    }
     if (name === "usap_subagents") {
       let count = Array.isArray(args?.tasks) ? args.tasks.length : 0;
       if (!count && typeof (args?.tasks ?? args?.tasksJson) === "string") {

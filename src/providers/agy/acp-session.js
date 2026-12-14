@@ -85,6 +85,12 @@ export function isMcpTransportErrorText(text) {
   return typeof text === "string" && MCP_FAILURE_RE.test(text);
 }
 
+const STALE_SESSION_RE = /requested entity was not found|\bNOT_FOUND\b[^.\n]*(?:404|entity)|can't add this prompt/i;
+
+export function isStaleSessionErrorText(text) {
+  return typeof text === "string" && STALE_SESSION_RE.test(text);
+}
+
 function extractFailureText(value, depth = 0) {
   if (!value || depth > 4) return "";
   if (typeof value === "string") return value;
@@ -451,6 +457,7 @@ export class AgyAcpSession {
     this.failed = false;
     this.stderr = "";
     this.declaredTools = new Set();
+    this._retiredLoader = false;
     this.options = { modelOptionId: null, effortOptionId: null, models: [], efforts: [], modelCurrent: "", effortCurrent: "", contextWindow: 0 };
     this._configInitialized = false;
     this._lastRequestedEffort = "";
@@ -745,8 +752,9 @@ export class AgyAcpSession {
       // One call at a time: "always" would outlive the check for the call it answered.
       const allow = options.find((o) => kind(o) === "allow_once") || options.find((o) => kind(o).startsWith("allow"));
       const reject = options.find((o) => kind(o).startsWith("reject"));
-      // Allow ONLY our own Gauss MCP server calls (any declared tool); refuse any native or external tool attempt
-      const chosen = isDeclaredBridgeCall(msg.params?.toolCall, this.declaredTools) ? allow : reject;
+      // Allow ONLY our own Gauss MCP server calls (any declared tool, plus idempotent retired load_tools); refuse any native or external tool attempt
+      const allowedTools = this._retiredLoader ? new Set([...this.declaredTools, "load_tools"]) : this.declaredTools;
+      const chosen = isDeclaredBridgeCall(msg.params?.toolCall, allowedTools) ? allow : reject;
       return chosen ? { outcome: { outcome: "selected", optionId: chosen.optionId } } : { outcome: { outcome: "cancelled" } };
     }
     const err = new Error(`Gauss does not grant ACP method ${msg.method}`);
@@ -768,8 +776,14 @@ export class AgyAcpSession {
 
   syncTools(tools) {
     if (!Array.isArray(tools)) return;
+    const hadLoader = this.declaredTools.has("load_tools") || this._retiredLoader;
     this.declaredTools = new Set(tools.map((t) => t?.name).filter((n) => typeof n === "string" && n));
+    if (hadLoader && !this.declaredTools.has("load_tools")) this._retiredLoader = true;
     this.bridge?.setTools?.(tools);
+  }
+
+  hasPendingToolListChange() {
+    return Boolean(this.bridge?.hasPendingToolListChange?.());
   }
 
   getToolDeadline(toolUseId) {
@@ -1016,10 +1030,14 @@ export class AgyAcpSession {
           this._onMcpTransportFailure(msg.slice(0, 300));
           return;
         }
-        if (/timed out|Can't add this prompt|being cancelled|code -32603/i.test(msg)) {
+        const staleSession = !cancelledBySignal && isStaleSessionErrorText(msg);
+        if (staleSession || /timed out|Can't add this prompt|being cancelled|code -32603/i.test(msg)) {
           this.poisoned = true;
           this._cancelParked();
           if (!this.closed) this._notify("session/cancel", { sessionId: this.sessionId });
+        }
+        if (staleSession && err && typeof err === "object") {
+          err.acpSessionLost = true;
         }
         if (!cancelledBySignal) this.events.push({ kind: "error", error: err });
       },
