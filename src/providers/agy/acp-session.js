@@ -763,6 +763,12 @@ export class AgyAcpSession {
     });
   }
 
+  syncTools(tools) {
+    if (!Array.isArray(tools)) return;
+    this.declaredTools = new Set(tools.map((t) => t?.name).filter((n) => typeof n === "string" && n));
+    this.bridge?.setTools?.(tools);
+  }
+
   getToolDeadline(toolUseId) {
     return this.parked.get(toolUseId)?.deadlineAt || 0;
   }
