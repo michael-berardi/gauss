@@ -494,6 +494,12 @@ export class GaussAgent {
         rawResult = await this.executeTool({ id: tc.id, name: tc.name, input }, ctx);
       } else if (def && tc.name === "bash") {
         rawResult = await runBashTool(input, { ...this._bashOptions(signal, tc.id, provider), callIndex });
+      } else if (!def && tc.name === "load_tools" && (toolsByName.has("todo") || toolsByName.has("usap_subagents"))) {
+        const loaded = [...toolsByName.keys()].filter((n) => n !== "bash");
+        rawResult = {
+          output: `Tools already loaded: ${loaded.join(", ")}.`,
+          isError: false,
+        };
       } else {
         rawResult = {
           output: `Unknown tool "${tc.name}".`,

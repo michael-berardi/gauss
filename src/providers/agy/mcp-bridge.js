@@ -38,8 +38,10 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
       inputSchema: t.parameters || t.inputSchema || { type: "object", properties: {} },
     }));
   let advertised = toAdvertised(tools);
+  const everAdvertised = new Set(advertised.map((t) => t.name));
   let lastListedKey = "";
   const listKey = (rows) => rows.map((t) => t.name).sort().join(",");
+  const hasPendingToolListChange = () => Boolean(lastListedKey && listKey(advertised) !== lastListedKey);
 
   let server = null;
   let token = "";
@@ -87,6 +89,7 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         return;
       case "notifications/initialized":
       case "notifications/cancelled":
+      case "notifications/roots/list_changed":
       case "ping":
         sendJson(res, id, {});
         return;
@@ -94,16 +97,46 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         lastListedKey = listKey(advertised);
         sendJson(res, id, { tools: advertised });
         return;
+      case "prompts/list":
+        sendJson(res, id, { prompts: [] });
+        return;
       case "resources/list":
         sendJson(res, id, { resources: [] });
         return;
       case "resources/templates/list":
         sendJson(res, id, { resourceTemplates: [] });
         return;
+      case "resources/read":
+        sendJson(res, id, { contents: [] });
+        return;
       case "tools/call": {
         const name = msg.params?.name;
-        if (!advertised.some((t) => t.name === name)) {
+        const isKnown = advertised.some((t) => t.name === name);
+        const isRetiredLoader = !isKnown && name === "load_tools" && everAdvertised.has("load_tools");
+        if (!isKnown && !isRetiredLoader) {
           sendError(res, id, -32602, `Unknown Gauss tool "${String(name)}"`);
+          return;
+        }
+        if (isRetiredLoader) {
+          const loadedNames = advertised.map((t) => t.name).filter((n) => n !== "bash");
+          const msgText = loadedNames.length
+            ? `Tools already loaded: ${loadedNames.join(", ")}.`
+            : "Tools are already loaded.";
+          const wantsSse = String(req.headers.accept || "").toLowerCase().includes("text/event-stream");
+          const msgJson = JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: msgText }] } });
+          if (wantsSse) {
+            let prefix = "";
+            if (hasPendingToolListChange()) {
+              lastListedKey = listKey(advertised);
+              prefix = `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n\n`;
+            }
+            const body = `${prefix}event: message\ndata: ${msgJson}\n\n`;
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no" });
+            res.end(body);
+          } else {
+            res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(msgJson) });
+            res.end(msgJson);
+          }
           return;
         }
         const wantsSse = String(req.headers.accept || "").toLowerCase().includes("text/event-stream");
@@ -241,6 +274,10 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         return;
       }
       default:
+        if (msg.method.startsWith("notifications/")) {
+          sendJson(res, id, {});
+          return;
+        }
         sendError(res, id, -32601, `Unsupported MCP method "${msg.method}"`);
     }
   }
@@ -272,7 +309,10 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
 
     setTools(nextTools) {
       advertised = toAdvertised(nextTools);
+      for (const t of advertised) everAdvertised.add(t.name);
     },
+
+    hasPendingToolListChange,
 
     async close() {
       if (closed) return;

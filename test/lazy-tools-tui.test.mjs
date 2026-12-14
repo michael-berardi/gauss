@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  BASH_TOOL,
   createLazyToolset,
   createTodoTool,
   createUsapManager,
@@ -616,4 +617,103 @@ test("usap_subagents rejects null/invalid task entries before spawning, supports
   } finally {
     await usap.cancelAll();
   }
+});
+
+test("todo init infers op from list/listJson, handles null array entries with listJson fallback, and parses JSON string items", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-todo-json-"));
+  try {
+    const todo = createTodoTool({ getSessionDir: () => dir, persistSession: true });
+
+    // 1. Missing op with list infers init
+    const r1 = await todo.execute("t1", {
+      list: [{ phase: "Audit", items: ["Check logs", "Patch bug"] }],
+    });
+    assert.equal(r1.isError, false, r1.output);
+    assert.match(r1.output, /1\. Audit \(0\/2\)/);
+
+    // 2. Null entries in list fail fast with actionable listJson guidance
+    const rNull = await todo.execute("t2", { op: "init", list: [null, null] });
+    assert.equal(rNull.isError, true);
+    assert.match(rNull.output, /null\/invalid entry/);
+    assert.match(rNull.output, /listJson/);
+
+    // 3. listJson fallback overrides corrupted null list cleanly (even without explicit op)
+    const rFallback = await todo.execute("t3", {
+      list: [null],
+      listJson: JSON.stringify([{ phase: "Ship", items: ["Run tests", "Cut release"] }]),
+    });
+    assert.equal(rFallback.isError, false, rFallback.output);
+    assert.match(rFallback.output, /1\. Ship \(0\/2\)/);
+
+    // 4. append accepts JSON-encoded items string
+    const rAppend = await todo.execute("t4", {
+      op: "append",
+      phase: "Ship",
+      items: JSON.stringify(["Bump Carl"]),
+    });
+    assert.equal(rAppend.isError, false, rAppend.output);
+    assert.match(rAppend.output, /Bump Carl/);
+
+    // 5. Gemini 4 Neon natural shapes: action:"set" / phases:[{name,items:[{text}]}] / item alias on done
+    const rNeonSet = await todo.execute("t5", {
+      action: "set",
+      phases: [{ name: "Verify", items: [{ text: "Check ACP", status: "pending" }] }],
+    });
+    assert.equal(rNeonSet.isError, false, rNeonSet.output);
+    assert.match(rNeonSet.output, /1\. Verify \(0\/1\)/);
+
+    const rNeonDone = await todo.execute("t6", {
+      action: "done",
+      item: "Check ACP",
+    });
+    assert.equal(rNeonDone.isError, false, rNeonDone.output);
+    assert.match(rNeonDone.output, /\[x\] Check ACP/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("usap_subagents prefers valid tasksJson when tasks contains null bridge entries, and GaussAgent treats retired load_tools as idempotent", async () => {
+  const usap = createUsapManager({
+    createAgent: async () => ({
+      async runTurn() { return { text: "worker-ok", aborted: false }; },
+      async close() {},
+    }),
+    getDefaults: () => ({ cwd: tmpdir(), model: "m", effort: "low" }),
+  });
+  try {
+    const res = await usap.dispatchTool.execute("u1", {
+      goal: "Dual field fallback",
+      tasks: [null, null],
+      tasksJson: JSON.stringify([{ label: "w1", task: "Do work" }]),
+    });
+    assert.equal(res.isError, false, res.output);
+    assert.match(res.output, /worker-ok/);
+  } finally {
+    await usap.cancelAll();
+  }
+
+  // GaussAgent handles repeat load_tools call cleanly once todo/usap_subagents are loaded
+  let turn = 0;
+  const todoTool = createTodoTool({ getSessionDir: () => "", persistSession: false });
+  const provider = {
+    name: "mock",
+    async complete({ messages }) {
+      turn += 1;
+      if (turn === 1) {
+        return { content: [{ type: "tool_use", id: "tc-lt", name: "load_tools", input: {} }], stopReason: "tool_use" };
+      }
+      const toolMsg = messages.find((m) => m.role === "tool" && m.tool_use_id === "tc-lt");
+      return { content: [{ type: "text", text: `isError=${toolMsg.is_error}|${toolMsg.content}` }], stopReason: "end_turn" };
+    },
+  };
+  const agent = new GaussAgent({
+    provider,
+    model: "m",
+    tools: [BASH_TOOL, todoTool],
+    persistSession: false,
+    meter: false,
+  });
+  const out = await agent.runTurn("check");
+  assert.match(out.text, /^isError=false|Tools already loaded: todo/);
 });

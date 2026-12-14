@@ -188,8 +188,16 @@ export function createAgyProvider({
           if (delivered === 0) {
             if (session.promptDonePromise) await session.waitUntilReady(signal);
             // Still running after the wait: a cancel the CLI never confirmed. Its end is not announced to anyone, so waiting
-            // on that prompt would wait forever.
-            if (session.poisoned || session.closed || session.failed || session.mcpFailed || session.promptInFlight) {
+            // on that prompt would wait forever. Also reopen when tools changed between turns (no active tools/call SSE stream
+            // exists to push notifications/tools/list_changed, so agy would otherwise keep its stale initial tool catalog).
+            if (
+              session.poisoned
+              || session.closed
+              || session.failed
+              || session.mcpFailed
+              || session.promptInFlight
+              || (!justOpened && session.hasPendingToolListChange?.())
+            ) {
               await drop();
               await open({ model, effort, cwd, tools, systemPrompt, signal });
               justOpened = true;
@@ -211,6 +219,7 @@ export function createAgyProvider({
             const banner = stepText.replace(/^⚠\s*/, "");
             const err = new Error(`agy ACP error: ${banner}`);
             if (acpMod?.isMcpTransportErrorText?.(banner)) err.mcpTransportFailure = true;
+            if (acpMod?.isStaleSessionErrorText?.(banner)) err.acpSessionLost = true;
             throw err;
           }
           seen = messages.length + 1; // everything sent plus this reply
@@ -229,10 +238,12 @@ export function createAgyProvider({
             throw err;
           }
           const recoverableMcp = Boolean(err?.mcpTransportFailure || session?.mcpFailed) && !signal?.aborted;
+          const recoverableSessionLost = Boolean(err?.acpSessionLost || acpMod?.isStaleSessionErrorText?.(err?.message)) && !signal?.aborted;
           // Stopped or broken mid-prompt: parked calls and queued events of that prompt must not leak into the next turn.
           await drop();
-          if (recoverableMcp && recovery < maxMcpRecoveries) {
-            onNotice?.(`Antigravity MCP transport failed (${err?.message || "transport error"}); reopening ACP session to continue.`);
+          if ((recoverableMcp || recoverableSessionLost) && recovery < maxMcpRecoveries) {
+            const prefix = recoverableMcp ? "Antigravity MCP transport failed" : "Antigravity ACP session lost";
+            onNotice?.(`${prefix} (${err?.message || "session error"}); reopening ACP session to continue.`);
             continue;
           }
           throw err;

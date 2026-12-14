@@ -2,6 +2,18 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.4] - 2026-12-14
+
+### Fixed
+- **Antigravity ACP between-turn dynamic tool sync & stale 404 entity recovery (`src/providers/agy/index.js`, `src/providers/agy/acp-session.js`, `src/providers/agy/mcp-bridge.js`)**:
+  - Detected when the toolset changes between turns (when no in-flight `tools/call` SSE stream exists to push `notifications/tools/list_changed`, such as a follow-up prompt activating lazy `todo`/`usap_subagents`/`usap_hub`) and cleanly reopened the ACP session so `agy` refreshes `tools/list` instead of deadlocking newly loaded tools.
+  - Handled all MCP client `notifications/*` (including `notifications/roots/list_changed` sent by `agy acp` on every session), `prompts/list`, and `resources/read` cleanly instead of returning JSON-RPC `-32601`.
+  - Treated repeat/post-threshold `load_tools` calls as idempotent across `acp-session.js`, `mcp-bridge.js`, and `agent.js` so models calling `load_tools` after lazy activation never fail with permission rejection or `Unknown Gauss tool`.
+  - Added bounded single-retry ACP session recovery for stale/evicted server-side conversation entities (`NOT_FOUND (code 404): Requested entity was not found`).
+- **Resilient `todo` & `usap_subagents` input normalization for MCP tool bridges (`src/todo.js`, `src/usap.js`, `src/tui/app.js`)**:
+  - Accepted `set`/`create`/`replace`/`plan` aliases for `todo init`, inferred `init` when `list`/`listJson`/`phases` is supplied without `op`, accepted `phases` / `name` / `tasks` / `item` / `text` aliases and object items (`{ text | task | title }`) without producing `[object Object]`, parsed JSON-stringified `list`/`listJson`/`items`, and added clear `listJson` guidance on null array entries.
+  - Preferred valid `tasksJson` in `usap_subagents` when both `tasks` (with null bridge entries) and `tasksJson` are supplied.
+
 ## [0.11.3] - 2026-12-14
 
 ### Fixed
