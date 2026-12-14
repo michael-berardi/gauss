@@ -871,6 +871,15 @@ export class GaussAgent {
         this.onEvent({ type: "turn_start", turn: this.usage.turns + 1, step, model: stepModel, provider: lastProvider });
 
         const stepMaxToolTimeoutS = Number(stepProvider?.maxToolTimeoutS || 0);
+        if (stepMaxToolTimeoutS > 0 && (stepTools || []).some((t) => t?.name === "bash")) {
+          const deadlineHint =
+            `Tool deadline: each \`bash\` call defaults to ${this.bashTimeoutS}s with a hard ${stepMaxToolTimeoutS}s ceiling (longer calls are stopped by the bridge). ` +
+            `Never wait in foreground for work that can exceed ${stepMaxToolTimeoutS}s (sub-CLIs like \`claude\`/\`codex\`, deploys, browser sweeps, full builds/suites); ` +
+            `launch detached in its own fast call (\`nohup CMD </dev/null > LOG 2>&1 & echo $!\`) and poll LOG/PID in short follow-up calls (<=60s).`;
+          if (!stepSystemPrompt.includes(`hard ${stepMaxToolTimeoutS}s ceiling`)) {
+            stepSystemPrompt = `${stepSystemPrompt}\n\n${deadlineHint}`;
+          }
+        }
         const toolSchemas = (stepTools || []).map((t) => {
           let parameters = t.parameters || { type: "object", properties: {} };
           if (stepMaxToolTimeoutS > 0 && t.name === "bash" && parameters?.properties?.timeout_s) {

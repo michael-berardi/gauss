@@ -799,3 +799,66 @@ test("AgyAcpSession.deliverToolResults clamps oversized non-error custom tool ou
   assert.ok(delivered.text.includes("STEER_NOTE_KEEP"), "steered user message must be preserved");
   assert.ok(delivered.text.includes("/tmp/big.txt"), "saved output path must be preserved");
 });
+
+test("agent injects cache-stable bash deadline guidance into systemPrompt only when provider has maxToolTimeoutS", async () => {
+  const { GaussAgent } = await import("../src/agent.js");
+  const seen = [];
+  const dir = mkdtempSync(join(tmpdir(), "gauss-deadline-prompt-"));
+  try {
+    const provider = {
+      name: "agy",
+      maxToolTimeoutS: 170,
+      async complete({ systemPrompt }) {
+        seen.push(systemPrompt);
+        return { content: [{ type: "text", text: "ok" }], stopReason: "end_turn", usage: {} };
+      },
+    };
+    const agent = new GaussAgent({ cwd: dir, provider, model: "m", persistSession: false });
+    await agent.runTurn("hi");
+    assert.match(seen[0], /hard 170s ceiling/);
+    assert.match(seen[0], /nohup CMD <\/dev\/null > LOG 2>&1 & echo \$!/);
+
+    const seenUncapped = [];
+    const uncapped = {
+      name: "openai",
+      async complete({ systemPrompt }) {
+        seenUncapped.push(systemPrompt);
+        return { content: [{ type: "text", text: "ok" }], stopReason: "end_turn", usage: {} };
+      },
+    };
+    const agent2 = new GaussAgent({ cwd: dir, provider: uncapped, model: "m", persistSession: false });
+    await agent2.runTurn("hi");
+    assert.doesNotMatch(seenUncapped[0], /hard \d+s ceiling/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy MCP bridge answers resources/list and resources/templates/list with empty lists", async () => {
+  const { createMcpBridge } = await import("../src/providers/agy/mcp-bridge.js");
+  const bridge = createMcpBridge({ tools: [], onCall: async () => ({ text: "" }) });
+  const started = await bridge.start();
+  const headers = {
+    "Content-Type": "application/json",
+    ...Object.fromEntries(started.headers.map((h) => [h.name, h.value])),
+  };
+  try {
+    const r1 = await fetch(started.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/list", params: {} }),
+    });
+    const j1 = await r1.json();
+    assert.deepEqual(j1.result, { resources: [] });
+
+    const r2 = await fetch(started.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "resources/templates/list", params: {} }),
+    });
+    const j2 = await r2.json();
+    assert.deepEqual(j2.result, { resourceTemplates: [] });
+  } finally {
+    await bridge.close();
+  }
+});
