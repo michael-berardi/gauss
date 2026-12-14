@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { createMcpBridge, MCP_SERVER_NAME } from "./mcp-bridge.js";
@@ -266,6 +266,98 @@ class AsyncQueue {
   }
 }
 
+
+const AGY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TRANSCRIPT_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_SCAN_BYTES = 64 * 1024 * 1024;
+
+function posNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Incrementally read exact per-step granular usage (`input`, `cacheRead`, `output`)
+ * from agy's local session transcript (`PLANNER_RESPONSE` lines), deduplicated by
+ * `step_index`. Returns null when unavailable so callers fall back to ACP `usage_update`.
+ */
+export function readAgyTranscriptUsageDelta(sessionId, cursor, env = process.env) {
+  if (!AGY_UUID_RE.test(String(sessionId || ""))) return null;
+  const home = String(env?.HOME || "").trim() || homedir();
+  if (!home) return null;
+  const transcriptPath = join(home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+  let fd;
+  try {
+    fd = openSync(transcriptPath, "r");
+    const size = fstatSync(fd).size;
+    if (size < cursor.offset) {
+      cursor.offset = 0;
+      cursor.seenSteps.clear();
+    }
+    if (size - cursor.offset <= 0) return null;
+    let input = 0;
+    let cacheRead = 0;
+    let output = 0;
+    let lastOccupancy = 0;
+    let matched = 0;
+    let scanned = 0;
+    while (cursor.offset < size && scanned < MAX_TRANSCRIPT_SCAN_BYTES) {
+      const remaining = size - cursor.offset;
+      const toRead = Math.min(remaining, TRANSCRIPT_CHUNK_BYTES, MAX_TRANSCRIPT_SCAN_BYTES - scanned);
+      if (toRead <= 0) break;
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, cursor.offset);
+      if (bytesRead <= 0) break;
+      const slice = buf.subarray(0, bytesRead);
+      const lastNewline = slice.lastIndexOf(0x0a);
+      if (lastNewline < 0) {
+        if (bytesRead < TRANSCRIPT_CHUNK_BYTES) break;
+        cursor.offset += bytesRead;
+        scanned += bytesRead;
+        continue;
+      }
+      const advance = lastNewline + 1;
+      const chunk = slice.subarray(0, advance).toString("utf8");
+      cursor.offset += advance;
+      scanned += advance;
+      for (const line of chunk.split("\n")) {
+        if (!line || !line.includes("PLANNER_RESPONSE")) continue;
+        let parsed;
+        try { parsed = JSON.parse(line); } catch { continue; }
+        if (parsed?.type !== "PLANNER_RESPONSE") continue;
+        if (typeof parsed.step_index === "number" && Number.isFinite(parsed.step_index)) {
+          if (cursor.seenSteps.has(parsed.step_index)) continue;
+          cursor.seenSteps.add(parsed.step_index);
+        }
+        const stepIn = posNum(parsed.input_tokens);
+        const stepCacheRead = posNum(parsed.cache_read_tokens);
+        const stepOut = posNum(parsed.output_tokens);
+        if (stepIn === 0 && stepCacheRead === 0 && stepOut === 0) continue;
+        input += stepIn;
+        cacheRead += stepCacheRead;
+        output += stepOut;
+        lastOccupancy = stepIn + stepCacheRead + stepOut;
+        matched += 1;
+      }
+    }
+    if (matched === 0) return null;
+    return {
+      input,
+      cacheRead,
+      cacheWrite: 0,
+      output,
+      reasoning: 0,
+      contextTokens: lastOccupancy,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
 export class AgyAcpSession {
   constructor({ command = "agy", env = process.env, maxToolTimeoutS = DEFAULT_MCP_TOOL_TIMEOUT_S } = {}) {
     this.command = command;
@@ -290,6 +382,8 @@ export class AgyAcpSession {
     this._lastDeliveredTexts = [];
     this.contextWindow = 0;
     this.lastOccupancy = 0;
+    this._transcriptCursor = { offset: 0, seenSteps: new Set() };
+    this._sawTranscriptUsage = false;
     this.closed = false;
     this.failed = false;
     this.stderr = "";
@@ -545,7 +639,7 @@ export class AgyAcpSession {
         }
         case "usage_update": {
           const input = Math.max(0, Number(u.inputTokens ?? u.input_tokens ?? u.usage?.inputTokens ?? 0));
-          const cacheRead = Math.max(0, Number(u.cacheReadTokens ?? u.cache_read_tokens ?? u.cachedTokens ?? u.usage?.cachedTokens ?? 0));
+          const cacheRead = Math.max(0, Number(u.cachedReadTokens ?? u.cacheReadTokens ?? u.cache_read_tokens ?? u.cachedTokens ?? u.usage?.cachedTokens ?? 0));
           const cacheWrite = Math.max(0, Number(u.cacheWriteTokens ?? u.cache_write_tokens ?? 0));
           const output = Math.max(0, Number(u.outputTokens ?? u.output_tokens ?? u.usage?.outputTokens ?? 0));
           const used = Math.max(0, Number(u.used ?? u.totalTokens ?? u.total_tokens ?? 0));
@@ -798,6 +892,31 @@ export class AgyAcpSession {
     );
   }
 
+  _applyTranscriptUsage(usage, isPromptEnd = false) {
+    const delta = readAgyTranscriptUsageDelta(this.sessionId, this._transcriptCursor, this.env);
+    if (delta) {
+      this._sawTranscriptUsage = true;
+      usage.input = delta.input;
+      usage.cacheRead = delta.cacheRead;
+      usage.cacheWrite = delta.cacheWrite;
+      usage.output = delta.output;
+      if (delta.contextTokens > 0) {
+        usage.contextTokens = this.lastOccupancy > 0 && delta.contextTokens > this.lastOccupancy
+          ? this.lastOccupancy
+          : delta.contextTokens;
+      }
+      return usage;
+    }
+    if (isPromptEnd && this._sawTranscriptUsage) {
+      // Avoid double-counting cumulative session/prompt usage when per-step transcript rows were already emitted.
+      usage.input = 0;
+      usage.cacheRead = 0;
+      usage.cacheWrite = 0;
+      usage.output = 0;
+    }
+    return usage;
+  }
+
   async nextStep({ onDelta, signal } = {}) {
     let text = "";
     let thinking = "";
@@ -840,6 +959,7 @@ export class AgyAcpSession {
         if (thinking) content.push({ type: "thinking", thinking });
         if (text) content.push({ type: "text", text });
         content.push(...toolCalls);
+        this._applyTranscriptUsage(usage, false);
         return { content, stopReason: "tool_use", usage };
       } else if (ev.kind === "prompt_done" || ev.kind === "end") {
         if (this.mcpFailed) {
@@ -850,6 +970,7 @@ export class AgyAcpSession {
         const content = [];
         if (thinking) content.push({ type: "thinking", thinking });
         if (text) content.push({ type: "text", text });
+        this._applyTranscriptUsage(usage, true);
         return { content, stopReason: ev.stopReason || "end_turn", usage };
       } else if (ev.kind === "error") {
         throw ev.error;

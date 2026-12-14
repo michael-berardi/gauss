@@ -85,6 +85,7 @@ export function loadConfig(env = process.env) {
     maxTurns: Number(env.GAUSS_MAX_TURNS || cfg.maxTurns || DEFAULT_MAX_TURNS),
     maxRetries: Number(env.GAUSS_MAX_RETRIES || (cfg.maxRetries ?? 2)),
     autoCompact: Boolean(cfg.autoCompact ?? false),
+    autoCompress: autoCompressConfig(cfg.autoCompress, env),
     workspaceSnapshot: cfg.workspaceSnapshot !== false,
     meter: cfg.meter !== false,
     rates: cfg.rates && typeof cfg.rates === "object" ? cfg.rates : null,
@@ -177,4 +178,16 @@ export function binDirPath() {
 
 export function exists(file) {
   return existsSync(file);
+}
+
+/** Topic-shift UltraCompress auto-compress: on by default unless disabled in config or GAUSS_AUTO_COMPRESS=0|false|off|no. */
+function autoCompressConfig(raw, env) {
+  const off = (value) => /^(?:0|false|off|no)$/i.test(String(value ?? "").trim());
+  const envVal = env?.GAUSS_AUTO_COMPRESS;
+  if (envVal !== undefined && envVal !== "") return { enabled: !off(envVal) };
+  if (raw === false || (typeof raw === "string" && off(raw))) return { enabled: false };
+  if (raw && typeof raw === "object") {
+    return { ...raw, enabled: raw.enabled !== false };
+  }
+  return { enabled: true };
 }

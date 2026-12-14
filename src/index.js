@@ -32,7 +32,26 @@ export {
 export {
   compactDeterministic,
   compactOverflow,
+  compactTopicShift,
 } from "./compact.js";
+
+export {
+  ULTRACOMPRESS_MARK,
+  ARCHIVE_FILENAME,
+  DEFAULT_ARCHIVE_MAX_BYTES,
+  extractVccSections,
+  parsePreviousVccBrief,
+  mergeVccSections,
+  buildVccTranscript,
+  buildVccBrief,
+  archivePathFor,
+  appendArchive,
+  loadArchive,
+  recallMessages,
+  recallSession,
+  DEFAULT_AUTO_COMPRESS,
+  detectTopicShift,
+} from "./ultracompress.js";
 
 export {
   emptyUsage,

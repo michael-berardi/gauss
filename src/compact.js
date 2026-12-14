@@ -1,16 +1,20 @@
 import { headChars } from "./text.js";
-import { estimateTokens } from "./transcript.js";
+import { estimateMessageChars, estimateTokens } from "./transcript.js";
+import { buildVccBrief } from "./ultracompress.js";
 
 /**
- * Two-stage context compaction:
+ * Two-stage zero-LLM context compaction (UltraCompress built in):
  * Stage 1 (Zero-LLM-cost deterministic pruning):
  *   Collapses older verbose tool outputs into compact pointers while keeping
  *   the newest `keepRecent` messages and all user instructions intact.
  *   Zero API calls, preserves exact tool_use/tool_result pairing.
  *
- * Stage 2 (Optional drop-oldest fallback):
+ * Stage 2 (UltraCompress deterministic VCC fold):
  *   Only if deterministic tool pruning still leaves context above budget,
- *   folds the oldest assistant/tool exchanges into a structured local digest.
+ *   folds the oldest assistant/tool exchanges into a structured UltraCompress
+ *   VCC brief (Session Goal, Files And Changes, Commits, User Preferences,
+ *   Key Facts, Outstanding Context, and rolling Transcript) with bounded
+ *   iterative merging across repeated compactions and lossless recall support.
  *   What the user asked for along the way is carried over in their own words.
  */
 
@@ -87,6 +91,7 @@ export function compactDeterministic(messages, { keepRecent = 6, minToolChars = 
 /** What the user said in messages about to be folded away (also what an earlier fold carried over), newest kept, oldest first. */
 function carriedRequests(dropped, maxChars) {
   const texts = [];
+  const seen = new Set();
   for (const m of dropped) {
     if (m?.role !== "user") continue;
     const parts = Array.isArray(m.content) ? m.content : [{ type: "text", text: m.content }];
@@ -94,25 +99,37 @@ function carriedRequests(dropped, maxChars) {
       if (p?.type !== "text") continue;
       const text = String(p.text ?? "").trim();
       if (!text || text.startsWith(FOLD_MARK) || text.startsWith("[harness]")) continue;
-      texts.push(text.startsWith(REQUEST_MARK) ? text.slice(REQUEST_MARK.length) : text);
+      const own = text.startsWith(REQUEST_MARK) ? text.slice(REQUEST_MARK.length).trim() : text;
+      if (!own || seen.has(own)) continue;
+      seen.add(own);
+      texts.push(own);
     }
   }
   const kept = [];
+  const keptTexts = new Set();
   let room = maxChars;
   while (texts.length && room > 0) {
     const text = texts.pop();
     const cut = headChars(text, room);
     kept.unshift({ type: "text", text: `${REQUEST_MARK}${cut}${cut.length < text.length ? " […]" : ""}` });
+    keptTexts.add(text);
+    keptTexts.add(cut);
     room -= cut.length + REQUEST_MARK.length;
   }
-  return kept;
+  return { parts: kept, texts: keptTexts };
 }
 
 /**
- * Overflow-only structural fold: summarizes oldest turns locally with zero API call
- * so even an extreme overflow never crashes the loop or burns an extra LLM call.
+ * Overflow-only UltraCompress VCC fold: summarizes oldest turns locally with zero API call
+ * so even an extreme overflow never crashes the loop, never loses sticky file/commit/error
+ * facts, and never burns an extra LLM call.
  */
-export function compactOverflow(messages, { targetTokens, systemPrompt = "", keepRecent = 6 } = {}) {
+export function compactOverflow(messages, {
+  targetTokens,
+  systemPrompt = "",
+  keepRecent = 6,
+  recallHint = false,
+} = {}) {
   const step1 = compactDeterministic(messages, { keepRecent, minToolChars: 200 });
   const current = step1.messages;
   const stage1 = { messages: current, stage: 1, prunedCount: step1.prunedCount, savedChars: step1.savedChars };
@@ -129,30 +146,70 @@ export function compactOverflow(messages, { targetTokens, systemPrompt = "", kee
   while (first < cut && current[first]?.role === "tool") first += 1;
   if (cut <= first) return stage1;
 
+  // Preserve raw messages (pre-Stage-1) for lossless UltraCompress archiving and diagnostic extraction.
+  const rawDropped = messages.slice(first, cut);
   const dropped = current.slice(first, cut);
-  const commands = [];
-  for (const m of dropped) {
-    if (m.role === "assistant" && Array.isArray(m.content)) {
-      for (const b of m.content) {
-        if (b?.type === "tool_use" && b.input?.command) {
-          commands.push(headChars(String(b.input.command).split("\n", 1)[0], 80));
-        }
-      }
-    }
-  }
+
+  const carriedBudget = Math.min(24_000, Math.max(400, Math.floor(targetTokens * 3.8 * 0.2)));
+  const briefBudget = Math.min(12_000, Math.max(300, Math.floor(targetTokens * 3.8 * 0.25)));
+  const carried = carriedRequests(dropped, carriedBudget);
+  const brief = buildVccBrief(rawDropped, {
+    maxChars: briefBudget,
+    recallHint,
+    skipUserTexts: carried.texts,
+  });
+
   const digest = {
     role: "user",
-    content: [{
-      type: "text",
-      text: `${FOLD_MARK} ${dropped.length} earlier messages folded to fit context window.${commands.length ? ` Commands run: ${commands.slice(-8).join(" ; ")}` : ""}]`,
-    }, ...carriedRequests(dropped, Math.min(40_000, Math.max(800, Math.floor(targetTokens * 3.8 * 0.2))))],
+    content: [{ type: "text", text: brief.text }, ...carried.parts],
   };
 
+  const droppedChars = dropped.reduce((n, m) => n + estimateMessageChars(m), 0);
+  const digestChars = estimateMessageChars(digest);
   const folded = [...current.slice(0, first), digest, ...current.slice(cut)];
   return {
     messages: folded,
     stage: 2,
+    engine: "ultracompress",
     prunedCount: step1.prunedCount + dropped.length,
-    savedChars: step1.savedChars,
+    savedChars: step1.savedChars + Math.max(0, droppedChars - digestChars),
+    foldedMessages: rawDropped,
+  };
+}
+
+
+/**
+ * Topic-shift UltraCompress fold: folds all prior unrelated turns (`keepRecent = 0`)
+ * into a single compact VCC brief so a brand new task does not pay to carry stale
+ * context. Returns unchanged when compaction would not clear `minSavingsPct`.
+ */
+export function compactTopicShift(messages, {
+  recallHint = false,
+  maxChars = 8192,
+  minSavingsPct = 25,
+} = {}) {
+  if (!Array.isArray(messages) || messages.length < 2) {
+    return { messages, stage: 0, engine: "ultracompress", prunedCount: 0, savedChars: 0, foldedMessages: [] };
+  }
+  const beforeChars = messages.reduce((n, m) => n + estimateMessageChars(m), 0);
+  const brief = buildVccBrief(messages, { maxChars, recallHint });
+  const digest = {
+    role: "user",
+    content: [{ type: "text", text: brief.text }],
+  };
+  const afterChars = estimateMessageChars(digest);
+  const savedChars = Math.max(0, beforeChars - afterChars);
+  const savingsPct = beforeChars > 0 ? (savedChars / beforeChars) * 100 : 0;
+  if (afterChars >= beforeChars || savingsPct < minSavingsPct) {
+    return { messages, stage: 0, engine: "ultracompress", prunedCount: 0, savedChars: 0, foldedMessages: [] };
+  }
+  return {
+    messages: [digest],
+    stage: 2,
+    engine: "ultracompress",
+    prunedCount: messages.length,
+    savedChars,
+    savingsPct,
+    foldedMessages: messages.slice(),
   };
 }

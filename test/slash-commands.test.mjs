@@ -349,3 +349,93 @@ test("TUI renders update banner above the prompt band and /update skip dismisses
     assert.equal(outcome.suppressExitNotice, true);
   }
 });
+
+test("live TTY /new and /clear wipe previous conversation from viewport, reset usage/context, and redraw fresh header", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const provider = makeFakeProvider(["UNIQUE_OLD_ASSISTANT_MARKER_8812", "SECOND_SESSION_REPLY_4421"]);
+  const agent = new GaussAgent({ provider, model: "demo", cwd: dir, persistSession: true, env });
+  const firstId = agent.sessionId;
+  const vt = new VirtualTerm(100, 28);
+  const { input, output } = makeTtyPair(vt);
+  const done = runInteractive({ agent, opts: {}, input, output, env });
+  try {
+    input.write("UNIQUE_OLD_USER_PROMPT_7711\r");
+    for (let i = 0; i < 100 && !/UNIQUE_OLD_ASSISTANT_MARKER_8812/.test(vt.screenLines().join("\n")); i++) await wait(20);
+    assert.match(vt.screenLines().join("\n"), /UNIQUE_OLD_ASSISTANT_MARKER_8812/);
+    assert.ok(agent.usage.input > 0);
+    assert.ok(agent.lastContextTokens > 0);
+
+    // /new must clear viewport & scrollback, show fresh GAUSS header, and reset usage/context
+    input.write("/new\r");
+    for (let i = 0; i < 100 && agent.sessionId === firstId; i++) await wait(20);
+    for (let i = 0; i < 100 && !new RegExp(`started new session ${agent.sessionId}`).test(vt.screenLines().join("\n")); i++) await wait(20);
+    const afterNew = vt.screenLines().join("\n");
+    assert.doesNotMatch(afterNew, /UNIQUE_OLD_USER_PROMPT_7711/, "/new must clear prior user message from screen");
+    assert.doesNotMatch(afterNew, /UNIQUE_OLD_ASSISTANT_MARKER_8812/, "/new must clear prior assistant reply from screen");
+    assert.match(afterNew, /GAUSS/, "/new must redraw fresh GAUSS header");
+    assert.match(afterNew, /◫ 0%/, "/new must reset context bar to 0%");
+    assert.match(vt.raw, /\x1b\[3J/, "/new must clear terminal scrollback");
+    assert.equal(agent.usage.input, 0);
+    assert.equal(agent.usage.cacheRead, 0);
+    assert.equal(agent.lastContextTokens, 0);
+
+    // Send a turn in the new session, then run /clear
+    input.write("TEMP_MSG_BEFORE_CLEAR_9911\r");
+    for (let i = 0; i < 100 && !/SECOND_SESSION_REPLY_4421/.test(vt.screenLines().join("\n")); i++) await wait(20);
+    assert.ok(agent.usage.input > 0);
+
+    input.write("/clear\r");
+    for (let i = 0; i < 100 && !/conversation cleared/.test(vt.screenLines().join("\n")); i++) await wait(20);
+    const afterClear = vt.screenLines().join("\n");
+    assert.doesNotMatch(afterClear, /TEMP_MSG_BEFORE_CLEAR_9911/, "/clear must clear prior user message from screen");
+    assert.doesNotMatch(afterClear, /SECOND_SESSION_REPLY_4421/, "/clear must clear prior assistant reply from screen");
+    assert.match(afterClear, /GAUSS/, "/clear must redraw fresh GAUSS header");
+    assert.equal(agent.transcript.messages.length, 0);
+    assert.equal(agent.usage.input, 0, "/clear must reset usage.input");
+    assert.equal(agent.usage.cacheRead, 0, "/clear must reset usage.cacheRead");
+    assert.equal(agent.lastContextTokens, 0, "/clear must reset lastContextTokens");
+  } finally {
+    input.write("\x03\x03\x03");
+    await done;
+  }
+});
+
+test("/compact works on text-heavy stateful sessions, updates context tokens, and /export, /context, /copy, /model provider/model, unknown cmd work", async (t) => {
+  const { dir, env } = makeEnv(t);
+  const longBlock = "OAuth2 token refresh lock detail ".repeat(80);
+  const provider = makeFakeProvider([longBlock, longBlock, longBlock, "FINAL_COPY_TARGET"]);
+  const agent = new GaussAgent({ provider, model: "demo", cwd: dir, persistSession: true, env });
+  let copied = "";
+  const exportWithSpace = join(dir, "my chat export.md");
+  const badExport = join(dir, "no-such-subdir-999", "out.md");
+
+  const out = await runCommands({
+    agent,
+    env,
+    copyClipboard: (txt) => { copied = txt; return { ok: true }; },
+    commands: [
+      "turn one " + longBlock,
+      "turn two " + longBlock,
+      "turn three " + longBlock,
+      "turn four short",
+      "/copy",
+      "/context",
+      "/session",
+      "/compact",
+      `/export ${exportWithSpace}`,
+      `/export ${badExport}`,
+      "/undo",
+      "/boguscmd",
+    ],
+  });
+
+  assert.equal(copied, "FINAL_COPY_TARGET", "/copy should copy last assistant text");
+  assert.match(out, /copied last reply/);
+  assert.match(out, /% cached/);
+  assert.match(out, /compacted \d+ item\(s\)/, "/compact should fold text-heavy multi-turn session via Stage 2 UltraCompress");
+  assert.ok(agent.lastContextTokens > 0 && agent.lastContextTokens < 4000, `/compact should update lastContextTokens on stateful provider, got ${agent.lastContextTokens}`);
+  assert.equal(agent.lastCachedPct, 0, "/compact should reset lastCachedPct after stateful provider reset");
+  assert.ok(existsSync(exportWithSpace), "/export should handle paths with spaces");
+  assert.match(out, /Could not export to/, "/export should warn gracefully on unwritable path");
+  assert.match(out, /Unknown command: \/boguscmd/);
+});
