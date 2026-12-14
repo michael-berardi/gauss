@@ -319,6 +319,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           if (!res.ok) { tui.note(res.reason, "warning"); return; }
           snapshots = new SnapshotManager(agent.cwd, agent.sessionDir);
           tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
+          lazyTools?.syncSession?.();
           const msgLabel = `${res.messages} ${res.messages === 1 ? "msg" : "msgs"}`;
           const lines = [`resumed ${res.sessionId} (${msgLabel})`];
           let lastUser = "";

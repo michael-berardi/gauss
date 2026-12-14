@@ -16,6 +16,8 @@ import {
 import { isTodoTool, todosOfDetails } from "../src/finish-guard.js";
 import { createMcpBridge } from "../src/providers/agy/mcp-bridge.js";
 import { GaussTui } from "../src/tui/app.js";
+import { renderTodoPanelRows } from "../src/tui/todo-panel.js";
+import { createPalette, paint, segWidth } from "../src/tui/term.js";
 import { VirtualTerm, makeTtyPair } from "./vterm.mjs";
 
 test("todo tool persists phased plan to todo.json and feeds finish-guard todosOfDetails", async () => {
@@ -285,7 +287,7 @@ test("Gauss TUI strips raw terminal mouse and private CSI sequences before readl
   input.write("\x1b[M !\"");
   input.write("\x1b[32;29;20M");
   input.write("\x1b[?1;2c\x1b[>0;276;0c");
-  input.write("\x1b[<0;29\x1b[<0;30;10M");
+  input.write("\x1b[<0;29\x1b[<0;30;20M");
   assert.equal(tui.buf, "");
 
   // 5. Click immediately before a dropped path / typed text preserves only the real text
@@ -323,4 +325,159 @@ test("Gauss TUI strips raw terminal mouse and private CSI sequences before readl
   assert.equal(tui.buf, "ab🚀Xcd");
 
   tui.close();
+});
+
+test("pinned plan panel renders a Steak Pi-grade rounded box with composer spacing, hanging-indent wrap, exact hit-testing, and intact short-height bounds", () => {
+  const vt = new VirtualTerm(90, 26);
+  const { input, output, resize } = makeTtyPair(vt);
+  const tui = new GaussTui({
+    input,
+    output,
+    env: { COLORTERM: "truecolor", GAUSS_THEME: "dark" },
+    model: { name: "test-model", effort: "high" },
+  });
+  tui.start({ provider: "claude/test-model", cwd: "/tmp" });
+  tui.user("Plan the rollout");
+  tui.turnStart();
+  tui.toolStart({ id: "t1", name: "todo", args: { op: "init" } });
+  tui.toolEnd({ id: "t1", exitCode: 0, durationMs: 10, isError: false, output: "ok" });
+  tui.turnEnd({ ok: true });
+
+  const bigPlan = {
+    phases: [
+      { title: "Phase 1: Audit", items: [{ text: "Audit existing code", status: "done" }] },
+      {
+        title: "Phase 2: Build",
+        items: [
+          { text: "Step 2.1", status: "done" },
+          { text: "Step 2.2", status: "done" },
+          { text: "Step 2.3", status: "done" },
+          { text: "Step 2.4", status: "done" },
+          { text: "Step 2.5 active task with a long description that must wrap cleanly with a six column hanging indent inside the rounded frame", status: "in_progress" },
+          { text: "Step 2.6 pending", status: "pending" },
+          { text: "Step 2.7 blocked item", status: "blocked", reason: "waiting on fixture" },
+          { text: "Step 2.8 pending", status: "pending" },
+          { text: "Step 2.9 pending", status: "pending" },
+        ],
+      },
+      { title: "Phase 3: Verify", items: [{ text: "Run tests", status: "pending" }] },
+      { title: "Phase 4: Docs", items: [{ text: "Update changelog", status: "pending" }] },
+      { title: "Phase 5: Ship", items: [{ text: "Tag release", status: "pending" }] },
+    ],
+  };
+
+  tui.setTodoState(bigPlan);
+  tui.render(true);
+
+  const screen = vt.screenLines();
+  assert.ok(tui.lastTodoRowSpan, "pinned todo panel must register a row span");
+  const topLine = screen[tui.lastTodoRowSpan.startRow - 1];
+  const botLine = screen[tui.lastTodoRowSpan.endRow - 1];
+  assert.ok(topLine.startsWith("╭") && topLine.trimEnd().endsWith("╮"), `expected top rounded border at row ${tui.lastTodoRowSpan.startRow}, got: ${topLine}`);
+  assert.ok(botLine.startsWith("╰") && botLine.trimEnd().endsWith("╯"), `expected bottom rounded border at row ${tui.lastTodoRowSpan.endRow}, got: ${botLine}`);
+
+  // Blank breathing line strictly between the bottom border of the plan panel and the composer band
+  const gapLine = screen[tui.lastTodoRowSpan.endRow];
+  const bandLine = screen[tui.lastTodoRowSpan.endRow + 1];
+  assert.equal(gapLine.trim(), "", "must leave a blank spacing row between the plan panel and composer band");
+  assert.match(bandLine, /^◆ test-model/, "composer band must follow the spacing row");
+
+  // Bounded default view: shows TODO header, earlier/more summaries, markers, blocked reason, hanging indent wrap
+  const panelText = screen.slice(tui.lastTodoRowSpan.startRow - 1, tui.lastTodoRowSpan.endRow).join("\n");
+  assert.match(panelText, /TODO 5\/13 done · 1 blocked · click or Ctrl\+T to expand/);
+  assert.match(panelText, /… 1 earlier phase/);
+  assert.match(panelText, /2\. Phase 2: Build · 4\/9/);
+  assert.match(panelText, /\[x\] Step 2\.4/);
+  assert.match(panelText, /\[>\] Step 2\.5 active task/);
+  assert.match(panelText, /│ {7}column/, "wrapped continuation line must keep a 6-column hanging indent inside the box");
+  assert.match(panelText, /\[!\] Step 2\.7 blocked item — waiting on fixture/);
+
+  // Clicking the actual rendered top border row toggles to expanded view (shows Phase 1 and Phase 5)
+  input.write(`\x1b[<0;4;${tui.lastTodoRowSpan.startRow}M\x1b[<0;4;${tui.lastTodoRowSpan.startRow}m`);
+  assert.equal(tui.todoExpanded, true);
+  tui.render(true);
+  const expScreen = vt.screenLines();
+  const expPanel = expScreen.slice(tui.lastTodoRowSpan.startRow - 1, tui.lastTodoRowSpan.endRow).join("\n");
+  assert.match(expPanel, /click or Ctrl\+T to collapse/);
+  assert.match(expPanel, /1\. Phase 1: Audit · 1\/1/);
+  assert.match(expPanel, /5\. Phase 5: Ship · 0\/1/);
+
+  // Short terminal height: box must re-bound cleanly and NEVER slice off its bottom rounded border
+  resize(90, 11);
+  tui.render(true);
+  const shortScreen = vt.screenLines();
+  assert.ok(tui.lastTodoRowSpan, "short terminal should still show a compact intact plan box");
+  const shortTop = shortScreen[tui.lastTodoRowSpan.startRow - 1];
+  const shortBot = shortScreen[tui.lastTodoRowSpan.endRow - 1];
+  assert.ok(shortTop.startsWith("╭") && shortTop.trimEnd().endsWith("╮"), "short-height top border intact");
+  assert.ok(shortBot.startsWith("╰") && shortBot.trimEnd().endsWith("╯"), "short-height bottom border intact");
+
+  // Pure renderer checks: strikethrough ANSI on done items, uniform width, narrow hint never breaks mid-word, unframed fallback <24 cols
+  const P = createPalette({ COLORTERM: "truecolor", GAUSS_THEME: "dark" });
+  const rows80 = renderTodoPanelRows(bigPlan, 80, P, { expanded: false, clickToToggle: true });
+  for (const r of rows80) assert.equal(segWidth(r), 80, "every framed row must equal exact target width");
+  const paintedDone = rows80.map((r) => paint(r)).find((line) => line.includes("[x]"));
+  assert.ok(paintedDone?.includes("\x1b[9m"), "completed items must render with strikethrough ANSI");
+
+  const rows38 = renderTodoPanelRows(bigPlan, 38, P, { expanded: false, clickToToggle: true });
+  const header38 = rows38[1].map(([t]) => t).join("");
+  assert.doesNotMatch(header38, /clic…/, "narrow header must never truncate the click hint mid-word");
+  for (const r of rows38) assert.equal(segWidth(r), 38);
+
+  const rows20 = renderTodoPanelRows(bigPlan, 20, P, { expanded: false, clickToToggle: true });
+  assert.ok(rows20.length > 0 && !rows20[0][0][0].startsWith("╭"), "widths below 24 cols fall back to unframed layout");
+  for (const r of rows20) assert.ok(segWidth(r) <= 20);
+
+  tui.close();
+});
+
+test("todo state machine auto-promotes, keeps init idempotent, demotes on single start, supports phase done/drop, and reset removes todo.json", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-todo-sm-"));
+  try {
+    const todo = createTodoTool({ getSessionDir: () => dir, persistSession: true });
+
+    // 1. init auto-promotes earliest pending task
+    const init1 = await todo.execute("1", {
+      op: "init",
+      list: [
+        { phase: "Alpha", items: ["First", "Second"] },
+        { phase: "Beta", items: ["Third"] },
+      ],
+    });
+    assert.equal(init1.isError, false);
+    assert.match(init1.output, /\[>\] First/);
+    assert.match(init1.output, /Overall: 0\/3 done\./);
+
+    // 2. done completes First and auto-promotes Second
+    const d1 = await todo.execute("2", { op: "done", task: "First" });
+    assert.match(d1.output, /\[x\] First/);
+    assert.match(d1.output, /\[>\] Second/);
+
+    // 3. Re-running identical init is idempotent (preserves progress)
+    const initAgain = await todo.execute("3", {
+      op: "init",
+      list: [
+        { phase: "Alpha", items: ["First", "Second"] },
+        { phase: "Beta", items: ["Third"] },
+      ],
+    });
+    assert.match(initAgain.output, /\[x\] First/);
+    assert.match(initAgain.output, /\[>\] Second/);
+
+    // 4. Single start demotes Second and activates Third
+    const s1 = await todo.execute("4", { op: "start", task: "Third" });
+    assert.match(s1.output, /\[ \] Second/);
+    assert.match(s1.output, /\[>\] Third/);
+
+    // 5. Phase-level done completes all items in Alpha
+    const dp = await todo.execute("5", { op: "done", phase: "Alpha" });
+    assert.match(dp.output, /\[x\] Second/);
+    assert.match(dp.output, /Overall: 2\/3 done\./);
+
+    // 6. reset() removes persisted todo.json
+    todo.reset();
+    assert.equal(loadTodoState(dir).phases.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -3,7 +3,7 @@ import { PassThrough } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { createMarkdown } from "./markdown.js";
 import { classifyBashCall } from "./shell-summary.js";
-import { todoCounts } from "../todo.js";
+import { hasTodoPlan, renderTodoPanelRows } from "./todo-panel.js";
 import {
   cleanRow, createPalette, cut, fitSegs, fmtElapsed, fmtTokens, oneLine, paint, physRows, segWidth, strWidth, wrapSegs,
 } from "./term.js";
@@ -596,9 +596,15 @@ export class GaussTui {
   }
 
   setTodoState(state) {
-    const hasItems = Boolean(state?.phases?.some((p) => Array.isArray(p?.items) && p.items.length > 0));
+    const hasItems = hasTodoPlan(state);
+    const prevKey = this.todoState
+      ? JSON.stringify((this.todoState.phases || []).map((p) => [p?.title ?? p?.name ?? "", (p?.items || []).map((it) => it?.text ?? it?.content ?? "")]))
+      : "";
+    const nextKey = hasItems
+      ? JSON.stringify((state.phases || []).map((p) => [p?.title ?? p?.name ?? "", (p?.items || []).map((it) => it?.text ?? it?.content ?? "")]))
+      : "";
     this.todoState = hasItems ? state : null;
-    if (!hasItems) this.todoExpanded = false;
+    if (!hasItems || (prevKey && nextKey !== prevKey)) this.todoExpanded = false;
     this.schedule();
   }
 
@@ -1113,49 +1119,12 @@ export class GaussTui {
     ], w, P.dim)];
   }
 
-  todoPanelRows(w = this.width) {
-    const st = this.todoState;
-    if (!st?.phases?.length) return [];
-    const P = this.P;
-    const counts = todoCounts(st);
-    if (counts.total === 0) return [];
-    const arrow = this.todoExpanded ? "▾ " : "▸ ";
-    const hint = this.todoExpanded ? "click or Ctrl+T to collapse" : "click or Ctrl+T to expand";
-    const rows = [
-      fitSegs([
-        [" ", ""],
-        [arrow, P.accent],
-        ["Plan ", P.bold + P.text],
-        [`· ${counts.done}/${counts.total} done`, P.muted],
-        ...(counts.blocked ? [[` · ${counts.blocked} blocked`, P.warning]] : []),
-        [` · ${hint}`, P.dim],
-      ], w, P.dim),
-    ];
-    const renderItem = (it) => {
-      const glyph = it.status === "done" ? ["✓ ", P.success]
-        : it.status === "in_progress" ? ["◆ ", P.accent]
-        : it.status === "blocked" ? ["! ", P.warning]
-        : it.status === "dropped" ? ["─ ", P.dim]
-        : ["○ ", P.dim];
-      const tone = it.status === "done" || it.status === "dropped" ? P.dim : it.status === "in_progress" ? P.text : P.muted;
-      const reason = it.status === "blocked" && it.reason ? ` — ${it.reason}` : "";
-      rows.push(fitSegs([["   ", ""], glyph, [it.text + reason, tone]], w, P.dim));
-    };
-    if (this.todoExpanded) {
-      st.phases.forEach((ph, idx) => {
-        const d = ph.items.filter((i) => i.status === "done").length;
-        rows.push(fitSegs([["  ", ""], [`${idx + 1}. ${ph.title}`, P.muted], [` (${d}/${ph.items.length})`, P.dim]], w, P.dim));
-        for (const it of ph.items) renderItem(it);
-      });
-    } else {
-      const activePhase = st.phases.find((ph) => ph.items.some((i) => i.status === "in_progress" || i.status === "pending" || i.status === "blocked")) || st.phases.at(-1);
-      if (activePhase) {
-        const activeItems = activePhase.items.filter((i) => i.status !== "done" && i.status !== "dropped").slice(0, 3);
-        const shown = activeItems.length ? activeItems : activePhase.items.slice(-2);
-        for (const it of shown) renderItem(it);
-      }
-    }
-    return rows;
+  todoPanelRows(w = this.width, opts = {}) {
+    return renderTodoPanelRows(this.todoState, w, this.P, {
+      expanded: this.todoExpanded,
+      clickToToggle: true,
+      ...opts,
+    });
   }
 
   usapPanelRows(w = this.width) {
@@ -1304,24 +1273,29 @@ export class GaussTui {
     }
 
     let act = this.liveActivityRows(width);
-    let todoRows = this.todoPanelRows(width);
     let usapRows = this.usapPanelRows(width);
+    let todoRows = this.todoPanelRows(width);
     let upd = this.updateBannerRows(width);
     const band = this.bandRows(width);
     let { rows: comp, cursor } = this.composerRows(width);
     let sugg = this.suggestionRows(width);
     let leadGap = this.log.length > 0 && !this.lastCommittedBlank ? 1 : 0;
+    let panelGap = todoRows.length > 0 || usapRows.length > 0 ? 1 : 0;
 
     // Fit the live region strictly within `height` rows so writing it can never scroll live rows into history.
-    const totalNeeded = () => leadGap + act.length + (act.length ? 1 : 0) + todoRows.length + usapRows.length + upd.length + band.length + comp.length + sugg.length;
+    const totalNeeded = () =>
+      leadGap + act.length + (act.length ? 1 : 0) + usapRows.length + todoRows.length + panelGap + upd.length + band.length + comp.length + sugg.length;
     if (totalNeeded() > height && act.length > 0) {
-      const fixed = leadGap + todoRows.length + usapRows.length + upd.length + band.length + comp.length + sugg.length + 1;
+      const fixed = leadGap + usapRows.length + todoRows.length + panelGap + upd.length + band.length + comp.length + sugg.length + 1;
       const keep = Math.max(0, height - fixed);
       act = keep > 0 ? act.slice(act.length - keep) : [];
     }
-    if (totalNeeded() > height && todoRows.length > 1) {
-      const keep = Math.max(1, todoRows.length - (totalNeeded() - height));
-      todoRows = todoRows.slice(0, keep);
+    // Re-bound the pinned plan box within available rows so its rounded borders are never sliced off.
+    if (totalNeeded() > height && todoRows.length > 0) {
+      const framed = width >= 24;
+      const avail = todoRows.length - (totalNeeded() - height);
+      const bodyLimit = framed ? Math.max(1, avail - 2) : Math.max(1, avail);
+      todoRows = this.todoPanelRows(width, { heightLimit: bodyLimit });
     }
     if (totalNeeded() > height && sugg.length > 0) {
       const keep = Math.max(0, sugg.length - (totalNeeded() - height));
@@ -1335,16 +1309,19 @@ export class GaussTui {
     }
     if (totalNeeded() > height && upd.length > 0) upd = [];
     if (totalNeeded() > height && usapRows.length > 0) usapRows = [];
+    if (totalNeeded() > height && panelGap > 0) panelGap = 0;
     if (totalNeeded() > height && todoRows.length > 0) todoRows = [];
     if (totalNeeded() > height && leadGap > 0) leadGap = 0;
+    if (todoRows.length === 0 && usapRows.length === 0) panelGap = 0;
 
-    const todoStartIdx = leadGap + act.length + (act.length ? 1 : 0);
+    const todoStartIdx = leadGap + act.length + (act.length ? 1 : 0) + usapRows.length;
     const rawRows = [
       ...(leadGap ? [[]] : []),
       ...act,
       ...(act.length ? [[]] : []),
-      ...todoRows,
       ...usapRows,
+      ...todoRows,
+      ...(panelGap ? [[]] : []),
       ...upd,
       ...band,
       ...comp,
@@ -1357,7 +1334,7 @@ export class GaussTui {
     const newLivePhys = rowPhys.reduce((a, b) => a + b, 0);
 
     // Track 1-based screen row spans for click-to-expand on pinned Todo panel & committed bursts
-    const liveTopScreenRow = Math.max(1, height - newLivePhys + 1);
+    const liveTopScreenRow = this._updateBurstSpans(width, height, newLivePhys);
     if (todoRows.length > 0) {
       let todoOffset = 0;
       for (let i = 0; i < todoStartIdx && i < rowPhys.length; i++) todoOffset += rowPhys[i];
@@ -1367,9 +1344,8 @@ export class GaussTui {
     } else {
       this.lastTodoRowSpan = null;
     }
-    this._updateBurstSpans(width, height, newLivePhys);
 
-    const cursorRow = leadGap + act.length + (act.length ? 1 : 0) + todoRows.length + usapRows.length + upd.length + band.length + cursor.row;
+    const cursorRow = leadGap + act.length + (act.length ? 1 : 0) + usapRows.length + todoRows.length + panelGap + upd.length + band.length + cursor.row;
     let cursorPhys = 0;
     for (let i = 0; i < cursorRow && i < rowPhys.length; i++) cursorPhys += rowPhys[i];
 
@@ -1536,22 +1512,29 @@ export class GaussTui {
   }
 
   _updateBurstSpans(width, height, livePhys) {
-    const availAbove = Math.max(0, height - livePhys);
-    if (availAbove === 0 || this.log.length === 0) { this.lastBurstSpans = []; return; }
-    const spans = [];
-    let rowBottom = availAbove;
+    let committedPhys = 0;
+    const entries = [];
     const md = createMarkdown(this.P);
-    for (let i = this.log.length - 1; i >= 0 && rowBottom >= 1; i--) {
+    for (let i = 0; i < this.log.length; i++) {
       const e = this.log[i];
-      if (e.mdReset) continue;
-      const lineCount = e.md !== undefined ? Math.max(1, md.line(e.md, width).length) : Math.max(1, e.fn(width).length);
-      const startRow = rowBottom - lineCount + 1;
-      if (e.burst) {
-        spans.push({ logIndex: i, startRow: Math.max(1, startRow), endRow: rowBottom });
-      }
-      rowBottom = startRow - 1;
+      if (e.mdReset) { md.reset(); continue; }
+      const rendered = e.md !== undefined ? md.line(e.md, width) : e.fn(width);
+      const lineCount = rendered.length;
+      if (e.burst && lineCount > 0) entries.push({ logIndex: i, startOffset: committedPhys, lineCount });
+      committedPhys += lineCount;
+    }
+    const scrollOffset = Math.max(0, committedPhys + livePhys - height);
+    const liveTopScreenRow = Math.max(1, committedPhys - scrollOffset + 1);
+    const spans = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const { logIndex, startOffset, lineCount } = entries[i];
+      const sRow = startOffset - scrollOffset + 1;
+      const eRow = startOffset + lineCount - scrollOffset;
+      if (eRow < 1 || sRow >= liveTopScreenRow) continue;
+      spans.push({ logIndex, startRow: Math.max(1, sRow), endRow: Math.min(liveTopScreenRow - 1, eRow) });
     }
     this.lastBurstSpans = spans;
+    return liveTopScreenRow;
   }
 
   _flushEscBuf() {
