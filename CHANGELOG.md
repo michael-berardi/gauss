@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.1] - 2026-12-14
+
+### Fixed
+- **TUI mouse click escape-sequence leak into message composer (`src/tui/app.js`)**: Intercepted raw terminal mouse reports (SGR `\x1b[<Cb;Cx;CyM/m`, X10/VT200 `\x1b[M...`, URXVT `\x1b[Cb;Cx;CyM`) and private-parameter CSI terminal reports (`\x1b[?...`, `\x1b[>...`, `\x1b[=...`) in a streaming input demuxer before Node's `readline.emitKeypressEvents` parser sees them. Previously, Node's `readline` split SGR mouse sequences after `\x1b[<` and injected `0;col;rowM0;col;rowm` literally into the message field, picker filter, or paste buffer on every terminal click. Click-to-expand on tool bursts and the pinned Plan panel now works end-to-end on real terminal streams while ignoring clicks elsewhere (and while pickers or pastes are active), with a defense-in-depth fallback in `key()`.
+
+## [0.11.0] - 2026-12-14
+
+### Fixed
+- **Antigravity ACP 170 s bash deadline guidance & clean MCP `resources/list` (`src/agent.js`, `src/providers/agy/acp-session.js`, `src/providers/agy/mcp-bridge.js`, `src/tool-bash.js`)**: Surfaced the default 120 s / hard 170 s single-call deadline and detached-job pattern in prompt/agent guidance, answered MCP `resources/list` and `resources/templates/list` cleanly with empty lists, and improved detached-launch guidance.
+
 ## [0.10.0] - 2026-12-14
 
 ### Added

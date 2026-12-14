@@ -235,3 +235,92 @@ test("Gauss TUI supports click-to-expand tool bursts (mouse + Ctrl+O) and collap
 
   tui.close();
 });
+
+test("Gauss TUI strips raw terminal mouse and private CSI sequences before readline so clicks never inject text into composer, picker, or paste", async () => {
+  const vt = new VirtualTerm(90, 28);
+  const { input, output } = makeTtyPair(vt);
+  const tui = new GaussTui({ input, output, env: {}, model: { name: "test-model", effort: "high" } });
+  tui.start({ provider: "agy/test-model", cwd: "/tmp" });
+
+  // Prepare a committed tool burst and pinned Todo panel so we can verify real raw-stream clicking works
+  tui.turnStart();
+  tui.toolStart({ id: "m1", name: "bash", command: "echo click-target" });
+  tui.toolEnd({ id: "m1", exitCode: 0, durationMs: 25, isError: false, output: "click-target-output" });
+  tui.turnEnd({ ok: true });
+  tui.setTodoState({
+    phases: [
+      { title: "Phase 1", items: [{ text: "Item 1", status: "in_progress" }] },
+      { title: "Phase 2", items: [{ text: "Item 2", status: "pending" }] },
+    ],
+  });
+  tui.render(true);
+
+  const burstSpan = tui.lastBurstSpans[0];
+  assert.ok(burstSpan);
+  assert.ok(tui.lastTodoRowSpan);
+
+  // 1. Clicking anywhere on the terminal sends raw SGR press+release through input; composer must stay empty
+  input.write("\x1b[<0;29;20M\x1b[<0;29;20m");
+  assert.equal(tui.buf, "");
+
+  // 2. Raw SGR left-click on the committed burst row toggles it without injecting text
+  input.write(`\x1b[<0;5;${burstSpan.startRow}M\x1b[<0;5;${burstSpan.startRow}m`);
+  assert.equal(tui.log[burstSpan.logIndex].burst.expanded, true);
+  assert.equal(tui.buf, "");
+  input.write(`\x1b[<0;5;${burstSpan.startRow}M\x1b[<0;5;${burstSpan.startRow}m`);
+  assert.equal(tui.log[burstSpan.logIndex].burst.expanded, false);
+  assert.equal(tui.buf, "");
+
+  // 3. Raw SGR left-click on the pinned Todo panel toggles it without injecting text
+  input.write(`\x1b[<0;4;${tui.lastTodoRowSpan.startRow}M\x1b[<0;4;${tui.lastTodoRowSpan.startRow}m`);
+  assert.equal(tui.todoExpanded, true);
+  assert.equal(tui.buf, "");
+  input.write(`\x1b[<0;4;${tui.lastTodoRowSpan.startRow}M\x1b[<0;4;${tui.lastTodoRowSpan.startRow}m`);
+  assert.equal(tui.todoExpanded, false);
+  assert.equal(tui.buf, "");
+
+  // 4. Chunk-split SGR mouse sequence + mouse wheel + right click + X10 + URXVT + DA1/DA2 + malformed SGR
+  for (const part of ["\x1b", "[<0;2", "9;20", "M", "\x1b[<0;29;20m"]) input.write(part);
+  input.write("\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<2;10;5M\x1b[<2;10;5m");
+  input.write("\x1b[M !\"");
+  input.write("\x1b[32;29;20M");
+  input.write("\x1b[?1;2c\x1b[>0;276;0c");
+  input.write("\x1b[<0;29\x1b[<0;30;10M");
+  assert.equal(tui.buf, "");
+
+  // 5. Click immediately before a dropped path / typed text preserves only the real text
+  input.write("\x1b[<0;29;20M\x1b[<0;29;20m'/tmp/drop.png'");
+  assert.equal(tui.buf, "'/tmp/drop.png'");
+  tui.setBuf("");
+
+  // 6. Clicking during bracketed paste does not pollute the paste buffer
+  input.write("\x1b[200~hello\x1b[<0;12;8M\x1b[<0;12;8m world\x1b[201~");
+  assert.equal(tui.buf, "hello world");
+  tui.setBuf("");
+
+  // 7. Clicking while a picker is open does not inject into picker query or toggle bursts/todo underneath
+  const pickPromise = tui.pick({ title: "Test Picker", items: [{ label: "alpha", value: "a" }, { label: "beta", value: "b" }] });
+  input.write(`\x1b[<0;4;${tui.lastTodoRowSpan.startRow}M\x1b[<0;4;${tui.lastTodoRowSpan.startRow}m`);
+  assert.equal(tui.picker?.query, "");
+  assert.equal(tui.todoExpanded, false);
+  input.write("\r");
+  assert.equal(await pickPromise, "a");
+  assert.equal(tui.buf, "");
+
+  // 8. Truncated SGR sequence that times out is dropped cleanly rather than leaked into composer
+  input.write("\x1b[<0;29");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(tui.buf, "");
+
+  // 9. Direct readline-split fallback into tui.key() also swallows SGR mouse cleanly
+  tui.key(undefined, { sequence: "\x1b[<", name: undefined, code: "[<" });
+  for (const ch of "0;29;20M") tui.key(ch, { sequence: ch, name: ch.toLowerCase() });
+  assert.equal(tui.buf, "");
+
+  // 10. Normal arrow/cursor movement & UTF-8 text still work cleanly after mouse activity
+  input.write("ab🚀cd");
+  input.write("\x1b[D\x1b[DX");
+  assert.equal(tui.buf, "ab🚀Xcd");
+
+  tui.close();
+});
