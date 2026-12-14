@@ -481,3 +481,139 @@ test("todo state machine auto-promotes, keeps init idempotent, demotes on single
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("todo tool accepts action/read aliases (list/get/show/status/empty) without disk writes and lists valid ops on unknown op", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-todo-alias-"));
+  try {
+    let changes = 0;
+    const todo = createTodoTool({ getSessionDir: () => dir, persistSession: true, onChange: () => { changes += 1; } });
+    const init = await todo.execute("t1", {
+      op: "init",
+      list: [{ phase: "Audit", items: ["Check GSC", "Deploy fixes"] }],
+    });
+    assert.equal(init.isError, false);
+
+    // Common model guesses after compaction or finish guard must succeed cleanly as read-only views
+    for (const args of [{ action: "list" }, { op: "list" }, { op: "get" }, { op: "show" }, { op: "status" }, {}]) {
+      const res = await todo.execute("tv", args);
+      assert.equal(res.isError, false, `expected success for ${JSON.stringify(args)}: ${res.output}`);
+      assert.match(res.output, /1\. Audit \(0\/2\)/);
+      assert.match(res.output, /\[>\] Check GSC/);
+    }
+
+    // Safe mutation aliases work too
+    const done = await todo.execute("td", { action: "complete", task: "Check GSC" });
+    assert.equal(done.isError, false);
+    assert.match(done.output, /\[x\] Check GSC/);
+    assert.match(done.output, /\[>\] Deploy fixes/);
+
+    const added = await todo.execute("ta", { op: "add", task: "Verify live" });
+    assert.equal(added.isError, false);
+    assert.match(added.output, /\[ \] Verify live/);
+
+    const removed = await todo.execute("tr", { op: "remove", task: "Verify live" });
+    assert.equal(removed.isError, false);
+    assert.doesNotMatch(removed.output, /Verify live/);
+
+    // Truly unknown op still fails, and tells the caller all valid ops
+    const bad = await todo.execute("tb", { op: "bogus" });
+    assert.equal(bad.isError, true);
+    assert.match(bad.output, /unknown op "bogus"/);
+    assert.match(bad.output, /Valid ops:.*init.*done.*view/);
+    assert.ok(changes >= 4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("usap_subagents rejects null/invalid task entries before spawning, supports tasksJson/string fallbacks, and auto-detaches before tool deadline", async () => {
+  let spawned = 0;
+  const usap = createUsapManager({
+    getDefaults: () => ({ cwd: tmpdir(), model: "mock-model", effort: "low" }),
+    createAgent: async () => {
+      spawned += 1;
+      return {
+        async runTurn(prompt) {
+          if (prompt.includes("SLOW_WORKER")) {
+            await new Promise((r) => setTimeout(r, 1500));
+          } else {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          const m = /Worker label:\s*(.+)/.exec(prompt);
+          return { text: `ok:${m?.[1] || "w"}` };
+        },
+        async close() {},
+      };
+    },
+  });
+
+  try {
+    // 1. Null array entries (e.g. from an MCP bridge stripping nested objects) fail fast without creating a run or crashing on .cwd
+    const nullRes = await usap.dispatchTool.execute("n1", {
+      goal: "Audit network",
+      tasks: [null, null, null],
+    });
+    assert.equal(nullRes.isError, true);
+    assert.match(nullRes.output, /null\/invalid entry/);
+    assert.match(nullRes.output, /tasksJson/);
+    assert.doesNotMatch(nullRes.output, /Cannot read properties of null/);
+    assert.equal(spawned, 0);
+    assert.equal(usap.snapshot().length, 0);
+
+    // 2. Missing task brief fails fast before creating a run
+    const missingTask = await usap.dispatchTool.execute("n2", {
+      goal: "Audit network",
+      tasks: [{ label: "w1" }],
+    });
+    assert.equal(missingTask.isError, true);
+    assert.match(missingTask.output, /missing a non-empty/);
+    assert.equal(spawned, 0);
+    assert.equal(usap.snapshot().length, 0);
+
+    // 3. tasksJson JSON-string fallback + prompt alias + plain string task all work
+    const viaJson = await usap.dispatchTool.execute("j1", {
+      goal: "Parallel audit",
+      tasksJson: JSON.stringify([
+        { label: "site-a", task: "Check A" },
+        { label: "site-b", prompt: "Check B" },
+        "Check C",
+      ]),
+    });
+    assert.equal(viaJson.isError, false, viaJson.output);
+    assert.match(viaJson.output, /ok:site-a/);
+    assert.match(viaJson.output, /ok:site-b/);
+    assert.match(viaJson.output, /ok:worker-3/);
+    assert.equal(spawned, 3);
+
+    // 4. usap_hub accepts op alias and lists valid actions on unknown action
+    const hubList = await usap.hubTool.execute("h1", { op: "list" });
+    assert.equal(hubList.isError, false);
+    assert.match(hubList.output, /Parallel audit/);
+
+    const hubBad = await usap.hubTool.execute("h2", { action: "bogus" });
+    assert.equal(hubBad.isError, true);
+    assert.match(hubBad.output, /Valid actions: list, status, wait, cancel/);
+
+    // 5. Foreground run auto-detaches cleanly before ctx.deadlineAt instead of wedging the MCP bridge
+    const detachRes = await usap.dispatchTool.execute(
+      "d1",
+      {
+        goal: "Slow foreground audit",
+        tasks: [{ label: "slow-1", task: "Run SLOW_WORKER" }],
+      },
+      undefined,
+      { deadlineAt: Date.now() + 8_050 }, // 8s safety margin -> ~1s minimum budget, returns while 1.5s worker still runs
+    );
+    assert.equal(detachRes.isError, false);
+    assert.match(detachRes.output, /auto-detached before the tool deadline/);
+    const runId = /usap-[0-9a-f]+/.exec(detachRes.output)?.[0];
+    assert.ok(runId);
+
+    // Subsequent usap_hub wait collects the finished worker output
+    const waited = await usap.hubTool.execute("h3", { action: "wait", runId, timeout_s: 5 });
+    assert.equal(waited.isError, false);
+    assert.match(waited.output, /ok:slow-1/);
+  } finally {
+    await usap.cancelAll();
+  }
+});

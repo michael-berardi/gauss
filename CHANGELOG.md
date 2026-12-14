@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.3] - 2026-12-14
+
+### Fixed
+- **USAP subagent task validation, JSON fallback, and ACP tool-deadline safety (`src/usap.js`, `src/tui/app.js`)**: Validated every `tasks` entry up front before registering a run or spawning workers so malformed/null array elements (e.g. `tasks: [null, ...]` when an MCP bridge drops nested objects) fail fast with actionable guidance instead of crashing every worker with `Cannot read properties of null (reading 'cwd')`. Added `tasksJson` (JSON-encoded string array) fallback, string-item and `prompt`/`brief`/`description` task aliases, `usap_hub` `op` alias with valid-actions error listing, abort-listener cleanup, and automatic background detachment before the provider's single-call tool deadline (`ctx.deadlineAt`, e.g. Antigravity ACP's 170 s ceiling) so long foreground fan-outs never wedge the MCP bridge.
+- **Resilient `todo` op aliases and Finish Guard / ACP dynamic-tool guidance (`src/todo.js`, `src/finish-guard.js`, `src/tui/app.js`, `src/providers/agy/acp-session.js`)**: Accepted `action` as an alias for `op`, read-only aliases (`list`, `get`, `show`, `status`, `read`, `ls`, and empty `{}`) mapped cleanly to `view` without unnecessary disk writes, safe mutation aliases (`complete`/`finish` → `done`, `add` → `append`, `remove`/`delete` → `rm`), and listed all valid ops in unknown-op errors. Added a concise `todo` op hint when Finish Guard lists open todo items and noted dynamically loaded tools in the Antigravity ACP bridge agent prompt.
+
 ## [0.11.2] - 2026-12-14
 
 ### Fixed
