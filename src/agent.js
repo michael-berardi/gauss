@@ -289,8 +289,13 @@ export class GaussAgent {
   }
 
   /** The open plan for the finish guard: the host's own list when it has one, else what the todo tool last reported. */
-  async _guardTodos(signal) {
-    if (!this._getTodos) return this._finishTodos;
+  async _guardTodos(signal, activeTools = null) {
+    if (!this._getTodos) {
+      if (Array.isArray(activeTools) && !activeTools.some((t) => isTodoTool(t?.name) || t?.name === "load_tools")) {
+        return [];
+      }
+      return this._finishTodos;
+    }
     let stop;
     const stopped = new Promise((resolve) => { stop = resolve; });
     signal.addEventListener("abort", stop, { once: true });
@@ -1030,7 +1035,7 @@ export class GaussAgent {
           }
           // Finish guard: a reply that leaves the request open gets the verdict as a harness note and another step.
           if (this.finishGuard.enabled && !activeSignal.aborted && continuations < this.finishGuard.maxPushes) {
-            const todos = await this._guardTodos(activeSignal);
+            const todos = await this._guardTodos(activeSignal, toolSchemas);
             // Stopped or steered while the host was looking its todos up.
             if (activeSignal.aborted) continue;
             if (drainSteered() > 0) {
