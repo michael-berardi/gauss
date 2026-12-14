@@ -1,10 +1,13 @@
 # Gauss
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node: >=22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](package.json)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-informational.svg)](package.json)
+[![Latest release](https://img.shields.io/github/v/release/michael-berardi/gauss?style=flat-square&label=release)](https://github.com/michael-berardi/gauss/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Node: >=22](https://img.shields.io/badge/node-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-555?style=flat-square)](package.json)
 
-**A minimal, provider-neutral coding-agent harness with one shell tool and a per-turn token meter.**
+**One shell tool, model-managed context, and zero dependencies — a minimal coding-agent harness.**
+
+[Benchmarks](#benchmarks) · [Install](#install) · [Quick start](#quick-start) · [Compatibility shims](#compatibility-shims-claude-code-antigravity-pi) · [SDK](#programmatic-sdk) · [Privacy](#privacy)
 
 Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** gives the model a ~125-word descriptive runtime prompt, one lean `bash` tool, direct control over its own JSON transcript, and a compact per-turn meter — then fixes the real-world bottlenecks left on the table:
 
@@ -19,6 +22,8 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 ## Benchmarks
 
 There is no current verified comparison. The previous run stopped early, and its checker could count incorrect answers as passes. See the [run record and limitations](docs/benchmarks.md).
+
+If Gauss cut your token bill or simplified your agent loop, a star is the simplest way to help other developers find it. Rough edges → [open an issue](https://github.com/michael-berardi/gauss/issues).
 
 ## Install
 
@@ -107,3 +112,9 @@ Interactive sessions print a short notice on stderr when a newer stable release 
 ## Privacy
 
 Gauss collects zero telemetry, sends no analytics, and runs locally with zero third-party runtime dependencies. Your prompts, files, and command outputs go only to the model provider or local CLI shim (`claude` or `agy`) you explicitly configure. Interactive sessions make at most one anonymous GitHub release check every 24 hours (`GAUSS_NO_UPDATE_CHECK=1` disables it, and headless/CI/JSON runs never check). Full data paths and retention bounds: [PRIVACY.md](PRIVACY.md).
+
+---
+
+**Works well with** [Carl](https://github.com/michael-berardi/carl) (bot gateway powered by Gauss) · [UltraCompress](https://github.com/michael-berardi/ultracompress) (session compaction) · [ParetoBench](https://github.com/michael-berardi/paretobench) (harness benchmarks) · [All projects →](https://github.com/michael-berardi)
+
+Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/gauss/): free, private, open-source tools for working with AI agents.
