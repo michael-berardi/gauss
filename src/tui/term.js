@@ -165,6 +165,7 @@ export function createPalette(env = process.env, { color = true } = {}) {
   const scheme = isLightTheme(env) ? LIGHT : DARK;
   for (const [k, v] of Object.entries(scheme)) p[k] = fg(v);
   p.bold = off ? "" : "\x1b[1m";
+  p.strike = off ? "" : "\x1b[9m";
   p.raisedBg = bg(scheme.raised);
   p.off = off;
   return p;

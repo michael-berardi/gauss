@@ -2,6 +2,13 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.2] - 2026-12-14
+
+### Fixed
+- **TUI pinned Plan panel overhaul & composer spacing (`src/tui/todo-panel.js`, `src/tui/app.js`, `src/tui/term.js`)**: Replaced the unframed plan snippet with a zero-dependency rounded-box pinned panel (`╭───╮` / `│ ... │` / `╰───╯`) aligned to the composer width, with a dedicated blank breathing line separating the panel from the composer status band. Shows the `TODO done/total done` header, numbered phases with per-phase progress, consistent `[x] [>] [ ] [!]` markers matching tool output, strikethrough on completed items, bold emphasis on the active task, blocked reasons, 6-column hanging-indent wrapping, adaptive narrow-width hints, and bounded/expanded toggling via left-click or `Ctrl+T`.
+- **Intact short-height re-bounding & accurate mouse hit-testing (`src/tui/app.js`)**: Short terminals now re-bound the panel through `heightLimit` instead of slicing off its bottom border, and screen row tracking (`lastTodoRowSpan` / `lastBurstSpans`) accounts for committed scrollback height so clicks land accurately on both fresh and scrolled screens.
+- **Todo state machine & session lifecycle parity (`src/todo.js`, `src/interactive.js`)**: Added automatic promotion of the earliest pending task, idempotent `init`, single-start demotion, phase-level `done`/`drop`/`rm`, `Overall: X/Y done` footer, disk cleanup on `/clear`, and pinned plan restoration on `/resume`.
+
 ## [0.11.1] - 2026-12-14
 
 ### Fixed

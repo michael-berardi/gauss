@@ -1,10 +1,20 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
  * Phased task/plan tracker for Gauss (zero dependencies).
  * Persists to `todo.json` inside the session directory and returns `details.state.phases`
  * in the exact shape recognized by `src/finish-guard.js` (`todosOfDetails`).
+ *
+ * State machine semantics (matching Steak Pi / UltraPlan):
+ * - Phased list; phases and items run in order.
+ * - `init` with an identical plan shape (same phase titles & task texts in order) is
+ *   idempotent so re-sending the plan never wipes progress.
+ * - After any state change, if nothing is `in_progress`, the earliest `pending` item
+ *   auto-promotes to `in_progress`. `blocked` items never auto-promote.
+ * - Single `start` makes exactly one item active (demoting others); bulk `start` keeps
+ *   every explicitly named task active and demotes unrelated actives.
+ * - Single `done`/`drop`/`rm` accept a task or a phase name (task takes precedence).
  */
 
 export const TODO_FILE = "todo.json";
@@ -12,7 +22,7 @@ export const TODO_FILE = "todo.json";
 export const TODO_TOOL_SCHEMA = Object.freeze({
   name: "todo",
   description:
-    "Phased task/plan tracker. Ops: init|start|done|drop|rm|block|unblock|append|view. Updates the pinned TUI plan panel.",
+    "Phased task/plan tracker. Ops: init|start|done|drop|rm|block|unblock|append|view (bulk ops pass items without task/phase). Updates the pinned TUI plan panel.",
   parameters: {
     type: "object",
     properties: {
@@ -33,9 +43,9 @@ export const TODO_TOOL_SCHEMA = Object.freeze({
           required: ["phase", "items"],
         },
       },
-      phase: { type: "string", description: "Target phase name (for append or disambiguating task)" },
-      task: { type: "string", description: "Target task text (exact or unique substring)" },
-      items: { type: "array", items: { type: "string" }, description: "Task items (for append or bulk ops)" },
+      phase: { type: "string", description: "Target phase name (for append, phase-level done/drop/rm, or disambiguating task)" },
+      task: { type: "string", description: "Target task text (exact, unique prefix, or unique substring)" },
+      items: { type: "array", items: { type: "string" }, description: "Task items (for append or atomic bulk ops)" },
       reason: { type: "string", description: "Reason when blocking a task" },
     },
     required: ["op"],
@@ -47,6 +57,18 @@ export function emptyTodoState() {
   return { phases: [] };
 }
 
+function normalizeStatus(status) {
+  const s = String(status || "pending").toLowerCase();
+  if (s === "in_progress" || s === "done" || s === "blocked" || s === "dropped") return s;
+  return "pending";
+}
+
+function normalizeReason(value) {
+  if (value === undefined || value === null) return undefined;
+  const s = String(value).replace(/\s+/g, " ").trim();
+  return s || undefined;
+}
+
 export function loadTodoState(sessionDir) {
   if (!sessionDir) return emptyTodoState();
   const file = join(sessionDir, TODO_FILE);
@@ -56,17 +78,20 @@ export function loadTodoState(sessionDir) {
     if (Array.isArray(parsed?.phases)) {
       return {
         phases: parsed.phases
-          .filter((p) => p && typeof p.title === "string")
+          .filter((p) => p && typeof (p.title ?? p.name) === "string")
           .map((p) => ({
-            title: p.title,
+            title: String(p.title ?? p.name),
             items: Array.isArray(p.items)
               ? p.items
-                  .filter((it) => it && typeof it.text === "string" && it.text.trim())
-                  .map((it) => ({
-                    text: it.text.trim(),
-                    status: normalizeStatus(it.status),
-                    ...(it.reason ? { reason: String(it.reason) } : {}),
-                  }))
+                  .filter((it) => it && typeof (it.text ?? it.content) === "string" && String(it.text ?? it.content).trim())
+                  .map((it) => {
+                    const reason = normalizeReason(it.reason);
+                    return {
+                      text: String(it.text ?? it.content).trim(),
+                      status: normalizeStatus(it.status),
+                      ...(reason ? { reason } : {}),
+                    };
+                  })
               : [],
           })),
       };
@@ -89,50 +114,81 @@ export function hasActiveTodoPlan(sessionDir) {
   return st.phases.some((p) => p.items.length > 0);
 }
 
-function normalizeStatus(status) {
-  const s = String(status || "pending").toLowerCase();
-  if (s === "in_progress" || s === "done" || s === "blocked" || s === "dropped") return s;
-  return "pending";
-}
-
 function findPhase(state, phaseName) {
   const want = String(phaseName || "").trim().toLowerCase();
   if (!want) return null;
-  const exact = state.phases.find((p) => p.title.toLowerCase() === want);
+  const exact = state.phases.find((p) => p.title.trim().toLowerCase() === want);
   if (exact) return exact;
-  const matches = state.phases.filter((p) => p.title.toLowerCase().includes(want));
+  const matches = state.phases.filter((p) => p.title.trim().toLowerCase().includes(want));
   if (matches.length === 1) return matches[0];
   return null;
 }
 
-function findItem(state, taskText, phaseName) {
+function findItemOrNull(state, taskText, phaseName) {
   const want = String(taskText || "").trim().toLowerCase();
-  if (!want) throw new Error("todo: `task` is required");
+  if (!want) return null;
   const phases = phaseName ? [findPhase(state, phaseName)].filter(Boolean) : state.phases;
   if (phaseName && phases.length === 0) {
     throw new Error(`todo: unknown phase "${phaseName}" — known phases: ${state.phases.map((p) => p.title).join(", ") || "(none)"}`);
   }
   const exact = [];
+  const prefix = [];
   const partial = [];
   for (const p of phases) {
     for (let i = 0; i < p.items.length; i++) {
-      const lower = p.items[i].text.toLowerCase();
+      const lower = p.items[i].text.trim().toLowerCase();
       if (lower === want) exact.push({ phase: p, index: i, item: p.items[i] });
+      else if (lower.startsWith(want)) prefix.push({ phase: p, index: i, item: p.items[i] });
       else if (lower.includes(want)) partial.push({ phase: p, index: i, item: p.items[i] });
     }
   }
-  const hits = exact.length > 0 ? exact : partial;
-  if (hits.length === 0) throw new Error(`todo: task not found: "${taskText}"`);
+  const hits = exact.length > 0 ? exact : prefix.length > 0 ? prefix : partial;
+  if (hits.length === 0) return null;
   if (hits.length > 1) throw new Error(`todo: task "${taskText}" matches ${hits.length} items; provide more text or 'phase'`);
   return hits[0];
 }
 
+function findItem(state, taskText, phaseName) {
+  const want = String(taskText || "").trim();
+  if (!want) throw new Error("todo: `task` is required");
+  const hit = findItemOrNull(state, want, phaseName);
+  if (!hit) throw new Error(`todo: task not found: "${taskText}"`);
+  return hit;
+}
+
+/** Auto-promote the earliest pending item when nothing is active. */
+function promoteNext(state) {
+  const anyActive = state.phases.some((p) => p.items.some((it) => it.status === "in_progress"));
+  if (anyActive) return state;
+  for (const p of state.phases) {
+    const next = p.items.find((it) => it.status === "pending");
+    if (next) {
+      next.status = "in_progress";
+      delete next.reason;
+      return state;
+    }
+  }
+  return state;
+}
+
+function samePlanShape(state, phases) {
+  if ((state.phases || []).length !== phases.length) return false;
+  return state.phases.every((p, idx) => {
+    const candidate = phases[idx];
+    return p.title.trim() === candidate.title.trim()
+      && p.items.length === candidate.items.length
+      && p.items.every((it, i) => it.text.trim() === candidate.items[i].text.trim());
+  });
+}
+
 export function renderTodoText(state) {
-  if (!state?.phases?.length) return "(no active plan)";
+  const counts = todoCounts(state);
+  if (!state?.phases?.length || counts.total === 0) return "(no active plan)";
   const lines = [];
   state.phases.forEach((p, idx) => {
-    const done = p.items.filter((i) => i.status === "done").length;
-    lines.push(`${idx + 1}. ${p.title} (${done}/${p.items.length})`);
+    const activeItems = p.items.filter((i) => i.status !== "dropped");
+    const done = activeItems.filter((i) => i.status === "done").length;
+    lines.push(`${idx + 1}. ${p.title} (${done}/${activeItems.length})`);
     for (const it of p.items) {
       const box = it.status === "done" ? "[x]"
         : it.status === "in_progress" ? "[>]"
@@ -143,6 +199,7 @@ export function renderTodoText(state) {
       lines.push(`   ${box} ${it.text}${reason}`);
     }
   });
+  lines.push(`Overall: ${counts.done}/${counts.total} done${counts.blocked > 0 ? ` (${counts.blocked} blocked)` : ""}.`);
   return lines.join("\n");
 }
 
@@ -166,8 +223,12 @@ export function todoCounts(state) {
 export function applyTodoOp(state, input) {
   const next = {
     phases: (state?.phases || []).map((p) => ({
-      title: p.title,
-      items: (p.items || []).map((it) => ({ ...it })),
+      title: p.title ?? p.name ?? "",
+      items: (p.items || []).map((it) => ({
+        text: it.text ?? it.content ?? "",
+        status: normalizeStatus(it.status),
+        ...(it.reason ? { reason: it.reason } : {}),
+      })),
     })),
   };
   const op = String(input?.op || "").trim().toLowerCase();
@@ -180,7 +241,7 @@ export function applyTodoOp(state, input) {
       if (!Array.isArray(input?.list) || input.list.length === 0) {
         throw new Error("todo init: `list` must be a non-empty array of { phase, items }");
       }
-      next.phases = input.list.map((entry) => {
+      const parsed = input.list.map((entry) => {
         const title = String(entry?.phase || entry?.title || "").trim();
         if (!title) throw new Error("todo init: each entry needs a non-empty `phase`");
         const items = Array.isArray(entry?.items)
@@ -189,6 +250,11 @@ export function applyTodoOp(state, input) {
         if (items.length === 0) throw new Error(`todo init: phase "${title}" needs at least one item`);
         return { title, items };
       });
+      if (samePlanShape(next, parsed)) {
+        return { state: next, output: renderTodoText(next) };
+      }
+      next.phases = parsed;
+      promoteNext(next);
       return { state: next, output: renderTodoText(next) };
     }
 
@@ -203,37 +269,110 @@ export function applyTodoOp(state, input) {
         next.phases.push(phase);
       }
       for (const text of items) phase.items.push({ text, status: "pending" });
+      promoteNext(next);
       return { state: next, output: renderTodoText(next) };
     }
 
-    case "start":
-    case "done":
-    case "drop":
+    case "start": {
+      const bulk = Array.isArray(input?.items) && input.items.length > 0 && !input?.task;
+      const targets = bulk ? input.items : [input?.task];
+      const hits = targets.map((t) => findItem(next, t, bulk ? undefined : input?.phase));
+      const activeSet = new Set(hits.map((h) => h.item));
+      for (const p of next.phases) {
+        for (const it of p.items) {
+          if (it.status === "in_progress" && !activeSet.has(it)) it.status = "pending";
+        }
+      }
+      for (const it of activeSet) {
+        it.status = "in_progress";
+        delete it.reason;
+      }
+      return { state: next, output: renderTodoText(next) };
+    }
+
+    case "done": {
+      const bulk = Array.isArray(input?.items) && input.items.length > 0 && !input?.task;
+      if (bulk) {
+        const hits = input.items.map((t) => findItem(next, t));
+        for (const h of hits) {
+          h.item.status = "done";
+          delete h.item.reason;
+        }
+      } else if (!input?.task && input?.phase) {
+        const phase = findPhase(next, input.phase);
+        if (!phase) throw new Error(`todo: unknown phase "${input.phase}"`);
+        for (const it of phase.items) {
+          it.status = "done";
+          delete it.reason;
+        }
+      } else {
+        const hit = findItemOrNull(next, input?.task, input?.phase);
+        if (hit) {
+          hit.item.status = "done";
+          delete hit.item.reason;
+        } else if (!input?.phase && input?.task) {
+          const phase = findPhase(next, input.task);
+          if (!phase) throw new Error(`todo: task not found: "${input.task}"`);
+          for (const it of phase.items) {
+            it.status = "done";
+            delete it.reason;
+          }
+        } else {
+          throw new Error(`todo: task not found: "${input?.task || ""}"`);
+        }
+      }
+      promoteNext(next);
+      return { state: next, output: renderTodoText(next) };
+    }
+
     case "block":
     case "unblock": {
-      const targets = Array.isArray(input?.items) && input.items.length > 0 && !input?.task
-        ? input.items
-        : [input?.task];
-      const statusMap = { start: "in_progress", done: "done", drop: "dropped", block: "blocked", unblock: "pending" };
-      const targetStatus = statusMap[op];
-      for (const t of targets) {
-        const found = findItem(next, t, input?.phase);
-        found.item.status = targetStatus;
-        if (op === "block" && input?.reason) found.item.reason = String(input.reason).trim();
-        else delete found.item.reason;
+      const bulk = Array.isArray(input?.items) && input.items.length > 0 && !input?.task;
+      const targets = bulk ? input.items : [input?.task];
+      const hits = targets.map((t) => findItem(next, t, bulk ? undefined : input?.phase));
+      const reason = op === "block" ? normalizeReason(input?.reason) : undefined;
+      for (const h of hits) {
+        if (op === "block") {
+          h.item.status = "blocked";
+          if (reason) h.item.reason = reason;
+          else delete h.item.reason;
+        } else {
+          h.item.status = "pending";
+          delete h.item.reason;
+        }
       }
+      promoteNext(next);
       return { state: next, output: renderTodoText(next) };
     }
 
+    case "drop":
     case "rm": {
-      const targets = Array.isArray(input?.items) && input.items.length > 0 && !input?.task
-        ? input.items
-        : [input?.task];
-      for (const t of targets) {
-        const found = findItem(next, t, input?.phase);
-        found.phase.items.splice(found.index, 1);
+      const bulk = Array.isArray(input?.items) && input.items.length > 0 && !input?.task;
+      if (bulk) {
+        // Resolve every target up front so errors leave state untouched; splice sequentially.
+        for (const t of input.items) findItem(next, t);
+        for (const t of input.items) {
+          const h = findItem(next, t);
+          h.phase.items.splice(h.index, 1);
+        }
+      } else if (!input?.task && input?.phase) {
+        const phase = findPhase(next, input.phase);
+        if (!phase) throw new Error(`todo: unknown phase "${input.phase}"`);
+        phase.items = [];
+      } else {
+        const hit = findItemOrNull(next, input?.task, input?.phase);
+        if (hit) {
+          hit.phase.items.splice(hit.index, 1);
+        } else if (!input?.phase && input?.task) {
+          const phase = findPhase(next, input.task);
+          if (!phase) throw new Error(`todo: task not found: "${input.task}"`);
+          phase.items = [];
+        } else {
+          throw new Error(`todo: task not found: "${input?.task || ""}"`);
+        }
       }
-      next.phases = next.phases.filter((p) => p.items.length > 0);
+      if (!next.phases.some((p) => p.items.length > 0)) next.phases = [];
+      promoteNext(next);
       return { state: next, output: renderTodoText(next) };
     }
 
@@ -256,6 +395,12 @@ export function createTodoTool({ getSessionDir, persistSession = true, onChange 
     getState: read,
     reset() {
       memState = emptyTodoState();
+      if (persistSession) {
+        const dir = getSessionDir?.();
+        if (dir) {
+          try { rmSync(join(dir, TODO_FILE), { force: true }); } catch { /* ignore */ }
+        }
+      }
       try { onChange?.(memState); } catch { /* ignore */ }
     },
     async execute(_id, input) {
