@@ -43,6 +43,7 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
     bashTimeoutS: null,
     maxOutputChars: null,
     autoCompact: null,
+    autoCompress: null,
     workspaceSnapshot: null,
     meter: null,
     finishGuard: null, // null = config/env default; false = --no-finish-guard; object = explicit opt-in
@@ -171,6 +172,12 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
       case "--auto-compact":
         opts.autoCompact = true;
         break;
+      case "--no-auto-compress":
+        opts.autoCompress = false;
+        break;
+      case "--auto-compress":
+        opts.autoCompress = true;
+        break;
       case "--no-snapshot":
         opts.workspaceSnapshot = false;
         break;
@@ -286,6 +293,7 @@ Options:
   --output-format <fmt>       text | json (Claude) | stream-json | pi-json (--mode json)
   --max-turns <N>             Maximum agent steps per turn (default 500)
   --auto-compact              Enable automatic zero-cost deterministic compaction
+  --no-auto-compress          Disable automatic UltraCompress on unrelated topic shifts
   --no-snapshot               Disable turn-1 workspace directory header
   --no-meter                  Disable per-turn context/cost meter line
   --no-finish-guard           Let a turn end with work still open (also GAUSS_FINISH_GUARD=0)
@@ -295,7 +303,7 @@ Options:
   --trust-cwd                 Allow workspace context files for this run
 
 Subcommands:
-  gauss ctx stat|prune|drop   Inspect or prune $GAUSS_TRANSCRIPT safely
+  gauss ctx stat|prune|compact|recall|drop   Inspect, UltraCompress, recall, or prune $GAUSS_TRANSCRIPT
   gauss config get|set|path   Manage ~/.config/gauss/config.json
   gauss trust [dir]           Trust a directory for AGENTS.md / CLAUDE.md / skills
   gauss doctor                Check local runtime and Claude Code / Antigravity shims
@@ -639,6 +647,7 @@ async function runSession(opts, env, endSession) {
     maxParallelTools: cfg.maxParallelTools,
     maxRetries: cfg.maxRetries,
     autoCompact: opts.autoCompact ?? cfg.autoCompact,
+    autoCompress: opts.autoCompress === null ? cfg.autoCompress : { ...(cfg.autoCompress || {}), enabled: opts.autoCompress },
     workspaceSnapshot: opts.workspaceSnapshot ?? cfg.workspaceSnapshot,
     meter: opts.meter ?? cfg.meter,
     finishGuard,
@@ -689,6 +698,7 @@ async function runSession(opts, env, endSession) {
     maxOutputChars: resolved.maxOutputChars,
     maxParallelTools: resolved.maxParallelTools,
     autoCompact: resolved.autoCompact,
+    autoCompress: resolved.autoCompress,
     workspaceSnapshot: resolved.workspaceSnapshot,
     meter: resolved.meter,
     finishGuard: resolved.finishGuard,

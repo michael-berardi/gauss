@@ -145,10 +145,20 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   let resolveExit;
   const exited = new Promise((r) => { resolveExit = r; });
 
+  const sessionCachePct = () => {
+    const inp = Number(agent.usage.input || 0);
+    const rd = Number(agent.usage.cacheRead || 0);
+    const wr = Number(agent.usage.cacheWrite || 0);
+    const scale = Math.max(inp, rd, wr);
+    if (scale > 0 && (rd > 0 || wr > 0)) {
+      return Math.round(100 * (rd / scale) / (inp / scale + rd / scale + wr / scale));
+    }
+    return agent.lastCachedPct;
+  };
   const usage = () => ({
     contextTokens: agent.lastContextTokens,
     contextWindow: agent.contextWindow,
-    cachedPct: agent.lastCachedPct,
+    cachedPct: sessionCachePct(),
     input: agent.usage.input,
     output: agent.usage.output,
     cacheRead: agent.usage.cacheRead,
@@ -159,6 +169,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   const model = { name: agent.model, effort: agent.effort, usage };
 
   const interrupt = () => {
+    agent.steeredQueue.length = 0;
     if (activeAbort && !activeAbort.signal.aborted) activeAbort.abort(new Error("Interrupted by user"));
   };
   const exit = () => {
@@ -171,7 +182,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
 
   const tui = new GaussTui({
     input, output, env, model,
-    onSubmit: () => { drain(); },
+    onSubmit: () => { steerOrDrain(); },
     onInterrupt: interrupt,
     onExit: exit,
   });
@@ -194,7 +205,13 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         tui.toolEnd(ev);
         break;
       case "notice": tui.note(ev.text, "warning"); break;
-      case "compaction": tui.note(`compacted ${ev.prunedCount} item(s), saved ~${fmtCount(ev.savedChars)} chars`, "dim"); break;
+      case "compaction": {
+      const label = ev.autoCompress || ev.reason === "topic_shift" || ev.reason === "explicit_topic_switch" || ev.reason === "project_switch" || ev.reason === "unrelated_task"
+        ? `auto-compressed unrelated prior context (${fmtCount(ev.tokensBefore)} → ${fmtCount(ev.tokensAfter)} tok, saved ~${fmtCount(ev.savedChars)} chars)`
+        : `compacted ${ev.prunedCount} item(s), saved ~${fmtCount(ev.savedChars)} chars`;
+      tui.note(label, "dim");
+      break;
+    }
       default: break;
     }
   };
@@ -218,7 +235,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       case "/context": {
         const pct = agent.contextWindow ? Math.round((agent.lastContextTokens / agent.contextWindow) * 100) : 0;
         const acct = agent.provider.account?.label ? ` · ${agent.provider.account.label}` : "";
-        tui.plain(`${pct}% · ${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)} tokens · ${agent.lastCachedPct}% cached · ${agent.transcript.messages.length} ${agent.transcript.messages.length === 1 ? "msg" : "msgs"}${acct}\ntranscript: ${agent.transcript.file}`);
+        tui.plain(`${pct}% · ${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)} tokens · ${sessionCachePct()}% cached · ${agent.transcript.messages.length} ${agent.transcript.messages.length === 1 ? "msg" : "msgs"}${acct}\ntranscript: ${agent.transcript.file}`);
         return;
       }
       case "/compact": {
@@ -235,7 +252,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       case "/new": {
         const nextId = await agent.newSession();
         snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
-        tui.phase = "ready";
+        tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
         tui.plain(agent.persistSession ? `started new session ${nextId}` : "started new session");
         return;
       }
@@ -253,7 +270,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           const res = await agent.switchSession(targetId);
           if (!res.ok) { tui.note(res.reason, "warning"); return; }
           snapshots = new SnapshotManager(agent.cwd, agent.sessionDir);
-          tui.phase = "ready";
+          tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
           const msgLabel = `${res.messages} ${res.messages === 1 ? "msg" : "msgs"}`;
           const lines = [`resumed ${res.sessionId} (${msgLabel})`];
           let lastUser = "";
@@ -350,7 +367,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           `cwd:        ${agent.cwd}`,
           `model:      ${agent.provider.name}/${agent.model}${agent.effort ? ` (${agent.effort})` : ""}${acct}`,
           `messages:   ${msgs}`,
-          `context:    ${pct}% (${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)}, ${agent.lastCachedPct}% cached)`,
+          `context:    ${pct}% (${fmtTokens(agent.lastContextTokens)}/${fmtTokens(agent.contextWindow)}, ${sessionCachePct()}% cached)`,
           `usage:      ${fmtTokens(agent.usage.input)} in${agent.usage.cacheRead ? ` · ${fmtTokens(agent.usage.cacheRead)} cache` : ""} · ${fmtTokens(agent.usage.output)} out · $${agent.usage.costUsd.toFixed(4)}`,
           `transcript: ${agent.transcript.file}`,
         ].join("\n"));
@@ -390,19 +407,23 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       }
       case "/clear":
         await agent.clearSession();
-        tui.phase = "ready";
+        tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
         tui.plain("conversation cleared");
         return;
       case "/export": {
-        const file = rest[0] || join(agent.cwd, `gauss-${agent.sessionId}.md`);
+        const file = rest.join(" ").trim() || join(agent.cwd, `gauss-${agent.sessionId}.md`);
         const md = agent.transcript.messages.map((m) => {
           const body = typeof m.content === "string"
             ? m.content
             : (m.content || []).map((b) => (b.type === "text" ? b.text : b.type === "tool_use" ? `\`\`\`sh\n${b.input?.command || ""}\n\`\`\`` : "")).filter(Boolean).join("\n");
           return `## ${m.role}\n\n${body}\n`;
         }).join("\n");
-        writeFileSync(file, md, "utf8");
-        tui.plain(`exported ${file}`);
+        try {
+          writeFileSync(file, md, "utf8");
+          tui.plain(`exported ${file}`);
+        } catch (err) {
+          tui.note(`Could not export to ${file}: ${describeError(err)}`, "warning");
+        }
         return;
       }
       case "/update": {
@@ -569,6 +590,12 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           }
           return switchModel(picked.provider, picked.id, effort);
         }
+        if (rest[0].includes("/")) {
+          const slashIdx = rest[0].indexOf("/");
+          const newProv = rest[0].slice(0, slashIdx).trim();
+          const newModel = rest[0].slice(slashIdx + 1).trim();
+          if (newProv && newModel) return switchModel(newProv, newModel, rest[1]);
+        }
         if (rest.length === 1) {
           // `/model <id>`: the provider is the one whose catalog lists it.
           const choices = await loadModelChoices();
@@ -652,6 +679,9 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         // The configured endpoint and key belong to the configured provider: another one must not get them.
         const own = providerFamily(newProv) === providerFamily(opts.provider);
         const next = createProvider(newProv, {
+          cwd: agent.cwd,
+          model: newModel,
+          effort: newEffort !== undefined ? newEffort : agent.effort,
           env,
           maxRetries: opts.maxRetries,
           baseUrl: (own && opts.baseUrl) || undefined,
@@ -675,15 +705,19 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         agent.explicitContextWindow = nextWindow.explicit;
         model.name = newModel;
         model.effort = agent.effort;
+        agent.saveMeta();
         tui.plain(`switched to ${agent.provider.name}/${agent.model}${agent.effort ? ` (${agent.effort})` : ""}`);
   }
 
-  const runTurn = async (line) => {
-    ui?.user(line);
-    tui.user(line);
+  const runTurn = async (line, { showUser = true } = {}) => {
+    if (showUser) {
+      ui?.user(line);
+      tui.user(line);
+    }
     snapshots.capture(line.slice(0, 60));
     activeAbort = new AbortController();
     tui.turnStart();
+    let wasAborted = false;
     try {
       const res = await agent.runTurn(line, { signal: activeAbort.signal });
       if (res?.maxTurnsReached) {
@@ -691,6 +725,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         ui?.end("error", error);
         tui.turnEnd({ ok: false, error });
       } else if (res?.aborted) {
+        wasAborted = true;
         ui?.end("aborted");
         tui.turnEnd({ aborted: true });
       } else {
@@ -699,6 +734,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       }
     } catch (err) {
       if (activeAbort.signal.aborted) {
+        wasAborted = true;
         ui?.end("aborted");
         tui.turnEnd({ aborted: true });
       } else {
@@ -709,7 +745,38 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     } finally {
       activeAbort = null;
     }
+    // If a steered message landed right as the turn returned, run it immediately (already shown in UI).
+    if (!exiting && !wasAborted && agent.steeredQueue.length > 0) {
+      const late = agent.steeredQueue.splice(0)
+        .flatMap((parts) => parts.filter((p) => p?.type === "text" && p.text).map((p) => p.text))
+        .join("\n")
+        .trim();
+      if (late) await runTurn(late, { showUser: false });
+    }
   };
+
+  function steerOrDrain() {
+    // While a turn is running, inject user messages straight into the active turn via agent.steer()
+    // instead of letting them sit queued until the turn ends.
+    if (activeAbort && !activeAbort.signal.aborted) {
+      while (tui.queue.length) {
+        const head = tui.queue[0];
+        const lower = head.trim().toLowerCase();
+        if (lower === "/quit" || lower === "/exit") {
+          tui.queue.shift();
+          exit();
+          return;
+        }
+        if (head.startsWith("/")) break; // slash commands run once the active turn settles
+        tui.queue.shift();
+        ui?.user(head);
+        tui.user(head);
+        agent.steer(head);
+      }
+      return;
+    }
+    drain();
+  }
 
   async function drain() {
     if (draining) return;

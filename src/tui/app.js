@@ -38,6 +38,10 @@ export const SLASH_COMMANDS = Object.freeze([
 
 export const THINKING_LEVELS = Object.freeze(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
+/** How long Backspace/Delete must be held before the whole input clears (1.3 s). */
+export const HOLD_DELETE_CLEAR_MS = 1300;
+const HOLD_DELETE_GAP_MS = 200;
+
 const FRAME_MS = 33;
 /** While a window edge is dragged, redraw when it rests: every step would replay the whole conversation. */
 const RESIZE_REST_MS = 80;
@@ -170,7 +174,7 @@ function graphemeBounds(text, pos) {
 }
 
 export class GaussTui {
-  constructor({ input, output, env = process.env, model = {}, onSubmit, onInterrupt, onExit }) {
+  constructor({ input, output, env = process.env, model = {}, now = () => Date.now(), onSubmit, onInterrupt, onExit }) {
     this.input = input;
     this.output = output;
     this.env = env;
@@ -222,7 +226,12 @@ export class GaussTui {
     this.pasteBuf = "";
     this.pastes = new Map();
     this.pasteSeq = 0;
+    this.now = now;
     this.lastCtrlC = 0;
+    this.holdDeleteKey = null;
+    this.holdDeleteStart = undefined;
+    this.lastDeleteAt = undefined;
+    this.holdDeleteCleared = false;
     this.hint = "";
     this.modelChoices = null; // [{ id, name, efforts }] for /model completion, filled by the session
     this.updateNotice = null; // { current, latest, action } shown above the band when a newer release exists
@@ -341,6 +350,28 @@ export class GaussTui {
     this.lastBlock = "header";
   }
 
+  /** Clear transcript history, scrollback and visible screen, then redraw a fresh session header. */
+  reset(info) {
+    this.log = [];
+    this.pending = [];
+    this.lastBlock = "none";
+    this.lastCommittedBlank = false;
+    this.md.reset();
+    this.textBuf = "";
+    this.burst = null;
+    this.busy = false;
+    this.phase = "ready";
+    this.turnStarted = 0;
+    this.lastElapsed = 0;
+    this.stepNo = 0;
+    this.hint = "";
+    this.header(info);
+    if (this.live) {
+      this._clear = true;
+      this.render(true);
+    }
+  }
+
   headerRows(_info, w) {
     const P = this.P;
     const left = [["◆ ", P.accent], ["GAUSS", `${P.bold}${P.bright}`]];
@@ -357,6 +388,8 @@ export class GaussTui {
   }
 
   user(text) {
+    this.finishText();
+    if (this.burst && this.burst.calls.every((c) => c.done)) this.finishBurst();
     this.gap("user");
     this.commit((w) => this.userRows(text, w));
   }
@@ -680,7 +713,18 @@ export class GaussTui {
     const granular = (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
     const total = granular > 0 ? granular : (u.occupancyFallback || 0);
     if (total > 0) atoms.push([[`${fmtTokens(total)}${tight ? "t" : " tok"}`, P.muted]]);
-    if (u.cachedPct > 0) atoms.push([[tight ? `c${u.cachedPct}%` : `${u.cachedPct}% cache`, P.muted]]);
+    const hasExplicitCachedPct = typeof u.cachedPct === "number" && Number.isFinite(u.cachedPct) && u.cachedPct > 0;
+    const cacheIn = Number(u.input || 0);
+    const cacheRd = Number(u.cacheRead || 0);
+    const cacheWr = Number(u.cacheWrite || 0);
+    const cacheScale = Math.max(cacheIn, cacheRd, cacheWr);
+    if (hasExplicitCachedPct) {
+      const pctLabel = Math.round(u.cachedPct);
+      atoms.push([[tight ? `c${pctLabel}%` : `${pctLabel}% cache`, P.muted]]);
+    } else if (cacheScale > 0 && (cacheRd > 0 || cacheWr > 0)) {
+      const ratio = Math.round(100 * (cacheRd / cacheScale) / (cacheIn / cacheScale + cacheRd / cacheScale + cacheWr / cacheScale));
+      atoms.push([[tight ? `c${ratio}%` : `${ratio}% cache`, P.muted]]);
+    }
     if (u.costUsd > 0) atoms.push([[`$${u.costUsd.toFixed(3)}`, P.muted]]);
     return { atoms, pct };
   }
@@ -744,12 +788,10 @@ export class GaussTui {
     const gutter = (first) => (gutterW === 0 ? [] : first ? [["╰─ ", P.accent]] : [["   ", ""]]);
 
     if (!this.buf) {
-      const placeholder = this.busy
-        ? (w >= 44 ? "Message (queued until turn ends)" : "Message (queued)")
-        : "Message";
-      // Hardware cursor rests on the space right after "╰─ ", one cell before "Message" (zero overlap).
-      const row = w >= gutterW + 2
-        ? fitSegs([...gutter(true), [" ", ""], [placeholder, P.dim]], w, P.dim)
+      const placeholder = "Message";
+      // Hardware cursor rests on col 3 right after "╰─ ", with a blank cell before "Message" (zero overlap).
+      const row = w >= gutterW + 3
+        ? fitSegs([...gutter(true), ["  ", ""], [placeholder, P.dim]], w, P.dim)
         : fitSegs([...gutter(true)], w, P.dim);
       rows.push(row);
       return { rows, cursor };
@@ -1248,9 +1290,43 @@ export class GaussTui {
     return i;
   }
 
+  _resetHoldDelete() {
+    this.holdDeleteKey = null;
+    this.holdDeleteStart = undefined;
+    this.lastDeleteAt = undefined;
+    this.holdDeleteCleared = false;
+  }
+
+  /** Hold-to-clear: repeated Backspace/Delete within 200 ms for >1.3 s clears the entire input. */
+  _trackHoldDelete(which) {
+    const t = this.now();
+    if (
+      this.holdDeleteKey !== which
+      || this.holdDeleteStart === undefined
+      || this.lastDeleteAt === undefined
+      || t - this.lastDeleteAt > HOLD_DELETE_GAP_MS
+    ) {
+      this.holdDeleteKey = which;
+      this.holdDeleteStart = t;
+      this.holdDeleteCleared = false;
+    }
+    this.lastDeleteAt = t;
+    if (this.holdDeleteCleared) return true;
+    if (t - this.holdDeleteStart > HOLD_DELETE_CLEAR_MS) {
+      this.holdDeleteCleared = true;
+      this.pastes.clear();
+      this.pasteSeq = 0;
+      this.setBuf("");
+      return true;
+    }
+    return false;
+  }
+
   key(s, k = {}) {
     if (this.closed) return;
     const name = k.name;
+    const isPlainHoldDelete = !this.pasting && !this.picker && !k.meta && !k.ctrl && (name === "backspace" || name === "delete");
+    if (!isPlainHoldDelete) this._resetHoldDelete();
     if (name === "paste-start") { this.pasting = true; this.pasteBuf = ""; return; }
     if (name === "paste-end") {
       this.pasting = false;
@@ -1318,6 +1394,7 @@ export class GaussTui {
     }
     if (name === "backspace") {
       if (k.meta || (k.ctrl && name === "w")) { const to = this.wordLeft(this.cur); this.setBuf(this.buf.slice(0, to) + this.buf.slice(this.cur), to); return; }
+      if (this._trackHoldDelete("backspace")) return;
       if (this.cur > 0) {
         const sp = this._pasteSpanTouching(this.cur, "end");
         if (sp) {
@@ -1330,6 +1407,7 @@ export class GaussTui {
       return;
     }
     if (name === "delete") {
+      if (this._trackHoldDelete("delete")) return;
       if (this.cur < this.buf.length) {
         const sp = this._pasteSpanTouching(this.cur, "start");
         if (sp) this.setBuf(this.buf.slice(0, sp.start) + this.buf.slice(sp.end), sp.start);

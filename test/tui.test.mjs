@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { VirtualTerm, makeTtyPair } from "./vterm.mjs";
 import { cut, strWidth, wrapSegs, segWidth, fitSegs, createPalette } from "../src/tui/term.js";
 import { createMarkdown } from "../src/tui/markdown.js";
-import { GaussTui, burstSummary, errorLine } from "../src/tui/app.js";
+import { GaussTui, HOLD_DELETE_CLEAR_MS, burstSummary, errorLine } from "../src/tui/app.js";
 import { GaussAgent } from "../src/agent.js";
 import { runInteractive } from "../src/interactive.js";
 
@@ -314,12 +314,15 @@ test("Steak Pi parity: band, composer gutter/cursor, and thinking/tool/error row
     assert.equal(curIdle.row, 0);
     assert.equal(curIdle.col, 3);
     assert.ok(segWidth(compIdle[0]) <= tui.width);
-    assert.match(plain(compIdle)[0], /^╰─  Message/);
+    assert.match(plain(compIdle)[0], /^╰─   Message/);
 
-    // Busy placeholder also never exceeds width (even at 38 cols!)
+    // Busy placeholder never says "queued" and keeps the same clean space after cursor (even at 38 cols!)
     tui.turnStart();
-    const { rows: compBusy } = tui.composerRows();
+    const { rows: compBusy, cursor: curBusy } = tui.composerRows();
+    assert.equal(curBusy.col, 3);
     assert.ok(segWidth(compBusy[0]) <= tui.width, `busy placeholder exceeded ${tui.width} at cols=${cols}`);
+    assert.match(plain(compBusy)[0], /^╰─   Message/);
+    assert.doesNotMatch(plain(compBusy)[0], /queued/i);
 
     // While waiting/thinking without a burst, band shows ◆ thinking and live activity does NOT duplicate it
     assert.equal(tui.liveActivityRows().length, 0, "no redundant Working row above band before tools");
@@ -578,4 +581,49 @@ test("selection list: type to filter, arrows move, Enter picks, Esc cancels, com
   tui.key(undefined, { name: "escape" });
   assert.equal(await picked, null);
   assert.equal(tui.picker, null);
+});
+
+test("editor: holding delete/backspace for >1.3 s clears the whole input; separated taps do not", () => {
+  assert.equal(HOLD_DELETE_CLEAR_MS, 1300);
+  let t = 0;
+  const tui = new GaussTui({
+    input: new PassThrough(),
+    output: new PassThrough(),
+    env: {},
+    model: {},
+    now: () => t,
+    onSubmit() {},
+    onInterrupt() {},
+    onExit() {},
+  });
+  tui.setBuf("first line\n" + "x".repeat(80));
+  for (t = 0; t <= HOLD_DELETE_CLEAR_MS; t += 100) {
+    tui.key("\x7f", { name: "backspace" });
+  }
+  assert.ok(tui.buf.length > 0, "must not clear at or before 1.3 s");
+  t = HOLD_DELETE_CLEAR_MS + 100;
+  tui.key("\x7f", { name: "backspace" });
+  assert.equal(tui.buf, "", "holding >1.3 s clears entire multi-line buffer");
+
+  // Separated taps (>200 ms apart) delete single characters and never clear the buffer
+  tui.setBuf("abcdef");
+  for (let i = 0; i < 3; i++) {
+    t += 400;
+    tui.key("\x7f", { name: "backspace" });
+  }
+  assert.equal(tui.buf, "abc");
+
+  // Another key resets the hold timer
+  tui.setBuf("first\n" + "y".repeat(40));
+  t += 500;
+  for (let i = 0; i < 12; i++) {
+    tui.key("\x7f", { name: "backspace" });
+    t += 100;
+  }
+  tui.key("z", { name: "z" });
+  for (let i = 0; i < 8; i++) {
+    tui.key("\x7f", { name: "backspace" });
+    t += 100;
+  }
+  assert.ok(tui.buf.startsWith("first\n"), "typing another key resets hold-delete timer");
 });

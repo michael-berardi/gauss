@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { BASH_TOOL, buildSystemPrompt, buildWorkspaceHeader } from "./prompt.js";
 import { runBashBatch, runBashTool } from "./tool-bash.js";
 import { TranscriptStore, estimateTokens } from "./transcript.js";
-import { compactDeterministic, compactOverflow } from "./compact.js";
+import { compactDeterministic, compactOverflow, compactTopicShift } from "./compact.js";
+import { appendArchive, detectTopicShift, recallMessages, recallSession } from "./ultracompress.js";
 import { addTurnUsage, emptyUsage, formatMeterLine } from "./meter.js";
 import { DEFAULT_CONTEXT_WINDOW, lookupModelContextWindow, recordLearnedContextWindow } from "./model-context.js";
 import { DEFAULT_MAX_TURNS, isValidSessionId, sessionsRoot, writeJsonAtomic, readJsonSafe } from "./config.js";
@@ -131,6 +132,7 @@ export class GaussAgent {
     maxParallelTools = 6,
     serialTools = false,
     autoCompact = false,
+    autoCompress = undefined,
     workspaceHeader = true,
     workspaceSnapshot = true,
     meter = true,
@@ -175,6 +177,14 @@ export class GaussAgent {
     this.maxParallelTools = maxParallelTools;
     this.serialTools = serialTools;
     this.autoCompact = autoCompact;
+    const acEnvOff = /^(?:0|false|off|no)$/i.test(String(env?.GAUSS_AUTO_COMPRESS ?? "").trim());
+    if (autoCompress === false || acEnvOff) {
+      this.autoCompress = { enabled: false };
+    } else if (autoCompress && typeof autoCompress === "object") {
+      this.autoCompress = { ...autoCompress, enabled: autoCompress.enabled !== false };
+    } else {
+      this.autoCompress = { enabled: true };
+    }
     this.workspaceHeader = workspaceHeader;
     this.workspaceSnapshot = workspaceSnapshot;
     this.meter = meter;
@@ -206,6 +216,8 @@ export class GaussAgent {
     this.lastCachedPct = 0;
     this._lastCompactionTokens = 0;
     this._lastCompactionMsgCount = 0;
+    this._memoryArchive = [];
+    this._memoryArchiveChars = 0;
     this.pendingNotes = [];
     this.steeredQueue = [];
     this.activeAbort = null;
@@ -319,18 +331,61 @@ export class GaussAgent {
     return false;
   }
 
+  _archiveFolded(foldedMessages) {
+    if (!Array.isArray(foldedMessages) || foldedMessages.length === 0) return;
+    if (this.persistSession) {
+      appendArchive(this.sessionDir, foldedMessages);
+      return;
+    }
+    // In-memory mode (e.g. embedded hosts): keep a bounded 2 MiB ring without touching disk.
+    const MAX_MEM_ARCHIVE = 2 * 1024 * 1024;
+    for (const m of foldedMessages) {
+      const est = JSON.stringify(m).length;
+      this._memoryArchive.push({ msg: m, est });
+      this._memoryArchiveChars += est;
+    }
+    while (this._memoryArchiveChars > MAX_MEM_ARCHIVE && this._memoryArchive.length > 1) {
+      this._memoryArchiveChars -= this._memoryArchive.shift().est;
+    }
+  }
+
+  /** Lossless BM25 recall across both UltraCompress-archived turns and live transcript messages. */
+  recall(query, opts = {}) {
+    if (this.persistSession) return recallSession(this.sessionDir, query, opts);
+    const entries = [
+      ...this._memoryArchive.map((e) => ({ source: "archive", message: e.msg })),
+      ...this.transcript.messages.map((m) => ({ source: "live", message: m })),
+    ];
+    return { ...recallMessages(entries, query, opts), warnings: 0, archiveCount: this._memoryArchive.length };
+  }
+
   compactNow({ targetTokens } = {}) {
-    const tokensBefore = Math.max(this.lastContextTokens, estimateTokens(this.transcript.messages, this.systemPrompt));
-    const res = targetTokens
-      ? compactOverflow(this.transcript.messages, { targetTokens, systemPrompt: this.systemPrompt })
+    const localBefore = estimateTokens(this.transcript.messages, this.systemPrompt);
+    const tokensBefore = Math.max(this.lastContextTokens, localBefore);
+    let res = targetTokens
+      ? compactOverflow(this.transcript.messages, { targetTokens, systemPrompt: this.systemPrompt, recallHint: this.persistSession })
       : compactDeterministic(this.transcript.messages);
+    if (!targetTokens && res.prunedCount === 0 && this.transcript.messages.length >= 5 && localBefore >= 600) {
+      res = compactOverflow(this.transcript.messages, {
+        targetTokens: Math.max(200, Math.floor(localBefore * 0.4)),
+        keepRecent: Math.min(4, Math.max(2, this.transcript.messages.length - 3)),
+        systemPrompt: this.systemPrompt,
+        recallHint: this.persistSession,
+      });
+    }
     if (res.prunedCount > 0) {
+      if (res.foldedMessages?.length) this._archiveFolded(res.foldedMessages);
       this.transcript.messages = res.messages;
       this._saveTranscript({ good: true });
+      if (this.provider?.stateful) {
+        void (this.provider.reset?.() ?? this.provider.close?.());
+        this.lastCachedPct = 0;
+      }
       const tokensAfter = estimateTokens(this.transcript.messages, this.systemPrompt);
-      if (!this.provider?.stateful) this.lastContextTokens = tokensAfter;
+      this.lastContextTokens = tokensAfter;
       this._lastCompactionTokens = tokensAfter;
       this._lastCompactionMsgCount = this.transcript.messages.length;
+      this.saveMeta();
       this.onEvent({
         type: "compaction",
         stage: res.stage ?? 1,
@@ -461,10 +516,13 @@ export class GaussAgent {
   async clearSession() {
     this.transcript.messages = [];
     this._saveTranscript({ good: true });
+    this.usage = emptyUsage();
     this.lastContextTokens = 0;
     this.lastCachedPct = 0;
     this._lastCompactionTokens = 0;
     this._lastCompactionMsgCount = 0;
+    this._memoryArchive = [];
+    this._memoryArchiveChars = 0;
     this.pendingNotes = [];
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
@@ -499,6 +557,8 @@ export class GaussAgent {
     this.lastCachedPct = 0;
     this._lastCompactionTokens = 0;
     this._lastCompactionMsgCount = 0;
+    this._memoryArchive = [];
+    this._memoryArchiveChars = 0;
     this.pendingNotes = [];
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
@@ -536,6 +596,8 @@ export class GaussAgent {
     this.lastCachedPct = 0;
     this._lastCompactionTokens = 0;
     this._lastCompactionMsgCount = 0;
+    this._memoryArchive = [];
+    this._memoryArchiveChars = 0;
     this.pendingNotes = [];
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
@@ -548,6 +610,44 @@ export class GaussAgent {
   async runTurn(userText, { signal, images = [] } = {}) {
     const turnStart = Date.now();
     const isFirstTurn = this.transcript.messages.length === 0;
+
+    // UltraCompress auto-compress: when a new prompt starts an unrelated task and prior
+    // context is large enough to matter, fold all prior turns into a compact VCC brief
+    // (with lossless archiving + recall) before sending the new prompt.
+    if (!isFirstTurn && this.autoCompress?.enabled && this.transcript.messages.length >= 2) {
+      const shift = detectTopicShift(this.transcript.messages, userText, {
+        ...this.autoCompress,
+        tokensBefore: this.lastContextTokens > 0 ? this.lastContextTokens : undefined,
+      });
+      if (shift.shouldCompress) {
+        const folded = compactTopicShift(this.transcript.messages, {
+          recallHint: this.persistSession,
+          maxChars: this.autoCompress.summaryMaxChars ?? 8192,
+          minSavingsPct: this.autoCompress.minSavingsPct ?? 25,
+        });
+        if (folded.prunedCount > 0) {
+          if (folded.foldedMessages?.length) this._archiveFolded(folded.foldedMessages);
+          const tokensBefore = Math.max(shift.priorTokensEst, estimateTokens(this.transcript.messages, this.systemPrompt));
+          this.transcript.messages = folded.messages;
+          const tokensAfter = estimateTokens(this.transcript.messages, this.systemPrompt);
+          if (this.provider?.stateful) {
+            await (this.provider.reset?.() ?? this.provider.close?.());
+          }
+          this.lastContextTokens = tokensAfter;
+          this._lastCompactionTokens = tokensAfter;
+          this._lastCompactionMsgCount = this.transcript.messages.length;
+          this._saveTranscript({ good: true });
+          this.onEvent({
+            type: "compaction",
+            reason: shift.reason,
+            shift,
+            ...folded,
+            tokensBefore,
+            tokensAfter,
+          });
+        }
+      }
+    }
 
     const controller = new AbortController();
     this.activeAbort = controller;
@@ -720,11 +820,16 @@ export class GaussAgent {
             // predicts, shrink the target by the same ratio, or compaction would believe it already fits and never fold.
             targetTokens: Math.max(1, Math.floor(this.contextWindow * 0.65 * Math.min(1, localTokens / Math.max(1, estTokens)))),
             systemPrompt: stepSystemPrompt,
+            recallHint: this.persistSession,
           });
           if (compacted.prunedCount > 0 && (compacted.stage > 1 || compacted.savedChars >= 2000)) {
+            if (compacted.foldedMessages?.length) this._archiveFolded(compacted.foldedMessages);
             const tokensAfter = estimateTokens(compacted.messages, stepSystemPrompt);
             this.transcript.messages = compacted.messages;
-            if (!stepProvider?.stateful) this.lastContextTokens = tokensAfter;
+            if (stepProvider?.stateful) {
+              await (stepProvider.reset?.() ?? stepProvider.close?.());
+            }
+            this.lastContextTokens = tokensAfter;
             this._lastCompactionTokens = tokensAfter;
             this._lastCompactionMsgCount = this.transcript.messages.length;
             this._saveTranscript({ good: true });

@@ -219,6 +219,13 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
     },
 
     async close() {
+      headlessConvId = "";
+      seen = 0;
+      await drop();
+    },
+    async reset() {
+      headlessConvId = "";
+      seen = 0;
       await drop();
     },
   };

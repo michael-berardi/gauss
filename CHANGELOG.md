@@ -2,6 +2,19 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.9.0] - 2026-12-13
+
+### Added
+- Built-in UltraCompress deterministic VCC compaction, lossless BM25 recall (`gauss ctx recall`), and automatic topic-shift auto-compress (`src/ultracompress.js`, `src/compact.js`, `src/agent.js`, `--no-auto-compress`) with 100% parity against UltraCompress V6.1 tuned thresholds and automatic stateful provider reset on task shifts.
+- Live prompt cache hit percentage on Antigravity ACP (`readAgyTranscriptUsageDelta` in `src/providers/agy/acp-session.js`) surfaced in the per-turn meter, TUI status band (`% cache`), `/context`, and `/session` with Steak Pi cumulative cache ratio parity.
+- Hold-delete (>1.3 s) input clear in the TUI composer (`HOLD_DELETE_CLEAR_MS = 1300` in `src/tui/app.js`).
+- Support for `/model <provider>/<model> [effort]` slash syntax.
+
+### Fixed
+- `/new`, `/clear`, and `/resume` now wipe the terminal viewport and scrollback cleanly via `tui.reset()` and redraw a fresh `GAUSS` header so starting a new session looks like a brand-new session; `/clear` also resets session token usage and cache stats.
+- `/compact` now falls back to Stage 2 UltraCompress VCC compaction on text-heavy multi-turn conversations, updates `lastContextTokens` on stateful providers, and persists metadata.
+- `/export` now supports file paths containing spaces and reports write errors cleanly.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added
