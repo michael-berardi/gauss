@@ -94,6 +94,12 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         lastListedKey = listKey(advertised);
         sendJson(res, id, { tools: advertised });
         return;
+      case "resources/list":
+        sendJson(res, id, { resources: [] });
+        return;
+      case "resources/templates/list":
+        sendJson(res, id, { resourceTemplates: [] });
+        return;
       case "tools/call": {
         const name = msg.params?.name;
         if (!advertised.some((t) => t.name === name)) {

@@ -104,10 +104,13 @@ function extractFailureText(value, depth = 0) {
   return "";
 }
 
-function createBridgeAgentDir(toolNames) {
+function createBridgeAgentDir(toolNames, { maxToolTimeoutS = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gauss-agy-"));
   const agentsDir = join(dir, ".agents", "agents", AGENT_NAME);
   mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
+  const deadlineRule = maxToolTimeoutS > 0
+    ? ` Single-call bash ceiling is ${maxToolTimeoutS}s; launch longer commands detached in a fast call (\`nohup CMD </dev/null > LOG 2>&1 & echo $!\`) and poll LOG/PID in short calls.`
+    : "";
   const agentMd = `---
 name: ${AGENT_NAME}
 description: "Gauss ACP bridge: zero native tools; use only Gauss MCP tools"
@@ -117,7 +120,7 @@ mainAgent: true
 subagent: false
 commandExecutionPolicy: off
 ---
-You are operating inside the Gauss minimal agent harness. Use only the tools exposed by the ${MCP_SERVER_NAME} MCP server${toolNames.length ? ` (${toolNames.join(", ")})` : ""}. Do not attempt any native file, shell, browser, or subagent tools.
+You are operating inside the Gauss minimal agent harness. Use only \`call_mcp_tool\` for tools exposed by the ${MCP_SERVER_NAME} MCP server${toolNames.length ? ` (${toolNames.join(", ")})` : ""}. Do not call \`list_resources\`, \`read_resource\`, \`manage_task\`, or any native file, shell, browser, or subagent tool.${deadlineRule}
 `;
   const file = join(agentsDir, "agent.md");
   writeFileSync(file, agentMd, { mode: 0o600 });
@@ -529,7 +532,7 @@ export class AgyAcpSession {
       onTransportFailure: ({ reason }) => this._onMcpTransportFailure(reason),
     });
     const mcpServer = await this.bridge.start();
-    this.agentDir = createBridgeAgentDir([...this.declaredTools]);
+    this.agentDir = createBridgeAgentDir([...this.declaredTools], { maxToolTimeoutS: this.maxToolTimeoutS });
 
     const args = [
       "acp",

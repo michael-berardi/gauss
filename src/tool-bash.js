@@ -152,9 +152,9 @@ function formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS, requestedTimeo
   const limitLabel = maxTimeoutS > 0 ? `${formatTimeoutSeconds(maxTimeoutS)}s` : `${formatTimeoutSeconds(effectiveTimeoutS)}s`;
   const reqNote = requestedTimeoutS > effectiveTimeoutS ? ` (requested ${requestedTimeoutS}s)` : "";
   if (expiredBeforeStart) {
-    return `[tool deadline ${limitLabel}${reqNote}: single-call tool deadline was already reached before this command started. Run long work detached (\`nohup CMD > LOG 2>&1 &\`) and poll its log/PID instead of waiting in one bash call.]`;
+    return `[tool deadline ${limitLabel}${reqNote}: single-call tool deadline was already reached before this command started. Launch long work detached in its own fast call (\`nohup CMD </dev/null > LOG 2>&1 & echo $!\`) and poll LOG/PID in short follow-up calls (<=60s) instead of waiting in one bash call.]`;
   }
-  return `[tool deadline ${limitLabel}${reqNote}: command exceeded the single-call tool deadline and was stopped to avoid wedging the tool bridge. Run long work detached (\`nohup CMD > LOG 2>&1 &\`) and poll its log/PID instead of waiting in one bash call.]`;
+  return `[tool deadline ${limitLabel}${reqNote}: command exceeded the single-call tool deadline and was stopped to avoid wedging the tool bridge. Launch long work detached in its own fast call (\`nohup CMD </dev/null > LOG 2>&1 & echo $!\`) and poll LOG/PID in short follow-up calls (<=60s) instead of waiting in one bash call.]`;
 }
 
 async function runBash(args, {
