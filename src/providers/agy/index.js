@@ -14,8 +14,10 @@ import { messageText } from "./text.js";
 
 /** Default single-call bash timeout ceiling on ACP, safely below agy's ~3m HTTP MCP client deadline. */
 export const DEFAULT_AGY_MCP_TOOL_TIMEOUT_S = 170;
+/** Default max UTF-8 bytes per non-error MCP tool result, safely below agy's 10 KiB (10,240B) spill-to-disk threshold. */
+export const DEFAULT_AGY_MCP_MAX_OUTPUT_BYTES = 9_800;
 
-function parseToolTimeoutS(value, fallback) {
+function parsePositiveCap(value, fallback) {
   if (value === undefined || value === null || value === "") return fallback;
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
@@ -78,11 +80,22 @@ export function buildAgyPrompt(messages, seen = 0) {
   return `Conversation so far (for context; tool calls listed here have already run, do not repeat them):\n\n${history}\n\n---\n\n${now || "Continue the task from where the conversation stopped."}`;
 }
 
-export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpToolTimeoutS, env = process.env } = {}) {
+export function createAgyProvider({
+  command,
+  transport,
+  maxToolTimeoutS,
+  mcpToolTimeoutS,
+  maxToolOutputBytes,
+  env = process.env,
+} = {}) {
   const agyBin = command || env.GAUSS_AGY_BIN || "agy";
   const mode = (transport || env.GAUSS_AGY_TRANSPORT || "acp").toLowerCase();
   const rawTimeout = maxToolTimeoutS ?? mcpToolTimeoutS ?? env.GAUSS_AGY_TOOL_TIMEOUT_S ?? env.GAUSS_AGY_MCP_TIMEOUT_S;
-  const effectiveMaxToolTimeoutS = mode === "headless" ? 0 : parseToolTimeoutS(rawTimeout, DEFAULT_AGY_MCP_TOOL_TIMEOUT_S);
+  const effectiveMaxToolTimeoutS = mode === "headless" ? 0 : parsePositiveCap(rawTimeout, DEFAULT_AGY_MCP_TOOL_TIMEOUT_S);
+  const rawMaxOutputBytes = maxToolOutputBytes ?? env.GAUSS_AGY_MAX_OUTPUT_BYTES;
+  const effectiveMaxToolOutputBytes = mode === "headless"
+    ? 0
+    : Math.floor(parsePositiveCap(rawMaxOutputBytes, DEFAULT_AGY_MCP_MAX_OUTPUT_BYTES));
 
   let session = null;
   let acpMod = null;
@@ -98,7 +111,12 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
   async function open({ model, effort, cwd, tools, systemPrompt, signal }) {
     seen = 0;
     if (!acpMod) acpMod = await import("./acp-session.js"); // on first use: it brings node's HTTP server along
-    session = new acpMod.AgyAcpSession({ command: agyBin, env, maxToolTimeoutS: effectiveMaxToolTimeoutS });
+    session = new acpMod.AgyAcpSession({
+      command: agyBin,
+      env,
+      maxToolTimeoutS: effectiveMaxToolTimeoutS,
+      maxToolOutputBytes: effectiveMaxToolOutputBytes,
+    });
     try {
       await session.start({ model, effort, cwd, tools, systemPrompt, signal });
     } catch (err) {
@@ -111,6 +129,7 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
     name: "agy",
     stateful: true,
     maxToolTimeoutS: effectiveMaxToolTimeoutS,
+    maxToolOutputBytes: effectiveMaxToolOutputBytes,
     get contextWindow() { return session?.contextWindow || 0; },
     get offeredEfforts() {
       const list = session?.options?.efforts;
@@ -177,7 +196,9 @@ export function createAgyProvider({ command, transport, maxToolTimeoutS, mcpTool
             if (!justOpened) {
               await session.applyConfig({ model, effort, signal });
             }
-            session.beginPrompt(buildAgyPrompt(messages, seen), { signal });
+            const promptImages = session.collectUnseenImages(messages);
+            const promptText = buildAgyPrompt(messages, seen) || (promptImages.length > 0 ? "See attached image(s)." : "");
+            session.beginPrompt(promptText, { signal, images: promptImages });
           }
           const step = await session.nextStep({ onDelta, signal });
           const stepUsage = step?.usage || {};

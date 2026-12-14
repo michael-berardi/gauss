@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { createMcpBridge, MCP_SERVER_NAME } from "./mcp-bridge.js";
 import { messageText } from "./text.js";
+import { headUtf8Bytes, tailUtf8Bytes } from "../../text.js";
 import { AGY_EFFORT_LEVELS } from "./models.js";
 
 export { messageText };
@@ -22,6 +23,56 @@ export { messageText };
 const AGENT_NAME = "gauss-bridge";
 /** Default single-call bash timeout ceiling on ACP, safely below agy HTTP MCP client deadlines (~180s). */
 export const DEFAULT_MCP_TOOL_TIMEOUT_S = 170;
+/** Default max UTF-8 bytes per non-error MCP tool result, safely below agy's 10 KiB (10,240B) spill-to-disk threshold. */
+export const DEFAULT_MCP_MAX_OUTPUT_BYTES = 9_800;
+
+const IMAGE_NOTICE_RE = /^\[(?:image load failed:|image not loaded,)/;
+
+function imageKey(img) {
+  const mime = img.mimeType || img.mime || "image/png";
+  const digest = createHash("sha256").update(String(img.data || "")).digest("hex").slice(0, 16);
+  return `${img.path || ""}:${mime}:${digest}`;
+}
+
+function normalizeImages(images) {
+  if (!Array.isArray(images)) return [];
+  const out = [];
+  for (const img of images) {
+    if (img && typeof img.data === "string" && img.data) {
+      out.push({
+        data: img.data,
+        mimeType: img.mimeType || img.mime || "image/png",
+        ...(img.path ? { path: img.path } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+/** Clamp a non-error MCP text payload to `maxBytes` UTF-8 bytes while preserving any trailing note verbatim. */
+function clampMcpOutputBytes(body, suffix, maxBytes, outPath = "") {
+  const combined = suffix ? `${body}${suffix}` : body;
+  if (!maxBytes || maxBytes <= 0 || Buffer.byteLength(combined, "utf8") <= maxBytes) return combined;
+  const suffixBytes = suffix ? Buffer.byteLength(suffix, "utf8") : 0;
+  const bodyBudget = Math.max(0, maxBytes - suffixBytes);
+  if (bodyBudget < 128) return headUtf8Bytes(combined, maxBytes);
+  const totalBytes = Buffer.byteLength(body, "utf8");
+  const saved = outPath ? ` · full output (${totalBytes}B): ${outPath}` : ` (${totalBytes}B total)`;
+  const markerMaxBytes = Buffer.byteLength(`\n... [${body.length} chars omitted${saved}] ...\n`, "utf8");
+  const avail = Math.max(0, bodyBudget - markerMaxBytes);
+  if (avail <= 0) {
+    return `${headUtf8Bytes(`... [${body.length} chars omitted${saved}] ...`, bodyBudget)}${suffix}`;
+  }
+  const headBudget = Math.floor(avail * 0.6);
+  const tailBudget = Math.max(0, avail - headBudget);
+  const head = headUtf8Bytes(body, headBudget);
+  let tail = tailUtf8Bytes(body, tailBudget);
+  if (head.length + tail.length >= body.length) {
+    tail = tailUtf8Bytes(tail, Math.max(0, tailBudget - 16));
+  }
+  const omitted = Math.max(0, body.length - head.length - tail.length);
+  return `${head}\n... [${omitted} chars omitted${saved}] ...\n${tail}${suffix}`;
+}
 
 const MCP_FAILURE_RE = new RegExp(
   `server name\\s+${MCP_SERVER_NAME}\\s+failed to load`
@@ -359,11 +410,20 @@ export function readAgyTranscriptUsageDelta(sessionId, cursor, env = process.env
 }
 
 export class AgyAcpSession {
-  constructor({ command = "agy", env = process.env, maxToolTimeoutS = DEFAULT_MCP_TOOL_TIMEOUT_S } = {}) {
+  constructor({
+    command = "agy",
+    env = process.env,
+    maxToolTimeoutS = DEFAULT_MCP_TOOL_TIMEOUT_S,
+    maxToolOutputBytes = DEFAULT_MCP_MAX_OUTPUT_BYTES,
+  } = {}) {
     this.command = command;
     this.env = env;
     const cap = Number(maxToolTimeoutS);
     this.maxToolTimeoutS = Number.isFinite(cap) && cap > 0 ? cap : 0;
+    const outCap = Number(maxToolOutputBytes);
+    this.maxToolOutputBytes = Number.isFinite(outCap) && outCap > 0 ? Math.floor(outCap) : 0;
+    this._sentImageKeys = new Set();
+    this._sentImageNoticeKeys = new Set();
     this.child = null;
     this.bridge = null;
     this.agentDir = null;
@@ -737,6 +797,41 @@ export class AgyAcpSession {
     }
   }
 
+  collectUnseenImages(messages) {
+    const out = [];
+    for (const m of messages || []) {
+      if (m?.role !== "user" || !Array.isArray(m.content)) continue;
+      for (const b of m.content) {
+        if (b?.type === "image" && typeof b.data === "string" && b.data) {
+          const key = imageKey(b);
+          if (this._sentImageKeys.has(key)) continue;
+          this._sentImageKeys.add(key);
+          out.push({
+            data: b.data,
+            mimeType: b.mimeType || b.mime || "image/png",
+            ...(b.path ? { path: b.path } : {}),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  _collectUnseenImageNotices(messages) {
+    const out = [];
+    for (const m of messages || []) {
+      if (m?.role !== "user" || !Array.isArray(m.content)) continue;
+      for (const b of m.content) {
+        if (b?.type === "text" && typeof b.text === "string" && IMAGE_NOTICE_RE.test(b.text)) {
+          if (this._sentImageNoticeKeys.has(b.text)) continue;
+          this._sentImageNoticeKeys.add(b.text);
+          out.push(b.text);
+        }
+      }
+    }
+    return out;
+  }
+
   deliverToolResults(messages) {
     if (this.mcpFailed || this.closed || this.failed) return 0;
     const list = messages || [];
@@ -756,10 +851,13 @@ export class AgyAcpSession {
       this._onMcpTransportFailure("MCP client disconnected before tool result could be delivered");
       return 0;
     }
-    // The prompt is still running, so a message sent meanwhile can only reach the model with a tool result.
+    // The prompt is still running, so a message or image added meanwhile (via steer() or an edit to transcript.json)
+    // can only reach the model with a tool result.
     const steered = [];
     for (let i = list.length - 1; i >= 0 && list[i]?.role === "user"; i--) steered.unshift(messageText(list[i]));
     const note = steered.filter(Boolean).join("\n\n");
+    const unseenUserImages = ready.length > 0 ? this.collectUnseenImages(list) : [];
+    const unseenImageNotices = ready.length > 0 ? this._collectUnseenImageNotices(list) : [];
     let delivered = 0;
     const deliveredTexts = [];
     ready.forEach((m, i) => {
@@ -767,12 +865,32 @@ export class AgyAcpSession {
       if (!entry) return;
       this.parked.delete(m.tool_use_id);
       delivered += 1;
-      const text = String(m.content ?? "");
+      const isLast = i === ready.length - 1;
+      const rawText = String(m.content ?? "");
+      const images = normalizeImages(m.images);
+      const suffixParts = [];
+      if (isLast && unseenUserImages.length > 0) {
+        images.push(...unseenUserImages);
+        const paths = unseenUserImages.map((img) => img.path).filter(Boolean);
+        if (paths.length > 0) suffixParts.push(`[Attached image(s): ${paths.join(", ")}]`);
+      }
+      if (isLast && unseenImageNotices.length > 0) {
+        suffixParts.push(...unseenImageNotices);
+      }
+      if (isLast && note) {
+        suffixParts.push(`\n[New message from the user while you were working]\n${note}`);
+      }
+      const suffix = suffixParts.length > 0 ? `\n${suffixParts.join("\n")}` : "";
+      const isError = Boolean(m.is_error);
+      const text = !isError && this.maxToolOutputBytes > 0
+        ? clampMcpOutputBytes(rawText, suffix, this.maxToolOutputBytes, m.out_path || "")
+        : (suffix ? `${rawText}${suffix}` : rawText);
       // The whole delivered text: a failure phrase printed after 8,000 characters of bash output must still be seen.
       deliveredTexts.push(text);
       entry.resolve({
-        text: note && i === ready.length - 1 ? `${text}\n\n[New message from the user while you were working]\n${note}` : text,
-        isError: Boolean(m.is_error),
+        text,
+        ...(images.length > 0 ? { images } : {}),
+        isError,
       });
     });
     if (delivered > 0) {
@@ -802,7 +920,7 @@ export class AgyAcpSession {
     }
   }
 
-  beginPrompt(text, { signal, timeoutMs = 600_000 } = {}) {
+  beginPrompt(promptInput, { signal, timeoutMs = 600_000, images = [] } = {}) {
     if (this.promptInFlight || signal?.aborted) return;
     this.promptInFlight = true;
     // Drain any stale events left over from a cancelled turn
@@ -815,6 +933,13 @@ export class AgyAcpSession {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
+    const promptBlocks = Array.isArray(promptInput)
+      ? [...promptInput]
+      : [{ type: "text", text: String(promptInput ?? "") }];
+    for (const img of normalizeImages(images)) {
+      promptBlocks.push({ type: "image", data: img.data, mimeType: img.mimeType });
+    }
+
     const runPrompt = async () => {
       const delays = [250, 500, 1000, 1500];
       for (let attempt = 0; ; attempt++) {
@@ -822,7 +947,7 @@ export class AgyAcpSession {
         try {
           return await this._request("session/prompt", {
             sessionId: this.sessionId,
-            prompt: [{ type: "text", text }],
+            prompt: promptBlocks,
           }, {
             timeoutMs,
             idle: true,
@@ -949,12 +1074,19 @@ export class AgyAcpSession {
         if (ev.usage.contextWindow > 0) usage.contextWindow = ev.usage.contextWindow;
       } else if (ev.kind === "tool_use") {
         toolCalls.push({ type: "tool_use", id: ev.id, name: ev.name, input: ev.input });
-        // Drain any simultaneously-queued parallel tool calls before yielding back to Gauss
+        // Drain any simultaneously-queued parallel tool calls before yielding back to Gauss,
+        // preserving any interleaved non-tool events (such as usage updates) in order.
         await new Promise((r) => setTimeout(r, 15));
-        while (this.events.items.length > 0 && this.events.items[0].kind === "tool_use") {
-          const next = this.events.items.shift();
-          toolCalls.push({ type: "tool_use", id: next.id, name: next.name, input: next.input });
+        if (signal?.aborted) throw new Error("Aborted");
+        const rest = [];
+        for (const queued of this.events.items.splice(0)) {
+          if (queued.kind === "tool_use") {
+            toolCalls.push({ type: "tool_use", id: queued.id, name: queued.name, input: queued.input });
+          } else {
+            rest.push(queued);
+          }
         }
+        this.events.items.unshift(...rest);
         const content = [];
         if (thinking) content.push({ type: "thinking", thinking });
         if (text) content.push({ type: "text", text });

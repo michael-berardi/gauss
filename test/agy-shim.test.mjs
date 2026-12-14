@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMcpBridge } from "../src/providers/agy/mcp-bridge.js";
 import { AgyAcpSession } from "../src/providers/agy/acp-session.js";
-import { createAgyProvider } from "../src/providers/agy/index.js";
+import { createAgyProvider, DEFAULT_AGY_MCP_MAX_OUTPUT_BYTES } from "../src/providers/agy/index.js";
+import { formatToolOutput } from "../src/tool-bash.js";
+import { headUtf8Bytes, tailUtf8Bytes } from "../src/text.js";
 import { GaussAgent } from "../src/agent.js";
 import { parseArgs } from "../src/cli.js";
 import { BASH_TOOL } from "../src/prompt.js";
@@ -618,4 +620,182 @@ for await (const line of rl) {
     await agent.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("UTF-8 byte-bounded truncation keeps MCP tool output below agy 10 KiB spill threshold and well-formed", () => {
+  // Multi-byte emoji + CJK must never split surrogate pairs or exceed maxBytes
+  const emoji = "🔥".repeat(4000);
+  const formatted = formatToolOutput(emoji, { maxChars: 12000, maxBytes: 9600, outPath: "/tmp/out/t001_c0.txt", exitCode: 0, durationMs: 12 });
+  assert.ok(formatted.isWellFormed(), "output must remain well-formed UTF-16");
+  assert.ok(Buffer.byteLength(formatted, "utf8") <= 9600, `expected <= 9600 bytes, got ${Buffer.byteLength(formatted, "utf8")}`);
+  assert.match(formatted, /chars omitted · full output/);
+  assert.match(formatted, /\/tmp\/out\/t001_c0\.txt/);
+
+  // Non-zero exit footer is included inside the byte budget
+  const errOut = formatToolOutput("x".repeat(30000), { maxChars: 12000, maxBytes: 9600, outPath: "/tmp/err.txt", exitCode: 1, durationMs: 250 });
+  assert.ok(Buffer.byteLength(errOut, "utf8") <= 9600);
+  assert.match(errOut, /\[exit 1 · 0\.25s\]$/);
+
+  // headUtf8Bytes / tailUtf8Bytes respect code points
+  const sample = "a🙂b漢字c";
+  assert.ok(headUtf8Bytes(sample, 4).isWellFormed());
+  assert.ok(tailUtf8Bytes(sample, 4).isWellFormed());
+  assert.ok(Buffer.byteLength(headUtf8Bytes(sample, 4), "utf8") <= 4);
+  assert.ok(Buffer.byteLength(tailUtf8Bytes(sample, 4), "utf8") <= 4);
+
+  // Provider cap defaults and overrides
+  assert.equal(createAgyProvider({ env: {} }).maxToolOutputBytes, DEFAULT_AGY_MCP_MAX_OUTPUT_BYTES);
+  assert.ok(DEFAULT_AGY_MCP_MAX_OUTPUT_BYTES < 10240);
+  assert.equal(createAgyProvider({ maxToolOutputBytes: 7500, env: {} }).maxToolOutputBytes, 7500);
+  assert.equal(createAgyProvider({ env: { GAUSS_AGY_MAX_OUTPUT_BYTES: "8100" } }).maxToolOutputBytes, 8100);
+  assert.equal(createAgyProvider({ maxToolOutputBytes: 0, env: {} }).maxToolOutputBytes, 0);
+  assert.equal(createAgyProvider({ transport: "headless", env: {} }).maxToolOutputBytes, 0);
+});
+
+test("Antigravity ACP caps bash output below 10 KiB, advertises timeout_s ceiling, and delivers images via prompt, MCP, and edited transcript.json", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-img-cap-"));
+  const fakeAgy = join(dir, "fake-agy.mjs");
+  const imgFile = join(dir, "sample.png");
+  // Minimal valid 1x1 PNG header + bytes
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  writeFileSync(imgFile, pngBytes);
+  const captureFile = join(dir, "capture.json");
+
+  writeFileSync(fakeAgy, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { writeFileSync } from "node:fs";
+const rl = createInterface({ input: process.stdin });
+let mcp = null;
+const capture = { prompts: [], toolsList: null, mcpResponses: [] };
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, promptCapabilities: { image: true } } } });
+  } else if (msg.method === "session/new") {
+    mcp = msg.params.mcpServers[0];
+    const headers = { "content-type": "application/json" };
+    for (const h of mcp.headers || []) headers[h.name] = h.value;
+    const lr = await fetch(mcp.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+    capture.toolsList = (await lr.json()).result;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-img-1", configOptions: [{ id: "model", category: "model", currentValue: "test-agy-model", options: [{ value: "test-agy-model" }] }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    capture.prompts.push(msg.params.prompt);
+    const headers = { "content-type": "application/json" };
+    for (const h of mcp.headers || []) headers[h.name] = h.value;
+    if (capture.prompts.length === 1) {
+      // 1. Run a bash command producing >20 KiB of UTF-8 output (must be capped < 10240B)
+      const r1 = await fetch(mcp.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "bash", arguments: { command: "python3 -c 'print(\\"HEAD\\"); print(\\"é\\" * 12000); print(\\"TAIL\\")'" } } }),
+      });
+      capture.mcpResponses.push(await r1.json());
+
+      // 2. Edit $GAUSS_TRANSCRIPT to add an image block to message 0 (exactly as the system prompt instructs)
+      const pyEdit = \`python3 -c 'import json, os; p = os.environ["GAUSS_TRANSCRIPT"]; d = json.load(open(p)); d["messages"][0]["content"].append({"type":"image","path":"${imgFile}"}); json.dump(d, open(p, "w"))'\`;
+      const r2 = await fetch(mcp.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "bash", arguments: { command: pyEdit } } }),
+      });
+      capture.mcpResponses.push(await r2.json());
+
+      // 3. Subsequent bash call must NOT re-deliver the already-delivered image
+      const r3 = await fetch(mcp.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "bash", arguments: { command: "echo after-image" } } }),
+      });
+      capture.mcpResponses.push(await r3.json());
+    }
+    writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(capture));
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-img-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+}
+`);
+  chmodSync(fakeAgy, 0o755);
+
+  const provider = createAgyProvider({ command: fakeAgy, transport: "acp" });
+  const agent = new GaussAgent({ provider, model: "test-agy-model", cwd: dir, sessionDir: join(dir, "s1") });
+  try {
+    const res = await agent.runTurn("inspect initial image", {
+      images: [{ type: "image", mime: "image/png", data: pngBytes.toString("base64"), path: "/tmp/initial.png" }],
+    });
+    assert.equal(res.text, "ok");
+    const { readFileSync: readFs } = await import("node:fs");
+    const cap = JSON.parse(readFs(captureFile, "utf8"));
+
+    // 1. tools/list advertised bash timeout_s maximum = 170 without mutating BASH_TOOL
+    const bashSchema = cap.toolsList.tools.find((t) => t.name === "bash");
+    assert.equal(bashSchema.inputSchema.properties.timeout_s.maximum, 170);
+    assert.match(bashSchema.inputSchema.properties.timeout_s.description, /1\.\.170/);
+    assert.equal(BASH_TOOL.parameters.properties.timeout_s.maximum, undefined);
+
+    // 2. session/prompt received initial user image block natively
+    assert.equal(cap.prompts.length, 1);
+    assert.ok(cap.prompts[0].some((b) => b.type === "image" && b.mimeType === "image/png" && b.data === pngBytes.toString("base64")));
+
+    // 3. Large UTF-8 bash output arrived strictly <= DEFAULT_AGY_MCP_MAX_OUTPUT_BYTES (< 10240B) with head, tail, outPath, and meter
+    const bigText = cap.mcpResponses[0].result.content[0].text;
+    assert.ok(Buffer.byteLength(bigText, "utf8") <= DEFAULT_AGY_MCP_MAX_OUTPUT_BYTES, `got ${Buffer.byteLength(bigText, "utf8")}B`);
+    assert.ok(bigText.includes("HEAD"));
+    assert.ok(bigText.includes("TAIL"));
+    assert.match(bigText, /chars omitted · full output/);
+    assert.match(bigText, /\[meter t1/);
+
+    // 4. Edited transcript.json image was delivered inline via MCP tools/call result.content on step 2
+    const editContent = cap.mcpResponses[1].result.content;
+    const imgBlock = editContent.find((b) => b.type === "image");
+    assert.ok(imgBlock, "expected MCP image block from edited transcript.json");
+    assert.equal(imgBlock.mimeType, "image/png");
+    assert.equal(imgBlock.data, pngBytes.toString("base64"));
+
+    // 5. Step 3 did NOT duplicate the image
+    assert.equal(cap.mcpResponses[2].result.content.some((b) => b.type === "image"), false);
+  } finally {
+    await agent.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AgyAcpSession.nextStep coalesces queued tool_use events across interleaved usage events", async () => {
+  const s = new AgyAcpSession({ command: "agy" });
+  s.events.push({ kind: "tool_use", id: "t1", name: "bash", input: { command: "echo 1" } });
+  s.events.push({ kind: "usage", usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 5, reasoning: 0, contextTokens: 10, contextWindow: 1000 } });
+  s.events.push({ kind: "tool_use", id: "t2", name: "bash", input: { command: "echo 2" } });
+  s.events.push({ kind: "text", text: "after" });
+
+  const step = await s.nextStep();
+  const calls = step.content.filter((b) => b.type === "tool_use");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map((c) => c.id), ["t1", "t2"]);
+  // Interleaved non-tool events were preserved in order
+  assert.deepEqual(s.events.items.map((e) => e.kind), ["usage", "text"]);
+});
+
+test("AgyAcpSession.deliverToolResults clamps oversized non-error custom tool outputs while preserving steered user note", async () => {
+  const s = new AgyAcpSession({ command: "agy", maxToolOutputBytes: 2000 });
+  let delivered = null;
+  s.parked.set("tc-big", {
+    name: "custom_read",
+    resolve: (v) => { delivered = v; },
+    reject: () => {},
+  });
+  const count = s.deliverToolResults([
+    { role: "tool", tool_use_id: "tc-big", name: "custom_read", content: "A".repeat(5000), is_error: false, out_path: "/tmp/big.txt" },
+    { role: "user", content: [{ type: "text", text: "STEER_NOTE_KEEP" }] },
+  ]);
+  assert.equal(count, 1);
+  assert.ok(delivered);
+  assert.ok(Buffer.byteLength(delivered.text, "utf8") <= 2000, `got ${Buffer.byteLength(delivered.text, "utf8")}B`);
+  assert.ok(delivered.text.includes("STEER_NOTE_KEEP"), "steered user message must be preserved");
+  assert.ok(delivered.text.includes("/tmp/big.txt"), "saved output path must be preserved");
 });

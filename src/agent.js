@@ -401,6 +401,10 @@ export class GaussAgent {
 
   _bashOptions(signal, toolUseId = "", provider = this.provider) {
     const maxTimeoutS = Number(provider?.maxToolTimeoutS || 0);
+    const providerMaxOutputBytes = Number(provider?.maxToolOutputBytes || 0);
+    const maxOutputBytes = providerMaxOutputBytes > 0
+      ? Math.max(512, Math.floor(providerMaxOutputBytes) - (this.meter ? 160 : 0))
+      : 0;
     const deadlineAt = toolUseId && typeof provider?.getToolDeadline === "function"
       ? Number(provider.getToolDeadline(toolUseId) || 0)
       : 0;
@@ -412,6 +416,7 @@ export class GaussAgent {
       ...(maxTimeoutS > 0 ? { maxTimeoutS } : {}),
       ...(deadlineAt > 0 ? { deadlineAt } : {}),
       maxOutputChars: this.maxOutputChars,
+      ...(maxOutputBytes > 0 ? { maxOutputBytes } : {}),
       sessionDir: this.sessionDir,
       transcriptPath: this.transcript.file,
       env: this.env,
@@ -424,6 +429,7 @@ export class GaussAgent {
     // Host tools that run their own commands (a bash tool outside Gauss) get the provider's single-call deadline here,
     // so they can clamp the call the same way the built-in bash does.
     const maxToolTimeoutS = Number(provider?.maxToolTimeoutS || 0);
+    const maxToolOutputBytes = Number(provider?.maxToolOutputBytes || 0);
     const deadlineAt = tc.id && typeof provider?.getToolDeadline === "function"
       ? Number(provider.getToolDeadline(tc.id) || 0)
       : 0;
@@ -434,6 +440,7 @@ export class GaussAgent {
       sessionDir: this.sessionDir,
       signal,
       ...(maxToolTimeoutS > 0 ? { maxToolTimeoutS } : {}),
+      ...(maxToolOutputBytes > 0 ? { maxToolOutputBytes } : {}),
       ...(deadlineAt > 0 ? { deadlineAt } : {}),
     };
 
@@ -863,11 +870,28 @@ export class GaussAgent {
 
         this.onEvent({ type: "turn_start", turn: this.usage.turns + 1, step, model: stepModel, provider: lastProvider });
 
-        const toolSchemas = (stepTools || []).map((t) => ({
-          name: t.name,
-          description: t.description || "",
-          parameters: t.parameters || { type: "object", properties: {} },
-        }));
+        const stepMaxToolTimeoutS = Number(stepProvider?.maxToolTimeoutS || 0);
+        const toolSchemas = (stepTools || []).map((t) => {
+          let parameters = t.parameters || { type: "object", properties: {} };
+          if (stepMaxToolTimeoutS > 0 && t.name === "bash" && parameters?.properties?.timeout_s) {
+            parameters = {
+              ...parameters,
+              properties: {
+                ...parameters.properties,
+                timeout_s: {
+                  ...parameters.properties.timeout_s,
+                  maximum: stepMaxToolTimeoutS,
+                  description: `Optional timeout in seconds (1..${stepMaxToolTimeoutS}; run longer jobs detached)`,
+                },
+              },
+            };
+          }
+          return {
+            name: t.name,
+            description: t.description || "",
+            parameters,
+          };
+        });
 
         let response;
         try {

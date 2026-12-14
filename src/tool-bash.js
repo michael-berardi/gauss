@@ -5,7 +5,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { binDirPath } from "./config.js";
-import { headChars, tailChars } from "./text.js";
+import { headChars, headUtf8Bytes, tailChars, tailUtf8Bytes } from "./text.js";
 
 const DEFAULT_TIMEOUT_S = 120;
 const MIN_TIMEOUT_S = 1;
@@ -25,48 +25,77 @@ const DISK_BUFFER_BYTES = 4 * 1024 * 1024;
  * - Small output returned verbatim.
  * - Large output shows 60% head + 40% tail + exact total bytes/lines + saved path.
  */
-export function formatToolOutput(rawText, { maxChars = DEFAULT_MAX_OUTPUT_CHARS, outPath = "", exitCode = 0, timedOut = false, timeoutS = 0, durationMs = 0 } = {}) {
+export function formatToolOutput(rawText, { maxChars = DEFAULT_MAX_OUTPUT_CHARS, maxBytes = 0, outPath = "", exitCode = 0, timedOut = false, timeoutS = 0, durationMs = 0 } = {}) {
   const cleaned = String(rawText ?? "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
   const totalBytes = Buffer.byteLength(cleaned, "utf8");
   const totalLines = cleaned ? cleaned.split("\n").length : 0;
 
-  let body = cleaned;
-  if (cleaned.length > maxChars) {
-    const headBudget = Math.floor(maxChars * 0.6);
-    const tailBudget = Math.max(0, maxChars - headBudget - 120);
-    const head = headChars(cleaned, headBudget);
-    const tail = tailChars(cleaned, tailBudget);
-    const omitted = cleaned.length - head.length - tail.length;
-    const saved = outPath ? ` · full output (${totalLines} lines, ${totalBytes}B): ${outPath}` : "";
-    body = `${head}\n... [${omitted} chars omitted${saved}] ...\n${tail}`;
+  const secs = (durationMs / 1000).toFixed(2);
+  let footer = "";
+  if (timedOut) {
+    footer = `[timeout ${timeoutS}s · killed · ${secs}s${outPath ? ` · ${outPath}` : ""}]`;
+  } else if (exitCode !== 0) {
+    footer = `[exit ${exitCode} · ${secs}s]`;
   }
 
-  const secs = (durationMs / 1000).toFixed(2);
-  if (timedOut) {
-    const footer = `[timeout ${timeoutS}s · killed · ${secs}s${outPath ? ` · ${outPath}` : ""}]`;
-    return body ? `${body}\n${footer}` : footer;
+  const byteCap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
+  const footerBytes = footer ? Buffer.byteLength(footer, "utf8") + 1 : 0;
+  const bodyMaxBytes = byteCap > 0 ? Math.max(0, byteCap - footerBytes) : 0;
+
+  let body = cleaned;
+  if (cleaned.length > maxChars || (byteCap > 0 && totalBytes > bodyMaxBytes)) {
+    const saved = outPath ? ` · full output (${totalLines} lines, ${totalBytes}B): ${outPath}` : "";
+    const headCharBudget = Math.floor(maxChars * 0.6);
+    const tailCharBudget = Math.max(0, maxChars - headCharBudget - 120);
+    if (byteCap > 0) {
+      const markerMaxBytes = Buffer.byteLength(`\n... [${cleaned.length} chars omitted${saved}] ...\n`, "utf8");
+      const availBytes = Math.max(0, bodyMaxBytes - markerMaxBytes);
+      if (availBytes > 0) {
+        const headByteBudget = Math.floor(availBytes * 0.6);
+        const tailByteBudget = Math.max(0, availBytes - headByteBudget);
+        const head = headUtf8Bytes(headChars(cleaned, headCharBudget), headByteBudget);
+        let tail = tailUtf8Bytes(tailChars(cleaned, tailCharBudget), tailByteBudget);
+        if (head.length + tail.length >= cleaned.length) {
+          tail = tailChars(tail, Math.max(0, cleaned.length - head.length - 1));
+        }
+        const omitted = Math.max(0, cleaned.length - head.length - tail.length);
+        body = `${head}\n... [${omitted} chars omitted${saved}] ...\n${tail}`;
+      } else {
+        body = headUtf8Bytes(`... [${cleaned.length} chars omitted${saved}] ...`, bodyMaxBytes);
+      }
+    } else {
+      const head = headChars(cleaned, headCharBudget);
+      const tail = tailChars(cleaned, tailCharBudget);
+      const omitted = cleaned.length - head.length - tail.length;
+      body = `${head}\n... [${omitted} chars omitted${saved}] ...\n${tail}`;
+    }
   }
-  if (exitCode !== 0) {
-    const footer = `[exit ${exitCode} · ${secs}s]`;
-    return body ? `${body}\n${footer}` : footer;
-  }
+
+  if (footer) return body ? `${body}\n${footer}` : footer;
   // Exit 0: zero-noise when output is non-empty; crisp confirmation when silent.
   return body || "[exit 0]";
 }
 
-/** Output too large to load: its two ends, read straight from the file, within `maxChars`. */
-function readEnds(file, size, maxChars) {
+/** Output too large to load: its two ends, read straight from the file, within `maxChars` / `maxBytes`. */
+function readEnds(file, size, maxChars, maxBytes = 0) {
   const marker = `\n... [${size} bytes total, middle omitted · full output: ${file}] ...\n`;
+  const byteCap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
   const headBudget = Math.floor(maxChars * 0.6);
   const tailBudget = Math.max(0, maxChars - headBudget - marker.length);
+  const availBytes = byteCap > 0 ? Math.max(0, byteCap - Buffer.byteLength(marker, "utf8")) : 0;
+  const headByteBudget = byteCap > 0 ? Math.floor(availBytes * 0.6) : 0;
+  const tailByteBudget = byteCap > 0 ? Math.max(0, availBytes - headByteBudget) : 0;
   const fd = openSync(file, "r");
   try {
     const read = (bytes, at) => {
       const buf = Buffer.alloc(Math.min(bytes, size));
       return buf.subarray(0, readSync(fd, buf, 0, buf.length, at)).toString("utf8");
     };
-    const tail = tailBudget > 0 ? read(tailBudget * 4, Math.max(0, size - tailBudget * 4)).replace(/\n+$/, "") : "";
-    return `${headChars(read(headBudget * 4, 0), headBudget)}${marker}${tailChars(tail, tailBudget)}`;
+    const rawHead = read(headBudget * 4, 0);
+    const rawTail = tailBudget > 0 ? read(tailBudget * 4, Math.max(0, size - tailBudget * 4)).replace(/\n+$/, "") : "";
+    const head = byteCap > 0 ? headUtf8Bytes(headChars(rawHead, headBudget), headByteBudget) : headChars(rawHead, headBudget);
+    const tail = byteCap > 0 ? tailUtf8Bytes(tailChars(rawTail, tailBudget), tailByteBudget) : tailChars(rawTail, tailBudget);
+    return `${head}${marker}${tail}`;
   } finally {
     closeSync(fd);
   }
@@ -137,6 +166,7 @@ async function runBash(args, {
   maxTimeoutS = 0,
   deadlineAt = 0,
   maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS,
+  maxOutputBytes = 0,
   sessionDir = "",
   transcriptPath = "",
   env = process.env,
@@ -306,24 +336,32 @@ async function runBash(args, {
           return;
         }
         let raw = "";
+        const exitCode = code ?? (timedOut ? 124 : 1);
+        const extraLines = [];
+        if (timedOut && clampedByCap) {
+          extraLines.push(formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS: timeoutS, requestedTimeoutS }));
+        }
+        if (held && !timedOut) {
+          extraLines.push(`[a background process is still running${outPath ? `; its further output goes to ${outPath}` : ""}]`);
+        }
+        const extraSuffix = extraLines.length ? `\n${extraLines.join("\n")}` : "";
+        const byteCap = Number.isFinite(maxOutputBytes) && maxOutputBytes > 0
+          ? Math.max(256, Math.floor(maxOutputBytes) - Buffer.byteLength(extraSuffix, "utf8"))
+          : 0;
         if (errMsg) {
           raw = errMsg;
         } else if (outPath) {
           try {
             const st = statSync(outPath);
-            raw = st.size <= MAX_DISK_READ_BYTES ? readFileSync(outPath, "utf8") : readEnds(outPath, st.size, maxOutputChars);
+            raw = st.size <= MAX_DISK_READ_BYTES ? readFileSync(outPath, "utf8") : readEnds(outPath, st.size, maxOutputChars, byteCap);
           } catch (err) {
             raw = `[the output could not be read back: ${err.message}]`;
           }
         } else {
           raw = Buffer.concat(chunks).toString("utf8");
         }
-        const exitCode = code ?? (timedOut ? 124 : 1);
-        let output = formatToolOutput(raw, { maxChars: maxOutputChars, outPath, exitCode, timedOut, timeoutS, durationMs });
-        if (timedOut && clampedByCap) {
-          output += `\n${formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS: timeoutS, requestedTimeoutS })}`;
-        }
-        if (held && !timedOut) output += `\n[a background process is still running${outPath ? `; its further output goes to ${outPath}` : ""}]`;
+        let output = formatToolOutput(raw, { maxChars: maxOutputChars, maxBytes: byteCap, outPath, exitCode, timedOut, timeoutS, durationMs });
+        if (extraSuffix) output += extraSuffix;
         resolve({ output, exitCode, timedOut, durationMs, outPath, isError: exitCode !== 0 || timedOut });
       };
 

@@ -2,6 +2,14 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.9.1] - 2026-12-13
+
+### Fixed
+- **Antigravity ACP 10 KiB MCP output spill / double-truncation**: Capped non-error Antigravity ACP tool output to `9,800` UTF-8 bytes (`DEFAULT_AGY_MCP_MAX_OUTPUT_BYTES`, configurable via `maxToolOutputBytes` / `GAUSS_AGY_MAX_OUTPUT_BYTES`) with UTF-8 code-point-safe head+tail truncation (`headUtf8Bytes` / `tailUtf8Bytes` in `src/text.js`, `maxBytes` / `maxOutputBytes` in `src/tool-bash.js`, and a safety clamp in `AgyAcpSession.deliverToolResults`). Tool outputs now stay below `agy`'s 10,240-byte spill-to-disk threshold so head, tail, saved output path, and `[meter ...]` arrive inline instead of being replaced with `The output was large and was saved to: ...`.
+- **Antigravity ACP image delivery**: Forwarded images natively on Antigravity ACP in both `session/prompt` (`runTurn(text, { images })`) and MCP `tools/call` responses (`mcp-bridge.js`, `deliverToolResults`), including custom-tool images, steered images, and images added mid-turn by editing `$GAUSS_TRANSCRIPT` (`{"type":"image","path":"..."}`) without resetting the ACP session or busting prompt cache. Missing/unreadable image notices from edited transcripts are also surfaced immediately.
+- **Antigravity ACP `bash` `timeout_s` schema ceiling**: Advertised the provider's effective `maxToolTimeoutS` (`maximum: 170` and detached-job guidance) on the `bash` tool schema sent to the model so it does not request 180–300 s blocking calls that get killed at the 170 s MCP bridge deadline.
+- **Antigravity ACP parallel `tool_use` coalescing**: Drained all queued `tool_use` events in `AgyAcpSession.nextStep` even when interleaved with `usage` or other non-tool events, preserving non-tool events in order.
+
 ## [0.9.0] - 2026-12-13
 
 ### Added
