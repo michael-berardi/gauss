@@ -19,7 +19,7 @@ export const USAP_DISPATCH_SCHEMA = Object.freeze({
       goal: { type: "string", description: "Shared goal for this parallel worker group" },
       tasks: {
         type: "array",
-        description: "Independent tasks to run in parallel",
+        description: "Independent tasks to run in parallel (objects with label & task, or non-empty task strings). If an MCP bridge strips nested array objects, pass tasksJson instead.",
         items: {
           type: "object",
           properties: {
@@ -36,10 +36,14 @@ export const USAP_DISPATCH_SCHEMA = Object.freeze({
           required: ["label", "task"],
         },
       },
+      tasksJson: {
+        type: "string",
+        description: "Optional JSON-encoded array of task objects (fallback when a tool bridge drops nested array objects)",
+      },
       background: { type: "boolean", description: "Return immediately with runId and poll via usap_hub (default false)" },
       maxConcurrency: { type: "integer", description: "Max parallel workers (default 4, max 6)" },
     },
-    required: ["goal", "tasks"],
+    required: ["goal"],
     additionalProperties: false,
   },
 });
@@ -135,20 +139,24 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
 
     let childAgent = null;
     try {
+      const taskObj = worker.task && typeof worker.task === "object" ? worker.task : null;
+      if (!taskObj || !String(taskObj.task || "").trim()) {
+        throw new Error("invalid worker task payload (expected { label, task })");
+      }
       const defaults = getDefaults?.() || {};
-      const cwd = worker.task.cwd ? resolve(defaults.cwd || process.cwd(), worker.task.cwd) : (defaults.cwd || process.cwd());
-      const tools = worker.task.allowBash === false ? [] : [BASH_TOOL];
+      const cwd = taskObj.cwd ? resolve(defaults.cwd || process.cwd(), taskObj.cwd) : (defaults.cwd || process.cwd());
+      const tools = taskObj.allowBash === false ? [] : [BASH_TOOL];
       childAgent = await createAgent({
         cwd,
         model: worker.model,
         effort: worker.effort,
         tools,
-        maxTurns: Math.max(1, Math.min(48, Number(worker.task.maxTurns || 24))),
+        maxTurns: Math.max(1, Math.min(48, Number(taskObj.maxTurns || 24))),
         persistSession: false,
         finishGuard: false,
         meter: false,
       });
-      const res = await childAgent.runTurn(buildWorkerBrief(run.goal, worker.task), { signal: run.abort.signal });
+      const res = await childAgent.runTurn(buildWorkerBrief(run.goal, taskObj), { signal: run.abort.signal });
       if (run.abort.signal.aborted || res?.aborted) {
         worker.status = "cancelled";
       } else {
@@ -169,20 +177,102 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
     }
   }
 
+  function parseTasks(input) {
+    let raw = input?.tasks !== undefined ? input.tasks : input?.tasksJson;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) throw new Error("usap_subagents: `tasks` must be a non-empty array");
+      try {
+        raw = JSON.parse(trimmed);
+      } catch (err) {
+        throw new Error(`usap_subagents: invalid JSON in tasks/tasksJson: ${err?.message || err}`);
+      }
+    }
+    if (!Array.isArray(raw) || raw.length === 0) {
+      throw new Error("usap_subagents: `tasks` must be a non-empty array of { label, task, ... } objects (or pass `tasksJson` as a JSON-encoded array string)");
+    }
+
+    const normalized = [];
+    const badEntries = [];
+    const missingTask = [];
+
+    for (let idx = 0; idx < raw.length; idx++) {
+      let item = raw[idx];
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (!trimmed) {
+          badEntries.push(idx);
+          continue;
+        }
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) item = parsed;
+            else item = { label: `worker-${idx + 1}`, task: trimmed };
+          } catch {
+            item = { label: `worker-${idx + 1}`, task: trimmed };
+          }
+        } else {
+          item = { label: `worker-${idx + 1}`, task: trimmed };
+        }
+      }
+
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        badEntries.push(idx);
+        continue;
+      }
+
+      const taskText = String(item.task ?? item.prompt ?? item.brief ?? item.description ?? "").trim();
+      if (!taskText) {
+        missingTask.push(idx);
+        continue;
+      }
+
+      const label = String(item.label || item.name || item.id || `worker-${idx + 1}`).trim();
+      normalized.push({
+        ...item,
+        label,
+        task: taskText,
+      });
+    }
+
+    if (badEntries.length > 0) {
+      throw new Error(
+        `usap_subagents: \`tasks\` contains ${badEntries.length} null/invalid entry(s) (indices: ${badEntries.join(", ")}). `
+        + `Each entry must be { label, task, ... } or a non-empty task string. `
+        + `If your MCP bridge dropped nested objects from the array, pass \`tasksJson\` as a JSON-encoded string (e.g. tasksJson: "[{\"label\":\"w1\",\"task\":\"...\"}]").`,
+      );
+    }
+    if (missingTask.length > 0) {
+      throw new Error(`usap_subagents: task entry(s) at index ${missingTask.join(", ")} are missing a non-empty \`task\` brief.`);
+    }
+    return normalized;
+  }
+
+  function remainingToolBudgetMs(ctx, marginMs = 8_000) {
+    const deadlineAt = Number(ctx?.deadlineAt || 0);
+    if (Number.isFinite(deadlineAt) && deadlineAt > 0) {
+      return Math.max(250, Math.floor(deadlineAt - Date.now() - marginMs));
+    }
+    const maxTimeoutS = Number(ctx?.maxToolTimeoutS || 0);
+    if (Number.isFinite(maxTimeoutS) && maxTimeoutS > 0) {
+      return Math.max(250, Math.floor(maxTimeoutS * 1000 - marginMs));
+    }
+    return 0;
+  }
+
   function startRun(input, parentSignal) {
     const goal = String(input?.goal || "").trim();
     if (!goal) throw new Error("usap_subagents: `goal` is required");
-    if (!Array.isArray(input?.tasks) || input.tasks.length === 0) {
-      throw new Error("usap_subagents: `tasks` must be a non-empty array");
-    }
+    const tasks = parseTasks(input);
     const defaults = getDefaults?.() || {};
     const runId = `usap-${randomBytes(4).toString("hex")}`;
     const abort = new AbortController();
-    const workers = input.tasks.map((t, idx) => ({
-      label: String(t?.label || `worker-${idx + 1}`).trim(),
+    const workers = tasks.map((t, idx) => ({
+      label: String(t.label || `worker-${idx + 1}`).trim(),
       task: t,
-      model: String(t?.model || defaults.model || ""),
-      effort: t?.effort !== undefined ? String(t.effort) : (defaults.effort || ""),
+      model: String(t.model || defaults.model || ""),
+      effort: t.effort !== undefined ? String(t.effort) : (defaults.effort || ""),
       status: "queued",
       startedAt: 0,
       endedAt: 0,
@@ -190,12 +280,24 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
       error: "",
     }));
     const concurrency = Math.max(1, Math.min(6, Number(input?.maxConcurrency || 4), workers.length));
-    const run = { runId, goal, state: "running", workers, abort, createdAt: Date.now(), promise: null };
+    const onParentAbort = () => abort.abort(new Error("Parent turn aborted"));
+    const detachParentAbort = () => {
+      parentSignal?.removeEventListener?.("abort", onParentAbort);
+    };
+    const run = {
+      runId,
+      goal,
+      state: "running",
+      workers,
+      abort,
+      createdAt: Date.now(),
+      promise: null,
+      detachParentAbort,
+    };
     runs.set(runId, run);
     notify();
 
     // Link foreground cancellation to parent signal
-    const onParentAbort = () => abort.abort(new Error("Parent turn aborted"));
     if (!input?.background && parentSignal) {
       if (parentSignal.aborted) onParentAbort();
       else parentSignal.addEventListener("abort", onParentAbort, { once: true });
@@ -209,7 +311,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
       }
     });
     run.promise = Promise.all(pool).finally(() => {
-      parentSignal?.removeEventListener?.("abort", onParentAbort);
+      detachParentAbort();
       const anyFailed = run.workers.some((w) => w.status === "failed");
       const allCancelled = run.workers.every((w) => w.status === "cancelled");
       run.state = allCancelled ? "cancelled" : anyFailed ? "failed" : "done";
@@ -220,7 +322,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
 
   const dispatchTool = {
     ...USAP_DISPATCH_SCHEMA,
-    async execute(_id, input, signal) {
+    async execute(_id, input, signal, ctx) {
       try {
         const run = startRun(input, signal);
         if (input?.background) {
@@ -229,7 +331,31 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
             isError: false,
           };
         }
-        await run.promise;
+        const budgetMs = remainingToolBudgetMs(ctx);
+        if (budgetMs > 0) {
+          let timer;
+          let timedOut = false;
+          await Promise.race([
+            run.promise,
+            new Promise((r) => {
+              timer = setTimeout(() => { timedOut = true; r(); }, budgetMs);
+              timer.unref?.();
+            }),
+          ]);
+          clearTimeout(timer);
+          if (timedOut && run.state === "running") {
+            run.detachParentAbort?.();
+            return {
+              output: [
+                formatRunSummary(run, false),
+                `Run ${run.runId} is still running (auto-detached before the tool deadline). Continue working or poll with usap_hub(action:"wait", runId:"${run.runId}", timeout_s:60).`,
+              ].join("\n\n"),
+              isError: false,
+            };
+          }
+        } else {
+          await run.promise;
+        }
         return {
           output: formatRunSummary(run, true),
           isError: run.state === "failed" && run.workers.every((w) => w.status === "failed"),
@@ -242,11 +368,14 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
 
   const hubTool = {
     ...USAP_HUB_SCHEMA,
-    async execute(_id, input, signal) {
-      const action = String(input?.action || "").toLowerCase();
+    async execute(_id, input, signal, ctx) {
+      const action = String(input?.action ?? input?.op ?? "").trim().toLowerCase();
       if (action === "list") {
         if (runs.size === 0) return { output: "(no subagent runs)", isError: false };
         return { output: [...runs.values()].map((r) => formatRunSummary(r, false)).join("\n\n"), isError: false };
+      }
+      if (action !== "status" && action !== "wait" && action !== "cancel") {
+        return { output: `usap_hub: unknown action "${action}". Valid actions: list, status, wait, cancel.`, isError: true };
       }
       const run = input?.runId ? runs.get(String(input.runId)) : [...runs.values()].at(-1);
       if (!run) return { output: `usap_hub: unknown runId "${String(input?.runId || "")}"`, isError: true };
@@ -259,19 +388,33 @@ export function createUsapManager({ createAgent, getDefaults, onChange } = {}) {
         return { output: formatRunSummary(run, true), isError: false };
       }
       if (action === "wait") {
-        const waitMs = Math.max(1, Math.min(120, Number(input?.timeout_s || 60))) * 1000;
+        let waitMs = Math.max(1, Math.min(120, Number(input?.timeout_s || 60))) * 1000;
+        const budgetMs = remainingToolBudgetMs(ctx);
+        if (budgetMs > 0) waitMs = Math.min(waitMs, budgetMs);
         let timer;
-        const onAbort = () => {};
-        const abortP = signal ? new Promise((r) => { if (signal.aborted) r(); else signal.addEventListener("abort", r, { once: true }); }) : new Promise(() => {});
-        await Promise.race([
-          run.promise,
-          new Promise((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); }),
-          abortP,
-        ]);
-        clearTimeout(timer);
+        let onAbort = null;
+        const abortP = signal
+          ? new Promise((r) => {
+              if (signal.aborted) r();
+              else {
+                onAbort = r;
+                signal.addEventListener("abort", onAbort, { once: true });
+              }
+            })
+          : new Promise(() => {});
+        try {
+          await Promise.race([
+            run.promise,
+            new Promise((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); }),
+            abortP,
+          ]);
+        } finally {
+          clearTimeout(timer);
+          if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+        }
         return { output: formatRunSummary(run, true), isError: false };
       }
-      return { output: `usap_hub: unknown action "${action}"`, isError: true };
+      return { output: `usap_hub: unknown action "${action}". Valid actions: list, status, wait, cancel.`, isError: true };
     },
   };
 

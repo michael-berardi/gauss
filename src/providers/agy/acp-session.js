@@ -120,7 +120,7 @@ mainAgent: true
 subagent: false
 commandExecutionPolicy: off
 ---
-You are operating inside the Gauss minimal agent harness. Use only \`call_mcp_tool\` for tools exposed by the ${MCP_SERVER_NAME} MCP server${toolNames.length ? ` (${toolNames.join(", ")})` : ""}. Do not call \`list_resources\`, \`read_resource\`, \`manage_task\`, or any native file, shell, browser, or subagent tool.${deadlineRule}
+You are operating inside the Gauss minimal agent harness. Use only \`call_mcp_tool\` for tools exposed by the ${MCP_SERVER_NAME} MCP server${toolNames.length ? ` (${toolNames.join(", ")}${toolNames.includes("load_tools") ? ", plus any tools loaded via load_tools" : ""})` : ""}. Do not call \`list_resources\`, \`read_resource\`, \`manage_task\`, or any native file, shell, browser, or subagent tool.${deadlineRule}
 `;
   const file = join(agentsDir, "agent.md");
   writeFileSync(file, agentMd, { mode: 0o600 });

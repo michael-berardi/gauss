@@ -326,6 +326,7 @@ export function finishVerdict(opts) {
     }
     if (open.length > MAX_LISTED) lines.push(`- ... and ${open.length - MAX_LISTED} more`);
     lines.push("A 'blocked' item counts as open unless its reason is a real external blocker (2FA, credential, payment/spend approval, legal sign-off).");
+    lines.push("Update completed items with todo (op: done|start|block|drop|view).");
   }
   if (phrases.length) {
     lines.push(`Your reply reports unfinished work instead of doing it: ${phrases.map((phrase) => `"${oneLine(phrase)}"`).join(", ")}.`);

@@ -524,9 +524,18 @@ export class GaussTui {
 
   _formatToolLabel({ name, command, args }) {
     if (command) return String(command);
-    if (name === "todo") return `todo ${args?.op || "view"}${args?.task ? ` "${oneLine(args.task).slice(0, 40)}"` : ""}`;
-    if (name === "usap_subagents") return `usap_subagents (${Array.isArray(args?.tasks) ? args.tasks.length : 0} tasks)`;
-    if (name === "usap_hub") return `usap_hub ${args?.action || "status"}${args?.runId ? ` ${args.runId}` : ""}`;
+    if (name === "todo") return `todo ${args?.op || args?.action || "view"}${args?.task ? ` "${oneLine(args.task).slice(0, 40)}"` : ""}`;
+    if (name === "usap_subagents") {
+      let count = Array.isArray(args?.tasks) ? args.tasks.length : 0;
+      if (!count && typeof (args?.tasks ?? args?.tasksJson) === "string") {
+        try {
+          const parsed = JSON.parse(args.tasks ?? args.tasksJson);
+          if (Array.isArray(parsed)) count = parsed.length;
+        } catch { /* ignore */ }
+      }
+      return `usap_subagents (${count} tasks)`;
+    }
+    if (name === "usap_hub") return `usap_hub ${args?.action || args?.op || "status"}${args?.runId ? ` ${args.runId}` : ""}`;
     if (name === "load_tools") return "load_tools";
     return String(name || "tool");
   }

@@ -220,6 +220,40 @@ export function todoCounts(state) {
   return { total, done, inProgress, blocked, open: total - done };
 }
 
+const TODO_VALID_OPS = ["init", "start", "done", "drop", "rm", "block", "unblock", "append", "view"];
+const TODO_OP_ALIASES = Object.freeze({
+  list: "view",
+  get: "view",
+  show: "view",
+  status: "view",
+  read: "view",
+  ls: "view",
+  complete: "done",
+  completed: "done",
+  finish: "done",
+  finished: "done",
+  add: "append",
+  remove: "rm",
+  delete: "rm",
+  del: "rm",
+});
+
+function resolveTodoOp(input) {
+  const raw = String(input?.op ?? input?.action ?? "").trim().toLowerCase();
+  if (!raw) {
+    const hasMutationArg = input && (
+      input.list !== undefined
+      || input.task !== undefined
+      || input.items !== undefined
+      || input.phase !== undefined
+      || input.reason !== undefined
+    );
+    if (!hasMutationArg) return { op: "view", raw: "" };
+    return { op: "", raw: "" };
+  }
+  return { op: TODO_OP_ALIASES[raw] || raw, raw };
+}
+
 export function applyTodoOp(state, input) {
   const next = {
     phases: (state?.phases || []).map((p) => ({
@@ -231,7 +265,7 @@ export function applyTodoOp(state, input) {
       })),
     })),
   };
-  const op = String(input?.op || "").trim().toLowerCase();
+  const { op, raw } = resolveTodoOp(input);
 
   switch (op) {
     case "view":
@@ -377,7 +411,7 @@ export function applyTodoOp(state, input) {
     }
 
     default:
-      throw new Error(`todo: unknown op "${op}"`);
+      throw new Error(`todo: unknown op "${raw}". Valid ops: ${TODO_VALID_OPS.join(", ")}.`);
   }
 }
 
@@ -406,8 +440,9 @@ export function createTodoTool({ getSessionDir, persistSession = true, onChange 
     async execute(_id, input) {
       try {
         const current = read();
+        const { op } = resolveTodoOp(input);
         const { state, output } = applyTodoOp(current, input);
-        if (String(input?.op || "").toLowerCase() !== "view") write(state);
+        if (op !== "view") write(state);
         else { try { onChange?.(state); } catch { /* ignore */ } }
         return { output, isError: false, details: { state } };
       } catch (err) {
