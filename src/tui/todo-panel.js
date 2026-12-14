@@ -1,4 +1,4 @@
-import { fitSegs, oneLine, segWidth, wrapSegs } from "./term.js";
+import { cut, fitSegs, oneLine, segWidth, strWidth, wrapSegs } from "./term.js";
 
 /**
  * Boxed, OMP-inspired pinned plan panel for the Gauss TUI (zero dependencies).
@@ -169,20 +169,33 @@ export function renderTodoPanelRows(state, columns, P = {}, options = {}) {
   const hiddenPhases = expanded ? 0 : phases.length - start - visiblePhases.length;
   let truncated = start > 0 || hiddenPhases > 0;
 
-  const detailRows = [];
+  const detailEntries = [];
   if (start > 0) {
-    detailRows.push(fitSegs([[`… ${plural(start, "earlier phase")}`, P.dim || ""]], inner, P.dim || ""));
+    detailEntries.push({
+      kind: "summary",
+      segs: fitSegs([[`… ${plural(start, "earlier phase")}`, P.dim || ""]], inner, P.dim || ""),
+    });
   }
 
   visiblePhases.forEach((phase, offset) => {
     const index = start + offset;
     const isActive = index === activePhase;
     const progress = phaseProgress(phase);
-    detailRows.push(fitSegs([
-      [`${index + 1}. `, P.dim || ""],
-      [phaseTitle(phase), isActive ? `${P.bold || ""}${P.accent || ""}` : (P.muted || "")],
-      [` · ${progress.done}/${progress.total}`, P.dim || ""],
-    ], inner, P.dim || ""));
+    const prefix = `${index + 1}. `;
+    const suffix = ` · ${progress.done}/${progress.total}`;
+    const rawTitle = phaseTitle(phase);
+    const titleBudget = inner - strWidth(prefix) - strWidth(suffix);
+    const fittedTitle = titleBudget >= 6 && strWidth(rawTitle) > titleBudget
+      ? cut(rawTitle, titleBudget)
+      : rawTitle;
+    detailEntries.push({
+      kind: "phase",
+      segs: fitSegs([
+        [prefix, P.dim || ""],
+        [fittedTitle, isActive ? `${P.bold || ""}${P.accent || ""}` : (P.muted || "")],
+        [suffix, P.dim || ""],
+      ], inner, P.dim || ""),
+    });
 
     const items = Array.isArray(phase?.items) ? phase.items : [];
     const selection = expanded
@@ -190,36 +203,64 @@ export function renderTodoPanelRows(state, columns, P = {}, options = {}) {
       : selectTasks(items, taskCap);
     if (selection.hiddenBefore > 0) {
       truncated = true;
-      detailRows.push(fitSegs([["  ", ""], [`… ${plural(selection.hiddenBefore, "earlier task")}`, P.dim || ""]], inner, P.dim || ""));
+      detailEntries.push({
+        kind: "summary",
+        segs: fitSegs([["  ", ""], [`… ${plural(selection.hiddenBefore, "earlier task")}`, P.dim || ""]], inner, P.dim || ""),
+      });
     }
     for (const item of selection.items) {
-      detailRows.push(...renderTaskRows(item, inner, P));
+      const taskRows = renderTaskRows(item, inner, P);
+      taskRows.forEach((row, rIdx) => {
+        detailEntries.push({ kind: rIdx === 0 ? "task-first" : "task-cont", segs: row });
+      });
     }
     if (selection.hiddenAfter > 0) {
       truncated = true;
-      detailRows.push(fitSegs([["  ", ""], [`… ${plural(selection.hiddenAfter, "more task")}`, P.dim || ""]], inner, P.dim || ""));
+      detailEntries.push({
+        kind: "summary",
+        segs: fitSegs([["  ", ""], [`… ${plural(selection.hiddenAfter, "more task")}`, P.dim || ""]], inner, P.dim || ""),
+      });
     }
   });
 
   if (hiddenPhases > 0) {
-    detailRows.push(fitSegs([[`… ${plural(hiddenPhases, "more phase")}`, P.dim || ""]], inner, P.dim || ""));
+    detailEntries.push({
+      kind: "summary",
+      segs: fitSegs([[`… ${plural(hiddenPhases, "more phase")}`, P.dim || ""]], inner, P.dim || ""),
+    });
   }
 
   // Enforce bounded row cap (when !expanded) and hard viewport height ceiling (always, so box never slices).
   const effectiveCap = expanded ? heightLimit : Math.min(maxRows, heightLimit);
-  if (detailRows.length + 1 > effectiveCap) {
+  let detailRows = detailEntries.map((e) => e.segs);
+  if (detailEntries.length + 1 > effectiveCap) {
     truncated = true;
     if (effectiveCap <= 1) {
-      detailRows.length = 0;
+      detailRows = [];
     } else if (effectiveCap === 2) {
-      const hidden = detailRows.length;
-      detailRows.length = 0;
-      detailRows.push(fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || ""));
+      const hidden = detailEntries.length;
+      detailRows = [fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || "")];
     } else {
-      const keep = effectiveCap - 2;
-      const hidden = detailRows.length - keep;
-      detailRows.length = keep;
-      detailRows.push(fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || ""));
+      let keep = effectiveCap - 2;
+      // Avoid leaving a dangling phase heading with zero visible items right above "… N more rows".
+      if (keep > 1 && detailEntries[keep - 1]?.kind === "phase") keep -= 1;
+      const nextDropped = detailEntries[keep];
+      const kept = detailEntries.slice(0, keep).map((e) => e.segs);
+      // If a multi-line wrapped task was cut mid-sentence, terminate its last visible line with "…".
+      if (nextDropped?.kind === "task-cont" && kept.length > 0) {
+        const last = kept[kept.length - 1];
+        if (last.length > 0) {
+          const lastText = String(last[last.length - 1]?.[0] || "");
+          if (!lastText.trimEnd().endsWith("…")) {
+            kept[kept.length - 1] = segWidth(last) < inner
+              ? [...last, ["…", P.dim || ""]]
+              : fitSegs([...last, [" ", ""]], inner, P.dim || "");
+          }
+        }
+      }
+      const hidden = detailEntries.length - keep;
+      kept.push(fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || ""));
+      detailRows = kept;
     }
   }
 

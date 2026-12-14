@@ -2,6 +2,21 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.5] - 2026-12-14
+
+### Fixed
+- **Resilient `todo` targeting, numeric steps, IDs, and MCP schema guidance (`src/todo.js`, `src/lazy-tools.js`)**:
+  - Preserved optional `id` fields on phases and items across `init`/`append`/`todo.json` persistence, and resolved targets by item `id`, text/prefix/substring, loose normalized text, dotted `phase.item` (`1.2`), or 1-based numeric step (`step: 1`, `index`, `number`, `task: "#1"`) — fixing `todo done` failures like `{ op: "done", step: 1 } -> todo: task not found: ""`.
+  - Added bulk target aliases (`tasks`/`steps`/`indices`/`ids`), atomic reference-based bulk `drop`/`rm` (no index-shift corruption), `update`/`mark`/`set_status` status mapping, `next`/`advance`, `clear`/`reset`, flat string-array `init`, single-active-item fallback for bare `{ op: "done" }`, and actionable error messages listing open numbered items.
+  - Added concise `todo` and `usap_subagents` parameter hints directly in `load_tools` output so lazy-loaded ACP/MCP sessions never have to guess argument names.
+- **Head-only `todo` guarantee (`src/interactive.js`, `src/agent.js`)**:
+  - Gated lazy plan/subagent tool injection strictly on `tui.live` (interactive TTY with head) so piped/non-TTY headless invocations never receive `todo` or `load_tools`.
+  - Prevented headless sessions without a `todo` tool or host `getTodos` from injecting finish-guard todo prompts even when resuming a session directory whose `meta.json` recorded earlier todos.
+- **Pinned TUI Todo panel & burst recovery polish (`src/tui/todo-panel.js`, `src/tui/app.js`)**:
+  - Preserved phase progress badges (`· done/total`) on narrow panes (e.g. 66-column matrix slots) by fitting long phase titles cleanly before truncation.
+  - Prevented dangling phase headings right above `… N more rows` and cleanly terminated mid-wrap truncated task lines with a single `…`.
+  - Displayed `step`/`id`/`phase` targets in `todo` tool labels and keyed `todo <op>` recovery in `burstSummary` so a succeeding retry clears the earlier failed `todo` error line.
+
 ## [0.11.4] - 2026-12-14
 
 ### Fixed

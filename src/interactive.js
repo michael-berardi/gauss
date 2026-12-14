@@ -191,7 +191,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   });
 
   const isDefaultBashOnly = Array.isArray(agent.tools) && agent.tools.length === 1 && agent.tools[0]?.name === "bash";
-  const lazyDisabled = !isDefaultBashOnly || /^(0|false|off|no)$/i.test(String(env?.GAUSS_LAZY_TOOLS || "").trim());
+  // Todo/lazy plan tools belong strictly to the interactive TUI (with head), never headless/piped runs.
+  const lazyDisabled = !tui.live || !isDefaultBashOnly || /^(0|false|off|no)$/i.test(String(env?.GAUSS_LAZY_TOOLS || "").trim());
   const lazyTools = !lazyDisabled ? createLazyToolset({
     getSessionDir: () => agent.sessionDir,
     persistSession: agent.persistSession,

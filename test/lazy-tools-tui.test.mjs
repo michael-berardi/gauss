@@ -16,7 +16,9 @@ import {
 } from "../src/index.js";
 import { isTodoTool, todosOfDetails } from "../src/finish-guard.js";
 import { createMcpBridge } from "../src/providers/agy/mcp-bridge.js";
-import { GaussTui } from "../src/tui/app.js";
+import { PassThrough } from "node:stream";
+import { runInteractive } from "../src/interactive.js";
+import { burstSummary, GaussTui } from "../src/tui/app.js";
 import { renderTodoPanelRows } from "../src/tui/todo-panel.js";
 import { createPalette, paint, segWidth } from "../src/tui/term.js";
 import { VirtualTerm, makeTtyPair } from "./vterm.mjs";
@@ -716,4 +718,261 @@ test("usap_subagents prefers valid tasksJson when tasks contains null bridge ent
   });
   const out = await agent.runTurn("check");
   assert.match(out.text, /^isError=false|Tools already loaded: todo/);
+});
+
+test("todo tool handles slot-2 failure shapes (phases with id/title, done step:1, dotted 1.2, item id, atomic bulk steps, update/next/clear, and actionable errors)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-todo-slot2-"));
+  try {
+    const todo = createTodoTool({ getSessionDir: () => dir, persistSession: true });
+
+    // Exact Call #139 shape from slot 2: phases + phase id/title + item id/title
+    const rInit = await todo.execute("s1", {
+      op: "init",
+      phases: [
+        {
+          id: "p1",
+          title: "Phase 1: Fix auth",
+          items: [
+            { id: "p1-repro", title: "Reproduce Casey's 'wrong state' / logout issue" },
+            { id: "p1-fix", title: "Fix PortalA + PortalB SSO state TTL mismatch" },
+            { id: "p1-verify", title: "Run full test suites and verify production" },
+          ],
+        },
+        {
+          id: "p2",
+          title: "Phase 2: Deep pass",
+          items: [
+            { id: "p2-audit", title: "Full customer-perspective audit" },
+            { id: "p2-report", title: "Send Report #2" },
+          ],
+        },
+      ],
+    });
+    assert.equal(rInit.isError, false, rInit.output);
+    assert.match(rInit.output, /1\. Phase 1: Fix auth \(0\/3\)/);
+    assert.match(rInit.output, /\[>\] Reproduce Casey's 'wrong state' \/ logout issue/);
+
+    // Exact Call #169 shape from slot 2: { op: "done", step: 1 }
+    const rDoneStep = await todo.execute("s2", { op: "done", step: 1 });
+    assert.equal(rDoneStep.isError, false, rDoneStep.output);
+    assert.match(rDoneStep.output, /\[x\] Reproduce Casey's 'wrong state' \/ logout issue/);
+    assert.match(rDoneStep.output, /\[>\] Fix PortalA \+ PortalB SSO state TTL mismatch/);
+
+    // Implicit active-item done (no task/step arg) completes current in_progress item
+    const rDoneActive = await todo.execute("s3", { op: "done" });
+    assert.equal(rDoneActive.isError, false, rDoneActive.output);
+    assert.match(rDoneActive.output, /\[x\] Fix PortalA \+ PortalB SSO state TTL mismatch/);
+    assert.match(rDoneActive.output, /\[>\] Run full test suites and verify production/);
+
+    // Match by item id (persisted across todo.json load/save!)
+    const rStartId = await todo.execute("s4", { op: "start", id: "p2-audit" });
+    assert.equal(rStartId.isError, false, rStartId.output);
+    assert.match(rStartId.output, /\[>\] Full customer-perspective audit/);
+
+    // Match by dotted phase.item ("2.1") and update status alias
+    const rUpdateDotted = await todo.execute("s5", { op: "update", task: "2.1", status: "done" });
+    assert.equal(rUpdateDotted.isError, false, rUpdateDotted.output);
+    assert.match(rUpdateDotted.output, /\[x\] Full customer-perspective audit/);
+
+    // Match by phase number + step number inside phase
+    const rPhaseStep = await todo.execute("s6", { op: "done", phase: 2, step: 2 });
+    assert.equal(rPhaseStep.isError, false, rPhaseStep.output);
+    assert.match(rPhaseStep.output, /\[x\] Send Report #2/);
+
+    // Actionable error message includes open numbered items when a target is not found
+    const rMiss = await todo.execute("s7", { op: "done", task: "nonexistent item" });
+    assert.equal(rMiss.isError, true);
+    assert.match(rMiss.output, /task not found: "nonexistent item"/);
+    assert.match(rMiss.output, /Open items:.*3\. "Run full test suites/);
+
+    // Atomic bulk rm by numeric steps removes exact steps without index-shift corruption
+    const rFlat = await todo.execute("s8", { op: "init", list: ["Alpha", "Beta", "Gamma", "Delta"] });
+    assert.equal(rFlat.isError, false, rFlat.output);
+    const rBulkRm = await todo.execute("s9", { op: "rm", steps: [1, 2] });
+    assert.equal(rBulkRm.isError, false, rBulkRm.output);
+    assert.doesNotMatch(rBulkRm.output, /Alpha|Beta/);
+    assert.match(rBulkRm.output, /\[>\] Gamma/);
+    assert.match(rBulkRm.output, /\[ \] Delta/);
+
+    // next advances active item; clear empties the plan
+    const rNext = await todo.execute("s10", { op: "next" });
+    assert.equal(rNext.isError, false, rNext.output);
+    assert.match(rNext.output, /\[x\] Gamma/);
+    assert.match(rNext.output, /\[>\] Delta/);
+
+    const rClear = await todo.execute("s11", { op: "clear" });
+    assert.equal(rClear.isError, false, rClear.output);
+    assert.equal(rClear.output, "(no active plan)");
+    assert.equal(loadTodoState(dir).phases.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("todo/lazy tools are strictly head-only: never injected in piped non-TTY or headless resumed runs, enabled in live TTY", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-headless-todo-"));
+  try {
+    // 1. Piped non-TTY runInteractive (!tui.live) must expose ONLY bash (no load_tools, no todo)
+    const seenPipedTools = [];
+    const pipedProvider = {
+      name: "mock",
+      async complete({ tools }) {
+        seenPipedTools.push((tools || []).map((t) => t.name));
+        return { content: [{ type: "text", text: "done headless" }], stopReason: "end_turn" };
+      },
+    };
+    const pipedAgent = new GaussAgent({
+      provider: pipedProvider,
+      model: "m",
+      sessionDir: join(dir, "piped"),
+      persistSession: true,
+      finishGuard: false,
+      meter: false,
+    });
+    const inStream = new PassThrough();
+    const outStream = new PassThrough();
+    const pipedRun = runInteractive({
+      agent: pipedAgent,
+      opts: { long: true },
+      input: inStream,
+      output: outStream,
+      env: {},
+    });
+    inStream.end("Track all tasks in a todo list and run in parallel\n");
+    await pipedRun;
+    assert.deepEqual(seenPipedTools, [["bash"]], "piped non-TTY run must never inject load_tools or todo even with --long or todo prompt");
+
+    // 2. Live TTY runInteractive (tui.live === true) DOES inject load_tools -> todo
+    const seenTtyTools = [];
+    const ttyProvider = {
+      name: "mock",
+      async complete({ tools }) {
+        seenTtyTools.push((tools || []).map((t) => t.name));
+        return { content: [{ type: "text", text: "done tty" }], stopReason: "end_turn" };
+      },
+    };
+    const ttyAgent = new GaussAgent({
+      provider: ttyProvider,
+      model: "m",
+      sessionDir: join(dir, "tty"),
+      persistSession: true,
+      finishGuard: false,
+      meter: false,
+    });
+    const vt = new VirtualTerm(90, 28);
+    const { input, output } = makeTtyPair(vt);
+    const ttyRun = runInteractive({ agent: ttyAgent, opts: {}, input, output, env: {} });
+    input.write("Track the tasks in a todo list\r");
+    for (let i = 0; i < 40 && seenTtyTools.length === 0; i++) await new Promise((r) => setTimeout(r, 15));
+    input.write("/quit\r");
+    await ttyRun;
+    assert.equal(seenTtyTools.length, 1);
+    assert.ok(seenTtyTools[0].includes("todo"), "live TTY session must expose todo when activated");
+
+    // 3. Headless GaussAgent resuming a session whose meta.json had open todos (and no todo tool / no getTodos)
+    // must NOT inject todo finish-guard prompts
+    const seedSession = join(dir, "resumed");
+    const todo = createTodoTool({ getSessionDir: () => seedSession, persistSession: true });
+    let seedTurn = 0;
+    const seedAgent = new GaussAgent({
+      provider: {
+        name: "mock",
+        async complete() {
+          seedTurn += 1;
+          if (seedTurn === 1) {
+            return {
+              content: [{ type: "tool_use", id: "t1", name: "todo", input: { op: "init", list: [{ phase: "P1", items: ["Open item"] }] } }],
+              stopReason: "tool_use",
+            };
+          }
+          return { content: [{ type: "text", text: "Planned." }], stopReason: "end_turn" };
+        },
+      },
+      model: "m",
+      tools: [BASH_TOOL, todo],
+      sessionDir: seedSession,
+      persistSession: true,
+      finishGuard: false,
+      meter: false,
+    });
+    await seedAgent.runTurn("plan");
+
+    let headlessCalls = 0;
+    const headlessResume = new GaussAgent({
+      provider: {
+        name: "mock",
+        async complete({ tools }) {
+          headlessCalls += 1;
+          assert.deepEqual(tools.map((t) => t.name), ["bash"]);
+          return { content: [{ type: "text", text: "Answered cleanly." }], stopReason: "end_turn" };
+        },
+      },
+      model: "m",
+      sessionDir: seedSession,
+      persistSession: true,
+      finishGuard: { enabled: true, maxPushes: 2 },
+      meter: false,
+    });
+    assert.equal(headlessResume.loadSession(), true);
+    const res = await headlessResume.runTurn("status check");
+    assert.equal(res.finishGuardPushes, 0, "headless session without todo tool must not inject todo finish-guard pushes");
+    assert.equal(headlessCalls, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TUI slot-2 fixes: narrow 66-col Todo panel preserves phase progress, cleanly truncates wrapped tasks, formats todo labels, and recovers retried todo ops", () => {
+  const P = createPalette({ COLORTERM: "truecolor", GAUSS_THEME: "dark" });
+  const slot2Plan = {
+    phases: [
+      {
+        title: "Phase 1: Fix Casey (Example Customer) 'wrong state' & logout issue",
+        items: [
+          { text: "Reproduce Casey's 'wrong state' & logout issue and audit all SSO + TV auth edge cases", status: "in_progress" },
+          { text: "Fix PortalA + PortalB SSO state TTL mismatch, multi-tab race, auto-recovery/HTML error UX, clock skew, /tv/new host bug, and session lifetime", status: "pending" },
+          { text: "Run full test suites (apps/menu & apps/web), commit, push, deploy, and verify production end-to-end", status: "pending" },
+          { text: "Send Report #1 to team group via Bot", status: "pending" },
+        ],
+      },
+      {
+        title: "Phase 2: Deep customer-perspective debug & optimization pass",
+        items: [
+          { text: "Full customer-perspective debug & optimization pass (TV connections, WS reconnect, resume/cookies, sync, rendering, auth/UX)", status: "pending" },
+          { text: "Fix & optimize all confirmed issues found in customer-perspective pass with regression tests", status: "pending" },
+          { text: "Verify all tests + live QA, commit, push, deploy, verify production", status: "pending" },
+          { text: "Send Report #2 to team group via Bot", status: "pending" },
+        ],
+      },
+    ],
+  };
+
+  // At width 65 (66-col pane minus 1 spare col), phase progress badge "· 0/4" must stay visible!
+  const rows65 = renderTodoPanelRows(slot2Plan, 65, P, { expanded: false, clickToToggle: true });
+  for (const r of rows65) assert.equal(segWidth(r), 65);
+  const plain65 = rows65.map((r) => r.map(([t]) => t).join(""));
+  assert.ok(plain65.some((l) => /1\. Phase 1:.*… · 0\/4/.test(l)), `expected phase 1 progress preserved, got:\n${plain65.join("\n")}`);
+  assert.ok(plain65.some((l) => /2\. Phase 2:.*… · 0\/4/.test(l)), `expected phase 2 progress preserved, got:\n${plain65.join("\n")}`);
+  // Truncated multi-line task before "… N more rows" must end cleanly with single "…" (never "……")
+  const moreIdx = plain65.findIndex((l) => /… \d+ more row/.test(l));
+  assert.ok(moreIdx > 2);
+  const lineBeforeMore = plain65[moreIdx - 1];
+  assert.match(lineBeforeMore, /…\s+│$/);
+  assert.doesNotMatch(lineBeforeMore, /……/);
+
+  // Tool label formatting + burst recovery for retried todo done
+  const vt = new VirtualTerm(80, 24);
+  const { input, output } = makeTtyPair(vt);
+  const tui = new GaussTui({ input, output, env: {}, model: { name: "m", effort: "high" } });
+  assert.equal(tui._formatToolLabel({ name: "todo", args: { op: "done", step: 1 } }), 'todo done "#1"');
+  assert.equal(tui._formatToolLabel({ name: "todo", args: { op: "done", id: "p1-repro" } }), 'todo done "p1-repro"');
+
+  const summary = burstSummary({
+    calls: [
+      { id: "1", name: "todo", command: 'todo done "#1"', done: true, isError: true, err: "todo: task not found" },
+      { id: "2", name: "todo", command: 'todo done "Reproduce"', done: true, isError: false, err: "" },
+    ],
+  });
+  assert.equal(summary.failed.length, 0, "succeeding todo done must recover earlier failed todo done");
+  assert.equal(summary.recovered.length, 1);
 });

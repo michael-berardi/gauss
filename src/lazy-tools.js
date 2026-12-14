@@ -67,8 +67,8 @@ export function createLazyToolset({
       return {
         output: [
           "Tools now available from your next step: todo, usap_subagents, usap_hub.",
-          "- todo: phased plan tracker (op: init|start|done|drop|rm|block|unblock|append|view); updates the pinned TUI plan panel.",
-          "- usap_subagents: run independent tasks concurrently with bounded headless worker agents (set background:true + poll via usap_hub).",
+          "- todo: phased plan tracker (op: init|start|done|drop|rm|block|unblock|append|view) — init uses list:[{phase, items:[\"...\"]}]; updates use task (substring, \"1\", or \"1.2\"), phase, or items; updates the pinned TUI plan panel.",
+          "- usap_subagents: run independent tasks concurrently with bounded headless worker agents (goal, tasks:[{label, task}], background?:true; poll via usap_hub).",
         ].join("\n"),
         isError: false,
       };

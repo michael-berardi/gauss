@@ -78,9 +78,18 @@ export function errorLine(output) {
 }
 
 /** Pure semantic description of a tool burst, shared by live and committed rendering. */
+function classifyBurstCall(c) {
+  const info = classifyBashCall(c);
+  if (c?.name === "todo") {
+    const m = /^todo\s+([a-z_-]+)/i.exec(String(c.command || "").trim());
+    return { ...info, commandKey: m ? `todo ${m[1].toLowerCase()}` : "todo" };
+  }
+  return info;
+}
+
 export function burstSummary(burst) {
   const calls = burst.calls || [];
-  const infos = calls.map((c) => classifyBashCall(c));
+  const infos = calls.map((c) => classifyBurstCall(c));
   const latestPassByKey = new Map();
   calls.forEach((c, idx) => {
     const info = infos[idx];
@@ -526,7 +535,9 @@ export class GaussTui {
     if (command) return String(command);
     if (name === "todo") {
       const todoOp = args?.op || args?.action || (args?.list || args?.listJson || args?.phases ? "init" : "view");
-      const todoTask = args?.task || args?.item || args?.text || "";
+      const rawTarget = args?.task ?? args?.item ?? args?.text ?? args?.title ?? args?.id ?? args?.task_id ?? args?.taskId
+        ?? (args?.step != null ? `#${args.step}` : args?.index != null ? `#${args.index}` : args?.number != null ? `#${args.number}` : args?.phase ?? "");
+      const todoTask = rawTarget !== "" && rawTarget !== null && rawTarget !== undefined ? String(rawTarget) : "";
       return `todo ${todoOp}${todoTask ? ` "${oneLine(todoTask).slice(0, 40)}"` : ""}`;
     }
     if (name === "usap_subagents") {
