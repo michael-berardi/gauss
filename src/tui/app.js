@@ -1,4 +1,6 @@
 import { emitKeypressEvents } from "node:readline";
+import { PassThrough } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { createMarkdown } from "./markdown.js";
 import { classifyBashCall } from "./shell-summary.js";
 import { todoCounts } from "../todo.js";
@@ -48,6 +50,14 @@ const FRAME_MS = 33;
 const RESIZE_REST_MS = 80;
 /** How long a lone Esc waits to be told apart from an escape sequence (node's default is half a second). */
 const ESC_TIMEOUT_MS = 50;
+/** Short hold for a trailing partial escape prefix across raw input chunks before flushing to readline. */
+const ESC_FILTER_TIMEOUT_MS = 20;
+const SGR_MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
+const PRIVATE_CSI_COMPLETE_RE = /^\x1b\[[<=>?][0-9;:]*[\x20-\x2f]*[\x40-\x7e]/;
+const PRIVATE_CSI_PREFIX_RE = /^\x1b\[[<=>?][0-9;:]*[\x20-\x2f]*$/;
+const PRIVATE_CSI_MALFORMED_RE = /^\x1b\[[<=>?][0-9;:]*[\x20-\x2f]*/;
+const URXVT_MOUSE_COMPLETE_RE = /^\x1b\[(\d+);(\d+);(\d+)M/;
+const URXVT_MOUSE_PREFIX_RE = /^\x1b\[\d+(?:;\d*(?:;\d*)?)?$/;
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 const PASTE_CHIP_RE = /\[paste #(\d+) (?:\+\d+ lines|\d+ chars)\]/g;
 const PASTE_LARGE_CHARS = 400;
@@ -242,6 +252,11 @@ export class GaussTui {
     this.mouseEnabled = env?.GAUSS_NO_MOUSE !== "1";
     this.lastTodoRowSpan = null; // { startRow, endRow } in 1-based terminal rows
     this.lastBurstSpans = []; // [{ logIndex, startRow, endRow }] in 1-based terminal rows
+    this._keyStream = null;
+    this._decoder = null;
+    this._escBuf = "";
+    this._escTimer = null;
+    this._sgrFallback = "";
     // Selection list (Pi's selector pattern): a titled, filterable list shown under the composer.
     // Typing filters, Up/Down move, Enter picks, Esc cancels. The composer is untouched while it is open.
     this.picker = null; // { title, items: [{ label, detail, value }], query, index, resolve }
@@ -256,12 +271,19 @@ export class GaussTui {
   // ---- lifecycle -----------------------------------------------------------------------------
   start(headerInfo) {
     if (this.live) {
-      emitKeypressEvents(this.input, { escapeCodeTimeout: ESC_TIMEOUT_MS });
+      // Intercept mouse and private CSI reports before Node's readline keypress parser sees them:
+      // readline splits `\x1b[<0;col;rowM` after `\x1b[<` and leaks `0;col;rowM` as literal text.
+      this._decoder = new StringDecoder("utf8");
+      this._escBuf = "";
+      this._keyStream = new PassThrough();
+      emitKeypressEvents(this._keyStream, { escapeCodeTimeout: ESC_TIMEOUT_MS });
       this.input.setRawMode?.(true);
       this.input.resume();
       this.output.write(this.mouseEnabled ? "\x1b[?2004h\x1b[?1000h\x1b[?1006h" : "\x1b[?2004h");
       this._onKey = (s, k) => this.key(s, k);
-      this.input.on("keypress", this._onKey);
+      this._keyStream.on("keypress", this._onKey);
+      this._onData = (chunk) => this._feedInput(chunk);
+      this.input.on("data", this._onData);
       this._onResize = () => this.resize();
       this.output.on("resize", this._onResize);
       // However the process ends, the terminal is not left pasting in brackets or without a cursor.
@@ -278,11 +300,18 @@ export class GaussTui {
     clearTimeout(this.renderTimer);
     clearTimeout(this.resizeTimer);
     this.resizeTimer = null;
+    clearTimeout(this._escTimer);
+    this._escTimer = null;
+    this._escBuf = "";
+    this._sgrFallback = "";
     clearInterval(this.tickTimer);
     if (this.live) {
       process.off("exit", this._onProcessExit);
       this.flush({ final: true });
-      this.input.off("keypress", this._onKey);
+      this.input.off("data", this._onData);
+      this._keyStream?.off("keypress", this._onKey);
+      this._keyStream?.end();
+      this._keyStream = null;
       this.output.off("resize", this._onResize);
       this.output.write(this.mouseEnabled ? "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h" : "\x1b[?2004l\x1b[?25h");
       try { this.input.setRawMode?.(false); } catch { /* ignore */ }
@@ -1525,9 +1554,117 @@ export class GaussTui {
     this.lastBurstSpans = spans;
   }
 
+  _flushEscBuf() {
+    this._escTimer = null;
+    const buf = this._escBuf;
+    this._escBuf = "";
+    if (!buf || this.closed || !this._keyStream) return;
+    // Never leak truncated mouse or private CSI reports into readline as literal text.
+    if (/^\x1b\[[<=>?M]/.test(buf)) return;
+    this._keyStream.write(buf);
+  }
+
+  _armEscTimer(ms = ESC_FILTER_TIMEOUT_MS) {
+    clearTimeout(this._escTimer);
+    this._escTimer = setTimeout(() => this._flushEscBuf(), ms);
+    this._escTimer.unref?.();
+  }
+
+  _feedInput(chunk) {
+    if (this.closed || !this._keyStream) return;
+    clearTimeout(this._escTimer);
+    this._escTimer = null;
+    const str = Buffer.isBuffer(chunk) ? this._decoder.write(chunk) : String(chunk ?? "");
+    const data = this._escBuf + str;
+    this._escBuf = "";
+    let out = "";
+    const flushOut = () => {
+      if (!out || this.closed || !this._keyStream) { out = ""; return; }
+      this._keyStream.write(out);
+      out = "";
+    };
+    let i = 0;
+    while (i < data.length && !this.closed) {
+      const esc = data.indexOf("\x1b", i);
+      if (esc < 0) { out += data.slice(i); break; }
+      if (esc > i) { out += data.slice(i, esc); i = esc; }
+      const rest = data.slice(i);
+      if (rest.length === 1) {
+        this._escBuf = rest;
+        this._armEscTimer();
+        break;
+      }
+      if (rest[1] !== "[") {
+        out += "\x1b";
+        i += 1;
+        continue;
+      }
+      if (rest.length === 2) {
+        this._escBuf = rest;
+        this._armEscTimer();
+        break;
+      }
+      const pfx = rest[2];
+      // Private-parameter CSI (SGR mouse `\x1b[<...M/m`, DA1/DA2 `\x1b[?...`, `\x1b[>...`, `\x1b[=...`)
+      if (pfx === "<" || pfx === "=" || pfx === ">" || pfx === "?") {
+        const m = PRIVATE_CSI_COMPLETE_RE.exec(rest);
+        if (m) {
+          flushOut();
+          if (pfx === "<") this._handleSgrMouse(m[0]);
+          i += m[0].length;
+          continue;
+        }
+        if (rest.length < 64 && PRIVATE_CSI_PREFIX_RE.test(rest)) {
+          this._escBuf = rest;
+          this._armEscTimer(ESC_TIMEOUT_MS);
+          break;
+        }
+        // Malformed private CSI (e.g. interrupted by a new ESC): drop prefix + params cleanly.
+        const bad = PRIVATE_CSI_MALFORMED_RE.exec(rest);
+        i += bad ? bad[0].length : 3;
+        continue;
+      }
+      // Legacy X10/VT200 mouse (`\x1b[M` + 3 raw coordinate chars)
+      if (pfx === "M") {
+        if (rest.length < 6) {
+          this._escBuf = rest;
+          this._armEscTimer(ESC_TIMEOUT_MS);
+          break;
+        }
+        flushOut();
+        const cb = rest.charCodeAt(3) - 32;
+        const cx = rest.charCodeAt(4) - 32;
+        const cy = rest.charCodeAt(5) - 32;
+        if (cb === 0 && cx >= 1 && cy >= 1) this._handleSgrMouse(`\x1b[<0;${cx};${cy}M`);
+        i += 6;
+        continue;
+      }
+      // URXVT mouse (`\x1b[Cb;Cx;CyM`)
+      const urxvt = URXVT_MOUSE_COMPLETE_RE.exec(rest);
+      if (urxvt) {
+        flushOut();
+        const cb = Number(urxvt[1]) - 32;
+        const cx = Number(urxvt[2]);
+        const cy = Number(urxvt[3]);
+        if (cb === 0 && cx >= 1 && cy >= 1) this._handleSgrMouse(`\x1b[<0;${cx};${cy}M`);
+        i += urxvt[0].length;
+        continue;
+      }
+      if (rest.length < 32 && URXVT_MOUSE_PREFIX_RE.test(rest)) {
+        this._escBuf = rest;
+        this._armEscTimer();
+        break;
+      }
+      out += "\x1b[";
+      i += 2;
+    }
+    flushOut();
+  }
+
   _handleSgrMouse(seq) {
-    const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(String(seq || ""));
+    const m = SGR_MOUSE_RE.exec(String(seq || ""));
     if (!m) return false;
+    if (this.closed || this.picker || this.pasting) return true;
     const btn = Number(m[1]);
     const row = Number(m[3]);
     const kind = m[4];
@@ -1546,9 +1683,28 @@ export class GaussTui {
 
   key(s, k = {}) {
     if (this.closed) return;
-    if (k.sequence && /^\x1b\[<\d+;\d+;\d+[Mm]$/.test(k.sequence)) {
+    if (k.sequence && SGR_MOUSE_RE.test(k.sequence)) {
+      this._sgrFallback = "";
       this._handleSgrMouse(k.sequence);
       return;
+    }
+    // Defense-in-depth if an external caller forwards raw readline keypress events into key().
+    if (k.sequence === "\x1b[<") {
+      this._sgrFallback = "\x1b[<";
+      return;
+    }
+    if (this._sgrFallback) {
+      if (s && /^[0-9;]$/.test(s) && this._sgrFallback.length < 32) {
+        this._sgrFallback += s;
+        return;
+      }
+      if (s === "M" || s === "m") {
+        const seq = this._sgrFallback + s;
+        this._sgrFallback = "";
+        this._handleSgrMouse(seq);
+        return;
+      }
+      this._sgrFallback = "";
     }
     const name = k.name;
     if (!this.pasting && !this.picker && k.ctrl && name === "o") {
