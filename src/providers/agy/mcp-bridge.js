@@ -190,8 +190,20 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
 
         try {
           const outcome = await onCall({ name, arguments: msg.params?.arguments || {}, isAlive });
+          const content = [{ type: "text", text: String(outcome?.text ?? "") }];
+          if (Array.isArray(outcome?.images)) {
+            for (const img of outcome.images) {
+              if (img && typeof img.data === "string" && img.data) {
+                content.push({
+                  type: "image",
+                  data: img.data,
+                  mimeType: img.mimeType || img.mime || "image/png",
+                });
+              }
+            }
+          }
           const result = {
-            content: [{ type: "text", text: String(outcome?.text ?? "") }],
+            content,
             ...(outcome?.isError ? { isError: true } : {}),
           };
           await finishWithPayload(JSON.stringify({ jsonrpc: "2.0", id, result }));
