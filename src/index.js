@@ -164,3 +164,7 @@ export {
   operatorText,
   textOf,
 } from "./finish-guard.js";
+
+export { TODO_TOOL_SCHEMA, applyTodoOp, createTodoTool, loadTodoState, saveTodoState, renderTodoText, todoCounts } from "./todo.js";
+export { USAP_DISPATCH_SCHEMA, USAP_HUB_SCHEMA, createUsapManager } from "./usap.js";
+export { LOAD_TOOLS_NAME, LOAD_TOOLS_SCHEMA, LAZY_CALL_THRESHOLD, createLazyToolset, promptAsksForHeavyTools } from "./lazy-tools.js";

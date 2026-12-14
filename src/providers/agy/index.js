@@ -175,6 +175,7 @@ export function createAgyProvider({
         }
 
         try {
+          session.syncTools(tools);
           let delivered = session.deliverToolResults(messages);
           if (session.mcpFailed || session.poisoned || session.closed || session.failed) {
             const mcpReason = session.mcpFailureReason || "MCP bridge closed before delivering tool results";

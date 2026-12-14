@@ -30,13 +30,16 @@ function sendError(res, id, code, message) {
 }
 
 export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {}) {
-  const advertised = (tools || [])
+  const toAdvertised = (list) => (list || [])
     .filter((t) => typeof t?.name === "string" && t.name)
     .map((t) => ({
       name: t.name,
       description: t.description || "",
       inputSchema: t.parameters || t.inputSchema || { type: "object", properties: {} },
     }));
+  let advertised = toAdvertised(tools);
+  let lastListedKey = "";
+  const listKey = (rows) => rows.map((t) => t.name).sort().join(",");
 
   let server = null;
   let token = "";
@@ -78,7 +81,7 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
       case "initialize":
         sendJson(res, id, {
           protocolVersion: msg.params?.protocolVersion || "2024-11-05",
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: true } },
           serverInfo: { name: MCP_SERVER_NAME, version: "1.0.0" },
         });
         return;
@@ -88,6 +91,7 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         sendJson(res, id, {});
         return;
       case "tools/list":
+        lastListedKey = listKey(advertised);
         sendJson(res, id, { tools: advertised });
         return;
       case "tools/call": {
@@ -96,11 +100,13 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
           sendError(res, id, -32602, `Unknown Gauss tool "${String(name)}"`);
           return;
         }
+        const wantsSse = String(req.headers.accept || "").toLowerCase().includes("text/event-stream");
         res.writeHead(200, {
-          "content-type": "application/json",
-          "cache-control": "no-cache",
+          "content-type": wantsSse ? "text/event-stream" : "application/json",
+          "cache-control": "no-cache, no-transform",
           "x-accel-buffering": "no",
         });
+        if (wantsSse) res.flushHeaders?.();
 
         let finished = false;
         let failed = false;
@@ -135,7 +141,7 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
             return;
           }
           try {
-            res.write("\n", (err) => {
+            res.write(wantsSse ? ": keepalive\n\n" : "\n", (err) => {
               if (err) failTransport(`MCP keepalive write failed: ${err.message}`);
             });
           } catch (err) {
@@ -206,13 +212,25 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
             content,
             ...(outcome?.isError ? { isError: true } : {}),
           };
-          await finishWithPayload(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          const msgJson = JSON.stringify({ jsonrpc: "2.0", id, result });
+          if (wantsSse) {
+            let prefix = "";
+            const nextKey = listKey(advertised);
+            if (lastListedKey && nextKey !== lastListedKey) {
+              lastListedKey = nextKey;
+              prefix = `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n\n`;
+            }
+            await finishWithPayload(`${prefix}event: message\ndata: ${msgJson}\n\n`);
+          } else {
+            await finishWithPayload(msgJson);
+          }
         } catch (err) {
-          await finishWithPayload(JSON.stringify({
+          const errJson = JSON.stringify({
             jsonrpc: "2.0",
             id,
             result: { isError: true, content: [{ type: "text", text: err.message || String(err) }] },
-          }));
+          });
+          await finishWithPayload(wantsSse ? `event: message\ndata: ${errJson}\n\n` : errJson);
         }
         return;
       }
@@ -244,6 +262,10 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         url: `http://127.0.0.1:${port}/mcp`,
         headers: [{ name: "Authorization", value: `Bearer ${token}` }],
       };
+    },
+
+    setTools(nextTools) {
+      advertised = toAdvertised(nextTools);
     },
 
     async close() {

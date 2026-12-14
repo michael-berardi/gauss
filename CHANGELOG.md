@@ -2,6 +2,19 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.10.0] - 2026-12-14
+
+### Added
+- **Zero-cost lazy Plan/Todo and USAP parallel subagents for interactive TUI (`src/todo.js`, `src/usap.js`, `src/lazy-tools.js`, `src/interactive.js`, `src/cli.js`)**:
+  - Headless `gauss -p` and programmatic callers (e.g. Carl) remain 100% pure `bash`-only with zero extra tool schemas or prompt tokens.
+  - Interactive TUI sessions start with `bash` plus a tiny ~25-token `load_tools` loader (zero prompt bloat) and activate `todo`, `usap_subagents`, and `usap_hub` together in one shot when `load_tools` is called, the prompt asks for parallel/tracked work, an existing session `todo.json` plan is present, 10 tool calls pass, or `--long` is passed.
+  - `todo` persists phased plans to `$GAUSS_SESSION/todo.json`, feeds `finish-guard.js` automatically, and renders a live collapsible **pinned Plan panel** in the TUI (click or `Ctrl+T` to expand/collapse; zero rows when idle).
+  - `usap_subagents` and `usap_hub` run bounded parallel headless `GaussAgent` workers concurrently (foreground or `background: true` with `list`/`status`/`wait`/`cancel`) with a live TUI Subagents status row while active.
+- **Click-to-expand / click-to-collapse tool call steps in the TUI (`src/tui/app.js`)**:
+  - Committed tool bursts stay compact by default and expand/collapse in place on left click (SGR mouse reporting, disable via `GAUSS_NO_MOUSE=1`) or `Ctrl+O`, showing each step's command, status, duration, and output preview with zero token or runtime penalty.
+- **Dynamic MCP `notifications/tools/list_changed` on Antigravity ACP (`src/providers/agy/mcp-bridge.js`, `acp-session.js`, `index.js`)**:
+  - Advertises `capabilities.tools.listChanged: true`, supports Streamable HTTP SSE on `tools/call`, syncs `declaredTools` dynamically, and emits `notifications/tools/list_changed` mid-turn when lazy tools activate so `agy` immediately loads the new tools without restarting the ACP session or busting prompt cache.
+
 ## [0.9.1] - 2026-12-13
 
 ### Fixed

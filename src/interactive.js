@@ -1,3 +1,5 @@
+import { GaussAgent } from "./agent.js";
+import { createLazyToolset } from "./lazy-tools.js";
 import { randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -177,6 +179,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     sessionAbort.abort();
     interrupt();
     tui.queue.length = 0;
+    void lazyTools?.close?.();
     resolveExit();
   };
 
@@ -186,6 +189,49 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     onInterrupt: interrupt,
     onExit: exit,
   });
+
+  const isDefaultBashOnly = Array.isArray(agent.tools) && agent.tools.length === 1 && agent.tools[0]?.name === "bash";
+  const lazyDisabled = !isDefaultBashOnly || /^(0|false|off|no)$/i.test(String(env?.GAUSS_LAZY_TOOLS || "").trim());
+  const lazyTools = !lazyDisabled ? createLazyToolset({
+    getSessionDir: () => agent.sessionDir,
+    persistSession: agent.persistSession,
+    preload: Boolean(opts.long),
+    getWorkerDefaults: () => ({ cwd: agent.cwd, model: agent.model, effort: agent.effort }),
+    createWorkerAgent: async ({ cwd, model: workerModel, effort: workerEffort, tools: workerTools, maxTurns, persistSession, finishGuard, meter }) => {
+      const workerProvider = createProvider(agent.provider.name, {
+        cwd,
+        model: workerModel || agent.model,
+        effort: workerEffort !== undefined ? workerEffort : agent.effort,
+        env,
+        maxRetries: opts.maxRetries,
+        baseUrl: opts.baseUrl || undefined,
+        apiKeyEnv: opts.apiKeyEnv || undefined,
+      });
+      return new GaussAgent({
+        provider: workerProvider,
+        model: workerModel || agent.model,
+        effort: workerEffort !== undefined ? workerEffort : agent.effort,
+        cwd,
+        tools: workerTools,
+        maxTurns,
+        persistSession,
+        finishGuard,
+        meter,
+        env,
+      });
+    },
+    onTodoChange: (state) => tui.setTodoState(state),
+    onUsapChange: (runs) => tui.setUsapRuns(runs),
+  }) : null;
+
+  if (lazyTools) {
+    const prevResolveTurn = agent.resolveTurn;
+    agent.resolveTurn = async (info) => {
+      const base = prevResolveTurn ? await prevResolveTurn(info) : null;
+      return { ...(base || {}), tools: lazyTools.getTools() };
+    };
+    lazyTools.syncSession();
+  }
 
   const prevOnEvent = agent.onEvent;
   agent.onEvent = (ev) => {
@@ -202,6 +248,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       case "tool_start": tui.toolStart(ev); break;
       case "tool_end":
         ui?.toolResult({ id: ev.id, name: ev.name, text: ev.output, isError: ev.isError });
+        lazyTools?.onToolCompleted(ev.name);
         tui.toolEnd(ev);
         break;
       case "notice": tui.note(ev.text, "warning"); break;
@@ -225,7 +272,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           ...SLASH_COMMANDS.map(([c, d]) => `${c.padEnd(10)} ${d}`),
           "",
           "Enter sends · Shift/Alt-Enter or \\ then Enter adds a line · ↑/↓ history",
-          "Esc or Ctrl-C stops a turn · Ctrl-C twice exits · Tab completes a command",
+          "Esc or Ctrl-C stops a turn · Ctrl-C twice exits · Tab completes · Ctrl-O steps · Ctrl-T plan",
         ].join("\n"));
         return;
       case "/quit":
@@ -253,6 +300,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         const nextId = await agent.newSession();
         snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
         tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
+        lazyTools?.syncSession?.();
         tui.plain(agent.persistSession ? `started new session ${nextId}` : "started new session");
         return;
       }
@@ -407,6 +455,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       }
       case "/clear":
         await agent.clearSession();
+        lazyTools?.todoTool?.reset?.();
         tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
         tui.plain("conversation cleared");
         return;
@@ -719,6 +768,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     tui.turnStart();
     let wasAborted = false;
     try {
+      lazyTools?.maybeActivateFromPrompt(line);
       const res = await agent.runTurn(line, { signal: activeAbort.signal });
       if (res?.maxTurnsReached) {
         const error = `Stopped after max turns (${agent.maxTurns}). Send a message to continue or raise --max-turns.`;

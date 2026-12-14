@@ -1,6 +1,7 @@
 import { emitKeypressEvents } from "node:readline";
 import { createMarkdown } from "./markdown.js";
 import { classifyBashCall } from "./shell-summary.js";
+import { todoCounts } from "../todo.js";
 import {
   cleanRow, createPalette, cut, fitSegs, fmtElapsed, fmtTokens, oneLine, paint, physRows, segWidth, strWidth, wrapSegs,
 } from "./term.js";
@@ -235,6 +236,12 @@ export class GaussTui {
     this.hint = "";
     this.modelChoices = null; // [{ id, name, efforts }] for /model completion, filled by the session
     this.updateNotice = null; // { current, latest, action } shown above the band when a newer release exists
+    this.todoState = null; // { phases: [{ title, items: [{ text, status, reason? }] }] }
+    this.todoExpanded = false;
+    this.usapRuns = [];
+    this.mouseEnabled = env?.GAUSS_NO_MOUSE !== "1";
+    this.lastTodoRowSpan = null; // { startRow, endRow } in 1-based terminal rows
+    this.lastBurstSpans = []; // [{ logIndex, startRow, endRow }] in 1-based terminal rows
     // Selection list (Pi's selector pattern): a titled, filterable list shown under the composer.
     // Typing filters, Up/Down move, Enter picks, Esc cancels. The composer is untouched while it is open.
     this.picker = null; // { title, items: [{ label, detail, value }], query, index, resolve }
@@ -252,13 +259,13 @@ export class GaussTui {
       emitKeypressEvents(this.input, { escapeCodeTimeout: ESC_TIMEOUT_MS });
       this.input.setRawMode?.(true);
       this.input.resume();
-      this.output.write("\x1b[?2004h");
+      this.output.write(this.mouseEnabled ? "\x1b[?2004h\x1b[?1000h\x1b[?1006h" : "\x1b[?2004h");
       this._onKey = (s, k) => this.key(s, k);
       this.input.on("keypress", this._onKey);
       this._onResize = () => this.resize();
       this.output.on("resize", this._onResize);
       // However the process ends, the terminal is not left pasting in brackets or without a cursor.
-      this._onProcessExit = () => { if (!this.closed) this.output.write("\x1b[?2004l\x1b[?25h"); };
+      this._onProcessExit = () => { if (!this.closed) this.output.write(this.mouseEnabled ? "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h" : "\x1b[?2004l\x1b[?25h"); };
       process.once("exit", this._onProcessExit);
     }
     this.header(headerInfo);
@@ -277,7 +284,7 @@ export class GaussTui {
       this.flush({ final: true });
       this.input.off("keypress", this._onKey);
       this.output.off("resize", this._onResize);
-      this.output.write("\x1b[?2004l\x1b[?25h");
+      this.output.write(this.mouseEnabled ? "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h" : "\x1b[?2004l\x1b[?25h");
       try { this.input.setRawMode?.(false); } catch { /* ignore */ }
       this.input.pause();
     } else {
@@ -354,6 +361,11 @@ export class GaussTui {
   reset(info) {
     this.log = [];
     this.pending = [];
+    this.todoState = null;
+    this.todoExpanded = false;
+    this.usapRuns = [];
+    this.lastTodoRowSpan = null;
+    this.lastBurstSpans = [];
     this.lastBlock = "none";
     this.lastCommittedBlank = false;
     this.md.reset();
@@ -481,14 +493,24 @@ export class GaussTui {
     }
   }
 
-  toolStart({ id, command }) {
+  _formatToolLabel({ name, command, args }) {
+    if (command) return String(command);
+    if (name === "todo") return `todo ${args?.op || "view"}${args?.task ? ` "${oneLine(args.task).slice(0, 40)}"` : ""}`;
+    if (name === "usap_subagents") return `usap_subagents (${Array.isArray(args?.tasks) ? args.tasks.length : 0} tasks)`;
+    if (name === "usap_hub") return `usap_hub ${args?.action || "status"}${args?.runId ? ` ${args.runId}` : ""}`;
+    if (name === "load_tools") return "load_tools";
+    return String(name || "tool");
+  }
+
+  toolStart(ev) {
+    const { id, name, command, args } = ev || {};
     this.finishText();
     if (!this.burst) {
       this.gap("tools");
-      this.burst = { steps: new Set(), calls: [] };
+      this.burst = { steps: new Set(), calls: [], expanded: false };
     }
     this.burst.steps.add(this.stepNo || 1);
-    this.burst.calls.push({ id, command, started: Date.now(), done: false });
+    this.burst.calls.push({ id, name: name || "bash", command: this._formatToolLabel({ name, command, args }), started: Date.now(), done: false, outputPreview: [] });
     this.phase = "tools";
     this.schedule();
   }
@@ -502,6 +524,8 @@ export class GaussTui {
       call.isError = isError;
       call.cancelled = exitCode === 130 && /\[cancelled\]/.test(String(output || ""));
       call.err = isError ? errorLine(output) : "";
+      const rawLines = String(output || "").split(/\r?\n/).map((l) => cleanRow(l)).filter((l) => l.trim() && !/^\[meter /.test(l.trim()));
+      call.outputPreview = rawLines.slice(0, 6).map((l) => l.slice(0, 200));
     }
     if (this.burst && this.burst.calls.every((c) => c.done)) this.phase = "thinking";
     this.schedule();
@@ -511,7 +535,54 @@ export class GaussTui {
     const b = this.burst;
     if (!b) return;
     this.burst = null;
-    this.commit((w) => this.burstRows(b, false, w));
+    const entry = { burst: b, fn: (w) => this.burstRows(b, false, w) };
+    this.log.push(entry);
+    if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
+    const w = this.width;
+    for (const r of entry.fn(w)) {
+      const p = this._paintRow(r, w);
+      this.pending.push(p.text);
+      this.lastCommittedBlank = p.blank;
+    }
+    this.schedule();
+  }
+
+  toggleBurst(logIndex = -1) {
+    let target = null;
+    if (logIndex >= 0 && logIndex < this.log.length && this.log[logIndex]?.burst) {
+      target = this.log[logIndex].burst;
+    } else {
+      for (let i = this.log.length - 1; i >= 0; i--) {
+        if (this.log[i]?.burst) { target = this.log[i].burst; break; }
+      }
+    }
+    if (!target) return false;
+    target.expanded = !target.expanded;
+    if (this.live) {
+      this.pending = [];
+      this._clear = true;
+      this.render(true);
+    }
+    return true;
+  }
+
+  setTodoState(state) {
+    const hasItems = Boolean(state?.phases?.some((p) => Array.isArray(p?.items) && p.items.length > 0));
+    this.todoState = hasItems ? state : null;
+    if (!hasItems) this.todoExpanded = false;
+    this.schedule();
+  }
+
+  toggleTodo() {
+    if (!this.todoState) return false;
+    this.todoExpanded = !this.todoExpanded;
+    this.schedule();
+    return true;
+  }
+
+  setUsapRuns(runs) {
+    this.usapRuns = Array.isArray(runs) ? runs : [];
+    this.schedule();
   }
 
   turnEnd({ ok, aborted, error }) {
@@ -537,6 +608,25 @@ export class GaussTui {
     const P = this.P;
     const { items, failed, cancelled, running, infos } = burstSummary(b);
     const rows = [];
+    if (!live && b.expanded) {
+      const icon = failed.length ? ["! ", P.error] : cancelled.length ? ["⊘ ", P.warning] : ["✓ ", P.success];
+      const summaryText = items.map((x) => x.text).join(" · ") || `${b.calls.length} ${b.calls.length === 1 ? "step" : "steps"}`;
+      rows.push(fitSegs([[" ", ""], ["▾ ", P.accent], icon, [summaryText, P.text], [" · click or Ctrl+O to collapse", P.dim]], w, P.dim));
+      b.calls.forEach((c, idx) => {
+        const branch = idx === b.calls.length - 1 ? "└ " : "├ ";
+        const stIcon = c.cancelled ? ["⊘ ", P.warning] : c.isError ? ["! ", P.error] : ["✓ ", P.success];
+        const head = cmdDisplay(c.command).head;
+        const dur = c.ms >= 1000 ? ` (${(c.ms / 1000).toFixed(1)}s)` : "";
+        rows.push(fitSegs([["   ", ""], [branch, P.dim], stIcon, [head, P.muted], [dur, P.dim]], w, P.dim));
+        const preview = Array.isArray(c.outputPreview) ? c.outputPreview.slice(0, 4) : [];
+        const pad = idx === b.calls.length - 1 ? "     " : "   │ ";
+        for (const line of preview) {
+          rows.push(fitSegs([[pad, P.dim], [line, P.dim]], w, P.dim));
+        }
+      });
+      return rows;
+    }
+
     const single = b.calls.length === 1;
 
     if (single) {
@@ -994,6 +1084,76 @@ export class GaussTui {
     ], w, P.dim)];
   }
 
+  todoPanelRows(w = this.width) {
+    const st = this.todoState;
+    if (!st?.phases?.length) return [];
+    const P = this.P;
+    const counts = todoCounts(st);
+    if (counts.total === 0) return [];
+    const arrow = this.todoExpanded ? "▾ " : "▸ ";
+    const hint = this.todoExpanded ? "click or Ctrl+T to collapse" : "click or Ctrl+T to expand";
+    const rows = [
+      fitSegs([
+        [" ", ""],
+        [arrow, P.accent],
+        ["Plan ", P.bold + P.text],
+        [`· ${counts.done}/${counts.total} done`, P.muted],
+        ...(counts.blocked ? [[` · ${counts.blocked} blocked`, P.warning]] : []),
+        [` · ${hint}`, P.dim],
+      ], w, P.dim),
+    ];
+    const renderItem = (it) => {
+      const glyph = it.status === "done" ? ["✓ ", P.success]
+        : it.status === "in_progress" ? ["◆ ", P.accent]
+        : it.status === "blocked" ? ["! ", P.warning]
+        : it.status === "dropped" ? ["─ ", P.dim]
+        : ["○ ", P.dim];
+      const tone = it.status === "done" || it.status === "dropped" ? P.dim : it.status === "in_progress" ? P.text : P.muted;
+      const reason = it.status === "blocked" && it.reason ? ` — ${it.reason}` : "";
+      rows.push(fitSegs([["   ", ""], glyph, [it.text + reason, tone]], w, P.dim));
+    };
+    if (this.todoExpanded) {
+      st.phases.forEach((ph, idx) => {
+        const d = ph.items.filter((i) => i.status === "done").length;
+        rows.push(fitSegs([["  ", ""], [`${idx + 1}. ${ph.title}`, P.muted], [` (${d}/${ph.items.length})`, P.dim]], w, P.dim));
+        for (const it of ph.items) renderItem(it);
+      });
+    } else {
+      const activePhase = st.phases.find((ph) => ph.items.some((i) => i.status === "in_progress" || i.status === "pending" || i.status === "blocked")) || st.phases.at(-1);
+      if (activePhase) {
+        const activeItems = activePhase.items.filter((i) => i.status !== "done" && i.status !== "dropped").slice(0, 3);
+        const shown = activeItems.length ? activeItems : activePhase.items.slice(-2);
+        for (const it of shown) renderItem(it);
+      }
+    }
+    return rows;
+  }
+
+  usapPanelRows(w = this.width) {
+    const active = (this.usapRuns || []).filter((r) => r.state === "running");
+    if (!active.length) return [];
+    const P = this.P;
+    let running = 0; let queued = 0; let done = 0; let total = 0;
+    const labels = [];
+    for (const r of active) {
+      running += r.running || 0;
+      queued += r.queued || 0;
+      done += r.done || 0;
+      total += r.total || 0;
+      for (const wk of r.workers || []) {
+        if (wk.status === "running" && labels.length < 3) labels.push(wk.label);
+      }
+    }
+    const labelStr = labels.length ? ` · ${labels.join(", ")}` : "";
+    return [fitSegs([
+      [" ", ""],
+      ["◆ ", P.accent],
+      ["Subagents ", P.bold + P.text],
+      [`· ${running} running${queued ? `, ${queued} queued` : ""} · ${done}/${total} done`, P.muted],
+      [labelStr, P.dim],
+    ], w, P.dim)];
+  }
+
   liveActivityRows(w = this.width) {
     const P = this.P;
     const rows = [];
@@ -1115,6 +1275,8 @@ export class GaussTui {
     }
 
     let act = this.liveActivityRows(width);
+    let todoRows = this.todoPanelRows(width);
+    let usapRows = this.usapPanelRows(width);
     let upd = this.updateBannerRows(width);
     const band = this.bandRows(width);
     let { rows: comp, cursor } = this.composerRows(width);
@@ -1122,11 +1284,15 @@ export class GaussTui {
     let leadGap = this.log.length > 0 && !this.lastCommittedBlank ? 1 : 0;
 
     // Fit the live region strictly within `height` rows so writing it can never scroll live rows into history.
-    const totalNeeded = () => leadGap + act.length + (act.length ? 1 : 0) + upd.length + band.length + comp.length + sugg.length;
+    const totalNeeded = () => leadGap + act.length + (act.length ? 1 : 0) + todoRows.length + usapRows.length + upd.length + band.length + comp.length + sugg.length;
     if (totalNeeded() > height && act.length > 0) {
-      const fixed = leadGap + upd.length + band.length + comp.length + sugg.length + 1;
+      const fixed = leadGap + todoRows.length + usapRows.length + upd.length + band.length + comp.length + sugg.length + 1;
       const keep = Math.max(0, height - fixed);
       act = keep > 0 ? act.slice(act.length - keep) : [];
+    }
+    if (totalNeeded() > height && todoRows.length > 1) {
+      const keep = Math.max(1, todoRows.length - (totalNeeded() - height));
+      todoRows = todoRows.slice(0, keep);
     }
     if (totalNeeded() > height && sugg.length > 0) {
       const keep = Math.max(0, sugg.length - (totalNeeded() - height));
@@ -1139,12 +1305,17 @@ export class GaussTui {
       cursor = { row: cursor.row - start, col: cursor.col };
     }
     if (totalNeeded() > height && upd.length > 0) upd = [];
+    if (totalNeeded() > height && usapRows.length > 0) usapRows = [];
+    if (totalNeeded() > height && todoRows.length > 0) todoRows = [];
     if (totalNeeded() > height && leadGap > 0) leadGap = 0;
 
+    const todoStartIdx = leadGap + act.length + (act.length ? 1 : 0);
     const rawRows = [
       ...(leadGap ? [[]] : []),
       ...act,
       ...(act.length ? [[]] : []),
+      ...todoRows,
+      ...usapRows,
       ...upd,
       ...band,
       ...comp,
@@ -1156,7 +1327,20 @@ export class GaussTui {
     const rowPhys = rowWidths.map((rw) => physRows(rw, cols));
     const newLivePhys = rowPhys.reduce((a, b) => a + b, 0);
 
-    const cursorRow = leadGap + act.length + (act.length ? 1 : 0) + upd.length + band.length + cursor.row;
+    // Track 1-based screen row spans for click-to-expand on pinned Todo panel & committed bursts
+    const liveTopScreenRow = Math.max(1, height - newLivePhys + 1);
+    if (todoRows.length > 0) {
+      let todoOffset = 0;
+      for (let i = 0; i < todoStartIdx && i < rowPhys.length; i++) todoOffset += rowPhys[i];
+      let todoHeight = 0;
+      for (let i = todoStartIdx; i < todoStartIdx + todoRows.length && i < rowPhys.length; i++) todoHeight += rowPhys[i];
+      this.lastTodoRowSpan = { startRow: liveTopScreenRow + todoOffset, endRow: liveTopScreenRow + todoOffset + todoHeight - 1 };
+    } else {
+      this.lastTodoRowSpan = null;
+    }
+    this._updateBurstSpans(width, height, newLivePhys);
+
+    const cursorRow = leadGap + act.length + (act.length ? 1 : 0) + todoRows.length + usapRows.length + upd.length + band.length + cursor.row;
     let cursorPhys = 0;
     for (let i = 0; i < cursorRow && i < rowPhys.length; i++) cursorPhys += rowPhys[i];
 
@@ -1322,9 +1506,59 @@ export class GaussTui {
     return false;
   }
 
+  _updateBurstSpans(width, height, livePhys) {
+    const availAbove = Math.max(0, height - livePhys);
+    if (availAbove === 0 || this.log.length === 0) { this.lastBurstSpans = []; return; }
+    const spans = [];
+    let rowBottom = availAbove;
+    const md = createMarkdown(this.P);
+    for (let i = this.log.length - 1; i >= 0 && rowBottom >= 1; i--) {
+      const e = this.log[i];
+      if (e.mdReset) continue;
+      const lineCount = e.md !== undefined ? Math.max(1, md.line(e.md, width).length) : Math.max(1, e.fn(width).length);
+      const startRow = rowBottom - lineCount + 1;
+      if (e.burst) {
+        spans.push({ logIndex: i, startRow: Math.max(1, startRow), endRow: rowBottom });
+      }
+      rowBottom = startRow - 1;
+    }
+    this.lastBurstSpans = spans;
+  }
+
+  _handleSgrMouse(seq) {
+    const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(String(seq || ""));
+    if (!m) return false;
+    const btn = Number(m[1]);
+    const row = Number(m[3]);
+    const kind = m[4];
+    if (btn !== 0 || kind !== "M") return true;
+    if (this.lastTodoRowSpan && row >= this.lastTodoRowSpan.startRow && row <= this.lastTodoRowSpan.endRow) {
+      this.toggleTodo();
+      return true;
+    }
+    const hit = this.lastBurstSpans.find((sp) => row >= sp.startRow && row <= sp.endRow);
+    if (hit) {
+      this.toggleBurst(hit.logIndex);
+      return true;
+    }
+    return true;
+  }
+
   key(s, k = {}) {
     if (this.closed) return;
+    if (k.sequence && /^\x1b\[<\d+;\d+;\d+[Mm]$/.test(k.sequence)) {
+      this._handleSgrMouse(k.sequence);
+      return;
+    }
     const name = k.name;
+    if (!this.pasting && !this.picker && k.ctrl && name === "o") {
+      this.toggleBurst();
+      return;
+    }
+    if (!this.pasting && !this.picker && k.ctrl && name === "t") {
+      this.toggleTodo();
+      return;
+    }
     const isPlainHoldDelete = !this.pasting && !this.picker && !k.meta && !k.ctrl && (name === "backspace" || name === "delete");
     if (!isPlainHoldDelete) this._resetHoldDelete();
     if (name === "paste-start") { this.pasting = true; this.pasteBuf = ""; return; }
