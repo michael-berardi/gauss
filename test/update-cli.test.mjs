@@ -425,7 +425,7 @@ test("overlapping automatic updates activate once and keep the original rollback
   `);
   assert.equal(f.run([...session, "--no-session"], terminal).status, 0);
   await f.workerDone();
-  assert.equal(f.requests().length, 5);
+  assert.equal(f.requests().length, 3, "atomic auto-worker claim prevents duplicate downloads");
   assert.equal(f.version(), latest);
   assert.equal(fs.statSync(f.app + ".previous").ino, original);
   assertNoAutoFailure(f);
@@ -785,4 +785,38 @@ test("in-session /update now releases the session lock and installs the verified
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Gauss updated for the next launch/);
   assert.equal(f.version(), latest);
+});
+
+test("automatic update records durable pending deferral on busy session, surfaces it in status, and installs once the last blocker closes", async t => {
+  const f = fixture(t);
+  assert.equal(f.run(["update", "--auto", "on"]).status, 0);
+  const { startSession, env } = await locks(f);
+
+  // Hold a live session marker while another interactive session exits -> worker defers durably instead of disappearing silently.
+  const closeOther = await startSession(env);
+  try {
+    assert.equal(f.run(session, terminal).status, 0);
+    await f.workerDone();
+    assert.equal(f.version(), current);
+    const cache = JSON.parse(readFileSync(join(dirname(f.log), "update-check.json"), "utf8"));
+    assert.equal(cache.autoPendingVersion, latest);
+    assert.match(cache.autoDeferredReason, /session is running/i);
+
+    const statusBusy = f.run(["update", "--auto", "status"]);
+    assert.equal(statusBusy.status, 0);
+    assert.match(statusBusy.stdout, new RegExp(`automatic updates: on \\(pending ${latest.replaceAll(".", "\\.")}`));
+  } finally {
+    closeOther();
+  }
+
+  // Now the final session (even a non-interactive headless run) exits with no remaining blockers -> pending auto-update installs once and clears deferral.
+  rmSync(join(f.home, "worker-done"), { force: true });
+  const finalRun = f.run([...session, "--no-session"]);
+  assert.equal(finalRun.status, 0, finalRun.stderr);
+  await f.workerDone();
+  assert.equal(f.version(), latest);
+  const cacheAfter = JSON.parse(readFileSync(join(dirname(f.log), "update-check.json"), "utf8"));
+  assert.equal(cacheAfter.autoPendingVersion, undefined);
+  const statusAfter = f.run(["update", "--auto", "status"]);
+  assert.equal(statusAfter.stdout.trim(), "automatic updates: on");
 });

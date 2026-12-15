@@ -478,7 +478,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         return;
       }
       case "/update": {
-        const { checkForUpdate, isUpdateSkipped, recordNoticeShown, setAutoUpdate, setSkippedVersion, tuiUpdateAction } = await import("./updates.js");
+        const { checkForUpdate, isStrictlyNewer, isUpdateSkipped, recordNoticeShown, setAutoUpdate, setSkippedVersion, tuiUpdateAction, updateCacheFile } = await import("./updates.js");
         const { installKind } = await import("./update-install.js");
         const kind = installKind(env);
         const sub = (rest[0] || "").toLowerCase();
@@ -510,9 +510,19 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         }
         let res;
         try {
-          res = (sub === "" || sub === "now" || sub === "install" || sub === "skip") && latestUpdate?.ok
-            ? latestUpdate
-            : await checkForUpdate({ force: true, env });
+          if ((sub === "" || sub === "now" || sub === "install" || sub === "skip") && latestUpdate?.ok) {
+            const { readJsonSafe } = await import("./config.js");
+            const cached = readJsonSafe(updateCacheFile(env), {});
+            if (cached?.error) {
+              res = await checkForUpdate({ force: true, env });
+            } else if (cached?.latest && isStrictlyNewer(cached.latest, latestUpdate.latest)) {
+              res = { ...latestUpdate, latest: cached.latest, notes: cached.notes || latestUpdate.notes, available: isStrictlyNewer(cached.latest, latestUpdate.current) };
+            } else {
+              res = latestUpdate;
+            }
+          } else {
+            res = await checkForUpdate({ force: true, env });
+          }
         } finally {
           if (tui.live && tui.hint === "Checking for updates…") {
             tui.hint = prevHint;

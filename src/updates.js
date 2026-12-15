@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  renameSync, rmdirSync, rmSync, utimesSync, writeFileSync,
+  renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -149,37 +149,100 @@ export async function checkForUpdate({
     };
   }
 
+  const withCacheLock = async (fn, fallback) => {
+    const lockFile = `${cachePath}.lock`;
+    mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
+    let acquired = false;
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      try {
+        writeFileSync(lockFile, String(process.pid), { mode: 0o600, flag: "wx" });
+        acquired = true;
+        break;
+      } catch (err) {
+        if (err?.code !== "EEXIST") break;
+        try {
+          const st = statSync(lockFile);
+          if (Date.now() - st.mtimeMs > 5000) rmSync(lockFile, { force: true });
+        } catch { /* retry */ }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+    if (!acquired) return fallback();
+    try { return fn(); }
+    finally { try { rmSync(lockFile, { force: true }); } catch { /* ignore */ } }
+  };
+
   try {
     const rel = await fetchLatestRelease({ slug, apiBase, fetchImpl });
-    const nextCache = {
-      checkedAt: nowMs,
-      latest: rel.version,
-      notes: rel.notes.slice(0, 2000),
-      lastNoticeAt: cached.lastNoticeAt || 0,
-      lastNoticeVersion: cached.lastNoticeVersion || "",
-      error: null,
-    };
-    writeJsonAtomic(cachePath, nextCache, 0o600);
-    return {
-      ok: true,
-      fromCache: false,
-      current: currentVersion,
-      latest: rel.version,
-      available: Boolean(rel.version && isStrictlyNewer(rel.version, currentVersion)),
-      notes: rel.notes,
-      assets: rel.assets,
-      error: null,
-    };
+    return await withCacheLock(() => {
+      const onDisk = readJsonSafe(cachePath, cached);
+      const diskHasStable = Boolean(onDisk?.latest && parseStableSemver(onDisk.latest));
+      const keepDiskVersion = Boolean(diskHasStable && (!rel.version || isStrictlyNewer(onDisk.latest, rel.version)));
+      const effectiveLatest = keepDiskVersion ? onDisk.latest : rel.version;
+      const effectiveNotes = keepDiskVersion ? String(onDisk.notes || "") : rel.notes.slice(0, 2000);
+      const keepPending = Boolean(onDisk?.autoPendingVersion && effectiveLatest && isStrictlyNewer(effectiveLatest, currentVersion));
+      const keepFailed = onDisk?.autoFailedVersion && onDisk.autoFailedVersion === effectiveLatest ? onDisk.autoFailedVersion : undefined;
+      const nextCache = {
+        checkedAt: Math.max(nowMs, Number(onDisk?.checkedAt || 0)),
+        latest: effectiveLatest,
+        notes: effectiveNotes,
+        lastNoticeAt: Math.max(Number(cached.lastNoticeAt || 0), Number(onDisk?.lastNoticeAt || 0)),
+        lastNoticeVersion: onDisk?.lastNoticeVersion || cached.lastNoticeVersion || "",
+        ...(keepFailed ? { autoFailedVersion: keepFailed } : {}),
+        ...(keepPending ? {
+          autoPendingVersion: effectiveLatest,
+          autoDeferredAt: onDisk.autoDeferredAt || nowMs,
+          autoDeferredReason: onDisk.autoDeferredReason || "",
+        } : {}),
+        error: null,
+      };
+      writeJsonAtomic(cachePath, nextCache, 0o600);
+      return {
+        ok: true,
+        fromCache: false,
+        current: currentVersion,
+        latest: effectiveLatest,
+        available: Boolean(effectiveLatest && isStrictlyNewer(effectiveLatest, currentVersion)),
+        notes: effectiveNotes,
+        assets: keepDiskVersion ? [] : rel.assets,
+        error: null,
+      };
+    }, () => {
+      const onDisk = readJsonSafe(cachePath, cached);
+      const effectiveLatest = (onDisk?.latest && parseStableSemver(onDisk.latest) && (!rel.version || isStrictlyNewer(onDisk.latest, rel.version)))
+        ? onDisk.latest : rel.version;
+      return {
+        ok: true,
+        fromCache: false,
+        current: currentVersion,
+        latest: effectiveLatest,
+        available: Boolean(effectiveLatest && isStrictlyNewer(effectiveLatest, currentVersion)),
+        notes: effectiveLatest === onDisk?.latest ? String(onDisk?.notes || "") : rel.notes,
+        assets: effectiveLatest === rel.version ? rel.assets : [],
+        error: null,
+      };
+    });
   } catch (err) {
-    const nextCache = {
-      checkedAt: nowMs,
-      latest: cached.latest || null,
-      notes: cached.notes || "",
-      lastNoticeAt: cached.lastNoticeAt || 0,
-      lastNoticeVersion: cached.lastNoticeVersion || "",
-      error: err.message || String(err),
-    };
-    writeJsonAtomic(cachePath, nextCache, 0o600);
+    await withCacheLock(() => {
+      const onDisk = readJsonSafe(cachePath, cached);
+      const keepPending = Boolean(onDisk?.autoPendingVersion && onDisk?.latest && isStrictlyNewer(onDisk.latest, currentVersion));
+      const nextCache = {
+        checkedAt: Math.max(nowMs, Number(onDisk?.checkedAt || 0)),
+        latest: onDisk?.latest || cached.latest || null,
+        notes: onDisk?.notes ?? cached.notes ?? "",
+        lastNoticeAt: Math.max(Number(cached.lastNoticeAt || 0), Number(onDisk?.lastNoticeAt || 0)),
+        lastNoticeVersion: onDisk?.lastNoticeVersion || cached.lastNoticeVersion || "",
+        ...(onDisk?.autoFailedVersion ? { autoFailedVersion: onDisk.autoFailedVersion } : {}),
+        ...(keepPending ? {
+          autoPendingVersion: onDisk.autoPendingVersion,
+          autoDeferredAt: onDisk.autoDeferredAt || nowMs,
+          autoDeferredReason: onDisk.autoDeferredReason || "",
+        } : {}),
+        error: err.message || String(err),
+      };
+      writeJsonAtomic(cachePath, nextCache, 0o600);
+    }, () => {});
     return {
       ok: false,
       fromCache: false,
@@ -209,9 +272,18 @@ export function recordNoticeShown(latest, { nowMs = Date.now(), env = process.en
   writeJsonAtomic(file, { ...cached, lastNoticeAt: nowMs, lastNoticeVersion: latest }, 0o600);
 }
 
+function clearPendingAutoInCache(env) {
+  const file = updateCacheFile(env);
+  const cached = readJsonSafe(file, null);
+  if (!cached || (cached.autoPendingVersion === undefined && cached.autoDeferredAt === undefined && cached.autoDeferredReason === undefined)) return;
+  const { autoPendingVersion: _p, autoDeferredAt: _a, autoDeferredReason: _r, ...rest } = cached;
+  writeJsonAtomic(file, rest, 0o600);
+}
+
 export function setSkippedVersion(version, env = process.env) {
   const cfg = loadConfig(env);
   saveConfigPatch({ updates: { ...cfg.updates, skippedVersion: version } }, env);
+  clearPendingAutoInCache(env);
 }
 
 export function setAutoUpdate(enabled, env = process.env) {
@@ -219,6 +291,7 @@ export function setAutoUpdate(enabled, env = process.env) {
   const next = { ...cfg.updates, auto: Boolean(enabled) };
   saveConfigPatch({ updates: next }, env);
   if (!enabled) {
+    clearPendingAutoInCache(env);
     rmSync(updateLogFile(env), { force: true });
   }
   return next;

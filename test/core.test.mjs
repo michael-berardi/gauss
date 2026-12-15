@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GaussAgent } from "../src/agent.js";
@@ -334,4 +334,138 @@ test("abort before reply drops cancelled user turn so follow-up never executes i
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("GaussAgent persists sanitized lastError in meta.json on errors, keeps aborts separate, clears on recovery, and stays in-memory when persistSession:false", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-lasterr-"));
+  const prevData = process.env.GAUSS_DATA_DIR;
+  process.env.GAUSS_DATA_DIR = dir;
+  try {
+    let mode = "fail503";
+    const provider = {
+      name: "mock",
+      async complete() {
+        if (mode === "fail503") {
+          const err = new Error("upstream 503 failed with key sk-ant-secret1234567890abcdef");
+          err.status = 503;
+          err.code = "UPSTREAM_UNAVAILABLE";
+          throw err;
+        }
+        if (mode === "abort") {
+          throw new Error("aborted");
+        }
+        return { content: [{ type: "text", text: "recovered ok" }], stopReason: "end_turn", usage: { input: 10, output: 5 } };
+      },
+    };
+
+    const agent = new GaussAgent({ provider, model: "m1", cwd: dir, sessionId: "err-diag-1", persistSession: true });
+    await assert.rejects(() => agent.runTurn("hello"), /upstream 503/);
+    const meta1 = JSON.parse(readFileSync(agent.metaFile, "utf8"));
+    assert.equal(meta1.turnState, "error");
+    assert.equal(meta1.lastError.kind, "http_5xx");
+    assert.equal(meta1.lastError.status, 503);
+    assert.equal(meta1.lastError.code, "UPSTREAM_UNAVAILABLE");
+    assert.equal(meta1.lastError.provider, "mock");
+    assert.doesNotMatch(meta1.lastError.message, /sk-ant-secret1234567890abcdef/, "secrets must be redacted from meta.json lastError");
+
+    // Explicit abort must not record lastError
+    mode = "abort";
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(() => agent.runTurn("stop", { signal: ac.signal }));
+    const meta2 = JSON.parse(readFileSync(agent.metaFile, "utf8"));
+    assert.equal(meta2.turnState, "aborted");
+    assert.equal(meta2.lastError, undefined);
+
+    // Subsequent successful turn clears any prior lastError
+    mode = "fail503";
+    await assert.rejects(() => agent.runTurn("fail again"));
+    assert.ok(JSON.parse(readFileSync(agent.metaFile, "utf8")).lastError);
+    mode = "ok";
+    const res = await agent.runTurn("recover");
+    assert.equal(res.text, "recovered ok");
+    const meta3 = JSON.parse(readFileSync(agent.metaFile, "utf8"));
+    assert.equal(meta3.turnState, "final");
+    assert.equal(meta3.lastError, undefined);
+
+    // Alphabetic Bearer token, password=..., key-shaped code, and Symbol status must be safely redacted/handled without masking original error
+    const weirdProv = {
+      name: "base",
+      async complete() {
+        const err = new Error("Auth failed: Bearer supersecrettoken password=mysecretpass");
+        err.status = Symbol("weird");
+        err.code = "sk-live-secret1234567890";
+        throw err;
+      },
+    };
+    const weirdAgent = new GaussAgent({
+      provider: weirdProv,
+      model: "m1",
+      cwd: dir,
+      sessionId: "err-weird-1",
+      persistSession: true,
+      resolveTurn: () => ({ provider: { name: "routed-p", complete: weirdProv.complete } }),
+    });
+    await assert.rejects(() => weirdAgent.runTurn("hi"), /Auth failed/);
+    const metaW = JSON.parse(readFileSync(weirdAgent.metaFile, "utf8"));
+    assert.equal(metaW.turnState, "error");
+    assert.equal(metaW.lastError.provider, "routed-p");
+    assert.equal(metaW.lastError.turn, 1);
+    assert.equal(metaW.lastError.status, undefined);
+    assert.equal(metaW.lastError.code, undefined, "key-shaped code must not be persisted");
+    assert.doesNotMatch(metaW.lastError.message, /supersecrettoken|mysecretpass/);
+
+    // Mid-provider agent.abort() must persist turnState="aborted" (never leave "running")
+    let abortMe;
+    const slowProv = {
+      name: "slow",
+      async complete({ signal }) {
+        abortMe.abort();
+        if (signal?.aborted) throw new Error("cancelled");
+        return { content: [{ type: "text", text: "late" }], stopReason: "end_turn" };
+      },
+    };
+    abortMe = new GaussAgent({ provider: slowProv, model: "m1", cwd: dir, sessionId: "err-abort-mid", persistSession: true });
+    const abRes = await abortMe.runTurn("go");
+    assert.equal(abRes.aborted, true);
+    const metaAb = JSON.parse(readFileSync(abortMe.metaFile, "utf8"));
+    assert.equal(metaAb.turnState, "aborted");
+    assert.equal(metaAb.lastError, undefined);
+
+    // persistSession: false writes nothing to disk on error
+    mode = "fail503";
+    const memAgent = new GaussAgent({ provider, model: "m1", cwd: dir, sessionId: "err-mem-only", persistSession: false });
+    await assert.rejects(() => memAgent.runTurn("boom"), /upstream 503/);
+    assert.equal(existsSync(memAgent.metaFile), false);
+  } finally {
+    if (prevData === undefined) delete process.env.GAUSS_DATA_DIR;
+    else process.env.GAUSS_DATA_DIR = prevData;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("compactDeterministic preserves exit/timeout failure tags on compacted error tool results", () => {
+  const msgs = [
+    { role: "user", content: [{ type: "text", text: "run" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "bash", input: { command: "long" } }] },
+    { role: "tool", tool_use_id: "t1", name: "bash", is_error: true, content: `${"log line\n".repeat(80)}\n[timeout 165s · killed · 165.01s · /tmp/t1.txt]\n[meter t1 · ctx 5k/1M · 165s]`, out_path: "/tmp/t1.txt" },
+    { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    { role: "user", content: [{ type: "text", text: "next" }] },
+    { role: "assistant", content: [{ type: "text", text: "done" }] },
+  ];
+  const res = compactDeterministic(msgs, { keepRecent: 3, minToolChars: 200 });
+  assert.equal(res.prunedCount, 1);
+  assert.match(res.messages[2].content, /· error \(timeout 165s\)/);
+
+  // Printed "[exit 0]" inside command stdout must NOT override structured outcome.exitCode = 7
+  const spoofMsgs = [
+    { role: "user", content: [{ type: "text", text: "run" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "bash", input: { command: "echo" } }] },
+    { role: "tool", tool_use_id: "t2", name: "bash", is_error: true, outcome: { exitCode: 7, durationMs: 42 }, content: `${"x\n".repeat(120)}[exit 0]\n[exit 7 · 0.04s]`, out_path: "/tmp/t2.txt" },
+    { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    { role: "user", content: [{ type: "text", text: "next" }] },
+    { role: "assistant", content: [{ type: "text", text: "done" }] },
+  ];
+  const res2 = compactDeterministic(spoofMsgs, { keepRecent: 3, minToolChars: 200 });
+  assert.match(res2.messages[2].content, /· error \(exit 7\)/);
 });

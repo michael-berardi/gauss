@@ -884,11 +884,29 @@ test("agy MCP bridge handles client notifications, prompts/list, resources/read,
     assert.deepEqual(list1.result.tools.map((t) => t.name), ["bash", "load_tools"]);
     assert.equal(bridge.hasPendingToolListChange(), false);
 
-    // Client notifications (like agy's notifications/roots/list_changed) must never return -32601
-    const n1 = await (await rpc("notifications/roots/list_changed", {}, undefined)).json();
-    assert.equal(n1.error, undefined);
-    const n2 = await (await rpc("notifications/progress", { progress: 1 }, undefined)).json();
-    assert.equal(n2.error, undefined);
+    const postRaw = async (payload, extraHeaders = {}) =>
+      fetch(started.url, { method: "POST", headers: { ...headers, ...extraHeaders }, body: JSON.stringify(payload) });
+
+    // True id-less client notifications must return HTTP 202 with an empty body (no id:null JSON-RPC reply)
+    const n1Res = await postRaw({ jsonrpc: "2.0", method: "notifications/roots/list_changed", params: {} });
+    assert.equal(n1Res.status, 202);
+    assert.equal(await n1Res.text(), "");
+    const n2Res = await postRaw({ jsonrpc: "2.0", method: "notifications/progress", params: { progress: 1 } });
+    assert.equal(n2Res.status, 202);
+    assert.equal(await n2Res.text(), "");
+    const nInitRes = await postRaw({ jsonrpc: "2.0", method: "notifications/initialized" });
+    assert.equal(nInitRes.status, 202);
+    assert.equal(await nInitRes.text(), "");
+
+    // Requests with an id (including ping) still receive JSON-RPC 200 replies
+    const pingRes = await (await rpc("ping", {}, 99)).json();
+    assert.deepEqual(pingRes, { jsonrpc: "2.0", id: 99, result: {} });
+
+    // Optional unsupported discovery methods return -32601 without disrupting subsequent initialize/tools/list
+    const disc = await (await rpc("server/discover", {}, 100)).json();
+    assert.equal(disc.error?.code, -32601);
+    const initAfterDisc = await (await rpc("initialize", { protocolVersion: "2024-11-05" }, 101)).json();
+    assert.equal(initAfterDisc.result?.serverInfo?.name, "gauss-tools");
 
     // Standard discovery & resource reads answer cleanly
     const p1 = await (await rpc("prompts/list", {}, 2)).json();

@@ -60,7 +60,24 @@ export function compactDeterministic(messages, { keepRecent = 6, minToolChars = 
       const bytes = Buffer.byteLength(msg.content, "utf8");
       const head = firstLine(msg.content, 90);
       const ref = msg.out_path ? ` · file: ${msg.out_path}` : "";
-      const status = msg.is_error ? " · error" : "";
+      let outcomeTag = "";
+      if (msg.is_error) {
+        const o = msg.outcome && typeof msg.outcome === "object" ? msg.outcome : null;
+        if (o) {
+          if (o.aborted) outcomeTag = " (cancelled)";
+          else if (o.timedOut) outcomeTag = o.timeoutS ? ` (timeout ${o.timeoutS}s)` : " (timeout)";
+          else if (o.signal) outcomeTag = ` (signal ${String(o.signal).toLowerCase()})`;
+          else if (typeof o.exitCode === "number" && o.exitCode !== 0) outcomeTag = ` (exit ${o.exitCode})`;
+        } else {
+          // Legacy transcripts without structured outcome: inspect only the trailing Gauss footer line (ignoring optional [meter ...]).
+          const linesArr = msg.content.trimEnd().split("\n");
+          let footer = linesArr.at(-1) || "";
+          if (/^\[meter\b/.test(footer) && linesArr.length >= 2) footer = linesArr.at(-2) || "";
+          const m = /^\[(timeout\s+[0-9.]+s|exit\s+\d+|signal\s+[A-Z0-9]+|cancelled)\b/i.exec(footer.trim());
+          if (m) outcomeTag = ` (${m[1].toLowerCase()})`;
+        }
+      }
+      const status = msg.is_error ? ` · error${outcomeTag}` : "";
       const replacement = `${FOLD_MARK} ${lines} lines, ${bytes}B${status}${ref}${head ? ` · head: ${head}` : ""}]`;
       if (replacement.length >= msg.content.length) return msg; // a short output with a long path: nothing to gain
       savedChars += msg.content.length - replacement.length;

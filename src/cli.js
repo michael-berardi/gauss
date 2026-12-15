@@ -484,7 +484,7 @@ async function runSubcommand(sub, args, env = process.env) {
   }
   if (sub === "update") {
     const { checkForUpdate, setAutoUpdate, setSkippedVersion } = await import("./updates.js");
-    const { installKind, installRelease, rollback } = await import("./update-install.js");
+    const { installKind, installRelease, pendingAutoUpdate, rollback } = await import("./update-install.js");
     const kind = installKind(env);
     if (args[0] === "--auto" && args.length <= 2) {
       const mode = args[1] || "status";
@@ -501,7 +501,10 @@ async function runSubcommand(sub, args, env = process.env) {
         return 0;
       }
       const cfg = loadConfig(env);
-      process.stdout.write(`automatic updates: ${cfg.updates?.auto === true && kind === "direct" ? "on" : "off"}\n`);
+      const enabled = cfg.updates?.auto === true && kind === "direct";
+      const pending = enabled ? pendingAutoUpdate(env) : null;
+      const suffix = pending ? ` (pending ${pending.latest} — ${pending.reason})` : "";
+      process.stdout.write(`automatic updates: ${enabled ? "on" : "off"}${suffix}\n`);
       return 0;
     }
     if (args.length && (args.length !== 1 || !["--check", "--skip", "--rollback"].includes(args[0]))) {
@@ -586,22 +589,26 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
   }
 
   // Protect provider loading and session initialization as well as the turn.
-  const { startSession } = await import("./update-install.js");
+  const { retryPendingAutoUpdate, startSession } = await import("./update-install.js");
   const endSession = await startSession(env);
+  const exitState = { updateHandled: false };
   try {
-    return await runSession(opts, env, endSession);
+    return await runSession(opts, env, endSession, exitState);
   } finally {
     endSession();
+    if (!exitState.updateHandled) {
+      await retryPendingAutoUpdate(env).catch(() => {});
+    }
   }
 }
 
-async function runSession(opts, env, endSession) {
+async function runSession(opts, env, endSession, exitState = {}) {
   const [
     { GaussAgent, newSessionId },
     { createProvider },
     { loadWorkspaceContext },
     { emitStreamJsonEvent, formatClaudeJson, formatPiAgentEnd },
-    { checkForUpdate, formatUpdateNotice, recordNoticeShown, shouldCheckAutomatically, shouldShowNotice },
+    { checkForUpdate, formatUpdateNotice, isStrictlyNewer, recordNoticeShown, shouldCheckAutomatically, shouldShowNotice, updateCacheFile },
     { installKind, pruneRollback, queueAutoUpdate },
     { resolveModelContextWindow },
   ] = await Promise.all([
@@ -803,15 +810,28 @@ async function runSession(opts, env, endSession) {
   const sessionOutcome = await runInteractive({ agent, opts: resolved, env, updateCheck: updateNoticePromise });
   pruneRollback(env, runningVersion);
   if (sessionOutcome?.runUpdate) {
+    exitState.updateHandled = true;
     endSession(); // Release before installing the update in the same terminal.
     return await runSubcommand("update", sessionOutcome.updateArgs || [], env);
   }
   if (updateNoticePromise && !sessionOutcome?.suppressExitNotice) {
     endSession(); // Release before dispatching the detached installer.
     const upd = await Promise.race([updateNoticePromise, new Promise((r) => setTimeout(() => r(null), 500))]);
-    if (upd?.ok && upd.available && !await queueAutoUpdate(upd, env) && shouldShowNotice({ latest: upd.latest, env })) {
-      recordNoticeShown(upd.latest, { env });
-      process.stderr.write(`\n${formatUpdateNotice({ latest: upd.latest, current: upd.current, installKind: installKind(env) })}\n`);
+    const cached = readJsonSafe(updateCacheFile(env), {});
+    const cachedFailed = Boolean(cached?.error);
+    const cachedLatest = !cachedFailed && typeof cached?.latest === "string" ? cached.latest : "";
+    const target = cachedFailed
+      ? null
+      : (cachedLatest && isStrictlyNewer(cachedLatest, runningVersion) && (!upd?.latest || isStrictlyNewer(cachedLatest, upd.latest))
+        ? { ok: true, available: true, current: runningVersion, latest: cachedLatest }
+        : upd);
+    if (target?.ok && target.available) {
+      const queued = await queueAutoUpdate(target, env);
+      if (queued) exitState.updateHandled = true;
+      else if (shouldShowNotice({ latest: target.latest, env })) {
+        recordNoticeShown(target.latest, { env });
+        process.stderr.write(`\n${formatUpdateNotice({ latest: target.latest, current: target.current, installKind: installKind(env) })}\n`);
+      }
     }
   }
   return 0;
