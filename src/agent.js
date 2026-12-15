@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { redactSecrets } from "./errors.js";
 import { BASH_TOOL, buildSystemPrompt, buildWorkspaceHeader } from "./prompt.js";
 import { runBashBatch, runBashTool } from "./tool-bash.js";
 import { TranscriptStore, estimateTokens } from "./transcript.js";
@@ -108,6 +109,79 @@ async function runPool(items, concurrency, fn) {
   }
   await Promise.all(Array.from({ length: limit }, () => worker()));
   return results;
+}
+
+const SAFE_ERROR_CODE_RE = /^(?:[A-Z][A-Z0-9_]{1,63}|E[A-Z0-9_]{1,31})$/;
+
+function safeHttpStatus(value) {
+  if (typeof value === "number") return Number.isInteger(value) && value >= 100 && value < 600 ? value : undefined;
+  if (typeof value === "string" && /^\d{3}$/.test(value.trim())) {
+    const n = Number(value.trim());
+    return n >= 100 && n < 600 ? n : undefined;
+  }
+  return undefined;
+}
+
+function safeErrorText(err) {
+  try {
+    const m = err && typeof err === "object" && "message" in err ? err.message : err;
+    if (typeof m === "string") return m;
+    if (typeof m === "number" || typeof m === "boolean") return String(m);
+    if (m === null || m === undefined) return "";
+    return String(m);
+  } catch {
+    return "Unknown error";
+  }
+}
+
+function classifyErrorKind(err) {
+  if (!err) return "error";
+  const name = typeof err?.name === "string" ? err.name : "";
+  const code = typeof err?.code === "string" ? err.code : "";
+  if (name === "AgySelectionError" || code === "AGY_MODEL_NOT_OFFERED" || code === "AGY_EFFORT_NOT_OFFERED") {
+    return "selection";
+  }
+  if (err?.mcpTransportFailure) return "mcp_transport";
+  if (err?.acpSessionLost) return "not_found";
+  const status = safeHttpStatus(err?.status);
+  if (status === 401 || status === 403) return "auth";
+  if (status === 429) return "rate_limit";
+  if (status === 404) return "not_found";
+  if (status !== undefined && status >= 500 && status < 600) return "http_5xx";
+  if (status !== undefined && status >= 400 && status < 500) return "provider";
+  const msg = safeErrorText(err);
+  if (/\b(?:401|403|unauthorized|forbidden|not logged in|authentication|invalid api key)\b/i.test(msg)) return "auth";
+  if (/\b(?:429|rate[_ ]limit|quota|too many requests)\b/i.test(msg)) return "rate_limit";
+  if (/\b(?:404|NOT_FOUND|requested entity was not found)\b/i.test(msg)) return "not_found";
+  if (/\b(?:timed? ?out|deadline exceeded|ETIMEDOUT)\b/i.test(msg)) return "timeout";
+  return "error";
+}
+
+function summarizeLastError(err, { turn = 0, provider = "" } = {}) {
+  try {
+    const raw = safeErrorText(err).replace(/\s+/g, " ").trim();
+    const safe = redactSecrets(raw).slice(0, 500);
+    const status = safeHttpStatus(err?.status);
+    const rawCode = typeof err?.code === "string" ? err.code.trim() : "";
+    const code = SAFE_ERROR_CODE_RE.test(rawCode) && redactSecrets(rawCode) === rawCode ? rawCode : "";
+    return {
+      at: new Date().toISOString(),
+      turn: Number.isFinite(turn) ? turn : 0,
+      provider: String(provider || ""),
+      kind: classifyErrorKind(err),
+      ...(status !== undefined ? { status } : {}),
+      ...(code ? { code } : {}),
+      message: safe || "Unknown error",
+    };
+  } catch {
+    return {
+      at: new Date().toISOString(),
+      turn: Number.isFinite(turn) ? turn : 0,
+      provider: String(provider || ""),
+      kind: "error",
+      message: "Unknown error",
+    };
+  }
 }
 
 export class GaussAgent {
@@ -223,6 +297,7 @@ export class GaussAgent {
     this.activeAbort = null;
     this.startedAt = Date.now();
     this.turnState = "idle";
+    this.lastError = null;
     if (this.persistSession) {
       if (!existsSync(this.transcript.file)) this._saveTranscript({ good: true });
       if (!existsSync(this.metaFile)) this.saveMeta();
@@ -264,6 +339,7 @@ export class GaussAgent {
       if (meta.usage) this.usage = { ...emptyUsage(), ...meta.usage };
       if (meta.lastContextTokens) this.lastContextTokens = Number(meta.lastContextTokens);
       if (meta.lastCachedPct) this.lastCachedPct = Number(meta.lastCachedPct);
+      if (meta.lastError && typeof meta.lastError === "object") this.lastError = meta.lastError;
     }
     this._finishTodos = (ok && normalizeTodos(meta?.todos)) || [];
     if (ok) this.transcript.repairToolPairs();
@@ -284,6 +360,7 @@ export class GaussAgent {
       usage: this.usage,
       lastContextTokens: this.lastContextTokens,
       lastCachedPct: this.lastCachedPct,
+      ...(this.lastError ? { lastError: this.lastError } : {}),
       ...(openTodos(this._finishTodos).length > 0 ? { todos: this._finishTodos } : {}),
     });
   }
@@ -545,6 +622,7 @@ export class GaussAgent {
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
     this._finishTodos = [];
+    this.lastError = null;
     this.saveMeta();
     if (this.provider?.stateful) {
       await this.provider.close?.();
@@ -581,6 +659,7 @@ export class GaussAgent {
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
     this._finishTodos = [];
+    this.lastError = null;
     this.startedAt = Date.now();
     if (this.persistSession) {
       this._saveTranscript({ good: true });
@@ -620,6 +699,7 @@ export class GaussAgent {
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
     this._finishTodos = [];
+    this.lastError = null;
     this.startedAt = Date.now();
     const loaded = this.loadSession();
     return { ok: true, loaded, sessionId: this.sessionId, messages: this.transcript.messages.length, meta: readJsonSafe(this.metaFile, null) };
@@ -712,11 +792,13 @@ export class GaussAgent {
     // Steered in while the host was still setting this turn up: they follow its message and reach the first model call.
     drainSteered();
     this.turnState = "running";
+    this.lastError = null;
     this._saveTranscript({ good: true });
     this.saveMeta();
 
     let finalText = "";
     let step = 0;
+    let attemptTurn = this.usage.turns;
     let lastModel = this.model;
     let lastProvider = this.provider?.name || "";
     let lastStopReason = "end_turn";
@@ -746,18 +828,23 @@ export class GaussAgent {
       }
       this.transcript.repairToolPairs();
     };
-    const abortedResult = () => ({
-      text: finalText,
-      usage: { ...this.usage },
-      turns: this.usage.turns,
-      sessionId: this.sessionId,
-      messages: this.transcript.messages,
-      aborted: true,
-      stopReason: "aborted",
-      finishGuardPushes,
-      model: lastModel,
-      provider: lastProvider,
-    });
+    const abortedResult = () => {
+      this.turnState = "aborted";
+      this.lastError = null;
+      try { this.saveMeta(); } catch { /* best effort */ }
+      return {
+        text: finalText,
+        usage: { ...this.usage },
+        turns: this.usage.turns,
+        sessionId: this.sessionId,
+        messages: this.transcript.messages,
+        aborted: true,
+        stopReason: "aborted",
+        finishGuardPushes,
+        model: lastModel,
+        provider: lastProvider,
+      };
+    };
     const finishedResult = (reply) => ({
       text: finalText,
       usage: { ...this.usage },
@@ -820,6 +907,7 @@ export class GaussAgent {
         }
         lastModel = stepModel;
         lastProvider = stepProvider?.name || "";
+        attemptTurn = this.usage.turns + 1;
 
         // Deterministic compaction when autoCompact is on or nearing context window overflow.
         // For stateful providers (server-managed conversation history), check local transcript size
@@ -1168,6 +1256,13 @@ export class GaussAgent {
           }
           const isLast = i === toolCalls.length - 1;
           const contentText = isLast && meterLine ? `${r.output}\n${meterLine}` : r.output;
+          const outcome = {};
+          if (typeof r.exitCode === "number" && Number.isFinite(r.exitCode)) outcome.exitCode = r.exitCode;
+          if (typeof r.durationMs === "number" && Number.isFinite(r.durationMs)) outcome.durationMs = r.durationMs;
+          if (r.timedOut) outcome.timedOut = true;
+          if (typeof r.timeoutS === "number" && Number.isFinite(r.timeoutS) && r.timeoutS > 0) outcome.timeoutS = r.timeoutS;
+          if (typeof r.signal === "string" && r.signal) outcome.signal = r.signal;
+          if (r.aborted) outcome.aborted = true;
           const toolMsg = {
             role: "tool",
             tool_use_id: tc.id,
@@ -1175,6 +1270,7 @@ export class GaussAgent {
             content: contentText,
             is_error: Boolean(r.isError),
             out_path: r.outPath || undefined,
+            ...(Object.keys(outcome).length > 0 ? { outcome } : {}),
           };
           if (Array.isArray(r.images) && r.images.length > 0) {
             toolMsg.images = r.images;
@@ -1237,6 +1333,9 @@ export class GaussAgent {
       // Keep transcript clean on mid-turn errors, so the next API request stays valid.
       settleTranscript();
       this.turnState = activeSignal.aborted ? "aborted" : "error";
+      this.lastError = activeSignal.aborted
+        ? null
+        : summarizeLastError(err, { turn: attemptTurn, provider: lastProvider || this.provider?.name || "" });
       try { this._saveTranscript({ good: true }); } catch { /* original error wins */ }
       try { this.saveMeta(); } catch { /* original error wins */ }
       // agent.abort() ends a turn with a result, also when the stop surfaced as an error from a host hook.
@@ -1264,10 +1363,20 @@ function badInput(tc) {
   return { output: `[not run: ${tc.inputError}]`, isError: true, durationMs: 0, outPath: "" };
 }
 
+function extraOutcomeFields(raw) {
+  return {
+    ...(raw.timedOut ? { timedOut: true } : {}),
+    ...(typeof raw.timeoutS === "number" && Number.isFinite(raw.timeoutS) && raw.timeoutS > 0 ? { timeoutS: raw.timeoutS } : {}),
+    ...(typeof raw.signal === "string" && raw.signal ? { signal: raw.signal } : {}),
+    ...(raw.aborted ? { aborted: true } : {}),
+  };
+}
+
 function normalizeToolOutcome(raw, durationMs = 0) {
   if (!raw || typeof raw !== "object") {
     return { output: String(raw ?? ""), isError: false, durationMs, outPath: "" };
   }
+  const extra = extraOutcomeFields(raw);
   const plain = typeof raw.output === "string" ? raw.output : typeof raw.content === "string" ? raw.content : undefined;
   if (plain !== undefined) {
     return {
@@ -1278,6 +1387,7 @@ function normalizeToolOutcome(raw, durationMs = 0) {
       outPath: raw.outPath || "",
       images: raw.images,
       details: raw.details,
+      ...extra,
     };
   }
   if (Array.isArray(raw.content)) {
@@ -1293,7 +1403,8 @@ function normalizeToolOutcome(raw, durationMs = 0) {
       outPath: raw.outPath || "",
       images: images.length ? images : undefined,
       details: raw.details,
+      ...extra,
     };
   }
-  return { output: JSON.stringify(raw), isError: Boolean(raw.isError), durationMs, outPath: "" };
+  return { output: JSON.stringify(raw), isError: Boolean(raw.isError), durationMs, outPath: "", ...extra };
 }

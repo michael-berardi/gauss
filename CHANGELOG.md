@@ -2,6 +2,26 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.6] - 2026-12-15
+
+### Fixed
+- **Standalone installer locking, ownership & downgrade safety (`scripts/install.sh`, `src/update-install.js`)**:
+  - Added full session/updating/pruning marker locking (with native case-canonicalized leaf paths via `fs.realpathSync.native`, preflight check before download, and exclusive writer lock across swap/launchers/rollback) so `install.sh` never replaces an active Gauss installation underneath live sessions.
+  - Added ownership validation for both the install target and `.previous` rollback directory, accidental downgrade refusal (unless `GAUSS_ALLOW_DOWNGRADE=1`), and idempotent same-version reinstall without duplicating into `.previous`.
+  - Guarded `startSession()` against slipping past as `"source"` when an active writer is mid-launcher-swap.
+- **Durable automatic-update busy deferral & serialized cache merging (`src/update-install.js`, `src/updates.js`, `src/cli.js`, `src/interactive.js`)**:
+  - Persisted `autoPendingVersion`, `autoDeferredAt`, and `autoDeferredReason` in `update-check.json` when automatic updates encounter `UpdateBusy`, surfaced pending deferrals in `gauss update --auto status`, and triggered a single deduplicated retry (under an atomic `.auto.lock` directory mutex with `.reap`-serialized stale takeover) once the last direct session closes.
+  - Serialized `update-check.json` read-merge-writes under a lock so late/stale checks or prerelease responses never overwrite a newer cached release or drop pending deferral state, and aligned exit/in-TUI `/update` flows to resolve fresh cached targets.
+- **Resilient `todo` shorthand, flat phases & strict 1-based bulk validation (`src/todo.js`)**:
+  - Supported explicit op-as-key shorthands (`{ done: "task" }`, `{ done: ["a", "b"] }`, `start`/`drop`/`rm`/`block`/`unblock`/`append`/`init`/`clear`) and rejected non-empty objects with unrecognized keys instead of silently succeeding as read-only `view`.
+  - Normalized all-flat itemless `phases` arrays (`[{ id, title }, ...]`) into a single phase preserving item IDs, validated every element in nested item/target arrays (rejecting `null`/empty entries and empty bulk lists like `{ done: [] }` atomically), accepted `list` as a bulk target alias on non-`init` mutations, and resolved 1-based numeric/zero-index checks before fuzzy substring matching.
+- **Persistent terminal error diagnostics & structured tool outcomes (`src/agent.js`, `src/errors.js`, `src/compact.js`)**:
+  - Persisted sanitized, redacted `lastError` records (`at`, `turn`, `provider`, `kind`, `status`, `code`, `message`) in `meta.json` on non-abort turn errors, attributing the active routed provider and attempt turn, keeping explicit aborts (`turnState: "aborted"`) separate, clearing on recovery, and guarding against non-numeric status values or secret-shaped error codes.
+  - Expanded `redactSecrets` to cover alphabetic Bearer tokens (preserving English auth prose) and passwords containing special characters such as `@`.
+  - Preserved structured tool outcome metadata (`exitCode`, `durationMs`, `timedOut`, `timeoutS`, `signal`, `aborted`) through `normalizeToolOutcome` and `compactDeterministic` so compacted error stubs retain accurate failure causes without being spoofed by printed stdout.
+- **MCP bridge HTTP 202 for id-less JSON-RPC notifications (`src/providers/agy/mcp-bridge.js`)**:
+  - Returned HTTP `202 Accepted` with an empty body for true id-less `notifications/*` requests while preserving `200 OK` JSON-RPC replies for id-bearing requests and `ping`.
+
 ## [0.11.5] - 2026-12-14
 
 ### Fixed

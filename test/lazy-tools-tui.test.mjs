@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -975,4 +975,91 @@ test("TUI slot-2 fixes: narrow 66-col Todo panel preserves phase progress, clean
   });
   assert.equal(summary.failed.length, 0, "succeeding todo done must recover earlier failed todo done");
   assert.equal(summary.recovered.length, 1);
+});
+
+test("todo tool handles shorthand op keys, rejects unknown non-empty keys without silent view, normalizes flat itemless phases, and rejects 0-based drop lists atomically", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-todo-v0116-"));
+  try {
+    const todo = createTodoTool({ getSessionDir: () => dir });
+
+    // 1. All-flat itemless phases array (observed in live session 20261215032239-8ed9c50e) normalizes into a single phase retaining IDs
+    const initFlat = await todo.execute("t1", {
+      op: "init",
+      phases: [
+        { id: "p1", title: "Inspect current hero" },
+        { id: "p2", title: "Run desktop & mobile audit" },
+        { id: "p3", title: "Implement fixes" },
+      ],
+    });
+    assert.equal(initFlat.isError, false, initFlat.output);
+    assert.equal(initFlat.details.state.phases.length, 1);
+    assert.equal(initFlat.details.state.phases[0].items.length, 3);
+    assert.equal(initFlat.details.state.phases[0].items[0].id, "p1");
+    assert.equal(initFlat.details.state.phases[0].items[0].status, "in_progress");
+
+    // Mixed phases (one with items, one missing items) must still fail without replacing the live plan
+    const initMixed = await todo.execute("t2", {
+      op: "init",
+      phases: [
+        { phase: "Phase A", items: ["ok"] },
+        { phase: "Phase B" },
+      ],
+    });
+    assert.equal(initMixed.isError, true);
+    assert.match(initMixed.output, /needs at least one item/);
+    assert.equal(todo.getState().phases[0].items.length, 3, "failed init must not corrupt existing plan");
+
+    // 2. Shorthand completion {"done": "Inspect current hero"} and {"done": ["Run desktop & mobile audit"]} actually complete tasks instead of silently viewing
+    const sh1 = await todo.execute("t3", { done: "Inspect current hero" });
+    assert.equal(sh1.isError, false, sh1.output);
+    assert.match(sh1.output, /Overall: 1\/3 done/);
+
+    const sh2 = await todo.execute("t4", { done: ["Run desktop & mobile audit"] });
+    assert.equal(sh2.isError, false, sh2.output);
+    assert.match(sh2.output, /Overall: 2\/3 done/);
+
+    // 3. Unrecognized non-empty object must error explicitly (never silently return view) and must not write disk
+    const beforeDisk = readFileSync(join(dir, "todo.json"), "utf8");
+    const bogus = await todo.execute("t5", { completed_step: "Implement fixes" });
+    assert.equal(bogus.isError, true);
+    assert.match(bogus.output, /unrecognized keys: completed_step/);
+    assert.equal(readFileSync(join(dir, "todo.json"), "utf8"), beforeDisk);
+
+    // Empty object {} still performs read-only view cleanly
+    const emptyView = await todo.execute("t6", {});
+    assert.equal(emptyView.isError, false);
+    assert.match(emptyView.output, /Overall: 2\/3 done/);
+
+    // 4. {"op": "drop", "list": [0, 1, 2]} rejects 0 with clear 1-based guidance and leaves the plan untouched
+    const dropZero = await todo.execute("t7", { op: "drop", list: [0, 1, 2] });
+    assert.equal(dropZero.isError, true);
+    assert.match(dropZero.output, /1-based/);
+    assert.equal(todo.getState().phases[0].items.length, 3, "rejected 0-based drop must leave plan untouched");
+
+    // 0-based rejection runs BEFORE fuzzy substring matching (never drops "Review 0"!)
+    const todoZero = createTodoTool({ getSessionDir: () => null, persistSession: false });
+    await todoZero.execute("z1", { op: "init", list: [{ phase: "P", items: ["Review 0", "Review 1", "Review 2"] }] });
+    const dropZeroFuzzy = await todoZero.execute("z2", { op: "drop", list: [0, 1, 2] });
+    assert.equal(dropZeroFuzzy.isError, true);
+    assert.match(dropZeroFuzzy.output, /1-based/);
+    assert.equal(todoZero.getState().phases[0].items.length, 3, "must not delete Review 0..2 on 0-based drop");
+
+    // Empty shorthand array {"done": []} and null element {"op":"drop","list":[1, null]} must fail without mutating
+    const emptyDone = await todoZero.execute("z3", { done: [] });
+    assert.equal(emptyDone.isError, true);
+    assert.match(emptyDone.output, /non-empty/);
+    assert.equal(todoZero.getState().phases[0].items[0].status, "in_progress", "empty done[] must not complete active item");
+    const nullDrop = await todoZero.execute("z4", { op: "drop", list: [1, null] });
+    assert.equal(nullDrop.isError, true);
+    assert.match(nullDrop.output, /invalid entry at index 1/);
+    assert.equal(todoZero.getState().phases[0].items.length, 3);
+
+    // Valid 1-based bulk drop via list drops atomically
+    const dropValid = await todo.execute("t8", { op: "drop", list: [1, 2] });
+    assert.equal(dropValid.isError, false, dropValid.output);
+    assert.equal(todo.getState().phases[0].items.length, 1);
+    assert.equal(todo.getState().phases[0].items[0].id, "p3");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

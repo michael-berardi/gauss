@@ -169,6 +169,16 @@ function findPhase(state, phaseName) {
   return null;
 }
 
+function isZeroOrNegativePosition(rawTarget) {
+  const raw = String(rawTarget ?? "").trim();
+  if (!raw) return false;
+  const dotted = /^(?:(?:phase|step|task|item)\s+|#)?(-?\d+)\.(-?\d+)$/i.exec(raw);
+  if (dotted) return Number(dotted[1]) < 1 || Number(dotted[2]) < 1;
+  const num = /^(?:(?:step|task|item)\s+|#)?(-?\d+)$/i.exec(raw);
+  if (num) return Number(num[1]) < 1;
+  return false;
+}
+
 function findItemByPosition(state, rawTarget, phaseName) {
   const raw = String(rawTarget ?? "").trim();
   if (!raw) return null;
@@ -232,25 +242,39 @@ function findItemOrNull(state, taskText, phaseName) {
   if (byId.length === 1) return byId[0];
   if (byId.length > 1) throw new Error(`todo: task "${taskText}" matches ${byId.length} items; provide 'phase'`);
 
-  // 2. Exact / prefix / substring text match
+  // 2. Exact full-text match
   const exact = [];
+  for (const p of phases) {
+    for (let i = 0; i < p.items.length; i++) {
+      if (p.items[i].text.trim().toLowerCase() === want) {
+        exact.push({ phase: p, index: i, item: p.items[i] });
+      }
+    }
+  }
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) throw new Error(`todo: task "${taskText}" matches ${exact.length} items; provide more text or 'phase'`);
+
+  // 3. Explicit 1-based positional numeric check BEFORE prefix/substring matching
+  // (so 0 never fuzzily matches "Review 0" and "1" never collides with multiple items containing "1").
+  if (isZeroOrNegativePosition(raw)) {
+    throw new Error(`todo: step numbers are 1-based (got "${taskText}"); pass items like ["1", "2", "3"] or task text/id.${formatAvailableHint(state)}`);
+  }
+  const posHit = findItemByPosition(state, raw, hasPhase ? phaseName : undefined);
+  if (posHit) return posHit;
+
+  // 4. Prefix / substring text match
   const prefix = [];
   const partial = [];
   for (const p of phases) {
     for (let i = 0; i < p.items.length; i++) {
       const lower = p.items[i].text.trim().toLowerCase();
-      if (lower === want) exact.push({ phase: p, index: i, item: p.items[i] });
-      else if (lower.startsWith(want)) prefix.push({ phase: p, index: i, item: p.items[i] });
+      if (lower.startsWith(want)) prefix.push({ phase: p, index: i, item: p.items[i] });
       else if (lower.includes(want)) partial.push({ phase: p, index: i, item: p.items[i] });
     }
   }
-  const hits = exact.length > 0 ? exact : prefix.length > 0 ? prefix : partial;
+  const hits = prefix.length > 0 ? prefix : partial;
   if (hits.length === 1) return hits[0];
   if (hits.length > 1) throw new Error(`todo: task "${taskText}" matches ${hits.length} items; provide more text or 'phase'`);
-
-  // 3. Positional numeric match ("1", "#1", "step 1", "1.2")
-  const posHit = findItemByPosition(state, raw, hasPhase ? phaseName : undefined);
-  if (posHit) return posHit;
 
   // 4. Loose normalized text match (handles copied checkboxes like "[>] ...", smart quotes, or punctuation drift)
   const looseWant = normalizeLooseText(raw);
@@ -291,7 +315,12 @@ function findItem(state, taskText, phaseName) {
   const want = taskText !== undefined && taskText !== null ? String(taskText).trim() : "";
   if (!want) throw new Error(`todo: \`task\` is required.${formatAvailableHint(state)}`);
   const hit = findItemOrNull(state, taskText, phaseName);
-  if (!hit) throw new Error(`todo: task not found: "${taskText}".${formatAvailableHint(state)}`);
+  if (!hit) {
+    if (isZeroOrNegativePosition(want)) {
+      throw new Error(`todo: step numbers are 1-based (got "${taskText}"); pass items like ["1", "2", "3"] or task text/id.${formatAvailableHint(state)}`);
+    }
+    throw new Error(`todo: task not found: "${taskText}".${formatAvailableHint(state)}`);
+  }
   return hit;
 }
 
@@ -434,16 +463,31 @@ function extractItemRecord(x) {
   return { text, status: "pending" };
 }
 
+function parseItemRecordArray(arr) {
+  const out = [];
+  for (let i = 0; i < arr.length; i++) {
+    const rec = extractItemRecord(arr[i]);
+    if (!rec) {
+      throw new Error(`todo: item list contains empty/invalid entry at index ${i}`);
+    }
+    out.push(rec);
+  }
+  return out;
+}
+
 function parseItemRecords(value) {
-  if (Array.isArray(value)) return value.map(extractItemRecord).filter(Boolean);
+  if (Array.isArray(value)) return parseItemRecordArray(value);
   if (typeof value === "string") {
     const trimmed = value.trim();
     if (!trimmed) return [];
     if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
       try {
         const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) return parsed.map(extractItemRecord).filter(Boolean);
-      } catch { /* fall through to single item */ }
+        if (Array.isArray(parsed)) return parseItemRecordArray(parsed);
+      } catch (err) {
+        if (String(err?.message || "").startsWith("todo:")) throw err;
+        /* fall through to single item */
+      }
     }
     return [{ text: trimmed, status: "pending" }];
   }
@@ -461,8 +505,20 @@ function extractTargetRef(x) {
   return "";
 }
 
+function validateTargetArray(arr) {
+  const out = [];
+  for (let i = 0; i < arr.length; i++) {
+    const ref = extractTargetRef(arr[i]);
+    if (!ref) {
+      throw new Error(`todo: target list contains empty/invalid entry at index ${i}`);
+    }
+    out.push(ref);
+  }
+  return out;
+}
+
 function parseTargetList(value) {
-  if (Array.isArray(value)) return value.map(extractTargetRef).filter(Boolean);
+  if (Array.isArray(value)) return validateTargetArray(value);
   if (typeof value === "number" && Number.isFinite(value)) return [String(value)];
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -470,8 +526,11 @@ function parseTargetList(value) {
     if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
       try {
         const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) return parsed.map(extractTargetRef).filter(Boolean);
-      } catch { /* fall through to single item */ }
+        if (Array.isArray(parsed)) return validateTargetArray(parsed);
+      } catch (err) {
+        if (String(err?.message || "").startsWith("todo:")) throw err;
+        /* fall through to single item */
+      }
     }
     return [trimmed];
   }
@@ -493,12 +552,32 @@ function taskArgOf(input) {
   return undefined;
 }
 
-function bulkTargetsOf(input) {
+function hasExplicitBulkKey(input, { allowList = false } = {}) {
+  if (!input || typeof input !== "object") return false;
+  const keys = allowList
+    ? ["items", "tasks", "steps", "indices", "ids", "list"]
+    : ["items", "tasks", "steps", "indices", "ids"];
+  return keys.some((k) => input[k] !== undefined);
+}
+
+function bulkTargetsOf(input, { allowList = false } = {}) {
   if (!input || typeof input !== "object") return [];
-  for (const key of ["items", "tasks", "steps", "indices", "ids"]) {
+  const keys = allowList
+    ? ["items", "tasks", "steps", "indices", "ids", "list"]
+    : ["items", "tasks", "steps", "indices", "ids"];
+  for (const key of keys) {
     if (input[key] !== undefined) return parseTargetList(input[key]);
   }
   return [];
+}
+
+function isFlatTaskObjectArray(arr) {
+  if (!Array.isArray(arr) || arr.length === 0) return false;
+  return arr.every((e) => (
+    e && typeof e === "object" && !Array.isArray(e)
+    && e.items === undefined && e.tasks === undefined
+    && extractItemText(e).length > 0
+  ));
 }
 
 function parseInitList(input) {
@@ -540,6 +619,10 @@ function parseInitList(input) {
       + `If your MCP bridge dropped nested objects from the array, pass \`listJson\` as a JSON-encoded string (e.g. listJson: "[{\\"phase\\":\\"P1\\",\\"items\\":[\\"step 1\\"]}]").`
     );
   }
+  // All-flat list of itemless task objects (e.g. phases: [{ id: "p1", title: "..." }, ...]) -> single phase retaining ids.
+  if (isFlatTaskObjectArray(raw)) {
+    return [{ phase: String(input?.phase || "Plan").trim() || "Plan", items: raw }];
+  }
   return raw;
 }
 
@@ -553,33 +636,70 @@ function statusToOp(status) {
   return "";
 }
 
+const SHORTHAND_TARGET_OPS = Object.freeze(["done", "start", "drop", "rm", "block", "unblock"]);
+
+function normalizeShorthandInput(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  if (input.op !== undefined || input.action !== undefined) return input;
+  for (const key of SHORTHAND_TARGET_OPS) {
+    if (input[key] !== undefined && input[key] !== null) {
+      const val = input[key];
+      const next = { ...input, op: key };
+      delete next[key];
+      if (Array.isArray(val)) next.items = val;
+      else if (val === true) { /* explicit bare op like {"done": true} */ }
+      else next.task = val;
+      return next;
+    }
+  }
+  if (input.append !== undefined && input.append !== null) {
+    const val = input.append;
+    const next = { ...input, op: "append" };
+    delete next.append;
+    if (Array.isArray(val)) next.items = val;
+    else next.task = val;
+    return next;
+  }
+  if (input.init !== undefined && input.init !== null) {
+    const val = input.init;
+    const next = { ...input, op: "init" };
+    delete next.init;
+    if (Array.isArray(val)) next.list = val;
+    else if (typeof val === "string") next.listJson = val;
+    return next;
+  }
+  if (input.clear === true || input.reset === true) {
+    const next = { ...input, op: "clear" };
+    delete next.clear;
+    delete next.reset;
+    return next;
+  }
+  return input;
+}
+
 function resolveTodoOp(input) {
-  const raw = String(input?.op ?? input?.action ?? "").trim().toLowerCase();
+  const normalized = normalizeShorthandInput(input);
+  const raw = String(normalized?.op ?? normalized?.action ?? "").trim().toLowerCase();
   if (!raw) {
-    if (input && (input.list !== undefined || input.listJson !== undefined || input.phases !== undefined) && taskArgOf(input) === undefined) {
-      return { op: "init", raw: "" };
+    const keys = normalized && typeof normalized === "object" && !Array.isArray(normalized)
+      ? Object.keys(normalized).filter((k) => normalized[k] !== undefined)
+      : [];
+    if (keys.length === 0) return { op: "view", raw: "", input: normalized };
+    if ((normalized.list !== undefined || normalized.listJson !== undefined || normalized.phases !== undefined) && taskArgOf(normalized) === undefined) {
+      return { op: "init", raw: "", input: normalized };
     }
-    const fromStatus = statusToOp(input?.status ?? input?.state);
-    if (fromStatus && (taskArgOf(input) !== undefined || bulkTargetsOf(input).length > 0 || input?.phase !== undefined)) {
-      return { op: fromStatus, raw: "" };
+    const fromStatus = statusToOp(normalized?.status ?? normalized?.state);
+    if (fromStatus && (taskArgOf(normalized) !== undefined || bulkTargetsOf(normalized).length > 0 || normalized?.phase !== undefined)) {
+      return { op: fromStatus, raw: "", input: normalized };
     }
-    const hasMutationArg = input && (
-      input.list !== undefined
-      || input.listJson !== undefined
-      || input.phases !== undefined
-      || taskArgOf(input) !== undefined
-      || bulkTargetsOf(input).length > 0
-      || input.phase !== undefined
-      || input.reason !== undefined
-    );
-    if (!hasMutationArg) return { op: "view", raw: "" };
-    return { op: "", raw: "" };
+    // Never silently treat a non-empty object with unrecognized keys as a read-only view.
+    return { op: "", raw: keys.join(","), input: normalized, unknownKeys: keys };
   }
   if (raw === "update" || raw === "mark" || raw === "set_status" || raw === "set-status") {
-    const mapped = statusToOp(input?.status ?? input?.state);
-    if (mapped) return { op: mapped, raw };
+    const mapped = statusToOp(normalized?.status ?? normalized?.state);
+    if (mapped) return { op: mapped, raw, input: normalized };
   }
-  return { op: TODO_OP_ALIASES[raw] || raw, raw };
+  return { op: TODO_OP_ALIASES[raw] || raw, raw, input: normalized };
 }
 
 export function applyTodoOp(state, input) {
@@ -595,7 +715,9 @@ export function applyTodoOp(state, input) {
       })),
     })),
   };
-  const { op, raw } = resolveTodoOp(input);
+  const resolved = resolveTodoOp(input);
+  const { op, raw, unknownKeys } = resolved;
+  input = resolved.input;
 
   switch (op) {
     case "view":
@@ -612,7 +734,7 @@ export function applyTodoOp(state, input) {
         if (!title) throw new Error("todo init: each entry needs a non-empty `phase`");
         const phaseId = normalizeId(entry?.id);
         const items = parseItemRecords(entry?.items ?? entry?.tasks);
-        if (items.length === 0) throw new Error(`todo init: phase "${title}" needs at least one item`);
+        if (items.length === 0) throw new Error(`todo init: phase "${title}" needs at least one item (pass list: [{ phase: "${title}", items: ["step 1"] }])`);
         return { ...(phaseId ? { id: phaseId } : {}), title, items };
       });
       if (samePlanShape(next, parsed)) {
@@ -641,7 +763,11 @@ export function applyTodoOp(state, input) {
 
     case "start": {
       const singleTask = taskArgOf(input);
-      const bulkItems = bulkTargetsOf(input);
+      const explicitBulk = hasExplicitBulkKey(input, { allowList: true });
+      const bulkItems = bulkTargetsOf(input, { allowList: true });
+      if (explicitBulk && bulkItems.length === 0 && singleTask === undefined) {
+        throw new Error(`todo ${op}: target list must be non-empty.${formatAvailableHint(next)}`);
+      }
       const bulk = bulkItems.length > 0 && singleTask === undefined;
       const targets = bulk ? bulkItems : [singleTask];
       const hits = targets.map((t) => findItem(next, t, bulk ? undefined : input?.phase));
@@ -674,7 +800,11 @@ export function applyTodoOp(state, input) {
 
     case "done": {
       const singleTask = taskArgOf(input);
-      const bulkItems = bulkTargetsOf(input);
+      const explicitBulk = hasExplicitBulkKey(input, { allowList: true });
+      const bulkItems = bulkTargetsOf(input, { allowList: true });
+      if (explicitBulk && bulkItems.length === 0 && singleTask === undefined) {
+        throw new Error(`todo ${op}: target list must be non-empty.${formatAvailableHint(next)}`);
+      }
       const bulk = bulkItems.length > 0 && singleTask === undefined;
       const hasPhase = input?.phase !== undefined && input?.phase !== null && String(input.phase).trim() !== "";
       if (bulk) {
@@ -721,7 +851,11 @@ export function applyTodoOp(state, input) {
     case "block":
     case "unblock": {
       const singleTask = taskArgOf(input);
-      const bulkItems = bulkTargetsOf(input);
+      const explicitBulk = hasExplicitBulkKey(input, { allowList: true });
+      const bulkItems = bulkTargetsOf(input, { allowList: true });
+      if (explicitBulk && bulkItems.length === 0 && singleTask === undefined) {
+        throw new Error(`todo ${op}: target list must be non-empty.${formatAvailableHint(next)}`);
+      }
       const bulk = bulkItems.length > 0 && singleTask === undefined;
       const targets = bulk ? bulkItems : [singleTask];
       const hits = targets.map((t) => findItem(next, t, bulk ? undefined : input?.phase));
@@ -743,7 +877,11 @@ export function applyTodoOp(state, input) {
     case "drop":
     case "rm": {
       const singleTask = taskArgOf(input);
-      const bulkItems = bulkTargetsOf(input);
+      const explicitBulk = hasExplicitBulkKey(input, { allowList: true });
+      const bulkItems = bulkTargetsOf(input, { allowList: true });
+      if (explicitBulk && bulkItems.length === 0 && singleTask === undefined) {
+        throw new Error(`todo ${op}: target list must be non-empty.${formatAvailableHint(next)}`);
+      }
       const bulk = bulkItems.length > 0 && singleTask === undefined;
       const hasPhase = input?.phase !== undefined && input?.phase !== null && String(input.phase).trim() !== "";
       if (bulk) {
@@ -775,6 +913,9 @@ export function applyTodoOp(state, input) {
     }
 
     default:
+      if (Array.isArray(unknownKeys) && unknownKeys.length > 0) {
+        throw new Error(`todo: missing \`op\` (got unrecognized keys: ${unknownKeys.join(", ")}). Valid ops: ${TODO_VALID_OPS.join(", ")}.`);
+      }
       throw new Error(`todo: unknown op "${raw}". Valid ops: ${TODO_VALID_OPS.join(", ")}.`);
   }
 }

@@ -78,6 +78,7 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
       return;
     }
 
+    const isNotification = msg.id === undefined;
     const id = msg.id ?? null;
     switch (msg.method) {
       case "initialize":
@@ -90,6 +91,12 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
       case "notifications/initialized":
       case "notifications/cancelled":
       case "notifications/roots/list_changed":
+        if (isNotification) {
+          res.writeHead(202).end();
+          return;
+        }
+        sendJson(res, id, {});
+        return;
       case "ping":
         sendJson(res, id, {});
         return;
@@ -275,6 +282,10 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
       }
       default:
         if (msg.method.startsWith("notifications/")) {
+          if (isNotification) {
+            res.writeHead(202).end();
+            return;
+          }
           sendJson(res, id, {});
           return;
         }

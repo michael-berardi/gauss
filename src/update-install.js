@@ -2,8 +2,8 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync,
-  readdirSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -124,7 +124,7 @@ export async function startSession(env) {
   const before = lstatSync(root, { throwIfNoEntry: false });
   if (before && installKind(env) !== "direct") {
     const after = lstatSync(root, { throwIfNoEntry: false });
-    if (before.dev === after?.dev && before.ino === after.ino) return () => {};
+    if (before.dev === after?.dev && before.ino === after.ino && !findConflict("session")) return () => {};
   }
   const { conflict, close } = register("session");
   try {
@@ -260,7 +260,7 @@ export async function installRelease({ current, latest }, env, automatic = false
   try {
     const archivePath = join(dir, asset);
     writeFileSync(archivePath, await download(`${base}/${asset}`, 64 * 1024 * 1024), { mode: 0o600 });
-    return installVerifiedRelease({ archivePath, expectedSha256, installDir: root, env,
+    const res = installVerifiedRelease({ archivePath, expectedSha256, installDir: root, env,
       extract: (file, stage) => extractRelease(file, stage, latest),
       swap: commit => withWriter(env, "updating", () => {
         if (automatic && !autoAllowed(latest, env)) throw new Error("Automatic update cancelled");
@@ -269,6 +269,8 @@ export async function installRelease({ current, latest }, env, automatic = false
         return commit();
       }, automatic),
     });
+    clearAutoDeferred(env);
+    return res;
   } finally {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
     catch (err) { logCleanupFailure(err, env); }
@@ -283,16 +285,160 @@ function autoAllowed(latest, env) {
     failedVersion !== latest && shouldCheckAutomatically({ env, isTty: true }) && installKind(env) === "direct";
 }
 
+function clearAutoDeferred(env) {
+  const file = updateCacheFile(env);
+  const cached = readJsonSafe(file, null);
+  if (!cached || (cached.autoPendingVersion === undefined && cached.autoDeferredAt === undefined && cached.autoDeferredReason === undefined)) return;
+  const { autoPendingVersion: _p, autoDeferredAt: _a, autoDeferredReason: _r, ...rest } = cached;
+  try { writeJsonAtomic(file, rest, 0o600); } catch { /* Best effort; never fail a completed install. */ }
+}
+
+function recordAutoDeferred(latest, err, env) {
+  if (loadConfig(env).updates.auto !== true) return;
+  const file = updateCacheFile(env);
+  const cached = readJsonSafe(file, {});
+  if (cached.latest !== latest) return;
+  const reason = String(err?.message || "Another Gauss session is running.").slice(0, 200);
+  try {
+    writeJsonAtomic(file, {
+      ...cached,
+      autoPendingVersion: latest,
+      autoDeferredAt: Date.now(),
+      autoDeferredReason: reason,
+    }, 0o600);
+  } catch { /* Best effort; retry still runs on the next session close. */ }
+}
+
+export function pendingAutoUpdate(env = process.env) {
+  if (installKind(env) !== "direct") return null;
+  const cfg = loadConfig(env).updates;
+  if (cfg.auto !== true) return null;
+  const cached = readJsonSafe(updateCacheFile(env), {});
+  const target = cached.latest || "";
+  if (!target || cached.error || !cached.autoPendingVersion) return null;
+  const current = packageVersion();
+  if (!isStrictlyNewer(target, current)) return null;
+  if (!autoAllowed(target, env)) return null;
+  return {
+    current,
+    latest: target,
+    deferredAt: Number(cached.autoDeferredAt || 0),
+    reason: String(cached.autoDeferredReason || "Another Gauss session is running. Close it before updating."),
+  };
+}
+
 function autoFailure(latest, err, env) {
   if (loadConfig(env).updates.auto !== true) return;
   const file = updateCacheFile(env);
   const cached = readJsonSafe(file, {});
-  if (cached.latest === latest) writeJsonAtomic(file, { ...cached, autoFailedVersion: latest, lastNoticeAt: 0 });
+  if (cached.latest === latest) {
+    const { autoPendingVersion: _p, autoDeferredAt: _a, autoDeferredReason: _r, ...rest } = cached;
+    writeJsonAtomic(file, { ...rest, autoFailedVersion: latest, lastNoticeAt: 0 });
+  }
   appendBoundedLog(`Failed to install ${latest}: ${err.message}`, env);
+}
+
+function autoLockPath() {
+  return `${root}.auto.lock`;
+}
+
+function isAutoLockStale(lockDir) {
+  let st;
+  try { st = lstatSync(lockDir); } catch { return false; }
+  const ownerFile = join(lockDir, "owner");
+  if (!existsSync(ownerFile)) {
+    // A freshly created lock directory whose owner file is still being written is live, never stale.
+    return (Date.now() - st.mtimeMs) > 30_000;
+  }
+  try {
+    const raw = readFileSync(ownerFile, "utf8").trim();
+    if (!raw) return (Date.now() - st.mtimeMs) > 30_000;
+    const [pidRaw, started, instance] = raw.split(":");
+    const pid = Number(pidRaw);
+    if (!pid) return (Date.now() - st.mtimeMs) > 30_000;
+    return stale(pid, started, instance, true);
+  } catch {
+    return false;
+  }
+}
+
+function isAutoLockHeld() {
+  const lockDir = autoLockPath();
+  if (!existsSync(lockDir)) return false;
+  return !isAutoLockStale(lockDir);
+}
+
+function acquireAutoLock() {
+  const lockDir = autoLockPath();
+  const reapDir = `${lockDir}.reap`;
+  ownStart ??= processStart(process.pid) || "0";
+  const token = `${process.pid}:${ownStart}:${origin}:${randomUUID()}`;
+
+  const makeRelease = () => {
+    let closed = false;
+    return () => {
+      if (closed) return;
+      closed = true;
+      try {
+        if (readFileSync(join(lockDir, "owner"), "utf8").trim() === token) {
+          rmSync(lockDir, { recursive: true, force: true });
+        }
+      } catch { /* best effort */ }
+    };
+  };
+
+  try {
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(join(lockDir, "owner"), token, { mode: 0o600 });
+    return makeRelease();
+  } catch (err) {
+    if (err?.code !== "EEXIST") return null;
+  }
+
+  // Serialize stale takeover under an exclusive .reap directory mutex and re-verify staleness inside it,
+  // preventing a delayed contender from ever evicting a freshly acquired lock.
+  let gotReap = false;
+  try {
+    mkdirSync(reapDir, { mode: 0o700 });
+    gotReap = true;
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      try {
+        const rst = lstatSync(reapDir);
+        if ((Date.now() - rst.mtimeMs) > 30_000) {
+          rmSync(reapDir, { recursive: true, force: true });
+          mkdirSync(reapDir, { mode: 0o700 });
+          gotReap = true;
+        }
+      } catch { /* another contender won .reap */ }
+    }
+  }
+  if (!gotReap) return null;
+
+  try {
+    if (!isAutoLockStale(lockDir)) return null;
+    const doomed = `${lockDir}.stale-${randomUUID()}`;
+    try {
+      renameSync(lockDir, doomed);
+      rmSync(doomed, { recursive: true, force: true });
+    } catch {
+      return null;
+    }
+    try {
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(join(lockDir, "owner"), token, { mode: 0o600 });
+      return makeRelease();
+    } catch {
+      return null;
+    }
+  } finally {
+    try { rmSync(reapDir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
 }
 
 export async function queueAutoUpdate({ latest }, env) {
   if (!autoAllowed(latest, env)) return false;
+  if (isAutoLockHeld()) return true; // Another auto-update worker already owns this run.
   const worker = fileURLToPath(new URL("./update-worker.js", import.meta.url));
   try {
     const child = spawn(process.execPath, [worker, latest], { detached: true, stdio: "ignore", windowsHide: true, env });
@@ -305,15 +451,44 @@ export async function queueAutoUpdate({ latest }, env) {
   }
 }
 
+export async function retryPendingAutoUpdate(env = process.env) {
+  const pending = pendingAutoUpdate(env);
+  if (!pending) return false;
+  if (findConflict("updating") || isAutoLockHeld()) return false;
+  return await queueAutoUpdate({ latest: pending.latest }, env);
+}
+
 export async function runAutoUpdate(latest, env) {
   if (!autoAllowed(latest, env)) return;
+  const releaseAuto = acquireAutoLock();
+  if (!releaseAuto) return; // Single-winner atomic lock: another worker already owns this run.
   try {
-    const current = packageVersion();
-    if (current === latest) return validateApp(root, latest);
-    const installed = await installRelease({ latest, current }, env, true);
-    if (installed) appendBoundedLog(`installed Gauss ${latest}`, env);
-  } catch (err) {
-    if (err instanceof UpdateBusy) return; // Retry on the next eligible session exit.
-    autoFailure(latest, err, env);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!autoAllowed(latest, env)) return;
+      try {
+        const current = packageVersion();
+        if (current === latest) {
+          clearAutoDeferred(env);
+          return validateApp(root, latest);
+        }
+        const installed = await installRelease({ latest, current }, env, true);
+        if (installed) {
+          clearAutoDeferred(env);
+          appendBoundedLog(`installed Gauss ${latest}`, env);
+        }
+        return;
+      } catch (err) {
+        if (err instanceof UpdateBusy) {
+          recordAutoDeferred(latest, err, env);
+          // If the last blocking session exited before recordAutoDeferred completed, retry once now.
+          if (attempt === 0 && !findConflict("updating") && autoAllowed(latest, env)) continue;
+          return;
+        }
+        autoFailure(latest, err, env);
+        return;
+      }
+    }
+  } finally {
+    releaseAuto();
   }
 }

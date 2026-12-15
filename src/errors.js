@@ -13,12 +13,14 @@ const KEY_SHAPES = [
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?/g, // signed tokens
 ];
 /** "Bearer x", "API key provided: x", "access_token=x": the words stay, the value goes. */
+const SECRET_VALUE = `(?!//|\\[redacted\\])[^\\s,;'")}\\]]{3,}[^\\s,;'")}\\].]`;
 const KEY_LABELS = [
-  new RegExp(`\\b(Bearer\\s+)(?=${VALUE.replace("{3,}", "*[0-9]")})${VALUE}`, "gi"),
+  new RegExp(`\\b(Bearer\\s+)(?!(?:authentication|auth|token|header|scheme|credentials?|authorization|required|missing|invalid|expired)\\b)${VALUE}`, "gi"),
   new RegExp(`((?:\\b|[_-])(?:api|access|auth|secret|refresh|private)[ _-]?(?:key|token)["']?(?:\\s+[a-z]+){0,3}\\s*[:=]\\s*["']?)${VALUE}`, "gi"),
-  new RegExp(`(\\b(?:key|token|secret|password|credentials?)\\s+(?:you\\s+)?(?:provided|given|supplied|used)\\s*(?::|is)?\\s*["'])${VALUE}`, "gi"),
-  new RegExp(`(\\b(?:key|token|secret|password|credentials?)\\s+(?:provided|given|supplied|used)\\s*:\\s*)${VALUE}`, "gi"),
-  new RegExp(`([?&](?:key|api_key|token|access_token)=)${VALUE}`, "gi"),
+  new RegExp(`((?:\\b|[_-])(?:password|passwd|pwd|secret)["']?\\s*[:=]\\s*["']?)${SECRET_VALUE}`, "gi"),
+  new RegExp(`(\\b(?:key|token|secret|password|credentials?)\\s+(?:you\\s+)?(?:provided|given|supplied|used)\\s*(?::|is)?\\s*["'])${SECRET_VALUE}`, "gi"),
+  new RegExp(`(\\b(?:key|token|secret|password|credentials?)\\s+(?:provided|given|supplied|used)\\s*:\\s*)${SECRET_VALUE}`, "gi"),
+  new RegExp(`([?&](?:key|api_key|token|access_token|password)=)${VALUE}`, "gi"),
 ];
 
 /** Remove credentials from text: `secrets` known to be in use, and anything that looks like one. */
