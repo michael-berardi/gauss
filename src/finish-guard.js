@@ -53,8 +53,10 @@ const OPEN_WORK = [
   new RegExp(`\\b(?:remaining|open|outstanding|unfinished) (?:items|work|tasks|issues)\\s*:${NOT_NONE}`, "gi"),
   /\b(?:still (?:have|has|got)|there (?:is|are)(?: still)?|we have|i have)\s+(?:some |a few |several |[1-9]\d* )?(?:remaining|open|outstanding|unfinished) (?:items|work|tasks|issues)\b/gi,
   /\bleft to do\b/gi,
-  // "Clicking Continue opens the next step" is not a report.
-  new RegExp(`\\bnext step(?=\\s*(?::${NOT_NONE}|[-–—]\\s|,\\s*(?:i|we)\\b|(?:is|will|would)\\b${NOT_NONE}))`, "gi"),
+  // "Clicking Continue opens the next step" is not a report; use horizontal whitespace so a compound
+  // heading followed by a bullet ("### Actions taken & next step\n- Done") does not misread "-" as inline punctuation.
+  new RegExp(`\\bnext step(?=[ \\t]*(?::${NOT_NONE}|[-–—][ \\t]|,[ \\t]*(?:i|we)\\b|[ \\t]+(?:is|will|would)\\b${NOT_NONE}))`, "gi"),
+  /(?<=^|\n)#{1,6}[ \t]+next steps?[ \t]*\n(?:[ \t]*\n)?[ \t]*(?:[-*+]|\d+[.)])[ \t]+/gi,
   /\bnext,? (?:i'?ll|i will)\b/gi,
   /(?<=^|\n)\W{0,20}next\W{0,20}:\W{0,20}(?:i'?ll|i will|i'?m)\b/gi,
   /\b(?:i'?m|i am) (?:fixing|working on|finishing|building|adding|shipping) (?:it|that|this|them) now\b/gi,
@@ -147,14 +149,31 @@ const QUOTED = [
 ];
 const SINGLE_QUOTED = /(?<![\w'])'(?=\S)(?:[^'\n]|(?<=\w)'(?=\w)){1,200}(?<=\S)'(?![\w'])/g;
 
+const INLINE_CODE_SPAN = /(?<!`)(`+)(?!`)([^\n]*?)(?<!`)\1(?!`)/g;
+const TEST_OR_BUILD_CMD = /\b(?:npm|pnpm|yarn|bun|npx|node|vitest|jest|mocha|pytest|cargo|go|make|tsc|eslint|lint|typecheck|test|tests|build|ci|verify|check)\b/i;
+const INTENTIONAL_FAIL_BEFORE = /\b(?:recognize|recognizing|count|counting|accept|accepting|allow|allowing|pass|passing|succeed|succeeding|exit|exiting|return|returning|treat|treating|keep|keeping)\b/i;
+const INTENTIONAL_FAIL_NONZERO_BEFORE = /\b(?:updated|changed|fixed|patched|modified|adjusted|added|recognize|recognizing|count|counting|handle|handling|exit|exiting|return|returning|accept|accepting|allow|allowing|pass|passing|succeed|succeeding|treat|treating|keep|keeping)\b/i;
+const INTENTIONAL_FAIL_NONZERO_AFTER = /^[ \t,]+(?:non-?zero\b|with[ \t]+(?:exit|non-?zero)\b|on[ \t]+(?:real|actual|genuine|invalid|bad|malformed|unexpected|error|crash))/i;
+const INTENTIONAL_FAIL_CODE_AFTER = /^[ \t,]+__CODE_DATA__\b/i;
+// Strip markdown emphasis without erasing line-leading list bullets ("* item")
+const INLINE_EMPHASIS = /(?<!^[ \t]*)(?<!\n[ \t]*)\*+|__+/g;
+
 /** The reply's own words, for the wording checks: no citations or code, no emphasis marks, plain apostrophes. */
-function ownWords(text) {
+function ownWords(text, { codePlaceholder = " " } = {}) {
   let out = String(text || "");
   // Blocks first, on the whole reply: cutting a long one inside a block would turn code into prose and prose into code.
   for (const pattern of CODE_BLOCKS) out = out.replace(pattern, " ");
   if (out.length > SCAN_LIMIT) out = out.slice(-SCAN_LIMIT);
+  if (codePlaceholder !== " ") {
+    out = out.replace(INLINE_CODE_SPAN, (_m, _ticks, inner) => (
+      TEST_OR_BUILD_CMD.test(inner) ? " __CODE_CMD__ " : " __CODE_DATA__ "
+    ));
+  }
   for (const pattern of QUOTED) out = out.replace(pattern, " ");
-  return plainApostrophes(out).replace(SINGLE_QUOTED, " ").replace(/\*+|__+/g, "");
+  const stripped = plainApostrophes(out).replace(SINGLE_QUOTED, " ");
+  return codePlaceholder === " "
+    ? stripped.replace(INLINE_EMPHASIS, "")
+    : stripped.replace(/(?<!^[ \t]*)(?<!\n[ \t]*)\*+/g, "");
 }
 
 /** The sentence around a match. */
@@ -164,15 +183,41 @@ function sentenceAt(text, start, end) {
   return before + text.slice(start, end) + after;
 }
 
+/**
+ * Narrow exclusion for intentional error-preservation clauses like
+ * "updated X to recognize Y while still failing `0 pages read`" or "(while still failing non-zero on real crashes)".
+ * Does NOT exempt unresolved failures ("the tests are still failing", "updated the parser while still failing `npm test`").
+ */
+function isIntentionalFailureClause(textWithPlaceholders, occurrenceIndex) {
+  const re = /\bwhile[ \t]+still[ \t]+failing\b/gi;
+  const matches = [...textWithPlaceholders.matchAll(re)];
+  const m = matches[occurrenceIndex];
+  if (!m) return false;
+  const before = /[^.!?\n]*$/.exec(textWithPlaceholders.slice(Math.max(0, m.index - 240), m.index))[0];
+  const after = textWithPlaceholders.slice(m.index + m[0].length, m.index + m[0].length + 120);
+  if (INTENTIONAL_FAIL_NONZERO_BEFORE.test(before) && INTENTIONAL_FAIL_NONZERO_AFTER.test(after)) return true;
+  if (INTENTIONAL_FAIL_BEFORE.test(before) && INTENTIONAL_FAIL_CODE_AFTER.test(after)) return true;
+  return false;
+}
+
 export function openWorkPhrases(text) {
   const found = [];
   if (!text) return found;
   const scan = ownWords(text);
+  let scanWithCode = null;
   for (const pattern of OPEN_WORK) {
     for (const match of scan.matchAll(pattern)) {
       const end = match.index + match[0].length;
       if (DENIED.test(scan.slice(Math.max(0, match.index - 100), match.index))) continue;
       if (LEFT_OUT.test(sentenceAt(scan, match.index, end))) continue;
+      if (match[0].trim().toLowerCase() === "still failing") {
+        const beforeMatch = scan.slice(Math.max(0, match.index - 16), match.index);
+        if (/\bwhile[ \t]+$/i.test(beforeMatch)) {
+          if (scanWithCode === null) scanWithCode = ownWords(text, { codePlaceholder: " __CODE__ " });
+          const occIdx = [...scan.slice(0, match.index).matchAll(/\bwhile[ \t]+still[ \t]+failing\b/gi)].length;
+          if (isIntentionalFailureClause(scanWithCode, occIdx)) continue;
+        }
+      }
       found.push(match[0].trim());
       break;
     }

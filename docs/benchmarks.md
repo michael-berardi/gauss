@@ -1,16 +1,84 @@
 # Benchmarks
 
-No comparison is available for 0.6.1. Previous speed, cost and accuracy comparisons are withdrawn. The old runner treated exit status zero as success even when the checker printed `false`.
+## Gauss 0.11.3 · verified 20-task Sonnet 5.5 run (2026-12-14)
 
-## Archived observations only: 0.6.0
+Paired, interleaved A/B comparison across all 20 ParetoBench tasks (`t1`–`t8`, `h1`–`h12`) on fresh fixtures, alternating arm order per task to cancel temporal drift. Every answer was verified by ParetoBench's deterministic `checks/check.py` requiring exit status `0` and JSON literal `true`.
 
-The interrupted run recorded 17 of 40 measurements: both arms of `t1`–`t8`, plus only the Gauss arm of `h1`. There are no paired hard tasks. Only the two `t6` answers could be checked again. Do not use these observations to estimate accuracy, cost per correct answer or performance of a later release.
+### Setup & exact versions
 
-The run directory belongs to the Gauss `v0.6.0` worktree (`3a2a32d`). The saved Pi configuration lists Steak Pi 0.50.8. The log identifies `claude-sonnet-5-5` at `medium` effort. It does not record the Pi or Claude Code binary versions. This run provides no Opus, FreeHand design or ParetoBench harness results for v0.6.0.
+- **Gauss**: `0.11.3` (checkout `339d78d`)
+- **Steak Pi**: `0.54.1` on **Pi** `1.0.4`
+- **Claude Code CLI**: `2.1.346` (shared subscription login via `CLAUDE_CONFIG_DIR`, no credentials recorded)
+- **Model & effort**: `claude-sonnet-5-5` at `medium` effort
+- **Task suite**: `../paretobench/tasks` (20 tasks: `t1`–`t8`, `h1`–`h12`)
+- **Runner**: `scripts/bench-vs-pi.mjs` (`--timeout-ms 180000`, `--arms gauss,pi`)
+- **Estimated list rates** (per million tokens, independent of subscription): `$2.00` uncached input, `$2.50` cache write, `$0.10` cache read, `$10.00` output
 
-### Recorded rows
+### Summary
 
-Rows follow execution order. The log rounds time to 0.01 seconds and cost to five decimals. The means above use those rounded times and the original token counts. Estimated dollars per million tokens were $2 for uncached input, $2.50 for cache writes, $0.10 for cache reads and $10 for output. These estimates describe token usage independently of subscription charges.
+| Harness | Pass rate | Errors | Mean time | Mean est. cost | Total est. cost | Mean turns | Mean cache write | Mean cache read | Mean output |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Gauss 0.11.3** | **20/20** | 0 | 10.22 s | **$0.00936** | **$0.1871** | 3.50 | **1,309** | **4,995** | 557 |
+| Steak Pi 0.54.1 | 20/20 | 0 | 9.85 s | $0.01909 | $0.3818 | 3.40 | 5,000 | 14,959 | 508 |
+
+- **Cost**: Gauss is **0.490×** Steak Pi's estimated token cost (**51.0% cheaper**).
+- **Prompt cache**: Gauss writes **73.8% fewer** cache-write tokens (`1,309` vs `5,000`) and reads **66.6% fewer** cache-read tokens (`4,995` vs `14,959`).
+- **Time**: Gauss is **1.038×** Steak Pi's mean elapsed time (`10.22 s` vs `9.85 s`) on the shared subscription.
+
+### Recorded rows (0.11.3)
+
+Rows follow execution order. Time is rounded to 0.01 s and estimated USD to 5 decimals.
+
+| Task | Arm | Verdict | Seconds | Turns | Input | Cache write | Cache read | Output | Est. USD |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| t1 | gauss | PASS | 8.78 | 3 | 8 | 1191 | 3948 | 507 | 0.00846 |
+| t1 | pi | PASS | 15.64 | 4 | 8 | 5013 | 17811 | 650 | 0.02083 |
+| t2 | pi | PASS | 6.74 | 3 | 6 | 4247 | 11774 | 229 | 0.01410 |
+| t2 | gauss | PASS | 9.05 | 4 | 10 | 994 | 5258 | 328 | 0.00631 |
+| t3 | gauss | PASS | 6.09 | 2 | 6 | 683 | 2158 | 253 | 0.00447 |
+| t3 | pi | PASS | 7.42 | 3 | 6 | 4304 | 11760 | 284 | 0.01479 |
+| t4 | pi | PASS | 7.22 | 3 | 6 | 4826 | 11812 | 302 | 0.01628 |
+| t4 | gauss | PASS | 10.52 | 4 | 10 | 1459 | 5728 | 535 | 0.00959 |
+| t5 | gauss | PASS | 10.60 | 4 | 10 | 1298 | 5822 | 650 | 0.01035 |
+| t5 | pi | PASS | 10.62 | 4 | 8 | 5027 | 17826 | 600 | 0.02037 |
+| t6 | pi | PASS | 4.86 | 2 | 4 | 4069 | 6552 | 109 | 0.01193 |
+| t6 | gauss | PASS | 4.31 | 2 | 6 | 674 | 2182 | 109 | 0.00301 |
+| t7 | gauss | PASS | 7.50 | 3 | 8 | 912 | 3744 | 355 | 0.00622 |
+| t7 | pi | PASS | 7.29 | 3 | 6 | 4395 | 11856 | 330 | 0.01549 |
+| t8 | pi | PASS | 12.66 | 6 | 12 | 7323 | 30064 | 540 | 0.02674 |
+| t8 | gauss | PASS | 12.00 | 5 | 12 | 1611 | 7859 | 472 | 0.00956 |
+| h1 | gauss | PASS | 11.35 | 4 | 10 | 1653 | 6395 | 828 | 0.01307 |
+| h1 | pi | PASS | 18.39 | 6 | 12 | 8798 | 33768 | 1411 | 0.03951 |
+| h2 | pi | PASS | 14.85 | 4 | 8 | 7694 | 19057 | 1476 | 0.03592 |
+| h2 | gauss | PASS | 15.45 | 4 | 10 | 2404 | 6713 | 1483 | 0.02153 |
+| h3 | gauss | PASS | 7.56 | 3 | 8 | 1244 | 4093 | 445 | 0.00799 |
+| h3 | pi | PASS | 7.67 | 3 | 6 | 4511 | 11964 | 423 | 0.01672 |
+| h4 | pi | PASS | 9.18 | 4 | 8 | 4811 | 17586 | 484 | 0.01864 |
+| h4 | gauss | PASS | 10.56 | 4 | 10 | 1761 | 6768 | 501 | 0.01011 |
+| h5 | gauss | PASS | 8.47 | 3 | 8 | 1077 | 3885 | 414 | 0.00724 |
+| h5 | pi | PASS | 6.00 | 2 | 4 | 4238 | 6581 | 212 | 0.01338 |
+| h6 | pi | PASS | 8.38 | 3 | 6 | 4671 | 11874 | 464 | 0.01752 |
+| h6 | gauss | PASS | 6.35 | 2 | 6 | 836 | 2214 | 333 | 0.00565 |
+| h7 | gauss | PASS | 10.59 | 3 | 8 | 1290 | 4033 | 732 | 0.01096 |
+| h7 | pi | PASS | 16.96 | 2 | 6 | 1406 | 13618 | 383 | 0.00872 |
+| h8 | pi | PASS | 9.72 | 4 | 8 | 5917 | 17541 | 510 | 0.02166 |
+| h8 | gauss | PASS | 12.37 | 4 | 10 | 1657 | 6053 | 603 | 0.01080 |
+| h9 | gauss | PASS | 11.13 | 4 | 10 | 1314 | 5887 | 559 | 0.00948 |
+| h9 | pi | PASS | 8.44 | 3 | 6 | 4674 | 11938 | 377 | 0.01666 |
+| h10 | pi | PASS | 9.70 | 3 | 6 | 5028 | 12078 | 722 | 0.02101 |
+| h10 | gauss | PASS | 12.88 | 3 | 8 | 1428 | 4089 | 749 | 0.01148 |
+| h11 | gauss | PASS | 13.01 | 4 | 10 | 1296 | 5695 | 550 | 0.00933 |
+| h11 | pi | PASS | 7.47 | 3 | 6 | 4661 | 11862 | 320 | 0.01605 |
+| h12 | pi | PASS | 7.74 | 3 | 6 | 4388 | 11866 | 333 | 0.01550 |
+| h12 | gauss | PASS | 15.86 | 5 | 12 | 1402 | 7374 | 728 | 0.01155 |
+
+---
+
+## Archived observations only: 0.6.0 (withdrawn)
+
+Previous 0.6.0/0.6.1 observations were withdrawn because the interrupted run recorded only 17 of 40 measurements (no paired hard tasks) and the old runner treated exit status zero as success even when the checker printed `false`. Do not use those archived observations to estimate accuracy, cost per correct answer, or performance of any release.
+
+The archived run directory belonged to the Gauss `v0.6.0` worktree (`3a2a32d`) with Steak Pi `0.50.8` and `claude-sonnet-5-5` at `medium` effort.
 
 | Task | Arm | Seconds | Turns | Input | Cache write | Cache read | Output | Logged USD |
 |---|---|---:|---:|---:|---:|---:|---:|---:|

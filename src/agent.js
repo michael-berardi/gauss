@@ -192,6 +192,7 @@ export class GaussAgent {
     cwd = process.cwd(),
     sessionId = newSessionId(),
     persistSession = true,
+    lazyPersist = false,
     sessionDir,
     systemPrompt,
     appendPrompt,
@@ -228,6 +229,7 @@ export class GaussAgent {
     this.cwd = cwd;
     this.sessionId = sessionId;
     this.persistSession = persistSession;
+    this.lazyPersist = Boolean(lazyPersist);
     this.sessionDir = sessionDir || resolveSessionDir(sessionId, env);
     // Without a kept session, long command output lives in a temporary folder until `close()`.
     this._tempOut = !persistSession && !sessionDir;
@@ -279,7 +281,7 @@ export class GaussAgent {
     this.finishGuardPushes = 0;
     this._finishTodos = []; // the plan as last seen: it outlives a prompt ("continue") and, in meta.json, the process
 
-    if (this.persistSession) {
+    if (this.persistSession && !this.lazyPersist) {
       mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
       mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
     }
@@ -298,8 +300,11 @@ export class GaussAgent {
     this.startedAt = Date.now();
     this.turnState = "idle";
     this.lastError = null;
-    if (this.persistSession) {
-      if (!existsSync(this.transcript.file)) this._saveTranscript({ good: true });
+    if (this.persistSession && !this.lazyPersist) {
+      // Never overwrite a surviving last_good copy if the primary transcript.json is missing.
+      if (!existsSync(this.transcript.file) && !existsSync(this.transcript.lastGoodFile)) {
+        this._saveTranscript({ good: true });
+      }
       if (!existsSync(this.metaFile)) this.saveMeta();
     }
   }
@@ -326,6 +331,7 @@ export class GaussAgent {
   _saveTranscript(opts) {
     if (!this.persistSession) return 0;
     mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
+    mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
     return this.transcript.save(opts);
   }
 
@@ -333,7 +339,7 @@ export class GaussAgent {
     if (!this.persistSession) return false;
     // An unreadable transcript (a bad edit, then a crash) falls back to the last good copy rather than to nothing.
     const ok = this.transcript.loadExisting()
-      || (existsSync(this.transcript.file) && this.transcript.rollbackToLastGood());
+      || ((existsSync(this.transcript.file) || existsSync(this.transcript.lastGoodFile)) && this.transcript.rollbackToLastGood());
     const meta = readJsonSafe(this.metaFile, null);
     if (meta && typeof meta === "object") {
       if (meta.usage) this.usage = { ...emptyUsage(), ...meta.usage };
@@ -348,6 +354,7 @@ export class GaussAgent {
 
   saveMeta() {
     if (!this.persistSession) return;
+    mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
     writeJsonAtomic(this.metaFile, {
       sessionId: this.sessionId,
       pid: process.pid,
@@ -609,8 +616,9 @@ export class GaussAgent {
   }
 
   async clearSession() {
+    const hadDiskSession = this.persistSession
+      && (!this.lazyPersist || this.transcript.messages.length > 0 || existsSync(this.transcript.file) || existsSync(this.metaFile));
     this.transcript.messages = [];
-    this._saveTranscript({ good: true });
     this.usage = emptyUsage();
     this.lastContextTokens = 0;
     this.lastCachedPct = 0;
@@ -623,16 +631,23 @@ export class GaussAgent {
     this.finishGuardPushes = 0;
     this._finishTodos = [];
     this.lastError = null;
-    this.saveMeta();
+    if (hadDiskSession) {
+      this._saveTranscript({ good: true });
+      this.saveMeta();
+    }
     if (this.provider?.stateful) {
-      await this.provider.close?.();
+      try { await this.provider.close?.(); } catch { /* ignore */ }
     }
   }
 
   /** Start a fresh session, preserving the previous session's files on disk when persisted. */
   async newSession(sessionId = newSessionId()) {
     if (!isValidSessionId(sessionId)) throw new Error(`Invalid session ID: ${sessionId}`);
-    if (this.persistSession) this.saveMeta();
+    const nextDir = resolveSessionDir(sessionId, this.env);
+    if (this.persistSession && (existsSync(join(nextDir, "transcript.json")) || existsSync(join(nextDir, "transcript.last_good.json")))) {
+      throw new Error(`Session already exists: ${sessionId}`);
+    }
+    if (this.persistSession && (!this.lazyPersist || this.transcript.messages.length > 0)) this.saveMeta();
     if (this.provider?.stateful) {
       await this.provider.close?.();
     }
@@ -640,10 +655,10 @@ export class GaussAgent {
       try { rmSync(this.outDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
     this.sessionId = sessionId;
-    this.sessionDir = resolveSessionDir(sessionId, this.env);
+    this.sessionDir = nextDir;
     this.outDir = this._tempOut ? join(tmpdir(), `gauss-out-${randomBytes(8).toString("hex")}`) : join(this.sessionDir, "out");
     this.metaFile = join(this.sessionDir, "meta.json");
-    if (this.persistSession) {
+    if (this.persistSession && !this.lazyPersist) {
       mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
       mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
     }
@@ -661,7 +676,7 @@ export class GaussAgent {
     this._finishTodos = [];
     this.lastError = null;
     this.startedAt = Date.now();
-    if (this.persistSession) {
+    if (this.persistSession && !this.lazyPersist) {
       this._saveTranscript({ good: true });
       this.saveMeta();
     }
@@ -791,16 +806,13 @@ export class GaussAgent {
     };
     // Steered in while the host was still setting this turn up: they follow its message and reach the first model call.
     drainSteered();
-    this.turnState = "running";
-    this.lastError = null;
-    this._saveTranscript({ good: true });
-    this.saveMeta();
 
     let finalText = "";
     let step = 0;
     let attemptTurn = this.usage.turns;
     let lastModel = this.model;
     let lastProvider = this.provider?.name || "";
+    let lastStepProvider = this.provider;
     let lastStopReason = "end_turn";
     let answered = false;
     let recoveries = 0;
@@ -859,6 +871,10 @@ export class GaussAgent {
     });
 
     try {
+      this.turnState = "running";
+      this.lastError = null;
+      this._saveTranscript({ good: true });
+      this.saveMeta();
       while (step < this.maxTurns || activeSignal.aborted) {
         if (activeSignal.aborted) {
           settleTranscript();
@@ -969,11 +985,16 @@ export class GaussAgent {
 
         this.onEvent({ type: "turn_start", turn: this.usage.turns + 1, step, model: stepModel, provider: lastProvider });
 
+        lastStepProvider = stepProvider || this.provider;
         const stepMaxToolTimeoutS = Number(stepProvider?.maxToolTimeoutS || 0);
         if (stepMaxToolTimeoutS > 0 && (stepTools || []).some((t) => t?.name === "bash")) {
+          const hasUsapOrLoader = (stepTools || []).some((t) => t?.name === "usap_subagents" || t?._gaussLazyUsap === true);
+          const longExamples = hasUsapOrLoader
+            ? "deploys, browser sweeps, full builds/suites; for subagents use `usap_subagents` (via `load_tools` if not yet loaded) instead of spawning raw CLI subagents via `bash`"
+            : "sub-CLIs like `claude`/`codex`, deploys, browser sweeps, full builds/suites";
           const deadlineHint =
             `Tool deadline: each \`bash\` call defaults to ${this.bashTimeoutS}s with a hard ${stepMaxToolTimeoutS}s ceiling (longer calls are stopped by the bridge). ` +
-            `Never wait in foreground for work that can exceed ${stepMaxToolTimeoutS}s (sub-CLIs like \`claude\`/\`codex\`, deploys, browser sweeps, full builds/suites); ` +
+            `Never wait in foreground for work that can exceed ${stepMaxToolTimeoutS}s (${longExamples}); ` +
             `launch detached in its own fast call (\`nohup CMD </dev/null > LOG 2>&1 & echo $!\`) and poll LOG/PID in short follow-up calls (<=60s).`;
           if (!stepSystemPrompt.includes(`hard ${stepMaxToolTimeoutS}s ceiling`)) {
             stepSystemPrompt = `${stepSystemPrompt}\n\n${deadlineHint}`;
@@ -1117,6 +1138,9 @@ export class GaussAgent {
         });
 
         if (toolCalls.length === 0) {
+          if (activeSignal.aborted) {
+            continue;
+          }
           if (drainSteered() > 0) {
             this._saveTranscript({ good: true });
             continue;
@@ -1308,8 +1332,11 @@ export class GaussAgent {
 
       // Reached maxTurns: settle any stateful provider session (e.g. agy ACP with a parked tool call)
       // so the next user message starts cleanly instead of hanging, and record turnState="max_turns".
+      if (lastStepProvider && lastStepProvider !== this.provider && lastStepProvider.stateful && typeof lastStepProvider.close === "function") {
+        try { await lastStepProvider.close(); } catch { /* ignore */ }
+      }
       if (this.provider?.stateful && typeof this.provider.close === "function") {
-        await this.provider.close().catch(() => {});
+        try { await this.provider.close(); } catch { /* ignore */ }
       }
       this.turnState = "max_turns";
       this._saveTranscript({ good: true });

@@ -4,6 +4,8 @@ import { StringDecoder } from "node:string_decoder";
 import { createMarkdown } from "./markdown.js";
 import { classifyBashCall } from "./shell-summary.js";
 import { hasTodoPlan, renderTodoPanelRows } from "./todo-panel.js";
+import { hasActiveUsapRuns, renderUsapPanelRows, usapVisualSignature } from "./usap-panel.js";
+import { normalizeUsapDispatchInput } from "../usap.js";
 import {
   cleanRow, createPalette, cut, fitSegs, fmtElapsed, fmtTokens, oneLine, paint, physRows, segWidth, strWidth, wrapSegs,
 } from "./term.js";
@@ -83,6 +85,19 @@ function classifyBurstCall(c) {
   if (c?.name === "todo") {
     const m = /^todo\s+([a-z_-]+)/i.exec(String(c.command || "").trim());
     return { ...info, commandKey: m ? `todo ${m[1].toLowerCase()}` : "todo" };
+  }
+  if (c?.name === "usap_subagents") {
+    return { ...info, commandKey: `usap_subagents:${c.id || c.command || "call"}` };
+  }
+  if (c?.name === "usap_hub") {
+    const cmd = String(c.command || "").trim();
+    const m = /^usap_hub\s+([a-z_-]+)(?:\s+(\S+))?/i.exec(cmd);
+    if (m) {
+      const act = m[1].toLowerCase();
+      const runPart = m[2] ? ` ${m[2]}` : "";
+      return { ...info, commandKey: `usap_hub ${act}${runPart}` };
+    }
+    return { ...info, commandKey: "usap_hub" };
   }
   return info;
 }
@@ -224,6 +239,7 @@ export class GaussTui {
     this.resizeTimer = null;
     this.lastResize = 0;
     this.tickTimer = null;
+    this.usapTickTimer = null;
     this.closed = false;
 
     // turn state
@@ -258,9 +274,15 @@ export class GaussTui {
     this.todoState = null; // { phases: [{ title, items: [{ text, status, reason? }] }] }
     this.todoExpanded = false;
     this.usapRuns = [];
+    this.usapExpanded = false;
+    this._usapSig = "";
     this.mouseEnabled = env?.GAUSS_NO_MOUSE !== "1";
+    this.lastUsapRowSpan = null; // { startRow, endRow } in 1-based terminal rows
     this.lastTodoRowSpan = null; // { startRow, endRow } in 1-based terminal rows
     this.lastBurstSpans = []; // [{ logIndex, startRow, endRow }] in 1-based terminal rows
+    this.viewportScrollTop = 0; // monotonic physical scrollback offset since last full-screen clear
+    this._burstLayoutCache = null;
+    this._logRevision = 0;
     this._keyStream = null;
     this._decoder = null;
     this._escBuf = "";
@@ -314,6 +336,8 @@ export class GaussTui {
     this._escBuf = "";
     this._sgrFallback = "";
     clearInterval(this.tickTimer);
+    clearInterval(this.usapTickTimer);
+    this.usapTickTimer = null;
     if (this.live) {
       process.off("exit", this._onProcessExit);
       this.flush({ final: true });
@@ -344,6 +368,7 @@ export class GaussTui {
   commit(fn) {
     this.log.push({ fn });
     if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
+    this._logRevision += 1;
     const w = this.width;
     for (const r of fn(w)) {
       const p = this._paintRow(r, w);
@@ -357,6 +382,7 @@ export class GaussTui {
     if (!this.md.inFence && !String(line).trim() && this.lastCommittedBlank) return;
     this.log.push({ md: line });
     if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
+    this._logRevision += 1;
     const w = this.width;
     for (const r of this.md.line(line, w)) {
       const p = this._paintRow(r, w);
@@ -402,8 +428,15 @@ export class GaussTui {
     this.todoState = null;
     this.todoExpanded = false;
     this.usapRuns = [];
+    this.usapExpanded = false;
+    this._usapSig = "";
+    clearInterval(this.usapTickTimer);
+    this.usapTickTimer = null;
+    this.lastUsapRowSpan = null;
     this.lastTodoRowSpan = null;
     this.lastBurstSpans = [];
+    this.viewportScrollTop = 0;
+    this._burstLayoutCache = null;
     this.lastBlock = "none";
     this.lastCommittedBlank = false;
     this.md.reset();
@@ -490,7 +523,8 @@ export class GaussTui {
     this.textBuf = "";
     this.burst = null;
     this.md.reset();
-    this.log.push({ mdReset: true }); // a reply stopped inside a code block ends there, also when replayed
+    this.log.push({ mdReset: true });
+    this._logRevision += 1; // a reply stopped inside a code block ends there, also when replayed
     if (this.live && !this.tickTimer) {
       this.tickTimer = setInterval(() => this.schedule(), 1000);
       this.tickTimer.unref?.();
@@ -541,14 +575,37 @@ export class GaussTui {
       return `todo ${todoOp}${todoTask ? ` "${oneLine(todoTask).slice(0, 40)}"` : ""}`;
     }
     if (name === "usap_subagents") {
-      let count = Array.isArray(args?.tasks) ? args.tasks.length : 0;
-      if (!count && typeof (args?.tasks ?? args?.tasksJson) === "string") {
-        try {
-          const parsed = JSON.parse(args.tasks ?? args.tasksJson);
-          if (Array.isArray(parsed)) count = parsed.length;
-        } catch { /* ignore */ }
+      try {
+        const normalized = normalizeUsapDispatchInput(args);
+        if (normalized.kind === "hub") {
+          return `usap_subagents ${normalized.action}${normalized.runId ? ` ${normalized.runId}` : ""}`;
+        }
+        const count = normalized.tasks.length;
+        const unit = count === 1 ? "task" : "tasks";
+        const bg = normalized.background ? ", bg" : "";
+        return `usap_subagents (${count} ${unit}${bg})`;
+      } catch {
+        let count = 0;
+        for (const key of ["tasks", "workers"]) {
+          if (Array.isArray(args?.[key])) {
+            const valid = args[key].filter((x) => x !== null && x !== undefined).length;
+            if (valid > 0) { count = valid; break; }
+          }
+        }
+        if (!count) {
+          for (const key of ["tasksJson", "workersJson", "tasks", "workers"]) {
+            if (typeof args?.[key] === "string" && args[key].trim()) {
+              try {
+                const parsed = JSON.parse(args[key]);
+                if (Array.isArray(parsed)) { count = parsed.length; break; }
+              } catch { /* ignore */ }
+            }
+          }
+        }
+        const unit = count === 1 ? "task" : "tasks";
+        const bg = args?.background === true ? ", bg" : "";
+        return `usap_subagents (${count} ${unit}${bg})`;
       }
-      return `usap_subagents (${count} tasks)`;
     }
     if (name === "usap_hub") return `usap_hub ${args?.action || args?.op || "status"}${args?.runId ? ` ${args.runId}` : ""}`;
     if (name === "load_tools") return "load_tools";
@@ -591,6 +648,7 @@ export class GaussTui {
     const entry = { burst: b, fn: (w) => this.burstRows(b, false, w) };
     this.log.push(entry);
     if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
+    this._logRevision += 1;
     const w = this.width;
     for (const r of entry.fn(w)) {
       const p = this._paintRow(r, w);
@@ -640,8 +698,32 @@ export class GaussTui {
   }
 
   setUsapRuns(runs) {
-    this.usapRuns = Array.isArray(runs) ? runs : [];
+    const next = Array.isArray(runs) ? runs : [];
+    const active = hasActiveUsapRuns(next);
+    const sig = usapVisualSignature(next);
+    this.usapRuns = next;
+    if (!active) {
+      this.usapExpanded = false;
+      if (this.usapTickTimer) {
+        clearInterval(this.usapTickTimer);
+        this.usapTickTimer = null;
+      }
+    } else if (this.live && !this.closed && !this.usapTickTimer) {
+      this.usapTickTimer = setInterval(() => {
+        if (!this.tickTimer) this.schedule();
+      }, 1000);
+      this.usapTickTimer.unref?.();
+    }
+    if (sig === this._usapSig) return;
+    this._usapSig = sig;
     this.schedule();
+  }
+
+  toggleUsap() {
+    if (!hasActiveUsapRuns(this.usapRuns)) return false;
+    this.usapExpanded = !this.usapExpanded;
+    this.schedule();
+    return true;
   }
 
   turnEnd({ ok, aborted, error }) {
@@ -987,10 +1069,10 @@ export class GaussTui {
     return { rows, cursor };
   }
 
-  suggestionRows(w = this.width) {
+  suggestionRows(w = this.width, maxRows = Infinity) {
     const P = this.P;
     const pad = w >= 6 ? "   " : " ";
-    if (this.picker) return this.pickerRows(w);
+    if (this.picker) return this.pickerRows(w, maxRows);
     const args = this.argumentSuggestions();
     if (args) {
       return args.slice(0, 8).map(([c, d], i) => fitSegs([[pad, ""], [c.padEnd(24), i === 0 ? P.bright : P.muted], [d, P.dim]], w, P.dim));
@@ -1054,16 +1136,18 @@ export class GaussTui {
     if (s && !k.ctrl && !k.meta && s.length === 1 && s >= " ") { p.query += s; p.index = 0; this.schedule(); }
   }
 
-  pickerRows(w = this.width) {
+  pickerRows(w = this.width, maxRows = Infinity) {
     const P = this.P;
     const p = this.picker;
     const pad = w >= 6 ? "   " : " ";
     const matches = this.pickerMatches();
     const rows = [fitSegs([[pad, ""], [p.title, P.bright], [p.query ? `  ${p.query}` : "  type to filter", p.query ? P.muted : P.dim]], w, P.dim)];
+    const footerBudget = Number.isFinite(maxRows) && maxRows <= 2 ? 0 : 1;
+    const maxItems = Number.isFinite(maxRows) ? Math.max(1, Math.min(8, Math.floor(maxRows) - 1 - footerBudget)) : 8;
     if (!matches.length) {
       rows.push(fitSegs([[pad, ""], [p.items.length ? "no match" : p.empty, P.dim]], w, P.dim));
     } else {
-      const max = 8;
+      const max = Math.min(maxItems, matches.length);
       const idx = Math.min(p.index, matches.length - 1);
       const start = Math.max(0, Math.min(idx - Math.floor(max / 2), matches.length - max));
       const slice = matches.slice(start, start + max);
@@ -1082,7 +1166,9 @@ export class GaussTui {
         ], w, P.dim));
       });
     }
-    rows.push(fitSegs([[pad, ""], ["↑↓ move · Enter select · Esc cancel", P.dim]], w, P.dim));
+    if (footerBudget > 0) {
+      rows.push(fitSegs([[pad, ""], ["↑↓ move · Enter select · Esc cancel", P.dim]], w, P.dim));
+    }
     return rows;
   }
 
@@ -1146,34 +1232,17 @@ export class GaussTui {
   todoPanelRows(w = this.width, opts = {}) {
     return renderTodoPanelRows(this.todoState, w, this.P, {
       expanded: this.todoExpanded,
-      clickToToggle: true,
+      clickToToggle: this.mouseEnabled,
       ...opts,
     });
   }
 
-  usapPanelRows(w = this.width) {
-    const active = (this.usapRuns || []).filter((r) => r.state === "running");
-    if (!active.length) return [];
-    const P = this.P;
-    let running = 0; let queued = 0; let done = 0; let total = 0;
-    const labels = [];
-    for (const r of active) {
-      running += r.running || 0;
-      queued += r.queued || 0;
-      done += r.done || 0;
-      total += r.total || 0;
-      for (const wk of r.workers || []) {
-        if (wk.status === "running" && labels.length < 3) labels.push(wk.label);
-      }
-    }
-    const labelStr = labels.length ? ` · ${labels.join(", ")}` : "";
-    return [fitSegs([
-      [" ", ""],
-      ["◆ ", P.accent],
-      ["Subagents ", P.bold + P.text],
-      [`· ${running} running${queued ? `, ${queued} queued` : ""} · ${done}/${total} done`, P.muted],
-      [labelStr, P.dim],
-    ], w, P.dim)];
+  usapPanelRows(w = this.width, opts = {}) {
+    return renderUsapPanelRows(this.usapRuns, w, this.P, {
+      expanded: this.usapExpanded,
+      clickToToggle: this.mouseEnabled,
+      ...opts,
+    });
   }
 
   liveActivityRows(w = this.width) {
@@ -1262,6 +1331,8 @@ export class GaussTui {
       this.pending = this.replay(width);
       out.push(this._clearScreenInPlace(height));
       prevLivePhys = 0;
+      this.viewportScrollTop = 0;
+      this._burstLayoutCache = null;
     } else {
       if (this.cursorPhysRow > 0) out.push(`\x1b[${this.cursorPhysRow}A`);
       out.push("\r");
@@ -1314,16 +1385,30 @@ export class GaussTui {
       const keep = Math.max(0, height - fixed);
       act = keep > 0 ? act.slice(act.length - keep) : [];
     }
-    // Re-bound the pinned plan box within available rows so its rounded borders are never sliced off.
+    // Re-bound pinned USAP & Plan boxes within available rows so rounded borders are never sliced off.
     if (totalNeeded() > height && todoRows.length > 0) {
       const framed = width >= 24;
       const avail = todoRows.length - (totalNeeded() - height);
       const bodyLimit = framed ? Math.max(1, avail - 2) : Math.max(1, avail);
       todoRows = this.todoPanelRows(width, { heightLimit: bodyLimit });
     }
+    if (totalNeeded() > height && usapRows.length > 0) {
+      const framed = width >= 24;
+      const avail = usapRows.length - (totalNeeded() - height);
+      const bodyLimit = framed ? Math.max(1, avail - 2) : Math.max(1, avail);
+      usapRows = this.usapPanelRows(width, { heightLimit: bodyLimit });
+    }
     if (totalNeeded() > height && sugg.length > 0) {
-      const keep = Math.max(0, sugg.length - (totalNeeded() - height));
-      sugg = sugg.slice(0, keep);
+      // When a picker is open, yield pinned panels first if needed so the selected picker item stays visible.
+      if (this.picker) {
+        if (totalNeeded() > height && usapRows.length > 0) usapRows = [];
+        if (totalNeeded() > height && todoRows.length > 0) todoRows = [];
+        if (todoRows.length === 0 && usapRows.length === 0) panelGap = 0;
+      }
+      if (totalNeeded() > height) {
+        const keep = Math.max(0, sugg.length - (totalNeeded() - height));
+        sugg = this.picker && keep >= 2 ? this.suggestionRows(width, keep) : sugg.slice(0, keep);
+      }
     }
     if (totalNeeded() > height && comp.length > 1) {
       const maxComp = Math.max(1, comp.length - (totalNeeded() - height));
@@ -1338,7 +1423,8 @@ export class GaussTui {
     if (totalNeeded() > height && leadGap > 0) leadGap = 0;
     if (todoRows.length === 0 && usapRows.length === 0) panelGap = 0;
 
-    const todoStartIdx = leadGap + act.length + (act.length ? 1 : 0) + usapRows.length;
+    const usapStartIdx = leadGap + act.length + (act.length ? 1 : 0);
+    const todoStartIdx = usapStartIdx + usapRows.length;
     const rawRows = [
       ...(leadGap ? [[]] : []),
       ...act,
@@ -1357,8 +1443,17 @@ export class GaussTui {
     const rowPhys = rowWidths.map((rw) => physRows(rw, cols));
     const newLivePhys = rowPhys.reduce((a, b) => a + b, 0);
 
-    // Track 1-based screen row spans for click-to-expand on pinned Todo panel & committed bursts
+    // Track 1-based screen row spans for click-to-expand on pinned USAP/Todo panels & committed bursts
     const liveTopScreenRow = this._updateBurstSpans(width, height, newLivePhys);
+    if (usapRows.length > 0) {
+      let usapOffset = 0;
+      for (let i = 0; i < usapStartIdx && i < rowPhys.length; i++) usapOffset += rowPhys[i];
+      let usapHeight = 0;
+      for (let i = usapStartIdx; i < usapStartIdx + usapRows.length && i < rowPhys.length; i++) usapHeight += rowPhys[i];
+      this.lastUsapRowSpan = { startRow: liveTopScreenRow + usapOffset, endRow: liveTopScreenRow + usapOffset + usapHeight - 1 };
+    } else {
+      this.lastUsapRowSpan = null;
+    }
     if (todoRows.length > 0) {
       let todoOffset = 0;
       for (let i = 0; i < todoStartIdx && i < rowPhys.length; i++) todoOffset += rowPhys[i];
@@ -1536,18 +1631,31 @@ export class GaussTui {
   }
 
   _updateBurstSpans(width, height, livePhys) {
-    let committedPhys = 0;
-    const entries = [];
-    const md = createMarkdown(this.P);
+    let burstSig = "";
     for (let i = 0; i < this.log.length; i++) {
-      const e = this.log[i];
-      if (e.mdReset) { md.reset(); continue; }
-      const rendered = e.md !== undefined ? md.line(e.md, width) : e.fn(width);
-      const lineCount = rendered.length;
-      if (e.burst && lineCount > 0) entries.push({ logIndex: i, startOffset: committedPhys, lineCount });
-      committedPhys += lineCount;
+      if (this.log[i]?.burst) burstSig += `${i}:${this.log[i].burst.expanded ? 1 : 0};`;
     }
-    const scrollOffset = Math.max(0, committedPhys + livePhys - height);
+    let committedPhys = 0;
+    let entries = [];
+    const cached = this._burstLayoutCache;
+    if (cached && cached.width === width && cached.logRev === this._logRevision && cached.burstSig === burstSig) {
+      committedPhys = cached.committedPhys;
+      entries = cached.entries;
+    } else {
+      const md = createMarkdown(this.P);
+      for (let i = 0; i < this.log.length; i++) {
+        const e = this.log[i];
+        if (e.mdReset) { md.reset(); continue; }
+        const rendered = e.md !== undefined ? md.line(e.md, width) : e.fn(width);
+        const lineCount = rendered.length;
+        if (e.burst && lineCount > 0) entries.push({ logIndex: i, startOffset: committedPhys, lineCount });
+        committedPhys += lineCount;
+      }
+      this._burstLayoutCache = { width, logRev: this._logRevision, burstSig, committedPhys, entries };
+    }
+    // Terminal scrollback is irreversible until a full clear/replay: shrinking livePhys never pulls scrolled rows back.
+    this.viewportScrollTop = Math.max(this.viewportScrollTop, committedPhys + livePhys - height);
+    const scrollOffset = this.viewportScrollTop;
     const liveTopScreenRow = Math.max(1, committedPhys - scrollOffset + 1);
     const spans = [];
     for (let i = entries.length - 1; i >= 0; i--) {
@@ -1676,6 +1784,10 @@ export class GaussTui {
     const row = Number(m[3]);
     const kind = m[4];
     if (btn !== 0 || kind !== "M") return true;
+    if (this.lastUsapRowSpan && row >= this.lastUsapRowSpan.startRow && row <= this.lastUsapRowSpan.endRow) {
+      this.toggleUsap();
+      return true;
+    }
     if (this.lastTodoRowSpan && row >= this.lastTodoRowSpan.startRow && row <= this.lastTodoRowSpan.endRow) {
       this.toggleTodo();
       return true;
@@ -1720,6 +1832,10 @@ export class GaussTui {
     }
     if (!this.pasting && !this.picker && k.ctrl && name === "t") {
       this.toggleTodo();
+      return;
+    }
+    if (!this.pasting && !this.picker && k.ctrl && name === "g") {
+      this.toggleUsap();
       return;
     }
     const isPlainHoldDelete = !this.pasting && !this.picker && !k.meta && !k.ctrl && (name === "backspace" || name === "delete");

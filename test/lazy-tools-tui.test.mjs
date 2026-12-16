@@ -20,6 +20,7 @@ import { PassThrough } from "node:stream";
 import { runInteractive } from "../src/interactive.js";
 import { burstSummary, GaussTui } from "../src/tui/app.js";
 import { renderTodoPanelRows } from "../src/tui/todo-panel.js";
+import { hasActiveUsapRuns, renderUsapPanelRows, usapModelLabel, usapVisualSignature } from "../src/tui/usap-panel.js";
 import { createPalette, paint, segWidth } from "../src/tui/term.js";
 import { VirtualTerm, makeTtyPair } from "./vterm.mjs";
 
@@ -232,10 +233,15 @@ test("Gauss TUI supports click-to-expand tool bursts (mouse + Ctrl+O) and collap
   tui.key(undefined, { name: "t", ctrl: true });
   assert.equal(tui.todoExpanded, false);
 
-  // 3. Live Subagents row shows when running, disappears when settled
-  tui.setUsapRuns([{ state: "running", running: 2, queued: 1, done: 1, total: 4, workers: [{ label: "w1", status: "running" }] }]);
-  assert.equal(tui.usapPanelRows(80).length, 1);
-  tui.setUsapRuns([{ state: "done", running: 0, queued: 0, done: 4, total: 4, workers: [] }]);
+  // 3. Live boxed Subagents panel shows when running, disappears when settled
+  tui.setUsapRuns([{ state: "running", runId: "usap-1", goal: "Audit", running: 1, queued: 0, done: 0, total: 1, workers: [{ label: "w1", status: "running", model: "worker-fast" }] }]);
+  const liveUsapRows = tui.usapPanelRows(80);
+  assert.equal(liveUsapRows.length, 4, "boxed USAP panel renders top border, header, 1 worker row, and bottom border");
+  assert.match(liveUsapRows[0].map(([t]) => t).join(""), /^╭─+╮$/);
+  assert.match(liveUsapRows[1].map(([t]) => t).join(""), /Subagents · 1 working · 0\/1 done/);
+  assert.match(liveUsapRows[2].map(([t]) => t).join(""), /· w1/);
+  assert.match(liveUsapRows[3].map(([t]) => t).join(""), /^╰─+╯$/);
+  tui.setUsapRuns([{ state: "done", runId: "usap-1", running: 0, queued: 0, done: 1, total: 1, workers: [{ label: "w1", status: "done" }] }]);
   assert.equal(tui.usapPanelRows(80).length, 0);
 
   tui.close();
@@ -1062,4 +1068,228 @@ test("todo tool handles shorthand op keys, rejects unknown non-empty keys withou
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test("lazy-tools matches space-separated 'sub agents', plural 'USAPs', and modified parallel phrases; fires onAutoActivate once", async () => {
+  // Exact phrasing observed in slot 2 that previously missed HEAVY_PROMPT_RE
+  assert.equal(promptAsksForHeavyTools("you may use parallel fast sub agents to help you"), true);
+  assert.equal(promptAsksForHeavyTools("this is a task well suited to sub agents"), true);
+  assert.equal(promptAsksForHeavyTools("we always try to use USAPs when we can"), true);
+  assert.equal(promptAsksForHeavyTools("please create a to do list for the rollout"), true);
+  assert.equal(promptAsksForHeavyTools("spawn worker sub agents for each repo"), true);
+  assert.equal(promptAsksForHeavyTools("rename foo to bar in src/app.js"), false);
+
+  const autoReasons = [];
+  const lazy = createLazyToolset({
+    getSessionDir: () => null,
+    persistSession: false,
+    onAutoActivate: (why) => autoReasons.push(why),
+  });
+  for (let i = 1; i < LAZY_CALL_THRESHOLD; i++) assert.equal(lazy.onToolCompleted("bash"), false);
+  assert.equal(lazy.onToolCompleted("bash"), true);
+  assert.equal(lazy.onToolCompleted("bash"), false);
+  assert.deepEqual(autoReasons, ["calls"]);
+  assert.deepEqual(lazy.getTools().map((t) => t.name), ["bash", "todo", "usap_subagents", "usap_hub"]);
+});
+
+test("MCP bridge keeps hasPendingToolListChange true until tools/list is actually fetched while avoiding duplicate SSE notices", async () => {
+  const loadTool = { name: "load_tools", description: "Load", parameters: { type: "object", properties: {} } };
+  const usapTool = { name: "usap_subagents", description: "USAP", parameters: { type: "object", properties: {} } };
+  let bridge;
+  let calls = 0;
+  bridge = createMcpBridge({
+    tools: [loadTool],
+    onCall: async () => {
+      calls += 1;
+      if (calls === 1) bridge.setTools([loadTool, usapTool]);
+      return { text: `call-${calls}` };
+    },
+  });
+  const srv = await bridge.start();
+  try {
+    const auth = srv.headers[0].value;
+    const post = (method, params, accept = "application/json") => fetch(srv.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept, authorization: auth },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+
+    await post("tools/list", {});
+    assert.equal(bridge.hasPendingToolListChange(), false);
+
+    // First SSE call expands tools -> emits notifications/tools/list_changed ONCE
+    const r1 = await post("tools/call", { name: "load_tools", arguments: {} }, "text/event-stream");
+    const t1 = await r1.text();
+    assert.match(t1, /notifications\/tools\/list_changed/);
+    // Client has NOT called tools/list yet -> pending flag MUST remain true so next turn can recover!
+    assert.equal(bridge.hasPendingToolListChange(), true);
+
+    // Second SSE call before tools/list does NOT spam duplicate list_changed notifications
+    const r2 = await post("tools/call", { name: "load_tools", arguments: {} }, "text/event-stream");
+    const t2 = await r2.text();
+    assert.doesNotMatch(t2, /notifications\/tools\/list_changed/);
+    assert.equal(bridge.hasPendingToolListChange(), true);
+
+    // Once client actually fetches tools/list, pending flag clears cleanly
+    const listed = await (await post("tools/list", {})).json();
+    assert.deepEqual(listed.result.tools.map((t) => t.name), ["load_tools", "usap_subagents"]);
+    assert.equal(bridge.hasPendingToolListChange(), false);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("USAP manager tracks deterministic live worker telemetry (turns, tool counts, currentTool, effort, error) and structured details", async () => {
+  const snapshots = [];
+  const usap = createUsapManager({
+    getDefaults: () => ({ cwd: tmpdir(), model: "provider/worker-model-20260101", effort: "high" }),
+    onChange: (snap) => snapshots.push(snap),
+    createAgent: async () => {
+      const mock = {
+        onEvent: null,
+        async runTurn(prompt) {
+          mock.onEvent?.({ type: "turn_start", step: 1 });
+          mock.onEvent?.({ type: "delta", kind: "text", text: "ignored-token-delta" });
+          mock.onEvent?.({ type: "tool_start", name: "bash", command: "npm test -- --grep smoke" });
+          await new Promise((r) => setTimeout(r, 10));
+          mock.onEvent?.({ type: "tool_end", name: "bash", isError: false });
+          mock.onEvent?.({ type: "tool_start", name: "bash", command: "false" });
+          mock.onEvent?.({ type: "tool_end", name: "bash", isError: true });
+          mock.onEvent?.({ type: "turn_end" });
+          if (/fail-me/.test(prompt)) throw new Error("boom-worker");
+          return { text: "ok-report" };
+        },
+        async close() {},
+      };
+      return mock;
+    },
+  });
+
+  const res = await usap.dispatchTool.execute("u-tel", {
+    goal: "Telemetry check",
+    tasks: [
+      { label: "good-leaf", task: "Check ok" },
+      { label: "bad-leaf", task: "Trigger fail-me" },
+    ],
+  });
+  assert.equal(res.isError, false, "partial failure should not mark entire run as isError");
+  assert.equal(res.details?.action, "dispatch");
+  assert.equal(res.details?.run?.workers.length, 2);
+  const good = res.details.run.workers.find((w) => w.label === "good-leaf");
+  const bad = res.details.run.workers.find((w) => w.label === "bad-leaf");
+  assert.equal(good.status, "done");
+  assert.equal(good.turns, 1);
+  assert.equal(good.toolSuccesses, 1);
+  assert.equal(good.toolErrors, 1);
+  assert.equal(good.effort, "high");
+  assert.equal(good.currentTool, "");
+  assert.equal(bad.status, "failed");
+  assert.match(bad.error, /boom-worker/);
+  // Live snapshot captured active tool hint mid-run
+  assert.ok(snapshots.some((s) => s.some((r) => r.workers.some((w) => w.currentTool === "bash:npm"))));
+  await usap.cancelAll();
+});
+
+test("Steak Pi-parity boxed USAP pinned panel: layout, width adaptation, sanitization, heightLimit, click-to-expand, and zero-churn dedup", () => {
+  const P = createPalette({ COLORTERM: "truecolor", GAUSS_THEME: "dark" });
+  const now = 1_700_000_050_000;
+  const runs = [{
+    runId: "usap-abcd1234",
+    goal: "Audit all 10 properties",
+    state: "running",
+    model: "acme/acme-worker-fast-20260101",
+    effort: "high",
+    workers: [
+      { label: "site-alpha", status: "running", model: "acme/acme-worker-fast-20260101", effort: "high", startedAt: now - 14_000, currentTool: "bash:npm", turns: 3, toolSuccesses: 5, toolErrors: 0 },
+      { label: "site-beta\x1b[31m-evil", status: "running", model: "acme/acme-worker-fast-20260101", effort: "medium", startedAt: now - 75_000, turns: 2, toolSuccesses: 2, toolErrors: 1 },
+      { label: "site-gamma", status: "queued", model: "acme/acme-worker-fast-20260101", effort: "high", startedAt: 0, turns: 0, toolSuccesses: 0, toolErrors: 0 },
+      { label: "site-delta", status: "queued", model: "acme/acme-worker-fast-20260101", effort: "high", startedAt: 0, turns: 0, toolSuccesses: 0, toolErrors: 0 },
+      { label: "site-done", status: "done", model: "acme/acme-worker-fast-20260101", effort: "high", startedAt: now - 40_000, endedAt: now - 10_000, turns: 4, toolSuccesses: 6, toolErrors: 0 },
+      { label: "site-err", status: "failed", model: "acme/acme-worker-fast-20260101", effort: "high", startedAt: now - 30_000, endedAt: now - 5_000, turns: 1, toolSuccesses: 0, toolErrors: 1, error: "build failed\x1b[2J" },
+    ],
+  }];
+
+  assert.equal(usapModelLabel("acme/acme-worker-fast-20260101"), "worker-fast");
+  assert.equal(hasActiveUsapRuns(runs), true);
+
+  // 1. Standard 84-col boxed view
+  const rows84 = renderUsapPanelRows(runs, 84, P, { now, expanded: false, clickToToggle: true });
+  for (const r of rows84) assert.equal(segWidth(r), 84);
+  const plain84 = rows84.map((r) => r.map(([t]) => t).join(""));
+  assert.match(plain84[0], /^╭─+╮$/);
+  assert.match(plain84[1], /Subagents · 2 working · 2 queued · 1\/6 done · 1 failed/);
+  assert.match(plain84[2], /· site-alpha · bash:npm/);
+  assert.match(plain84[2], /worker-fast high/);
+  assert.match(plain84[2], /running · 14s/);
+  assert.match(plain84[3], /· site-beta-evil/);
+  assert.doesNotMatch(plain84.join("\n"), /\x1b/, "worker ANSI escapes must be stripped");
+  assert.match(plain84[3], /running · 1m 15s/);
+  assert.match(plain84.at(-1), /^╰─+╯$/);
+
+  // 2. Narrow 60-col (< 70) caps visible workers to 3 + overflow row, still framed cleanly
+  const rows60 = renderUsapPanelRows(runs, 60, P, { now, expanded: false, clickToToggle: true });
+  for (const r of rows60) assert.equal(segWidth(r), 60);
+  const plain60 = rows60.map((r) => r.map(([t]) => t).join(""));
+  assert.ok(plain60.some((l) => /\+1 assignment · click to expand/.test(l)), `expected +1 overflow at 60 cols, got:\n${plain60.join("\n")}`);
+
+  // 3. Expanded view shows goal, runId, settled/failed workers, per-worker turn/tool stats, and sanitized error
+  const expRows = renderUsapPanelRows(runs, 84, P, { now, expanded: true, clickToToggle: true });
+  const expText = expRows.map((r) => r.map(([t]) => t).join("")).join("\n");
+  assert.match(expText, /Audit all 10 properties/);
+  assert.match(expText, /usap-abcd1234/);
+  assert.match(expText, /turns 3 · 5 tools ok/);
+  assert.match(expText, /! site-err/);
+  assert.match(expText, /build failed/);
+
+  // 4. Tight heightLimit preserves rounded top & bottom borders without slicing
+  const tight = renderUsapPanelRows(runs, 80, P, { now, expanded: true, heightLimit: 4 });
+  assert.equal(tight.length, 6, "top + 4 body rows + bottom");
+  assert.match(tight[0].map(([t]) => t).join(""), /^╭─+╮$/);
+  assert.match(tight.at(-1).map(([t]) => t).join(""), /^╰─+╯$/);
+  assert.match(tight.at(-2).map(([t]) => t).join(""), /… \d+ more rows/);
+
+  // 5. Ultra-narrow (<24 cols) renders unframed cleanly without exceeding width
+  const tiny = renderUsapPanelRows(runs, 18, P, { now, expanded: false });
+  assert.ok(tiny.length >= 1);
+  for (const r of tiny) assert.ok(segWidth(r) <= 18);
+
+  // 6. Interactive VirtualTerm click-to-expand on pinned USAP panel + signature dedup + timer cleanup
+  const vt = new VirtualTerm(90, 28);
+  const { input, output } = makeTtyPair(vt);
+  const tui = new GaussTui({ input, output, env: {}, model: { name: "m", effort: "high" } });
+  tui.start({ provider: "mock/m", cwd: "/tmp" });
+
+  let schedules = 0;
+  const origSchedule = tui.schedule.bind(tui);
+  tui.schedule = () => { schedules += 1; origSchedule(); };
+
+  tui.setUsapRuns(runs);
+  assert.equal(schedules, 1);
+  assert.ok(tui.usapTickTimer, "active USAP run must start 1s elapsed tick timer");
+  // Identical visual snapshot must NOT cause redundant repaint churn
+  tui.setUsapRuns(structuredClone(runs));
+  assert.equal(schedules, 1, "identical USAP snapshot must suppress no-op repaint");
+  assert.equal(usapVisualSignature(runs), usapVisualSignature(structuredClone(runs)));
+
+  tui.render(true);
+  assert.ok(tui.lastUsapRowSpan, "pinned USAP panel must register clickable row span");
+  assert.equal(tui.usapExpanded, false);
+
+  // Click inside pinned USAP panel toggles expansion
+  tui.key(undefined, { sequence: `\x1b[<0;6;${tui.lastUsapRowSpan.startRow}M` });
+  assert.equal(tui.usapExpanded, true);
+  tui.render(true);
+  assert.match(vt.allLines().join("\n"), /Audit all 10 properties/);
+
+  // Click again collapses it
+  tui.key(undefined, { sequence: `\x1b[<0;6;${tui.lastUsapRowSpan.startRow}M` });
+  assert.equal(tui.usapExpanded, false);
+
+  // Settling all runs clears panel & stops tick timer
+  tui.setUsapRuns([{ ...runs[0], state: "done", workers: runs[0].workers.map((w) => ({ ...w, status: "done" })) }]);
+  assert.equal(tui.usapTickTimer, null, "settled USAP runs must clear tick timer");
+  tui.render(true);
+  assert.equal(tui.lastUsapRowSpan, null);
+  tui.close();
 });

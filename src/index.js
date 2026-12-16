@@ -166,5 +166,6 @@ export {
 } from "./finish-guard.js";
 
 export { TODO_TOOL_SCHEMA, applyTodoOp, createTodoTool, loadTodoState, saveTodoState, renderTodoText, todoCounts } from "./todo.js";
-export { USAP_DISPATCH_SCHEMA, USAP_HUB_SCHEMA, createUsapManager } from "./usap.js";
+export { USAP_DISPATCH_SCHEMA, USAP_HUB_SCHEMA, USAP_MAX_CONCURRENCY, USAP_MAX_WORKER_TURNS, normalizeUsapDispatchInput, createUsapManager } from "./usap.js";
+export { hasActiveUsapRuns, renderUsapPanelRows, usapModelLabel, usapVisualSignature } from "./tui/usap-panel.js";
 export { LOAD_TOOLS_NAME, LOAD_TOOLS_SCHEMA, LAZY_CALL_THRESHOLD, createLazyToolset, promptAsksForHeavyTools } from "./lazy-tools.js";

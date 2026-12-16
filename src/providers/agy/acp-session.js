@@ -54,8 +54,17 @@ function clampMcpOutputBytes(body, suffix, maxBytes, outPath = "") {
   const combined = suffix ? `${body}${suffix}` : body;
   if (!maxBytes || maxBytes <= 0 || Buffer.byteLength(combined, "utf8") <= maxBytes) return combined;
   const suffixBytes = suffix ? Buffer.byteLength(suffix, "utf8") : 0;
+  if (suffix && suffixBytes >= maxBytes) {
+    return tailUtf8Bytes(suffix, maxBytes);
+  }
   const bodyBudget = Math.max(0, maxBytes - suffixBytes);
-  if (bodyBudget < 128) return headUtf8Bytes(combined, maxBytes);
+  if (bodyBudget < 128) {
+    if (!suffix) return headUtf8Bytes(body, maxBytes);
+    const totalBytes = Buffer.byteLength(body, "utf8");
+    const saved = outPath ? ` · full: ${outPath}` : ` (${totalBytes}B)`;
+    const notice = headUtf8Bytes(`[output omitted${saved}]`, bodyBudget);
+    return `${notice}${suffix}`;
+  }
   const totalBytes = Buffer.byteLength(body, "utf8");
   const saved = outPath ? ` · full output (${totalBytes}B): ${outPath}` : ` (${totalBytes}B total)`;
   const markerMaxBytes = Buffer.byteLength(`\n... [${body.length} chars omitted${saved}] ...\n`, "utf8");
@@ -114,6 +123,11 @@ function createBridgeAgentDir(toolNames, { maxToolTimeoutS = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gauss-agy-"));
   const agentsDir = join(dir, ".agents", "agents", AGENT_NAME);
   mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
+  const usapRule = toolNames.includes("usap_subagents")
+    ? " For parallel or delegated subtasks, always prefer `usap_subagents` (and `usap_hub`) over spawning raw CLI subagents via `bash`."
+    : toolNames.includes("load_tools")
+      ? " For multi-step plans or parallel subagents, call `load_tools` to activate `todo` and `usap_subagents` instead of spawning raw CLI subagents via `bash`."
+      : "";
   const deadlineRule = maxToolTimeoutS > 0
     ? ` Single-call bash ceiling is ${maxToolTimeoutS}s; launch longer commands detached in a fast call (\`nohup CMD </dev/null > LOG 2>&1 & echo $!\`) and poll LOG/PID in short calls.`
     : "";
@@ -126,7 +140,7 @@ mainAgent: true
 subagent: false
 commandExecutionPolicy: off
 ---
-You are operating inside the Gauss minimal agent harness. Use only \`call_mcp_tool\` for tools exposed by the ${MCP_SERVER_NAME} MCP server${toolNames.length ? ` (${toolNames.join(", ")}${toolNames.includes("load_tools") ? ", plus any tools loaded via load_tools" : ""})` : ""}. Do not call \`list_resources\`, \`read_resource\`, \`manage_task\`, or any native file, shell, browser, or subagent tool.${deadlineRule}
+You are operating inside the Gauss minimal agent harness. Use only \`call_mcp_tool\` for tools exposed by the ${MCP_SERVER_NAME} MCP server${toolNames.length ? ` (${toolNames.join(", ")}${toolNames.includes("load_tools") ? ", plus any tools loaded via load_tools" : ""})` : ""}. Do not call \`list_resources\`, \`read_resource\`, \`manage_task\`, or any native file, shell, browser, or subagent tool.${usapRule}${deadlineRule}
 `;
   const file = join(agentsDir, "agent.md");
   writeFileSync(file, agentMd, { mode: 0o600 });
@@ -749,8 +763,12 @@ export class AgyAcpSession {
     if (msg.method === "session/request_permission") {
       const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
       const kind = (o) => String(o?.kind || "");
-      // One call at a time: "always" would outlive the check for the call it answered.
-      const allow = options.find((o) => kind(o) === "allow_once") || options.find((o) => kind(o).startsWith("allow"));
+      // One call at a time: never select a persistent "allow_always" option.
+      const allow = options.find((o) => kind(o) === "allow_once")
+        || options.find((o) => {
+          const k = kind(o).toLowerCase();
+          return k.startsWith("allow") && !k.includes("always") && !k.includes("persist");
+        });
       const reject = options.find((o) => kind(o).startsWith("reject"));
       // Allow ONLY our own Gauss MCP server calls (any declared tool, plus idempotent retired load_tools); refuse any native or external tool attempt
       const allowedTools = this._retiredLoader ? new Set([...this.declaredTools, "load_tools"]) : this.declaredTools;
@@ -956,6 +974,7 @@ export class AgyAcpSession {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
+    this._sawTranscriptUsage = false;
     const promptBlocks = Array.isArray(promptInput)
       ? [...promptInput]
       : [{ type: "text", text: String(promptInput ?? "") }];
@@ -1149,7 +1168,10 @@ export class AgyAcpSession {
   async close() {
     if (this.closed) return;
     this.closed = true;
-    for (const p of this.parked.values()) p.reject(new Error("ACP session closed"));
+    const closeErr = new Error("ACP session closed");
+    for (const w of this.pendingRpc.values()) w.reject(closeErr);
+    this.pendingRpc.clear();
+    for (const p of this.parked.values()) p.reject(closeErr);
     this.parked.clear();
     this.events.end();
     if (this.child) {

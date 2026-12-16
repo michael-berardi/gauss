@@ -918,11 +918,15 @@ test("agy MCP bridge handles client notifications, prompts/list, resources/read,
     bridge.setTools([bashTool, todoTool]);
     assert.equal(bridge.hasPendingToolListChange(), true);
 
-    // Retired load_tools call succeeds idempotently and pushes notifications/tools/list_changed over SSE
+    // Retired load_tools call succeeds idempotently and pushes notifications/tools/list_changed over SSE;
+    // hasPendingToolListChange stays true until the client actually re-fetches tools/list.
     const retiredRes = await rpc("tools/call", { name: "load_tools", arguments: {} }, 4, { Accept: "text/event-stream, application/json" });
     const sse = await retiredRes.text();
     assert.match(sse, /notifications\/tools\/list_changed/);
     assert.match(sse, /Tools already loaded: todo/);
+    assert.equal(bridge.hasPendingToolListChange(), true);
+    const list2 = await (await rpc("tools/list", {}, 41)).json();
+    assert.deepEqual(list2.result.tools.map((t) => t.name), ["bash", "todo"]);
     assert.equal(bridge.hasPendingToolListChange(), false);
 
     // Non-loader unknown tool still fails with -32602

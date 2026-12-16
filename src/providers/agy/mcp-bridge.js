@@ -39,9 +39,16 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
     }));
   let advertised = toAdvertised(tools);
   const everAdvertised = new Set(advertised.map((t) => t.name));
+  let hasListed = false;
   let lastListedKey = "";
-  const listKey = (rows) => rows.map((t) => t.name).sort().join(",");
-  const hasPendingToolListChange = () => Boolean(lastListedKey && listKey(advertised) !== lastListedKey);
+  let lastNotifiedKey = "";
+  const listKey = (rows) => {
+    const canonical = [...rows]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
+    return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+  };
+  const hasPendingToolListChange = () => Boolean(hasListed && listKey(advertised) !== lastListedKey);
 
   let server = null;
   let token = "";
@@ -101,7 +108,9 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         sendJson(res, id, {});
         return;
       case "tools/list":
+        hasListed = true;
         lastListedKey = listKey(advertised);
+        lastNotifiedKey = lastListedKey;
         sendJson(res, id, { tools: advertised });
         return;
       case "prompts/list":
@@ -133,13 +142,36 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
           const msgJson = JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: msgText }] } });
           if (wantsSse) {
             let prefix = "";
-            if (hasPendingToolListChange()) {
-              lastListedKey = listKey(advertised);
+            const nextKey = listKey(advertised);
+            const prevNotified = lastNotifiedKey;
+            let sentNotice = false;
+            if (hasPendingToolListChange() && nextKey !== lastNotifiedKey) {
+              lastNotifiedKey = nextKey;
+              sentNotice = true;
               prefix = `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n\n`;
             }
             const body = `${prefix}event: message\ndata: ${msgJson}\n\n`;
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no" });
-            res.end(body);
+            await new Promise((resolve) => {
+              let doneOnce = false;
+              const finish = (failed) => {
+                if (doneOnce) return;
+                doneOnce = true;
+                res.off("error", onErr);
+                res.off("close", onClose);
+                if (failed && sentNotice && lastNotifiedKey === nextKey) lastNotifiedKey = prevNotified;
+                resolve();
+              };
+              const onErr = () => finish(true);
+              const onClose = () => finish(!res.writableFinished);
+              res.once("error", onErr);
+              res.once("close", onClose);
+              try {
+                res.end(body, (err) => finish(Boolean(err)));
+              } catch {
+                finish(true);
+              }
+            });
           } else {
             res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(msgJson) });
             res.end(msgJson);
@@ -209,14 +241,14 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         const finishWithPayload = async (payload) => {
           if (closed) {
             cleanup();
-            return;
+            return false;
           }
           if (!isAlive()) {
             failTransport("MCP response stream closed before tools/call result could be delivered");
             cleanup();
-            return;
+            return false;
           }
-          await new Promise((resolve) => {
+          return await new Promise((resolve) => {
             let settled = false;
             const done = (err) => {
               if (settled) return;
@@ -226,7 +258,7 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
               if (err) failTransport(`MCP response write failed: ${err.message || err}`);
               else finished = true;
               cleanup();
-              resolve();
+              resolve(!err);
             };
             const onEndError = (err) => done(err);
             const onEndClose = () => done(res.writableFinished ? null : new Error("connection closed"));
@@ -262,11 +294,17 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
           if (wantsSse) {
             let prefix = "";
             const nextKey = listKey(advertised);
-            if (lastListedKey && nextKey !== lastListedKey) {
-              lastListedKey = nextKey;
+            const prevNotified = lastNotifiedKey;
+            let sentNotice = false;
+            if (hasPendingToolListChange() && nextKey !== lastNotifiedKey) {
+              lastNotifiedKey = nextKey;
+              sentNotice = true;
               prefix = `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n\n`;
             }
-            await finishWithPayload(`${prefix}event: message\ndata: ${msgJson}\n\n`);
+            const ok = await finishWithPayload(`${prefix}event: message\ndata: ${msgJson}\n\n`);
+            if (!ok && sentNotice && lastNotifiedKey === nextKey) {
+              lastNotifiedKey = prevNotified;
+            }
           } else {
             await finishWithPayload(msgJson);
           }
@@ -319,8 +357,13 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
     },
 
     setTools(nextTools) {
+      const prevKey = listKey(advertised);
       advertised = toAdvertised(nextTools);
       for (const t of advertised) everAdvertised.add(t.name);
+      if (listKey(advertised) !== prevKey) {
+        // Reset notification ack so A -> B -> A -> B transitions re-notify until tools/list refreshes.
+        lastNotifiedKey = "";
+      }
     },
 
     hasPendingToolListChange,

@@ -730,14 +730,24 @@ export function applyTodoOp(state, input) {
     case "init": {
       const rawList = parseInitList(input);
       const parsed = rawList.map((entry) => {
-        const title = String(entry?.phase || entry?.title || entry?.name || entry?.label || entry?.heading || "").trim();
-        if (!title) throw new Error("todo init: each entry needs a non-empty `phase`");
         const phaseId = normalizeId(entry?.id);
+        const rawTitle = [entry?.phase, entry?.title, entry?.name, entry?.label, entry?.heading, phaseId]
+          .find((v) => typeof v === "string" && v.trim().length > 0);
+        const title = rawTitle ? rawTitle.trim() : "";
+        if (!title) throw new Error("todo init: each entry needs a non-empty `phase`");
         const items = parseItemRecords(entry?.items ?? entry?.tasks);
         if (items.length === 0) throw new Error(`todo init: phase "${title}" needs at least one item (pass list: [{ phase: "${title}", items: ["step 1"] }])`);
         return { ...(phaseId ? { id: phaseId } : {}), title, items };
       });
       if (samePlanShape(next, parsed)) {
+        // Backfill newly supplied phase/item ids while preserving existing statuses and progress.
+        parsed.forEach((cand, pIdx) => {
+          const cur = next.phases[pIdx];
+          if (cand.id && !cur.id) cur.id = cand.id;
+          cand.items.forEach((candItem, iIdx) => {
+            if (candItem.id && !cur.items[iIdx].id) cur.items[iIdx].id = candItem.id;
+          });
+        });
         return { state: next, output: renderTodoText(next) };
       }
       next.phases = parsed;

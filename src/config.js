@@ -140,7 +140,7 @@ export function trustDir(dir, env = process.env) {
 export function requireRoute(opts) {
   if (!opts.provider) {
     throw new Error(
-      "No provider configured. Pass --provider <anthropic|openai|openai-chat|gemini|claude-code|agy> "
+      "No provider configured. Pass --provider <anthropic|openai|openai-codex|openai-chat|gemini|claude-code|agy> "
       + "(or set GAUSS_PROVIDER or `gauss config set provider <name>`).",
     );
   }

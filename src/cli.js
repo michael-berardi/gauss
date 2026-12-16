@@ -49,6 +49,7 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
     finishGuard: null, // null = config/env default; false = --no-finish-guard; object = explicit opt-in
     finishGuardMaxPushes: null,
     bare: false,
+    long: false,
     trustCwd: false,
     systemPrompt: "",
     appendSystemPrompt: "",
@@ -199,6 +200,9 @@ export function parseArgs(argv, { compatMode = "gauss" } = {}) {
       case "--no-context-files":
         opts.bare = true;
         break;
+      case "--long":
+        opts.long = true;
+        break;
       case "--trust-cwd":
         opts.trustCwd = true;
         break;
@@ -323,8 +327,13 @@ function findLatestSessionForCwd(cwd, env = process.env) {
     let best = null;
     let bestTime = 0;
     for (const d of dirs) {
+      if (!isValidSessionId(d.name)) continue;
       const meta = readJsonSafe(join(root, d.name, "meta.json"), null);
       if (meta && resolve(meta.cwd || "") === resolve(cwd)) {
+        const tr = readJsonSafe(join(root, d.name, "transcript.json"), null)
+          || readJsonSafe(join(root, d.name, "transcript.last_good.json"), null);
+        const msgs = Array.isArray(tr) ? tr : Array.isArray(tr?.messages) ? tr.messages : [];
+        if (msgs.length === 0) continue;
         const t = Date.parse(meta.updatedAt || 0) || statSync(join(root, d.name)).mtimeMs;
         if (t > bestTime) {
           bestTime = t;
@@ -624,6 +633,7 @@ async function runSession(opts, env, endSession, exitState = {}) {
   const resolvedBaseUrl = opts.baseUrl || cfg.baseUrl;
   const resolvedWindow = resolveModelContextWindow({
     provider: resolvedProvider,
+    long: Boolean(opts.long),
     model: resolvedModel,
     effort: resolvedEffort,
     baseUrl: resolvedBaseUrl,
@@ -669,10 +679,14 @@ async function runSession(opts, env, endSession, exitState = {}) {
   const provider = createProvider(resolved.provider, providerOpts);
 
   let sessionId = opts.resumeId || "";
+  if (sessionId && !isValidSessionId(sessionId)) {
+    throw new Error(`Invalid --resume "${sessionId}": use ASCII letters, digits, '.', '_' or '-' (no path separators or '..').`);
+  }
   if (!sessionId && opts.continueLast) {
     sessionId = findLatestSessionForCwd(opts.cwd, env) || "";
   }
   const resuming = Boolean(sessionId);
+  const pinnedSessionId = Boolean(!sessionId && opts.sessionId);
   if (!sessionId && opts.sessionId) {
     if (!isValidSessionId(opts.sessionId)) {
       throw new Error(`Invalid --session-id "${opts.sessionId}": use ASCII letters, digits, '.', '_' or '-' (no path separators or '..').`);
@@ -680,6 +694,8 @@ async function runSession(opts, env, endSession, exitState = {}) {
     sessionId = opts.sessionId;
   }
   if (!sessionId) sessionId = newSessionId();
+  const isInteractiveSession = !opts.print && !opts.prompt && opts.outputFormat === "text" && opts.inputFormat === "text";
+  const lazyPersist = isInteractiveSession && !resuming && !pinnedSessionId && opts.persistSession;
 
   const extraContext = loadWorkspaceContext(opts.cwd, {
     allowUntrusted: opts.trustCwd,
@@ -694,6 +710,7 @@ async function runSession(opts, env, endSession, exitState = {}) {
     cwd: opts.cwd,
     sessionId,
     persistSession: opts.persistSession,
+    lazyPersist,
     systemPrompt: opts.systemPrompt || undefined,
     appendPrompt: opts.appendSystemPrompt || undefined,
     extraContext,

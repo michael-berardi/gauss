@@ -32,7 +32,7 @@ function openBrowser(url) {
 
 function providerFamily(name) {
   const key = String(name || "").toLowerCase();
-  return { "openai-chat": "openai", "openai-compatible": "openai", claude: "claude-code", antigravity: "agy" }[key] || key;
+  return { "openai-codex": "openai", "openai-chat": "openai", "openai-compatible": "openai", claude: "claude-code", antigravity: "agy" }[key] || key;
 }
 
 function copyToClipboard(text) {
@@ -92,7 +92,7 @@ function clipOneLine(text, max = 90) {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
-function listSavedSessions({ env = process.env, cwd = process.cwd(), currentSessionId = "", limit = 30 } = {}) {
+export function listSavedSessions({ env = process.env, cwd = process.cwd(), currentSessionId = "", limit = 30 } = {}) {
   const root = sessionsRoot(env);
   const absCwd = resolve(cwd);
   let dirs = [];
@@ -120,16 +120,21 @@ function listSavedSessions({ env = process.env, cwd = process.cwd(), currentSess
     });
   }
   rows.sort((a, b) => Number(b.sameCwd) - Number(a.sameCwd) || b.updatedMs - a.updatedMs || b.id.localeCompare(a.id));
-  return rows.slice(0, limit).map((r) => {
-    const tr = readJsonSafe(join(root, r.id, "transcript.json"), null);
+  const out = [];
+  for (const r of rows) {
+    const tr = readJsonSafe(join(root, r.id, "transcript.json"), null)
+      || readJsonSafe(join(root, r.id, "transcript.last_good.json"), null);
     const msgs = Array.isArray(tr) ? tr : Array.isArray(tr?.messages) ? tr.messages : [];
+    if (msgs.length === 0 && !r.current) continue;
     let preview = "";
     for (const m of msgs) {
       const t = userMessageText(m);
       if (t) { preview = clipOneLine(t, 48); break; }
     }
-    return { ...r, messages: msgs.length, preview };
-  });
+    out.push({ ...r, messages: msgs.length, preview });
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 export async function runInteractive({ agent, opts, input = process.stdin, output = process.stdout, env = process.env, copyClipboard = copyToClipboard, updateCheck = null }) {
@@ -197,39 +202,55 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     getSessionDir: () => agent.sessionDir,
     persistSession: agent.persistSession,
     preload: Boolean(opts.long),
-    getWorkerDefaults: () => ({ cwd: agent.cwd, model: agent.model, effort: agent.effort }),
-    createWorkerAgent: async ({ cwd, model: workerModel, effort: workerEffort, tools: workerTools, maxTurns, persistSession, finishGuard, meter }) => {
-      const workerProvider = createProvider(agent.provider.name, {
+    getWorkerDefaults: () => ({ provider: agent.provider?.name || "", cwd: agent.cwd, model: agent.model, effort: agent.effort }),
+    createWorkerAgent: async ({ cwd, provider: workerProviderName, model: workerModel, effort: workerEffort, tools: workerTools, maxTurns, persistSession, finishGuard, meter, onEvent: workerOnEvent }) => {
+      const targetProv = workerProviderName || agent.provider.name;
+      const ownEndpoint = providerFamily(targetProv) === providerFamily(opts.provider);
+      const targetModel = workerModel || agent.model;
+      const targetEffort = workerEffort !== undefined ? workerEffort : (providerFamily(targetProv) === providerFamily(agent.provider.name) ? agent.effort : "");
+      const workerProvider = createProvider(targetProv, {
         cwd,
-        model: workerModel || agent.model,
-        effort: workerEffort !== undefined ? workerEffort : agent.effort,
+        model: targetModel,
+        effort: targetEffort,
         env,
         maxRetries: opts.maxRetries,
-        baseUrl: opts.baseUrl || undefined,
-        apiKeyEnv: opts.apiKeyEnv || undefined,
+        baseUrl: (ownEndpoint && opts.baseUrl) || undefined,
+        apiKeyEnv: (ownEndpoint && opts.apiKeyEnv) || undefined,
       });
       return new GaussAgent({
         provider: workerProvider,
-        model: workerModel || agent.model,
-        effort: workerEffort !== undefined ? workerEffort : agent.effort,
+        model: targetModel,
+        effort: targetEffort,
         cwd,
         tools: workerTools,
         maxTurns,
+        bashTimeoutS: agent.bashTimeoutS,
+        maxOutputChars: agent.maxOutputChars,
+        maxParallelTools: agent.maxParallelTools,
+        workspaceSnapshot: agent.workspaceSnapshot,
         persistSession,
         finishGuard,
         meter,
+        onEvent: workerOnEvent,
         env,
       });
     },
     onTodoChange: (state) => tui.setTodoState(state),
     onUsapChange: (runs) => tui.setUsapRuns(runs),
+    onAutoActivate: () => {
+      if (Array.isArray(agent.pendingNotes)) {
+        agent.pendingNotes.push(
+          "[gauss] Loaded tools: todo, usap_subagents, usap_hub. Always prefer usap_subagents (and usap_hub) for parallel/delegated subagents instead of spawning raw CLI subagents via bash.",
+        );
+      }
+    },
   }) : null;
 
+  const origResolveTurn = agent.resolveTurn;
   if (lazyTools) {
-    const prevResolveTurn = agent.resolveTurn;
     agent.resolveTurn = async (info) => {
-      const base = prevResolveTurn ? await prevResolveTurn(info) : null;
-      return { ...(base || {}), tools: lazyTools.getTools() };
+      const base = origResolveTurn ? await origResolveTurn(info) : null;
+      return { ...(base || {}), tools: base?.tools || lazyTools.getTools() };
     };
     lazyTools.syncSession();
   }
@@ -298,6 +319,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         return;
       }
       case "/new": {
+        await lazyTools?.resetSession?.({ clearTodo: !agent.persistSession, resetLoaded: true });
         const nextId = await agent.newSession();
         snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
         tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
@@ -318,6 +340,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           }
           const res = await agent.switchSession(targetId);
           if (!res.ok) { tui.note(res.reason, "warning"); return; }
+          await lazyTools?.resetSession?.({ resetLoaded: true });
           snapshots = new SnapshotManager(agent.cwd, agent.sessionDir);
           tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
           lazyTools?.syncSession?.();
@@ -456,8 +479,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         return;
       }
       case "/clear":
+        await lazyTools?.resetSession?.({ clearTodo: true });
         await agent.clearSession();
-        lazyTools?.todoTool?.reset?.();
         tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
         tui.plain("conversation cleared");
         return;
@@ -900,6 +923,9 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
 
   await exited;
   while (draining) await new Promise((r) => setTimeout(r, 20));
+  await lazyTools?.close?.();
+  if (lazyTools) agent.resolveTurn = origResolveTurn;
+  agent.onEvent = prevOnEvent;
   tui.close();
   process.off("SIGINT", onSigInt);
   process.off("SIGTERM", onSigTerm);
