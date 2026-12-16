@@ -18,6 +18,7 @@ test("public index exports the full Carl contract surface", () => {
     "createOpenAiChatProvider", "createOpenAiResponsesProvider", "toChatMessages",
     "createGeminiProvider", "createClaudeCodeProvider", "createAgyProvider",
     "applyDefaultCacheBreakpoints", "capCacheBreakpoints",
+    "DEFAULT_CONTEXT_WINDOW", "contextWindowsCachePath", "lookupModelContextWindow", "resolveModelContextWindow", "recordLearnedContextWindow",
   ];
   for (const name of required) {
     assert.ok(name in gauss, `missing export ${name} from src/index.js`);

@@ -21,7 +21,14 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 
 ## Benchmarks
 
-There is no current verified comparison. The previous run stopped early, and its checker could count incorrect answers as passes. See the [run record and limitations](docs/benchmarks.md).
+Verified paired A/B comparison of **Gauss 0.11.3** vs **Steak Pi 0.54.1** (Pi 1.0.4) across all 20 [ParetoBench](https://github.com/michael-berardi/paretobench) tasks (`t1`–`t8`, `h1`–`h12`) on `claude-sonnet-5-5` (`medium` effort, alternating arm order on fresh fixtures, deterministic checker requiring JSON `true`):
+
+| Harness | Pass rate | Mean time | Mean est. cost | Total est. cost | Mean cache write | Mean cache read |
+|---|---:|---:|---:|---:|---:|---:|
+| **Gauss 0.11.3** | **20/20** | 10.22 s | **$0.00936** | **$0.1871** | **1,309** | **4,995** |
+| Steak Pi 0.54.1 | 20/20 | 9.85 s | $0.01909 | $0.3818 | 5,000 | 14,959 |
+
+Gauss cuts estimated token cost by **51.0%** (`0.490×` Steak Pi's cost) with **73.8% fewer cache-write tokens** and **66.6% fewer cache-read tokens** at 100% pass rate (mean elapsed time `1.038×` on the shared subscription). Full run record, setup, and per-task rows: [docs/benchmarks.md](docs/benchmarks.md).
 
 If Gauss cut your token bill or simplified your agent loop, a star is the simplest way to help other developers find it. Rough edges → [open an issue](https://github.com/michael-berardi/gauss/issues).
 

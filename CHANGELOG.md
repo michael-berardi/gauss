@@ -2,6 +2,36 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.7] - 2026-12-16
+
+### Added
+- **Boxed pinned USAP Subagents TUI panel (`src/tui/usap-panel.js`, `src/tui/app.js`, `src/index.js`)**:
+  - Added a width-adaptive, rounded-box pinned Subagents panel above the composer with live worker telemetry (elapsed time, active tool hints, turn/tool counts, per-run grouping, separate `failed` vs `cancelled` counts, click-to-expand, `Ctrl+G` keyboard toggle, and automatic click-hint suppression when `GAUSS_NO_MOUSE=1`).
+  - Exported `normalizeUsapDispatchInput`, `USAP_MAX_CONCURRENCY`, `USAP_MAX_WORKER_TURNS`, `hasActiveUsapRuns`, `renderUsapPanelRows`, `usapModelLabel`, and `usapVisualSignature` from `src/index.js`.
+- **`openai-codex` provider alias (`src/providers/index.js`, `src/providers/names.js`, `src/config.js`, `src/interactive.js`)**:
+  - Added `openai-codex` as a compatibility alias for the OpenAI Responses provider while keeping canonical provider identity `openai`.
+- **Paginated single-worker USAP hub retrieval (`src/usap.js`)**:
+  - Added `worker`, `offset`, and `compact` parameters to `usap_hub(action:"status")` so large worker outputs can be fetched cleanly in UTF-8 byte-bounded pages without silent truncation.
+
+### Fixed
+- **USAP worker truthfulness, dispatch compatibility, routing & containment (`src/usap.js`, `src/interactive.js`, `src/lazy-tools.js`)**:
+  - Classified workers hitting `maxTurnsReached` or truncated stop reasons (`max_tokens`, `length`, `incomplete`) as `failed` (preserving partial output) instead of `done`, and gave failed/cancelled workers precedence over `done` for run state.
+  - Forwarded hub operations (`list`|`status`|`wait`|`cancel`) sent to `usap_subagents` without dispatch payloads, added `workers`/`workersJson` aliases, honored frozen run-level defaults (`provider`, `model`, `effort`, `cwd`, `maxTurns`, `allowBash`) with strict `allowBash:false` enforcement, and rejected non-integer/array/null numeric and non-boolean inputs before creating runs.
+  - Required explicit `provider` for cross-provider worker routing (keeping slash-containing model IDs opaque on OpenAI-compatible gateways) with per-provider credential isolation, added a manager-wide concurrency semaphore with non-cooperative shutdown slot release, and resolved sole active runs unambiguously on `cancel` without `runId`.
+  - Budgeted `formatRunSummary` and `formatSingleWorkerDetail` strictly in UTF-8 bytes (bounding `label`/`model`/`effort`/`error` metadata and reserving all worker headers first) so 12-worker runs never lose worker reports through ACP's 10 KiB clamp.
+  - Replaced whitespace splitting in tool-hint telemetry with quote-aware shell prefix parsing (bailing conservatively on `$(`, `${`, backticks, and process substitutions), redacted worker errors via `redactSecrets`, tracked concurrent tools per worker (`activeToolCount`), composed `onEvent` safely on frozen agents, and fixed cancelled-queued duration formatting.
+  - Awaited USAP worker cleanup on `/new`, validated `/resume`, `/clear`, and exit, restoring wrapped host hooks on exit.
+- **Lazy-tools activation, `--long`, and MCP/ACP bridge hardening (`src/lazy-tools.js`, `src/agent.js`, `src/cli.js`, `src/providers/agy/mcp-bridge.js`, `src/providers/agy/acp-session.js`)**:
+  - Refined `promptAsksForHeavyTools` to recognize literal tool names (`usap_subagents`, `usap_hub`), spaced `sub agents`, `USAPs`, `parallelize`, and multi-space phrasing while ignoring local negations and code symbol nouns; wired `--long` into resolved interactive options; added auto-activation notification; and gated ACP USAP deadline hints on an explicit `_gaussLazyUsap` marker.
+  - Switched MCP bridge tool-list tracking to a SHA-256 catalog hash + explicit `hasListed` flag (detecting empty→nonempty, schema changes, and `A -> B -> A -> B` transitions, and rolling back `lastNotifiedKey` on failed SSE writes including retired `load_tools`).
+  - Settled pending ACP RPCs in `AgyAcpSession.close()`, reset `_sawTranscriptUsage` per prompt, preserved steering suffixes under tight MCP output byte caps, and prevented permission approval from falling back to persistent `allow_always`.
+- **Todo init IDs & Finish Guard precision (`src/todo.js`, `src/finish-guard.js`)**:
+  - Supported ID-only phase entries in `todo init` (falling back to `entry.id`) and backfilled newly supplied phase/item IDs on idempotent re-init.
+  - Added a narrow contextual exclusion for intentional failure-preservation clauses (`while still failing non-zero`, ``while still failing `0 pages read` ``) without exempting unresolved test/build failures, and tightened `next step` punctuation matching to horizontal whitespace so compound headings followed by bullets do not false-positive while standalone `### Next step` headings remain caught.
+- **Session safety, lazy interactive persistence & TUI viewport hit-testing (`src/agent.js`, `src/cli.js`, `src/interactive.js`, `src/tui/app.js`)**:
+  - Validated `--resume` session IDs with `isValidSessionId`, protected and recovered surviving `transcript.last_good.json` when `transcript.json` is missing, prevented `newSession(existingId)` overwrites, moved initial `runTurn` persistence inside `try/finally`, guarded against post-abort provider completion, handled synchronous routed `provider.close()`, added interactive-only `lazyPersist`, and filtered empty 0-message sessions before `/resume` picker limits and `--continue`.
+  - Fixed TUI panel/burst click hit-testing after expand/scroll/collapse via monotonic physical `viewportScrollTop` and `_logRevision`-keyed layout caching across 4,000-entry history eviction, fixed picker truncation so the selected row always stays visible, and scoped USAP burst recovery keys per call/run.
+
 ## [0.11.6] - 2026-12-15
 
 ### Fixed

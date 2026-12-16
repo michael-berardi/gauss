@@ -13,6 +13,7 @@ export function createProvider(name, opts = {}) {
     case "anthropic":
       return createAnthropicProvider(opts);
     case "openai":
+    case "openai-codex":
       return createOpenAiResponsesProvider(opts);
     case "openai-chat":
     case "openai-compatible":
