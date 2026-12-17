@@ -106,7 +106,7 @@ export const USAP_DISPATCH_SCHEMA = Object.freeze({
             label: { type: "string", description: "Short worker label" },
             task: { type: "string", description: "Complete self-contained task brief" },
             cwd: { type: "string", description: "Optional working directory for this worker" },
-            provider: { type: "string", description: "Optional provider override for this worker" },
+            provider: { type: "string", description: `Optional provider override for this worker (${SUPPORTED_PROVIDERS.join(", ")})` },
             model: { type: "string", description: "Optional model override (or provider/model) for this worker" },
             effort: { type: "string", description: "Optional thinking effort override" },
             ownedPaths: { type: "array", items: { type: "string" }, description: "Prompt-level paths this worker owns for edits (disjoint across parallel writers)" },
@@ -130,7 +130,7 @@ export const USAP_DISPATCH_SCHEMA = Object.freeze({
         type: "string",
         description: "Alias for tasksJson",
       },
-      provider: { type: "string", description: "Optional run-level default provider override for all workers" },
+      provider: { type: "string", description: `Optional run-level default provider override for all workers (${SUPPORTED_PROVIDERS.join(", ")})` },
       model: { type: "string", description: "Optional run-level default model override (or provider/model) for all workers" },
       effort: { type: "string", description: "Optional run-level default thinking effort override for all workers" },
       cwd: { type: "string", description: "Optional run-level default working directory for all workers" },
@@ -171,6 +171,7 @@ export const USAP_HUB_SCHEMA = Object.freeze({
 const HUB_ACTIONS = new Set(["list", "status", "wait", "cancel"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const WRAPPER_CMDS = new Set(["env", "command", "sudo", "nohup", "time", "nice", "ionice", "exec"]);
+const SETUP_BUILTINS = new Set(["cd", "pushd", "popd", "set", "umask", "ulimit", "export", "unset"]);
 
 function isUsableTaskArray(arr) {
   return Array.isArray(arr)
@@ -185,7 +186,21 @@ function parseJsonTaskString(raw, fieldName) {
   try {
     parsed = JSON.parse(trimmed);
   } catch (err) {
-    throw new Error(`usap_subagents: invalid JSON in ${fieldName}: ${err?.message || err}`);
+    const msg = err?.message || String(err);
+    let hint = "";
+    const posMatch = /position\s+(\d+)/i.exec(msg);
+    if (posMatch) {
+      const pos = Number(posMatch[1]);
+      if (Number.isFinite(pos) && pos >= 0 && pos <= trimmed.length) {
+        const start = Math.max(0, pos - 32);
+        const end = Math.min(trimmed.length, pos + 32);
+        const excerpt = redactSecrets(trimmed.slice(start, end)).replace(/\s+/g, " ").trim();
+        if (excerpt) {
+          hint = ` near "${start > 0 ? "…" : ""}${excerpt}${end < trimmed.length ? "…" : ""}"`;
+        }
+      }
+    }
+    throw new Error(`usap_subagents: invalid JSON in ${fieldName}: ${msg}${hint}`);
   }
   if (!Array.isArray(parsed) || parsed.length === 0) {
     throw new Error(`usap_subagents: \`${fieldName}\` must be a JSON-encoded non-empty array of { label, task, ... } objects`);
@@ -388,12 +403,15 @@ export function normalizeUsapDispatchInput(input) {
   };
 }
 
-function buildWorkerBrief(goal, task) {
+function buildWorkerBrief(goal, task, maxTurns = 0) {
   const lines = [
     "You are a bounded parallel worker agent. The parent session owns final integration.",
     `Goal: ${goal}`,
     `Worker label: ${task.label}`,
   ];
+  if (Number.isInteger(maxTurns) && maxTurns > 0) {
+    lines.push(`Turn budget: ${maxTurns} steps (reserve your final 1-2 steps for a concise summary of findings, edits, and verification).`);
+  }
   if (Array.isArray(task.ownedPaths) && task.ownedPaths.length > 0) {
     lines.push(`Owned paths (only modify files within these paths): ${task.ownedPaths.join(", ")}`);
   } else {
@@ -411,10 +429,11 @@ function sanitizeErrorText(err) {
   return headChars(redactSecrets(raw).replace(/\s+/g, " ").trim(), MAX_ERROR_CHARS);
 }
 
-function splitShellPrefixTokens(line) {
+function splitShellSegments(line) {
   // Never attempt to parse nested command/process substitutions for a short TUI hint.
   if (line.includes("$(") || line.includes("${") || line.includes("`") || line.includes("<(") || line.includes(">(")) return null;
-  const tokens = [];
+  const segments = [];
+  let tokens = [];
   let cur = "";
   let quote = "";
   for (let i = 0; i < line.length; i++) {
@@ -434,7 +453,14 @@ function splitShellPrefixTokens(line) {
       if (cur) { tokens.push(cur); cur = ""; }
       continue;
     }
-    if ("|&;<>()`".includes(ch)) {
+    if (ch === ";" || (ch === "&" && line[i + 1] === "&")) {
+      if (cur) { tokens.push(cur); cur = ""; }
+      if (tokens.length > 0) { segments.push(tokens); tokens = []; }
+      if (ch === "&") i += 1;
+      if (segments.length >= 4) break;
+      continue;
+    }
+    if ("|&<>()`".includes(ch)) {
       if (cur) { tokens.push(cur); cur = ""; }
       tokens.push(ch);
       break;
@@ -443,36 +469,57 @@ function splitShellPrefixTokens(line) {
   }
   if (quote) return null; // unbalanced quotes -> bail conservatively to "bash"
   if (cur) tokens.push(cur);
-  return tokens;
+  if (tokens.length > 0) segments.push(tokens);
+  return segments;
+}
+
+function extractSegmentExecutable(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok || ENV_ASSIGN_RE.test(tok)) { idx += 1; continue; }
+    if (/^[|&;<>()$`"']/.test(tok) || tok.includes("=")) return "";
+    const base = tok.replace(/^.*[\\/]/, "");
+    if (WRAPPER_CMDS.has(base)) {
+      idx += 1;
+      while (idx < tokens.length && (tokens[idx].startsWith("-") || ENV_ASSIGN_RE.test(tokens[idx]))) {
+        if (base === "sudo" && /^-[ugChp]$/.test(tokens[idx])) idx += 2;
+        else if (base === "env" && /^-[uSC]$/.test(tokens[idx])) idx += 2;
+        else idx += 1;
+      }
+      continue;
+    }
+    const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "");
+    if (!cleaned || cleaned.startsWith("-") || cleaned !== base) return "";
+    return cleaned.slice(0, 18);
+  }
+  return "";
 }
 
 /** Extract a safe, non-secret executable hint from a bash command (never exposing env assignment values). */
 function compactToolHint(ev) {
   const name = String(ev?.name || "bash").trim();
   if (name === "bash" && ev?.command) {
-    const first = String(ev.command).split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("#")) || "";
-    const tokens = splitShellPrefixTokens(first.trim());
-    if (!tokens) return "bash";
-    let idx = 0;
-    while (idx < tokens.length) {
-      const tok = tokens[idx];
-      if (!tok || ENV_ASSIGN_RE.test(tok)) { idx += 1; continue; }
-      if (/^[|&;<>()$`"']/.test(tok) || tok.includes("=")) return "bash";
-      const base = tok.replace(/^.*[\\/]/, "");
-      if (WRAPPER_CMDS.has(base)) {
-        idx += 1;
-        while (idx < tokens.length && (tokens[idx].startsWith("-") || ENV_ASSIGN_RE.test(tokens[idx]))) {
-          if (base === "sudo" && /^-[ugChp]$/.test(tokens[idx])) idx += 2;
-          else if (base === "env" && /^-[uSC]$/.test(tokens[idx])) idx += 2;
-          else idx += 1;
+    const lines = String(ev.command)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#"))
+      .slice(0, 4);
+    let fallback = "";
+    for (const line of lines) {
+      const segments = splitShellSegments(line);
+      if (!segments || segments.length === 0) return fallback ? `bash:${fallback}` : "bash";
+      for (const tokens of segments) {
+        const exe = extractSegmentExecutable(tokens);
+        if (!exe) return fallback ? `bash:${fallback}` : "bash";
+        if (SETUP_BUILTINS.has(exe)) {
+          if (!fallback) fallback = exe;
+          continue;
         }
-        continue;
+        return `bash:${exe}`;
       }
-      const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "");
-      if (!cleaned || cleaned.startsWith("-") || cleaned !== base) return "bash";
-      return `bash:${cleaned.slice(0, 18)}`;
     }
-    return "bash";
+    return fallback ? `bash:${fallback}` : "bash";
   }
   return name.slice(0, 24);
 }
@@ -563,9 +610,11 @@ function formatRunSummary(run, includeOutputs = true, { maxBytes = MAX_SUMMARY_B
     const dur = formatWorkerDuration(w);
     const effortPart = w.effort && w.effort !== "medium" ? ` ${headUtf8Bytes(String(w.effort), 20)}` : "";
     const statsPart = w.turns > 0 ? ` · ${w.turns}t` : "";
+    const extraTools = w.activeTools && w.activeTools.size > 1 ? ` (+${w.activeTools.size - 1})` : "";
+    const toolPart = w.status === "running" && w.currentTool ? ` · ${headUtf8Bytes(String(w.currentTool), 24)}${extraTools}` : "";
     const rawModelPart = w.provider && w.provider !== run.provider && w.model ? `${w.provider}/${w.model}` : (w.model || "");
     const modelPart = headUtf8Bytes(String(rawModelPart), 64);
-    return `- [${w.status}] ${headUtf8Bytes(String(w.label || ""), 64)} (${modelPart}${effortPart}${statsPart}${dur})`;
+    return `- [${w.status}] ${headUtf8Bytes(String(w.label || ""), 64)} (${modelPart}${effortPart}${statsPart}${dur}${toolPart})`;
   });
 
   if (!includeOutputs) {
@@ -631,10 +680,12 @@ function formatSingleWorkerDetail(run, w, { offset = 0 } = {}) {
   const dur = formatWorkerDuration(w);
   const effortPart = w.effort && w.effort !== "medium" ? ` ${headUtf8Bytes(String(w.effort), 20)}` : "";
   const statsPart = w.turns > 0 ? ` · ${w.turns}t` : "";
+  const extraTools = w.activeTools && w.activeTools.size > 1 ? ` (+${w.activeTools.size - 1})` : "";
+  const toolPart = w.status === "running" && w.currentTool ? ` · ${headUtf8Bytes(String(w.currentTool), 24)}${extraTools}` : "";
   const modelPart = headUtf8Bytes(String(w.model || ""), 64);
   const labelPart = headUtf8Bytes(String(w.label || ""), 80);
   const lines = [
-    `USAP ${run.runId} · worker ${labelPart} [${w.status}] (${modelPart}${effortPart}${statsPart}${dur})`,
+    `USAP ${run.runId} · worker ${labelPart} [${w.status}] (${modelPart}${effortPart}${statsPart}${dur}${toolPart})`,
   ];
   if (w.error) lines.push(`error: ${headUtf8Bytes(String(w.error), MAX_ERROR_CHARS)}`);
   if (w.output) {
@@ -780,6 +831,20 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
       if (!ev || typeof ev !== "object") return;
       if (ev.type === "turn_start") {
         worker.turns += 1;
+        if (childAgent && Array.isArray(childAgent.pendingNotes) && worker.maxTurns >= 3) {
+          const remainingAfter = worker.maxTurns - worker.turns;
+          if (remainingAfter === 2 && worker.maxTurns >= 6 && !worker._warnedNearLimit) {
+            worker._warnedNearLimit = true;
+            childAgent.pendingNotes.push(
+              `[usap] Turn budget warning: 2 steps remaining (${worker.turns}/${worker.maxTurns} used). Finish any final check and prepare your concise factual summary.`,
+            );
+          } else if (remainingAfter === 1 && !worker._warnedFinalTurn) {
+            worker._warnedFinalTurn = true;
+            childAgent.pendingNotes.push(
+              `[usap] Final turn (${worker.maxTurns}/${worker.maxTurns}): stop calling tools and return a concise factual summary of completed work, findings, modified file paths, test results, and any remaining items now.`,
+            );
+          }
+        }
         notify();
       } else if (ev.type === "tool_start") {
         const callKey = ev.id || ev.toolCallId || `t-${++toolSeq}`;
@@ -843,7 +908,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         });
       }
 
-      const res = await childAgent.runTurn(buildWorkerBrief(run.goal, taskObj), { signal: run.abort.signal });
+      const res = await childAgent.runTurn(buildWorkerBrief(run.goal, taskObj, worker.maxTurns), { signal: run.abort.signal });
       const textOut = String(res?.text || "").trim();
       const stopReason = String(res?.stopReason || "").trim().toLowerCase();
       if (run.abort.signal.aborted || res?.aborted || stopReason === "aborted" || stopReason === "cancelled" || stopReason === "canceled") {

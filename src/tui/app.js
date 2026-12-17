@@ -79,6 +79,22 @@ export function errorLine(output) {
   return oneLine(lines.at(-1) || "");
 }
 
+function usapRecoveryKey(args, fallbackId, fallbackCmd) {
+  const obj = args && typeof args === "object" && !Array.isArray(args) ? args : null;
+  if (obj) {
+    const act = String(obj.action ?? obj.op ?? "").trim().toLowerCase();
+    if (act) {
+      const rid = obj.runId ? ` ${String(obj.runId).trim()}` : "";
+      return `usap_subagents:${act}${rid}`;
+    }
+    const goal = oneLine(String(obj.goal || "")).toLowerCase();
+    if (goal) {
+      return `usap_subagents:goal:${goal.slice(0, 240)}`;
+    }
+  }
+  return `usap_subagents:${fallbackId || fallbackCmd || "call"}`;
+}
+
 /** Pure semantic description of a tool burst, shared by live and committed rendering. */
 function classifyBurstCall(c) {
   const info = classifyBashCall(c);
@@ -87,7 +103,7 @@ function classifyBurstCall(c) {
     return { ...info, commandKey: m ? `todo ${m[1].toLowerCase()}` : "todo" };
   }
   if (c?.name === "usap_subagents") {
-    return { ...info, commandKey: `usap_subagents:${c.id || c.command || "call"}` };
+    return { ...info, commandKey: c.recoveryKey || `usap_subagents:${c.id || c.command || "call"}` };
   }
   if (c?.name === "usap_hub") {
     const cmd = String(c.command || "").trim();
@@ -592,18 +608,24 @@ export class GaussTui {
             if (valid > 0) { count = valid; break; }
           }
         }
+        let invalidJsonKey = "";
         if (!count) {
           for (const key of ["tasksJson", "workersJson", "tasks", "workers"]) {
             if (typeof args?.[key] === "string" && args[key].trim()) {
               try {
                 const parsed = JSON.parse(args[key]);
                 if (Array.isArray(parsed)) { count = parsed.length; break; }
-              } catch { /* ignore */ }
+              } catch {
+                if (!invalidJsonKey && (key === "tasksJson" || key === "workersJson")) invalidJsonKey = key;
+              }
             }
           }
         }
-        const unit = count === 1 ? "task" : "tasks";
         const bg = args?.background === true ? ", bg" : "";
+        if (!count && invalidJsonKey) {
+          return `usap_subagents (invalid ${invalidJsonKey}${bg})`;
+        }
+        const unit = count === 1 ? "task" : "tasks";
         return `usap_subagents (${count} ${unit}${bg})`;
       }
     }
@@ -620,7 +642,17 @@ export class GaussTui {
       this.burst = { steps: new Set(), calls: [], expanded: false };
     }
     this.burst.steps.add(this.stepNo || 1);
-    this.burst.calls.push({ id, name: name || "bash", command: this._formatToolLabel({ name, command, args }), started: Date.now(), done: false, outputPreview: [] });
+    const formattedCmd = this._formatToolLabel({ name, command, args });
+    const recoveryKey = name === "usap_subagents" ? usapRecoveryKey(args, id, formattedCmd) : undefined;
+    this.burst.calls.push({
+      id,
+      name: name || "bash",
+      command: formattedCmd,
+      ...(recoveryKey ? { recoveryKey } : {}),
+      started: Date.now(),
+      done: false,
+      outputPreview: [],
+    });
     this.phase = "tools";
     this.schedule();
   }
@@ -830,12 +862,16 @@ export class GaussTui {
     const formatFailMsg = (c) => {
       const head = cmdDisplay(c.command).head;
       if (!c.err) return `${head} failed`;
-      const full = `${head}: ${c.err}`;
+      let errText = String(c.err);
+      if (c.name && head.startsWith(c.name) && errText.startsWith(`${c.name}: `)) {
+        errText = errText.slice(c.name.length + 2).trim() || errText;
+      }
+      const full = `${head}: ${errText}`;
       const avail = Math.max(8, w - 7); // "   └ ! " = 7 cells
       if (strWidth(full) <= avail) return full;
       // Preserve the actual error reason on narrow panes instead of letting a long command swallow it.
       const cmdBudget = Math.max(10, Math.min(strWidth(head), Math.floor(avail * 0.45)));
-      return `${cut(head, cmdBudget)}: ${c.err}`;
+      return `${cut(head, cmdBudget)}: ${errText}`;
     };
 
     if (live) {

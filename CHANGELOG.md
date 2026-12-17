@@ -2,6 +2,19 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.8] - 2026-12-16
+
+### Fixed
+- **TUI TODO & Working headers (`src/todo.js`, `src/tui/todo-panel.js`, `src/tui/app.js`)**:
+  - Deduplicated redundant matching leading phase numbers (`1. 1. …`, `2. 2. …`, `3. 3) …`) in both the pinned TODO panel and `renderTodoText` while preserving non-matching titles (`Phase 1: …`).
+  - Scoped `usap_subagents` burst recovery keys by normalized dispatch goal (and hub action/runId) so a retried dispatch that succeeds recovers the failed attempt instead of leaving a stale `1 failed` error pinned in the live `Working` header, while keeping unrelated failed waves visible.
+  - Displayed `usap_subagents (invalid tasksJson)` instead of `(0 tasks)` when `tasksJson`/`workersJson` fails JSON parsing, and avoided repeating the tool name prefix (`usap_subagents (…): usap_subagents: …`) in failure lines.
+- **USAP worker telemetry, hub visibility, JSON diagnostics & turn-budget awareness (`src/usap.js`)**:
+  - Unwrapped leading shell setup/navigation prefixes (`cd … &&`, `set …;`, `export … &&`, and multi-line `cd` headers) in `compactToolHint` so active worker tool hints show the actual command (`bash:node`, `bash:git`, `bash:curl`) instead of `bash:cd`, while preserving strict secret safety.
+  - Surfaced active `currentTool` (and concurrent tool counts) in `usap_hub` `status`/`wait` worker headers while workers are running.
+  - Added redacted near-offset context snippets to `tasksJson`/`workersJson` JSON syntax errors and documented `SUPPORTED_PROVIDERS` directly on `usap_subagents` `provider` schema fields.
+  - Added worker turn-budget disclosure in worker briefs and injected wrap-up warnings into `pendingNotes` at `maxTurns - 2` and `maxTurns - 1` so bounded workers can return concise summaries instead of hitting the turn ceiling without reporting findings.
+
 ## [0.11.7] - 2026-12-16
 
 ### Added

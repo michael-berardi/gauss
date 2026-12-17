@@ -16,12 +16,14 @@ import {
   promptAsksForHeavyTools,
   renderUsapPanelRows,
 } from "../src/index.js";
-import { emptyTodoState } from "../src/todo.js";
+import { emptyTodoState, renderTodoText, stripRedundantPhaseNumber } from "../src/todo.js";
+import { renderTodoPanelRows } from "../src/tui/todo-panel.js";
+import { USAP_DISPATCH_SCHEMA } from "../src/usap.js";
 import { parseArgs } from "../src/cli.js";
 import { listSavedSessions } from "../src/interactive.js";
 import { createMcpBridge } from "../src/providers/agy/mcp-bridge.js";
 import { AgyAcpSession } from "../src/providers/agy/acp-session.js";
-import { GaussTui } from "../src/tui/app.js";
+import { GaussTui, burstSummary } from "../src/tui/app.js";
 import { VirtualTerm, makeTtyPair } from "./vterm.mjs";
 
 test("USAP marks workers hitting maxTurnsReached as failed (preserving partial output) and rejects invalid numeric/boolean inputs", async () => {
@@ -782,4 +784,214 @@ test("USAP bounds oversized model/label metadata so 12-worker summaries and pagi
   const nextOff = Number(/pass offset:(\d+) for next page/.exec(page1.output)[1]);
   const page2 = await mgr.hubTool.execute("bm-p2", { action: "status", runId, worker: "1", offset: nextOff });
   assert.ok(page2.output.includes("FINAL_MARKER"), "second page must deliver FINAL_MARKER without silent truncation");
+});
+
+
+test("TODO panel and renderTodoText deduplicate redundant matching phase numbers while preserving non-matching titles", () => {
+  assert.equal(stripRedundantPhaseNumber("1. Triage & Analysis", 1), "Triage & Analysis");
+  assert.equal(stripRedundantPhaseNumber("2) Parallel Fixes", 2), "Parallel Fixes");
+  assert.equal(stripRedundantPhaseNumber("Phase 1: Foundation", 1), "Phase 1: Foundation");
+  assert.equal(stripRedundantPhaseNumber("2. Unrelated", 1), "2. Unrelated");
+
+  const { state } = applyTodoOp(emptyTodoState(), {
+    op: "init",
+    list: [
+      { phase: "1. Triage & Root-Cause Analysis", items: ["Audit failures"] },
+      { phase: "2. Parallel Worker Fixes", items: ["Fix extractors", "Fix discovery"] },
+      { phase: "3) Integration & Rollout", items: ["Run tests"] },
+    ],
+  });
+  const text = renderTodoText(state);
+  assert.match(text, /^1\. Triage & Root-Cause Analysis \(0\/1\)/m);
+  assert.match(text, /^2\. Parallel Worker Fixes \(0\/2\)/m);
+  assert.match(text, /^3\. Integration & Rollout \(0\/1\)/m);
+  assert.doesNotMatch(text, /\b[123]\.\s+[123][.)]/);
+
+  const rows = renderTodoPanelRows(state, 84, {}, { expanded: true });
+  const plain = rows.map((r) => r.map(([t]) => t).join("")).join("\n");
+  assert.match(plain, /1\. Triage & Root-Cause Analysis · 0\/1/);
+  assert.match(plain, /2\. Parallel Worker Fixes · 0\/2/);
+  assert.match(plain, /3\. Integration & Rollout · 0\/1/);
+  assert.doesNotMatch(plain, /\b[123]\.\s+[123][.)]/);
+});
+
+test("TUI recovers retried usap_subagents with matching goal, preserves distinct-goal failures, and cleans invalid tasksJson labels/errors", () => {
+  const vt = new VirtualTerm(96, 24);
+  const { input, output } = makeTtyPair(vt);
+  const tui = new GaussTui({
+    input,
+    output,
+    env: { TERM: "xterm-256color" },
+    model: { name: "m", effort: "high", usage: () => ({ contextTokens: 100, contextWindow: 10_000 }) },
+  });
+  tui.start();
+  tui.turnStart("Run parallel fixes");
+
+  // Initial explore step so burst is multi-call (matching live Working header behavior)
+  tui.toolStart({ id: "b0", name: "bash", command: "ls -la" });
+  tui.toolEnd({ id: "b0", isError: false, output: "ok" });
+
+  // 1. Malformed tasksJson call fails -> label says "invalid tasksJson", error prefix not duplicated
+  tui.toolStart({
+    id: "u1",
+    name: "usap_subagents",
+    args: { goal: "Fix all adapters", background: true, tasksJson: '[{"label":"w1","task":"bad "quote""}]' },
+  });
+  tui.toolEnd({
+    id: "u1",
+    isError: true,
+    output: 'usap_subagents: invalid JSON in tasksJson: Expected "," or "}" at position 28',
+  });
+  assert.equal(tui.burst.calls[1].command, "usap_subagents (invalid tasksJson, bg)");
+  tui.flush();
+  const errScreen = vt.screenLines().join("\n");
+  assert.match(errScreen, /usap_subagents \(invalid tasksJson, bg\): invalid JSON in tasksJson/);
+  assert.doesNotMatch(errScreen, /usap_subagents \(invalid tasksJson, bg\): usap_subagents:/);
+
+  // 2. Retry with the SAME goal succeeds -> recovers the earlier failure (no stale "1 failed" in Working header)
+  tui.toolStart({
+    id: "u2",
+    name: "usap_subagents",
+    args: { goal: "Fix all adapters", background: true, tasksJson: '[{"label":"w1","task":"good"}]' },
+  });
+  tui.toolEnd({ id: "u2", isError: false, output: "Started background run usap-1234 with 1 worker(s)." });
+  const sumRecovered = burstSummary(tui.burst);
+  assert.equal(sumRecovered.failed.length, 0);
+  assert.equal(sumRecovered.recovered.length, 1);
+
+  // 3. Separate failed wave with a DIFFERENT goal is NOT masked by a later unrelated goal succeeding
+  tui.toolStart({ id: "u3", name: "usap_subagents", args: { goal: "Wave A", tasks: [{ label: "a", task: "x" }] } });
+  tui.toolEnd({ id: "u3", isError: true, output: "usap_subagents: worker failed" });
+  tui.toolStart({ id: "u4", name: "usap_subagents", args: { goal: "Wave B", tasks: [{ label: "b", task: "y" }] } });
+  tui.toolEnd({ id: "u4", isError: false, output: "done" });
+  const sumDistinct = burstSummary(tui.burst);
+  assert.equal(sumDistinct.failed.length, 1);
+  assert.equal(sumDistinct.failed[0].id, "u3");
+  tui.close();
+});
+
+test("USAP unwraps cd/setup prefixes in compactToolHint, surfaces currentTool in hub summaries, includes redacted tasksJson error snippets, lists providers in schema, and warns workers before maxTurns", async () => {
+  // 1. Schema documents supported providers directly
+  for (const p of SUPPORTED_PROVIDERS) {
+    assert.ok(USAP_DISPATCH_SCHEMA.parameters.properties.provider.description.includes(p));
+    assert.ok(USAP_DISPATCH_SCHEMA.parameters.properties.tasks.items.properties.provider.description.includes(p));
+  }
+
+  // 2. tasksJson syntax error includes a redacted snippet near the error position
+  const mgrErr = createUsapManager({ getDefaults: () => ({ provider: "mock", model: "m", cwd: process.cwd() }), createAgent: async () => { throw new Error("should not spawn"); } });
+  const badJson = await mgrErr.dispatchTool.execute("bad-json", {
+    goal: "Test snippet",
+    tasksJson: '[{"label":"w1","task":"prefix sk-ant-secret1234567890abcdef "broken" suffix"}]',
+  });
+  assert.equal(badJson.isError, true);
+  assert.match(badJson.output, /invalid JSON in tasksJson:.*near "/);
+  assert.doesNotMatch(badJson.output, /sk-ant-secret1234567890abcdef/, "error snippet must redact secrets");
+
+  // 3. compactToolHint unwraps cd/set/export prefixes across &&, ;, and multi-line commands, and hub status shows currentTool
+  const seenTools = [];
+  let releaseTool;
+  const toolBlocked = new Promise((r) => { releaseTool = r; });
+  let enteredTool;
+  const toolEntered = new Promise((r) => { enteredTool = r; });
+
+  const mgrHint = createUsapManager({
+    getDefaults: () => ({ provider: "mock", model: "m", effort: "high", cwd: process.cwd() }),
+    onChange: (runs) => {
+      for (const r of runs) for (const w of r.workers) if (w.currentTool) seenTools.push(`${w.label}:${w.currentTool}`);
+    },
+    createAgent: async ({ onEvent }) => ({
+      async runTurn(brief) {
+        onEvent?.({ type: "turn_start", step: 1 });
+        if (brief.includes("w-cd-and")) {
+          onEvent?.({ type: "tool_start", id: "t1", name: "bash", command: "cd apps/backend && node --test foo.mjs" });
+          enteredTool();
+          await toolBlocked;
+          onEvent?.({ type: "tool_end", id: "t1", name: "bash", isError: false });
+        } else if (brief.includes("w-multiline")) {
+          onEvent?.({ type: "tool_start", id: "t2", name: "bash", command: "set -euo pipefail\ncd /tmp\ngit status" });
+          onEvent?.({ type: "tool_end", id: "t2", name: "bash", isError: false });
+        } else if (brief.includes("w-export-secret")) {
+          onEvent?.({ type: "tool_start", id: "t3", name: "bash", command: "export API_KEY=sk-ant-secret1234567890abcdef && curl https://example.com" });
+          onEvent?.({ type: "tool_end", id: "t3", name: "bash", isError: false });
+        }
+        return { text: "ok", stopReason: "end_turn" };
+      },
+      async close() {},
+    }),
+  });
+
+  const bg = await mgrHint.dispatchTool.execute("h-start", {
+    goal: "Check tool hints",
+    background: true,
+    maxConcurrency: 3,
+    tasks: [
+      { label: "w-cd-and", task: "w-cd-and" },
+      { label: "w-multiline", task: "w-multiline" },
+      { label: "w-export-secret", task: "w-export-secret" },
+    ],
+  });
+  assert.equal(bg.isError, false);
+  await toolEntered;
+
+  // Live hub status & single-worker detail must show unwrapped bash:node while worker is running
+  const runId = bg.details.run.runId;
+  const st = await mgrHint.hubTool.execute("h-st", { action: "status", runId });
+  assert.match(st.output, /\[running\] w-cd-and \([^)]*bash:node\)/);
+  const det = await mgrHint.hubTool.execute("h-det", { action: "status", runId, worker: "w-cd-and" });
+  assert.match(det.output, /worker w-cd-and \[running\] \([^)]*bash:node\)/);
+
+  releaseTool();
+  await mgrHint.hubTool.execute("h-wait", { action: "wait", runId, timeout_s: 10 });
+  assert.ok(seenTools.includes("w-cd-and:bash:node"), `expected unwrapped bash:node, got ${JSON.stringify(seenTools)}`);
+  assert.ok(seenTools.includes("w-multiline:bash:git"), `expected unwrapped bash:git, got ${JSON.stringify(seenTools)}`);
+  assert.ok(seenTools.includes("w-export-secret:bash:curl"), `expected unwrapped bash:curl, got ${JSON.stringify(seenTools)}`);
+  assert.ok(seenTools.every((t) => !t.includes("sk-ant-secret")), "export secret must never appear in tool hint");
+
+  // 4. Worker brief includes turn budget and GaussAgent receives turn-budget warnings at maxTurns-2 and maxTurns-1
+  const seenUserTexts = [];
+  let stepNum = 0;
+  const mgrBudget = createUsapManager({
+    getDefaults: () => ({ provider: "mock", model: "m", effort: "medium", cwd: process.cwd() }),
+    createAgent: async ({ maxTurns, onEvent }) => new GaussAgent({
+      provider: {
+        name: "mock",
+        async complete({ messages }) {
+          stepNum += 1;
+          seenUserTexts.push(JSON.stringify(messages));
+          if (stepNum < 6) {
+            return {
+              content: [{ type: "tool_use", id: `tc-${stepNum}`, name: "noop", input: {} }],
+              stopReason: "tool_use",
+              usage: { input: 10, output: 5 },
+            };
+          }
+          return {
+            content: [{ type: "text", text: "Clean wrap-up summary before hitting maxTurns." }],
+            stopReason: "end_turn",
+            usage: { input: 10, output: 15 },
+          };
+        },
+      },
+      model: "m",
+      cwd: process.cwd(),
+      maxTurns,
+      persistSession: false,
+      finishGuard: false,
+      meter: false,
+      onEvent,
+      tools: [{ name: "noop", description: "noop", parameters: { type: "object", properties: {} }, async execute() { return { output: "ok" }; } }],
+    }),
+  });
+
+  const budgetRes = await mgrBudget.dispatchTool.execute("b-warn", {
+    goal: "Test budget warnings",
+    maxTurns: 6,
+    tasks: [{ label: "w-budget", task: "investigate carefully" }],
+  });
+  assert.equal(budgetRes.isError, false);
+  assert.equal(budgetRes.details.run.state, "done");
+  assert.match(budgetRes.output, /Clean wrap-up summary before hitting maxTurns/);
+  assert.match(seenUserTexts[0], /Turn budget: 6 steps/);
+  assert.match(seenUserTexts[4], /Turn budget warning: 2 steps remaining/);
+  assert.match(seenUserTexts[5], /Final turn \(6\/6\)/);
 });
