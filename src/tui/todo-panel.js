@@ -1,4 +1,5 @@
 import { cut, fitSegs, oneLine, segWidth, strWidth, wrapSegs } from "./term.js";
+import { stripRedundantPhaseNumber } from "../todo.js";
 
 /**
  * Boxed, OMP-inspired pinned plan panel for the Gauss TUI (zero dependencies).
@@ -183,7 +184,7 @@ export function renderTodoPanelRows(state, columns, P = {}, options = {}) {
     const progress = phaseProgress(phase);
     const prefix = `${index + 1}. `;
     const suffix = ` · ${progress.done}/${progress.total}`;
-    const rawTitle = phaseTitle(phase);
+    const rawTitle = stripRedundantPhaseNumber(phaseTitle(phase), index + 1);
     const titleBudget = inner - strWidth(prefix) - strWidth(suffix);
     const fittedTitle = titleBudget >= 6 && strWidth(rawTitle) > titleBudget
       ? cut(rawTitle, titleBudget)

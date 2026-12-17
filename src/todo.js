@@ -359,6 +359,13 @@ function samePlanShape(state, phases) {
   });
 }
 
+export function stripRedundantPhaseNumber(title, oneBasedIndex) {
+  const raw = String(title || "").trim();
+  if (!raw || !Number.isInteger(oneBasedIndex) || oneBasedIndex < 1) return raw;
+  const match = new RegExp(`^${oneBasedIndex}(?:\\.|\\))\\s+(.+)$`).exec(raw);
+  return match && match[1].trim() ? match[1].trim() : raw;
+}
+
 export function renderTodoText(state) {
   const counts = todoCounts(state);
   if (!state?.phases?.length || counts.total === 0) return "(no active plan)";
@@ -366,7 +373,8 @@ export function renderTodoText(state) {
   state.phases.forEach((p, idx) => {
     const active = p.items.filter((i) => i.status !== "dropped");
     const done = active.filter((i) => i.status === "done").length;
-    lines.push(`${idx + 1}. ${p.title} (${done}/${active.length})`);
+    const displayTitle = stripRedundantPhaseNumber(p.title, idx + 1);
+    lines.push(`${idx + 1}. ${displayTitle} (${done}/${active.length})`);
     for (const it of p.items) {
       const box = it.status === "done" ? "[x]"
         : it.status === "in_progress" ? "[>]"
