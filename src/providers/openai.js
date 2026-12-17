@@ -399,7 +399,10 @@ export function createOpenAiResponsesProvider({
       if (!resolvedKey && endpoint.startsWith("https://api.openai.com/")) resolvedKey = await readChatGptOAuthKey(env, { signal });
       const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\b/i.test(endpoint);
       if (!resolvedKey && !isLocal) {
-        throw new Error(`OpenAI API key missing: set ${apiKeyEnv || "OPENAI_API_KEY"} (or pass --api-key-env).`);
+        const loginHint = endpoint.startsWith("https://api.openai.com/")
+          ? ", or run /login in Gauss (`gauss login`) to sign in with ChatGPT"
+          : "";
+        throw new Error(`OpenAI API key missing: set ${apiKeyEnv || "OPENAI_API_KEY"} (or pass --api-key-env)${loginHint}.`);
       }
 
       const payload = {

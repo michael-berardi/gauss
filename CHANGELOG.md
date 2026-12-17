@@ -2,6 +2,17 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.9] - 2026-12-17
+
+### Fixed
+- **USAP dispatch & hub ergonomics (`src/usap.js`, `src/tui/app.js`)**:
+  - Added `action: "help"` (and `op: "help"` / `"?"`) to `usap_subagents` and `usap_hub` (and included `"help"` in tool schema enums), returning a concise provider-neutral usage summary with active session defaults, dispatch fields, supported providers, and separate `provider`/`model` routing rules instead of failing.
+  - Added common hub action aliases (`stop`/`abort`/`kill` → `cancel`, `ls`/`runs` → `list`, `get`/`inspect`/`check`/`poll` → `status`, `await`/`join` → `wait`) across `usap_hub`, forwarded `usap_subagents` hub calls, and TUI labels/recovery keys; returned `"usap_hub: no subagent runs yet"` instead of `unknown runId ""` when inspecting before any runs exist.
+  - Fixed misleading `(or provider/model)` schema descriptions on `model` fields to state explicitly that `provider` must be passed separately when switching providers, stripped redundant same-provider prefixes (e.g. `agy/<model>` when already on `agy`, never altering gateway `openai-chat`/`openai-compatible` model IDs or silently switching providers), and preserved an actionable separate-`provider`/`model` routing hint on cross-provider slash-model worker failures even on long upstream errors.
+  - Formatted invalid `usap_subagents` action/op calls as `usap_subagents <action>` in the TUI instead of `usap_subagents (0 tasks)`.
+- **OpenAI Responses authentication diagnostics (`src/providers/openai.js`)**:
+  - Surfaced `/login` (`gauss login`) ChatGPT sign-in guidance alongside `OPENAI_API_KEY` when authentication is missing for `https://api.openai.com/` (omitted for custom `--base-url` endpoints).
+
 ## [0.11.8] - 2026-12-16
 
 ### Fixed
