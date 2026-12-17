@@ -8,6 +8,7 @@ import {
   GaussAgent,
   SUPPORTED_PROVIDERS,
   createProvider,
+  createOpenAiResponsesProvider,
   createUsapManager,
   normalizeUsapDispatchInput,
   applyTodoOp,
@@ -994,4 +995,184 @@ test("USAP unwraps cd/setup prefixes in compactToolHint, surfaces currentTool in
   assert.match(seenUserTexts[0], /Turn budget: 6 steps/);
   assert.match(seenUserTexts[4], /Turn budget warning: 2 steps remaining/);
   assert.match(seenUserTexts[5], /Final turn \(6\/6\)/);
+});
+
+
+test("USAP supports help action, hub action aliases, same-provider prefix stripping, cross-provider failure hints, OpenAI login hint, and clean TUI action labels", async () => {
+  // 1. Schema no longer advertises misleading "(or provider/model)" without explicit provider
+  assert.doesNotMatch(USAP_DISPATCH_SCHEMA.parameters.properties.model.description, /or provider\/model/i);
+  assert.doesNotMatch(USAP_DISPATCH_SCHEMA.parameters.properties.tasks.items.properties.model.description, /or provider\/model/i);
+  assert.match(USAP_DISPATCH_SCHEMA.parameters.properties.model.description, /pass `provider` separately/i);
+
+  // 2. action:"help" works on both usap_subagents and usap_hub without error
+  const seen = [];
+  const mgr = createUsapManager({
+    getDefaults: () => ({ provider: "agy", model: "base-model", effort: "high", cwd: "/tmp/work" }),
+    createAgent: async (cfg) => {
+      seen.push(cfg);
+      return {
+        async runTurn() {
+          if (cfg.model === "claude-code/model-x") {
+            throw new Error('agy does not offer model "claude-code/model-x" in this session');
+          }
+          return { text: `ok:${cfg.provider}:${cfg.model}`, stopReason: "end_turn" };
+        },
+        async close() {},
+      };
+    },
+  });
+
+  const help1 = await mgr.dispatchTool.execute("h-disp", { action: "help" });
+  assert.equal(help1.isError, false);
+  assert.equal(help1.details.action, "help");
+  assert.match(help1.output, /provider=agy, model=base-model, effort=high/);
+  assert.match(help1.output, /pass `provider` and `model` as separate fields/);
+  for (const prov of SUPPORTED_PROVIDERS) assert.ok(help1.output.includes(prov));
+
+  const help2 = await mgr.hubTool.execute("h-hub", { op: "?" });
+  assert.equal(help2.isError, false);
+  assert.equal(help2.details.action, "help");
+  assert.match(help2.output, /USAP subagents usage:/);
+
+  // 3. Empty status returns helpful message instead of unknown runId ""
+  const emptyStatus = await mgr.hubTool.execute("h-empty", { action: "poll" });
+  assert.equal(emptyStatus.isError, true);
+  assert.match(emptyStatus.output, /no subagent runs yet/i);
+
+  // 4. Same-provider prefix stripped on non-gateway providers; cross-provider slash stays opaque and adds hint on failure
+  const runRes = await mgr.dispatchTool.execute("r1", {
+    goal: "Prefix handling",
+    tasks: [
+      { label: "same-prov", task: "t1", model: "agy/model-a-high" },
+      { label: "same-alias", task: "t2", model: "antigravity/model-b" },
+      { label: "cross-slash", task: "t3", model: "claude-code/model-x" },
+    ],
+  });
+  assert.equal(runRes.isError, false);
+  assert.equal(seen[0].provider, "agy");
+  assert.equal(seen[0].model, "model-a-high");
+  assert.equal(seen[1].provider, "agy");
+  assert.equal(seen[1].model, "model-b");
+  assert.equal(seen[2].provider, "agy", "must never silently switch providers without explicit provider");
+  assert.equal(seen[2].model, "claude-code/model-x");
+  assert.match(runRes.output, /to target provider "claude-code", pass provider:"claude-code" and model:"model-x" separately/);
+
+  // 5. Gateway providers (openai-chat) never strip vendor prefixes like openai/model-a
+  const gwSeen = [];
+  const gwMgr = createUsapManager({
+    getDefaults: () => ({ provider: "openai-chat", model: "openai/default", cwd: "/tmp" }),
+    createAgent: async (cfg) => {
+      gwSeen.push(cfg);
+      return { async runTurn() { return { text: "ok", stopReason: "end_turn" }; }, async close() {} };
+    },
+  });
+  await gwMgr.dispatchTool.execute("gw1", {
+    goal: "Gateway opacity",
+    tasks: [{ label: "g1", task: "hi", model: "openai/vendor-model" }],
+  });
+  assert.equal(gwSeen[0].model, "openai/vendor-model");
+
+  const gwCompatSeen = [];
+  const gwCompatMgr = createUsapManager({
+    getDefaults: () => ({ provider: "openai-compatible", model: "openai/default", cwd: "/tmp" }),
+    createAgent: async (cfg) => {
+      gwCompatSeen.push(cfg);
+      return { async runTurn() { return { text: "ok", stopReason: "end_turn" }; }, async close() {} };
+    },
+  });
+  await gwCompatMgr.dispatchTool.execute("gw2", {
+    goal: "Compatible gateway opacity",
+    tasks: [{ label: "g2", task: "hi", model: "anthropic/vendor-model" }],
+  });
+  assert.equal(gwCompatSeen[0].model, "anthropic/vendor-model");
+
+  // Long upstream error preserves routing hint intact
+  const longMgr = createUsapManager({
+    getDefaults: () => ({ provider: "agy", model: "base", cwd: "/tmp" }),
+    createAgent: async () => ({
+      async runTurn() { throw new Error("upstream failure: " + "x".repeat(600)); },
+      async close() {},
+    }),
+  });
+  const longRes = await longMgr.dispatchTool.execute("long1", {
+    goal: "Long err hint",
+    tasks: [{ label: "lw", task: "t", model: "openai-codex/model-z" }],
+  });
+  assert.match(longRes.output, /to target provider "openai-codex", pass provider:"openai-codex" and model:"model-z" separately/);
+
+  // 6. Hub action aliases: ls -> list, inspect -> status, await -> wait, stop -> cancel
+  const lsRes = await mgr.hubTool.execute("a-ls", { action: "ls" });
+  assert.equal(lsRes.isError, false);
+  assert.match(lsRes.output, /Prefix handling/);
+
+  const inspectRes = await mgr.hubTool.execute("a-ins", { action: "inspect", compact: true });
+  assert.equal(inspectRes.isError, false);
+  assert.equal(inspectRes.details.action, "status");
+
+  let releaseSlow;
+  const slowMgr = createUsapManager({
+    getDefaults: () => ({ provider: "mock", model: "m", cwd: "/tmp" }),
+    createAgent: async () => ({
+      async runTurn(_brief, { signal }) {
+        if (!signal?.aborted) {
+          await new Promise((res) => {
+            releaseSlow = res;
+            signal?.addEventListener("abort", res, { once: true });
+          });
+        }
+        return { text: "", aborted: Boolean(signal?.aborted), stopReason: signal?.aborted ? "aborted" : "end_turn" };
+      },
+      async close() {},
+    }),
+  });
+  const bg = await slowMgr.dispatchTool.execute("bg1", {
+    goal: "Cancellable wave",
+    background: true,
+    tasks: [{ label: "w1", task: "wait" }],
+  });
+  const bgId = bg.details.run.runId;
+  const stopRes = await slowMgr.hubTool.execute("a-stop", { action: "stop", runId: bgId });
+  assert.equal(stopRes.isError, false);
+  assert.equal(stopRes.details.action, "cancel");
+  assert.equal(stopRes.details.run.state, "cancelled");
+  releaseSlow?.();
+
+  // 7. OpenAI Responses missing-auth error mentions /login on api.openai.com, omitted on custom baseUrl
+  const emptyHome = mkdtempSync(join(tmpdir(), "gauss-oai-noauth-"));
+  const oaiDefault = createOpenAiResponsesProvider({ env: { HOME: emptyHome, PI_CODING_AGENT_DIR: emptyHome } });
+  await assert.rejects(
+    oaiDefault.complete({ systemPrompt: "", messages: [{ role: "user", content: "hi" }], tools: [], model: "m" }),
+    /OpenAI API key missing:.*gauss login.*ChatGPT/i,
+  );
+  const oaiCustom = createOpenAiResponsesProvider({ baseUrl: "https://example.invalid/v1", env: { HOME: emptyHome, PI_CODING_AGENT_DIR: emptyHome } });
+  await assert.rejects(
+    oaiCustom.complete({ systemPrompt: "", messages: [{ role: "user", content: "hi" }], tools: [], model: "m" }),
+    (err) => /OpenAI API key missing:/i.test(err.message) && !/ChatGPT/i.test(err.message),
+  );
+  rmSync(emptyHome, { recursive: true, force: true });
+
+  // 8. TUI formats invalid usap_subagents action cleanly (not "(0 tasks)") and normalizes hub alias labels
+  const vt = new VirtualTerm(96, 24);
+  const { input, output } = makeTtyPair(vt);
+  const tui = new GaussTui({
+    input,
+    output,
+    env: { TERM: "xterm-256color" },
+    model: { name: "m", effort: "high", usage: () => ({ contextTokens: 100, contextWindow: 10_000 }) },
+  });
+  tui.start();
+  tui.turnStart("Check subagents");
+  tui.toolStart({ id: "b0", name: "bash", command: "ls" });
+  tui.toolEnd({ id: "b0", isError: false, output: "ok" });
+  tui.toolStart({ id: "u-bad", name: "usap_subagents", args: { action: "bogus" } });
+  tui.toolEnd({ id: "u-bad", isError: true, output: 'usap_subagents: unknown action/op "bogus".' });
+  assert.equal(tui.burst.calls[1].command, "usap_subagents bogus");
+  tui.toolStart({ id: "h-stop", name: "usap_hub", args: { action: "stop", runId: "usap-1234" } });
+  tui.toolEnd({ id: "h-stop", isError: false, output: "cancelled" });
+  assert.equal(tui.burst.calls[2].command, "usap_hub cancel usap-1234");
+  tui.flush();
+  const scr = vt.screenLines().join("\n");
+  assert.match(scr, /usap_subagents bogus: unknown action\/op "bogus"/);
+  assert.doesNotMatch(scr, /usap_subagents \(0 tasks\)/);
+  tui.close();
 });

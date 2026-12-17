@@ -5,7 +5,7 @@ import { createMarkdown } from "./markdown.js";
 import { classifyBashCall } from "./shell-summary.js";
 import { hasTodoPlan, renderTodoPanelRows } from "./todo-panel.js";
 import { hasActiveUsapRuns, renderUsapPanelRows, usapVisualSignature } from "./usap-panel.js";
-import { normalizeUsapDispatchInput } from "../usap.js";
+import { normalizeHubAction, normalizeUsapDispatchInput } from "../usap.js";
 import {
   cleanRow, createPalette, cut, fitSegs, fmtElapsed, fmtTokens, oneLine, paint, physRows, segWidth, strWidth, wrapSegs,
 } from "./term.js";
@@ -82,8 +82,9 @@ export function errorLine(output) {
 function usapRecoveryKey(args, fallbackId, fallbackCmd) {
   const obj = args && typeof args === "object" && !Array.isArray(args) ? args : null;
   if (obj) {
-    const act = String(obj.action ?? obj.op ?? "").trim().toLowerCase();
-    if (act) {
+    const rawAct = String(obj.action ?? obj.op ?? "").trim().toLowerCase();
+    if (rawAct) {
+      const act = normalizeHubAction(rawAct) || rawAct;
       const rid = obj.runId ? ` ${String(obj.runId).trim()}` : "";
       return `usap_subagents:${act}${rid}`;
     }
@@ -107,9 +108,10 @@ function classifyBurstCall(c) {
   }
   if (c?.name === "usap_hub") {
     const cmd = String(c.command || "").trim();
-    const m = /^usap_hub\s+([a-z_-]+)(?:\s+(\S+))?/i.exec(cmd);
+    const m = /^usap_hub\s+([a-z_?-]+)(?:\s+(\S+))?/i.exec(cmd);
     if (m) {
-      const act = m[1].toLowerCase();
+      const rawAct = m[1].toLowerCase();
+      const act = normalizeHubAction(rawAct) || rawAct;
       const runPart = m[2] ? ` ${m[2]}` : "";
       return { ...info, commandKey: `usap_hub ${act}${runPart}` };
     }
@@ -601,6 +603,12 @@ export class GaussTui {
         const bg = normalized.background ? ", bg" : "";
         return `usap_subagents (${count} ${unit}${bg})`;
       } catch {
+        const rawAct = String(args?.action ?? args?.op ?? "").trim();
+        if (rawAct) {
+          const act = normalizeHubAction(rawAct) || oneLine(rawAct).slice(0, 32);
+          const rid = args?.runId ? ` ${oneLine(String(args.runId)).slice(0, 24)}` : "";
+          return `usap_subagents ${act}${rid}`;
+        }
         let count = 0;
         for (const key of ["tasks", "workers"]) {
           if (Array.isArray(args?.[key])) {
@@ -629,7 +637,11 @@ export class GaussTui {
         return `usap_subagents (${count} ${unit}${bg})`;
       }
     }
-    if (name === "usap_hub") return `usap_hub ${args?.action || args?.op || "status"}${args?.runId ? ` ${args.runId}` : ""}`;
+    if (name === "usap_hub") {
+      const rawAct = String(args?.action ?? args?.op ?? "status").trim();
+      const act = normalizeHubAction(rawAct) || oneLine(rawAct).slice(0, 32) || "status";
+      return `usap_hub ${act}${args?.runId ? ` ${oneLine(String(args.runId)).slice(0, 24)}` : ""}`;
+    }
     if (name === "load_tools") return "load_tools";
     return String(name || "tool");
   }

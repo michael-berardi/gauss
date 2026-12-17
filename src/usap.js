@@ -20,7 +20,7 @@ export const USAP_MAX_WORKER_TURNS = 128;
 const MAX_RETAINED_COMPLETED_RUNS = 24;
 const MAX_SUMMARY_BYTES = 7_500;
 const MAX_SINGLE_WORKER_BYTES = 6_800;
-const MAX_ERROR_CHARS = 400;
+const MAX_ERROR_CHARS = 480;
 
 const RECOGNIZED_PROVIDERS = new Set([
   ...SUPPORTED_PROVIDERS,
@@ -29,6 +29,8 @@ const RECOGNIZED_PROVIDERS = new Set([
   "claude",
   "antigravity",
 ]);
+
+const GATEWAY_PROVIDERS = new Set(["openai-chat", "openai-compatible"]);
 
 function providerFamily(name) {
   const key = String(name || "").trim().toLowerCase();
@@ -64,6 +66,26 @@ function parseProviderModel(rawModel, explicitProvider = "") {
     }
   }
   return { provider: prov, model: modelStr, explicitProvider: Boolean(prov) };
+}
+
+function splitRecognizedProviderPrefix(rawModel) {
+  const modelStr = String(rawModel || "").trim();
+  const slash = modelStr.indexOf("/");
+  if (slash <= 0) return null;
+  const prefix = modelStr.slice(0, slash).trim().toLowerCase();
+  const rest = modelStr.slice(slash + 1).trim();
+  if (!rest || !RECOGNIZED_PROVIDERS.has(prefix)) return null;
+  return { prefix, rest };
+}
+
+function stripSameProviderPrefix(rawModel, effectiveProvider) {
+  const modelStr = String(rawModel || "").trim();
+  const eff = String(effectiveProvider || "").trim().toLowerCase();
+  if (!modelStr || !eff || GATEWAY_PROVIDERS.has(eff)) return modelStr;
+  const split = splitRecognizedProviderPrefix(modelStr);
+  if (!split || GATEWAY_PROVIDERS.has(split.prefix)) return modelStr;
+  if (providerFamily(split.prefix) === providerFamily(eff)) return split.rest;
+  return modelStr;
 }
 
 function parseStrictPositiveInt(value, name, { min = 1, max, fallback } = {}) {
@@ -107,7 +129,7 @@ export const USAP_DISPATCH_SCHEMA = Object.freeze({
             task: { type: "string", description: "Complete self-contained task brief" },
             cwd: { type: "string", description: "Optional working directory for this worker" },
             provider: { type: "string", description: `Optional provider override for this worker (${SUPPORTED_PROVIDERS.join(", ")})` },
-            model: { type: "string", description: "Optional model override (or provider/model) for this worker" },
+            model: { type: "string", description: "Optional model ID for this worker (pass `provider` separately to target another provider)" },
             effort: { type: "string", description: "Optional thinking effort override" },
             ownedPaths: { type: "array", items: { type: "string" }, description: "Prompt-level paths this worker owns for edits (disjoint across parallel writers)" },
             readPaths: { type: "array", items: { type: "string" }, description: "Prompt-level read-only scope paths" },
@@ -131,15 +153,15 @@ export const USAP_DISPATCH_SCHEMA = Object.freeze({
         description: "Alias for tasksJson",
       },
       provider: { type: "string", description: `Optional run-level default provider override for all workers (${SUPPORTED_PROVIDERS.join(", ")})` },
-      model: { type: "string", description: "Optional run-level default model override (or provider/model) for all workers" },
+      model: { type: "string", description: "Optional run-level default model ID for all workers (pass `provider` separately to target another provider)" },
       effort: { type: "string", description: "Optional run-level default thinking effort override for all workers" },
       cwd: { type: "string", description: "Optional run-level default working directory for all workers" },
       allowBash: { type: "boolean", description: "Optional run-level bash permission (default true; false disables bash for all workers)" },
       maxTurns: { type: "integer", description: `Optional run-level default max turns per worker (default 24, max ${USAP_MAX_WORKER_TURNS})` },
       background: { type: "boolean", description: "Return immediately with runId and poll via usap_hub (default false)" },
       maxConcurrency: { type: "integer", description: `Max parallel workers (default 4, max ${USAP_MAX_CONCURRENCY})` },
-      action: { type: "string", enum: ["list", "status", "wait", "cancel"], description: "Optional hub action (prefer usap_hub directly)" },
-      op: { type: "string", enum: ["list", "status", "wait", "cancel"], description: "Alias for hub action (prefer usap_hub directly)" },
+      action: { type: "string", enum: ["list", "status", "wait", "cancel", "help"], description: "Optional hub action (prefer usap_hub directly)" },
+      op: { type: "string", enum: ["list", "status", "wait", "cancel", "help"], description: "Alias for hub action (prefer usap_hub directly)" },
       runId: { type: "string", description: "Target runId when forwarding a hub action" },
       timeout_s: { type: "integer", description: "Wait timeout in seconds when forwarding wait" },
       worker: { type: "string", description: "Worker label or 1-based index when forwarding status" },
@@ -156,7 +178,7 @@ export const USAP_HUB_SCHEMA = Object.freeze({
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["list", "status", "wait", "cancel"], description: "Hub action" },
+      action: { type: "string", enum: ["list", "status", "wait", "cancel", "help"], description: "Hub action" },
       runId: { type: "string", description: "Target runId (for status, wait, cancel)" },
       worker: { type: "string", description: "Optional worker label or 1-based index to retrieve full output for a single worker (for status)" },
       offset: { type: "integer", description: "Optional UTF-8 byte offset for paginated single-worker output retrieval (default 0)" },
@@ -168,7 +190,30 @@ export const USAP_HUB_SCHEMA = Object.freeze({
   },
 });
 
-const HUB_ACTIONS = new Set(["list", "status", "wait", "cancel"]);
+const HUB_ACTION_ALIASES = new Map([
+  ["list", "list"],
+  ["ls", "list"],
+  ["runs", "list"],
+  ["status", "status"],
+  ["get", "status"],
+  ["inspect", "status"],
+  ["check", "status"],
+  ["poll", "status"],
+  ["wait", "wait"],
+  ["await", "wait"],
+  ["join", "wait"],
+  ["cancel", "cancel"],
+  ["stop", "cancel"],
+  ["abort", "cancel"],
+  ["kill", "cancel"],
+  ["help", "help"],
+  ["?", "help"],
+]);
+
+export function normalizeHubAction(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  return HUB_ACTION_ALIASES.get(key) || "";
+}
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const WRAPPER_CMDS = new Set(["env", "command", "sudo", "nohup", "time", "nice", "ionice", "exec"]);
 const SETUP_BUILTINS = new Set(["cd", "pushd", "popd", "set", "umask", "ulimit", "export", "unset"]);
@@ -301,21 +346,23 @@ export function normalizeUsapDispatchInput(input) {
   );
 
   if (rawAction) {
+    const canonicalAction = normalizeHubAction(rawAction);
     if (hasDispatchPayload) {
+      const targetAct = canonicalAction || rawAction;
       throw new Error(
         `usap_subagents: ambiguous request combining hub action "${rawAction}" with dispatch fields. `
-        + `Use usap_hub(action:"${rawAction}") for hub operations or pass goal + tasks/tasksJson to dispatch workers.`,
+        + `Use usap_hub(action:"${targetAct}") for hub operations or pass goal + tasks/tasksJson to dispatch workers.`,
       );
     }
-    if (!HUB_ACTIONS.has(rawAction)) {
+    if (!canonicalAction) {
       throw new Error(
         `usap_subagents: unknown action/op "${rawAction}". `
-        + `To inspect/wait/cancel runs use usap_hub(action:"list"|"status"|"wait"|"cancel"); to start workers pass { goal, tasksJson }.`,
+        + `To inspect/wait/cancel runs use usap_hub(action:"list"|"status"|"wait"|"cancel"|"help"); to start workers pass { goal, tasksJson }.`,
       );
     }
     return {
       kind: "hub",
-      action: rawAction,
+      action: canonicalAction,
       runId: obj.runId ? String(obj.runId) : undefined,
       timeout_s: obj.timeout_s,
       worker: obj.worker !== undefined ? String(obj.worker) : undefined,
@@ -427,6 +474,35 @@ function buildWorkerBrief(goal, task, maxTurns = 0) {
 function sanitizeErrorText(err) {
   const raw = err?.message || String(err || "");
   return headChars(redactSecrets(raw).replace(/\s+/g, " ").trim(), MAX_ERROR_CHARS);
+}
+
+function formatWorkerError(err, worker) {
+  const base = sanitizeErrorText(err);
+  const split = splitRecognizedProviderPrefix(worker?.model);
+  if (split && worker?.provider && providerFamily(split.prefix) !== providerFamily(worker.provider)) {
+    const hint = ` (to target provider "${split.prefix}", pass provider:"${split.prefix}" and model:"${split.rest}" separately)`;
+    if (!base.includes(`provider:"${split.prefix}"`)) {
+      const budget = Math.max(80, MAX_ERROR_CHARS - hint.length);
+      return `${headChars(base, budget)}${hint}`;
+    }
+  }
+  return base;
+}
+
+function formatUsapHelp(getDefaults) {
+  const d = getDefaults?.() || {};
+  const prov = String(d.provider || "").trim() || "(current provider)";
+  const model = String(d.model || "").trim() || "(current model)";
+  const effort = String(d.effort || "").trim();
+  const cwd = String(d.cwd || "").trim() || process.cwd();
+  return [
+    "USAP subagents usage:",
+    `- Session defaults: provider=${prov}, model=${model}${effort ? `, effort=${effort}` : ""}, cwd=${cwd}`,
+    "- Dispatch: usap_subagents({ goal, tasks: [{ label, task, cwd?, provider?, model?, effort?, maxTurns?, allowBash?, ownedPaths?, readPaths? }], background?, maxConcurrency?, maxTurns?, provider?, model?, effort?, cwd?, allowBash? })",
+    "- On MCP bridges that strip nested array objects, pass `tasksJson` (JSON-encoded array string) instead of `tasks`.",
+    `- Cross-provider routing: pass \`provider\` and \`model\` as separate fields (never rely on \`provider/model\` without \`provider\`). Supported providers: ${SUPPORTED_PROVIDERS.join(", ")} (aliases: claude -> claude-code, antigravity -> agy).`,
+    '- Control runs: usap_hub({ action: "list"|"status"|"wait"|"cancel"|"help", runId?, worker?, offset?, compact?, timeout_s? }) (aliases: stop/abort/kill -> cancel, poll/inspect/check/get -> status, await/join -> wait, ls/runs -> list).',
+  ].join("\n");
 }
 
 function splitShellSegments(line) {
@@ -924,7 +1000,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         if (textOut) worker.output = textOut;
       } else if (res?.error || res?.isError || stopReason === "error" || stopReason === "failed" || stopReason === "refusal" || stopReason === "content_filter") {
         worker.status = "failed";
-        worker.error = sanitizeErrorText(res?.error || res?.errorMessage || `Worker ended with stopReason "${stopReason || "error"}"`);
+        worker.error = formatWorkerError(res?.error || res?.errorMessage || `Worker ended with stopReason "${stopReason || "error"}"`, worker);
         if (textOut) worker.output = textOut;
       } else {
         worker.status = "done";
@@ -935,7 +1011,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         worker.status = "cancelled";
       } else {
         worker.status = "failed";
-        worker.error = sanitizeErrorText(err);
+        worker.error = formatWorkerError(err, worker);
       }
     } finally {
       worker.currentTool = "";
@@ -970,7 +1046,8 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
     const runDefaults = parsed.defaults || {};
     const runCwd = runDefaults.cwd ? resolve(parentCwd, runDefaults.cwd) : parentCwd;
     const runProvider = runDefaults.provider || parentProvider;
-    const runModel = runDefaults.model || (runDefaults.provider && providerFamily(runDefaults.provider) !== providerFamily(parentProvider) ? "" : parentModel);
+    const rawRunModel = runDefaults.model || (runDefaults.provider && providerFamily(runDefaults.provider) !== providerFamily(parentProvider) ? "" : parentModel);
+    const runModel = runDefaults.provider ? rawRunModel : stripSameProviderPrefix(rawRunModel, runProvider);
     const runAllowBash = runDefaults.allowBash !== undefined ? runDefaults.allowBash : true;
     const runMaxTurns = runDefaults.maxTurns !== undefined ? runDefaults.maxTurns : 24;
 
@@ -981,10 +1058,11 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         effectiveProvider && parentProvider && providerFamily(effectiveProvider) !== providerFamily(parentProvider),
       );
       const sameRunProv = !taskRoute.explicitProvider || (runProvider && providerFamily(taskRoute.provider) === providerFamily(runProvider));
-      const effectiveModel = taskRoute.model || (sameRunProv ? runModel : "");
+      const taskModel = taskRoute.explicitProvider ? taskRoute.model : stripSameProviderPrefix(taskRoute.model, effectiveProvider);
+      const effectiveModel = taskModel || (sameRunProv ? runModel : "");
       if (changedProvider && !effectiveModel) {
         throw new Error(
-          `usap_subagents: worker "${t.label}" targets provider "${effectiveProvider}" without an explicit model; specify model (e.g. "${effectiveProvider}/<model>")`,
+          `usap_subagents: worker "${t.label}" targets provider "${effectiveProvider}" without an explicit model; pass \`model\` alongside \`provider: "${effectiveProvider}"\`.`,
         );
       }
       const sameRunFamily = !effectiveProvider || !runProvider || providerFamily(effectiveProvider) === providerFamily(runProvider);
@@ -1081,7 +1159,15 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
   }
 
   async function executeHub(input, signal, ctx, { forwarded = false } = {}) {
-    const action = String(input?.action ?? input?.op ?? "").trim().toLowerCase();
+    const rawAction = String(input?.action ?? input?.op ?? "").trim().toLowerCase();
+    const action = normalizeHubAction(rawAction);
+    if (action === "help") {
+      return {
+        output: formatUsapHelp(getDefaults),
+        details: { action: "help" },
+        isError: false,
+      };
+    }
     if (action === "list") {
       if (runs.size === 0) return { output: "(no subagent runs)", details: { action: "list", runs: [] }, isError: false };
       return {
@@ -1091,7 +1177,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
       };
     }
     if (action !== "status" && action !== "wait" && action !== "cancel") {
-      return { output: `usap_hub: unknown action "${action}". Valid actions: list, status, wait, cancel.`, isError: true };
+      return { output: `usap_hub: unknown action "${rawAction}". Valid actions: list, status, wait, cancel, help.`, isError: true };
     }
     let run;
     if (action === "cancel" && !input?.runId) {
@@ -1109,7 +1195,13 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
     } else {
       run = input?.runId ? runs.get(String(input.runId)) : [...runs.values()].at(-1);
     }
-    if (!run) return { output: `usap_hub: unknown runId "${String(input?.runId || "")}"`, isError: true };
+    if (!run) {
+      const rid = String(input?.runId || "").trim();
+      return {
+        output: rid ? `usap_hub: unknown runId "${rid}"` : "usap_hub: no subagent runs yet",
+        isError: true,
+      };
+    }
     if (action === "status") {
       if (input?.worker !== undefined && String(input.worker).trim() !== "") {
         const target = findWorkerInRun(run, input.worker);
