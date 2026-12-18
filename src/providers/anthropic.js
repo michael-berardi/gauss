@@ -19,9 +19,11 @@ const ERROR_TYPE_STATUS = {
 };
 
 /** The error an event inside the stream reported, with the status it would have had as a response. */
-export function streamEventError(prefix, state) {
-  const err = new Error(`${prefix}: ${state.error}`);
+export function streamEventError(prefix, state, key = "") {
+  // Some endpoints quote the credential back inside an error event, as in an HTTP error body.
+  const err = new Error(redactSecrets(`${prefix}: ${state.error}`.slice(0, 2000), key).slice(0, 500));
   if (state.errorStatus) err.status = state.errorStatus;
+  err.providerReply = true; // reported by the provider inside its reply: not a lost connection
   return err;
 }
 
@@ -218,7 +220,8 @@ export async function* readBody(body, label, signal) {
     for await (const chunk of body) yield chunk;
   } catch (err) {
     if (signal?.aborted) throw err;
-    throw Object.assign(incompleteStreamError(label), { cause: err });
+    // `connectionLost`: the connection itself dropped (the agent may ask again if nothing was shown yet).
+    throw Object.assign(incompleteStreamError(label), { cause: err, connectionLost: true });
   }
 }
 
@@ -286,11 +289,17 @@ export function createAnthropicProvider({
         error: null,
       };
       const decoder = new TextDecoder();
-      for await (const chunk of readBody(res.body, "Anthropic", signal)) {
-        parseAnthropicSseChunk(state, decoder.decode(chunk, { stream: true }), onDelta);
+      try {
+        for await (const chunk of readBody(res.body, "Anthropic", signal)) {
+          parseAnthropicSseChunk(state, decoder.decode(chunk, { stream: true }), onDelta);
+        }
+      } catch (err) {
+        // The provider already said why it refused: that is the answer, not the connection dropping after it.
+        if (state.error && !signal?.aborted) throw streamEventError("Anthropic stream error", state, resolvedKey);
+        throw err;
       }
       parseAnthropicSseChunk(state, `${decoder.decode()}\n\n`, onDelta); // the last event may lack its closing blank line
-      if (state.error) throw streamEventError("Anthropic stream error", state);
+      if (state.error) throw streamEventError("Anthropic stream error", state, resolvedKey);
       if (!state.complete) throw incompleteStreamError("Anthropic");
 
       return {

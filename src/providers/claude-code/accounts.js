@@ -34,10 +34,15 @@ function canonical(dir) {
   try { return realpathSync(dir); } catch { return resolve(dir); }
 }
 
-export function createRouterCall(path, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+/**
+ * A call to the router at `path`. With `env`, the router runs in the caller's environment (its HOME and folders),
+ * layered over this process's so PATH and the like stay available: one process can serve callers with different homes.
+ */
+export function createRouterCall(path, { timeoutMs = DEFAULT_TIMEOUT_MS, env } = {}) {
   if (!path) return null;
+  const childEnv = env && env !== process.env ? { ...process.env, ...env } : undefined;
   return (args, stdin) => new Promise((res, rej) => {
-    const child = execFile(path, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile(path, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(childEnv ? { env: childEnv } : {}) }, (error, stdout, stderr) => {
       try {
         return res(JSON.parse(stdout));
       } catch {
@@ -78,10 +83,15 @@ export function describeClaudeError(err) {
  * `moveAfterFailure()` switches to the router's next eligible account.
  */
 export function createAccountRouting({ env = process.env, call } = {}) {
-  const router = call === undefined ? createRouterCall(accountRouterPath(env)) : call;
+  const router = call === undefined ? createRouterCall(accountRouterPath(env), { env }) : call;
   const explicitDir = (env.GAUSS_CLAUDE_CODE_CONFIG_DIR || env.CLAUDE_CONFIG_DIR || "").trim();
   let current = null; // { id, label, configDir }
   let resolved = false;
+  let pending = null; // the resolution in progress, shared by concurrent callers
+  let mustSelect = false; // after a failed move away: only a router selection (with its exclusions) may resolve
+  let moving = 0; // moves away from the current account in progress
+  let moveInFlight = null; // the latest move, which ensure() waits for
+  let reserveUnverified = false; // a reserve check failed: until one succeeds, it is made before each request
   const excluded = new Set();
   let reserveCheckedAt = 0;
   let statusCache = null;
@@ -126,24 +136,40 @@ export function createAccountRouting({ env = process.env, call } = {}) {
     if (!ACCOUNT_RE.test(a.id || "") || typeof dir !== "string" || !dir.startsWith("/")) {
       throw new Error("account router returned an account without a valid login folder");
     }
-    return { id: a.id, label: a.label || a.id, configDir: dir };
+    // An account this session moved away from is never taken back, even if the router offers it.
+    if (excluded.has(a.id)) throw new Error(`No Claude account is available: the account router offered ${a.label || a.id} again, which was excluded`);
+    return { id: a.id, label: a.label || a.id, configDir: dir, ...(a.reserve ? { reserve: a.reserve } : {}) };
   }
 
   return {
     get enabled() { return Boolean(router); },
     get current() { return current; },
 
-    /** Resolve once per session: explicit folder wins, else ask the router. */
+    /**
+     * Resolve once per session: explicit folder wins, else ask the router. Only a completed resolution counts: a
+     * selection that failed is asked again next time, never taken as "use the default login" (a retried call after a
+     * failed selection must not reach the provider on an account the router never chose).
+     */
     async ensure(model) {
+      // A move away from the current account is under way: no request may start on the account it leaves.
+      while (moveInFlight) await moveInFlight;
       if (resolved) return current;
-      resolved = true;
-      if (!router) return null;
-      if (explicitDir) {
-        current = await identifyExplicit();
-        return current;
+      if (!router) {
+        resolved = true;
+        return null;
       }
-      current = await select(model);
-      return current;
+      if (!pending) {
+        pending = (async () => {
+          // A pinned folder is identified, unless a move away from it was decided: then only a selection that
+          // honours the exclusions may resolve, never the pin again.
+          const chosen = explicitDir && !mustSelect ? await identifyExplicit() : await select(model);
+          current = chosen;
+          resolved = true;
+          mustSelect = false;
+          return current;
+        })().finally(() => { pending = null; });
+      }
+      return pending;
     },
 
     /** Env keys to layer over the child's env. */
@@ -154,19 +180,40 @@ export function createAccountRouting({ env = process.env, call } = {}) {
     },
 
     /** Move to the next eligible account after an auth/plan refusal. Returns a notice or throws. */
-    async moveAfterFailure(model, cause) {
+    moveAfterFailure(model, cause, failedId = current?.id) {
+      const run = this._move(model, cause, failedId);
+      // ensure() waits on this; it never rejects (the caller of the move gets the move's own outcome).
+      const tracked = run.then(() => {}, () => {}).finally(() => { if (moveInFlight === tracked) moveInFlight = null; });
+      moveInFlight = tracked;
+      return run;
+    },
+
+    async _move(model, cause, failedId) {
       if (!router) throw cause;
-      if (current?.id) excluded.add(current.id);
+      if (failedId) excluded.add(failedId);
       else if (!explicitDir) excluded.add("__default__");
+      // The refusal came from an account another move has already left: nothing more to move.
+      if (failedId && current?.id && current.id !== failedId) return `${describeClaudeError(cause)}; continuing on ${current.label}.`;
       const before = current?.label || "the default Claude login";
       let next;
       try {
         next = await select(model);
       } catch (err) {
+        // Another move finished meanwhile and left the failed account: its working login stays.
+        if (failedId && current?.id && current.id !== failedId) return `${describeClaudeError(cause)}; continuing on ${current.label}.`;
+        // The account that was refused (or is at its owner's reserve) must not carry on: nothing is selected until a
+        // later selection succeeds, and that one still excludes it.
+        current = null;
+        resolved = false;
+        mustSelect = true;
+        reserveCheckedAt = 0;
         throw new Error(`${describeClaudeError(cause)} — and ${err.message}`);
       }
-      if (current && next.id === current.id) throw cause;
+      // Another move landed first: keep it (both left the failed account).
+      if (failedId && current?.id && current.id !== failedId) return `${describeClaudeError(cause)}; continuing on ${current.label}.`;
       current = next;
+      resolved = true; // an earlier move's failure may have cleared these: this success settles the account again
+      mustSelect = false;
       reserveCheckedAt = 0;
       return `${before} was refused (${describeClaudeError(cause)}); continuing on ${next.label}.`;
     },
@@ -179,20 +226,38 @@ export function createAccountRouting({ env = process.env, call } = {}) {
       reserveCheckedAt = now;
       let s;
       try { s = await status(); } catch (err) {
-        const known = accountFromStatus(statusCache, (a) => a?.id === current.id);
-        if (known?.reserve) throw new Error(`Claude account reserve for ${current.label} could not be checked: ${err.message}`);
+        // What the last status said, or what the selection said: either way, an account with a reserve.
+        const cached = accountFromStatus(statusCache, (a) => a?.id === current.id);
+        if (cached?.reserve || current?.reserve) {
+          // Until a check succeeds, requests wait for one (see reserveUnverified) instead of going out on this account.
+          reserveUnverified = true;
+          reserveCheckedAt = 0;
+          throw new Error(`Claude account reserve for ${current.label} could not be checked: ${err.message}`);
+        }
         return null;
       }
+      reserveUnverified = false;
       const acct = accountFromStatus(s, (a) => a?.id === current.id);
       if (!acct?.reserve || acct.reserve.ok === true) return null;
       const why = acct.reserve.why || "is at its owner's reserve";
-      return this.moveAfterFailure(model, new Error(`${acct.label || current.id} ${why}`));
+      moving += 1;
+      try {
+        return await this.moveAfterFailure(model, new Error(`${acct.label || current.id} ${why}`));
+      } finally {
+        moving -= 1;
+      }
     },
 
+    /** True while a move away from the current account is under way. */
+    get moving() { return moving > 0; },
+
+    /** True after a reserve check of the current account failed: the next request must check it first. */
+    get reserveUnverified() { return reserveUnverified; },
+
     /** Feed one official rate_limit_event to the router (fire-and-forget; never blocks a turn). */
-    report(info, sessionId) {
+    report(info, sessionId, accountId = current?.id) {
       if (!router || !info || typeof info !== "object" || !info.unifiedWindows) return;
-      const id = current?.id;
+      const id = accountId;
       if (!id) return;
       const filtered = {};
       for (const k of INFO_KEYS) if (info[k] !== undefined) filtered[k] = info[k];

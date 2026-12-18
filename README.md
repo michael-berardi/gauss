@@ -67,7 +67,8 @@ Gauss is provider-neutral and sets no default provider or model. Specify a route
 # Direct APIs
 ANTHROPIC_API_KEY=... gauss --provider anthropic --model <model-id> -p "Fix failing tests"
 OPENAI_API_KEY=...    gauss --provider openai      --model <model-id> -p "Fix failing tests"
-# or, with no key, your ChatGPT plan: `gauss login` (or /login in a session; shared with Steak Pi)
+# or, with no key, your ChatGPT plan: `gauss login` (or /login in a session; shared with Steak Pi),
+# or the Codex sign-in Steak Pi already keeps (used automatically when there is no key or ChatGPT sign-in)
 GEMINI_API_KEY=...    gauss --provider gemini      --model <model-id> -p "Fix failing tests"
 
 # Any OpenAI-compatible endpoint (OpenRouter, local llama.cpp, vLLM, Ollama, LiteLLM)
@@ -80,6 +81,10 @@ gauss --provider claude-code --model <model-id>
 ```
 
 On a light terminal background set `GAUSS_THEME=light` (detected by itself where the terminal sets `COLORFGBG`). Direct APIs that are busy or unreachable are tried twice more before a turn fails; `GAUSS_MAX_RETRIES` changes that.
+
+### Parallel workers
+
+In an interactive session, `load_tools` enables planning and parallel workers. `usap_subagents({action:"help"})` lists dispatch options. Give each editor its own nonempty `ownedPaths` array; without one the worker is instructed to inspect only. This is prompt guidance, not a sandbox. Set `allowBash:false` for a text-only worker and supply all evidence in the task. For background runs, `usap_hub({action:"wait", runId, timeout_s:60})` waits without cancelling the run. `timeoutMs` is accepted instead of `timeout_s`; waits are capped at 120 seconds and by the bridge deadline.
 
 ### Finish guard
 

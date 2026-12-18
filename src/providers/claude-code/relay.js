@@ -330,8 +330,18 @@ export class ClaudeTurnRelay {
 
         upRes.on("error", (err) => {
           clearTimeout(idleTimer);
-          // A connection lost mid-reply is an outage, like a stream that just ends.
-          reject(turn.controller.signal.aborted ? err : Object.assign(incompleteStreamError("Claude Code"), { cause: err }));
+          if (turn.controller.signal.aborted) return reject(err);
+          // The provider already said why it refused: that is the answer, not the connection dropping after it.
+          if (turn.state.error) return reject(streamEventError("Claude Code stream error", turn.state));
+          // An HTTP refusal (4xx/5xx) whose body was cut off is still that refusal, with its status.
+          const httpStatus = upRes.statusCode || 0;
+          if (httpStatus >= 400) {
+            const errText = typeof errChunks !== "undefined" ? Buffer.concat(errChunks).toString("utf8") : "";
+            return reject(Object.assign(new Error(`Claude Code API ${httpStatus}: ${redactSecrets(errText.slice(0, 2000)).slice(0, 500)}`), { status: httpStatus, providerReply: true, cause: err }));
+          }
+          // A connection lost mid-reply is an outage, like a stream that just ends (`connectionLost`: the agent may ask
+          // again when nothing was shown yet).
+          reject(Object.assign(incompleteStreamError("Claude Code"), { cause: err, connectionLost: true }));
         });
       });
 
