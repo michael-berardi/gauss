@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   closeSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
@@ -138,6 +139,14 @@ function readEnds(file, size, maxChars, maxBytes = 0) {
   }
 }
 
+const globalTrackedProcessGroups = new Set();
+/**
+ * Marks every command this Gauss process runs (an environment variable its descendants inherit), so cleanup can tell
+ * its own background jobs from an unrelated process that later reuses one of their ids.
+ */
+const JOB_OWNER = `${process.pid}-${randomUUID()}`;
+export const JOB_OWNER_ENV = "GAUSS_JOB_OWNER";
+
 function killProcessGroup(pid, sig = "SIGKILL") {
   if (!pid || pid <= 0) return;
   try {
@@ -146,6 +155,146 @@ function killProcessGroup(pid, sig = "SIGKILL") {
   } catch {
     try { process.kill(pid, sig); } catch { /* already exited */ }
   }
+}
+
+function isProcessGroupAlive(pgid) {
+  if (process.platform === "win32" || !Number.isInteger(pgid) || pgid <= 1 || pgid === process.pid) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function keepDetachedEnabled(env = process.env) {
+  return /^(?:1|true|yes|on)$/i.test(String(env?.GAUSS_KEEP_DETACHED ?? "").trim());
+}
+
+/** Live members of the given process groups: Map pgid -> [pid]. */
+function groupMembers(pgids) {
+  const want = new Set(pgids);
+  const out = new Map();
+  let listing = "";
+  try {
+    listing = execFileSync("/bin/ps", ["-A", "-o", "pid=,pgid="], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] });
+  } catch { return out; }
+  for (const line of listing.split("\n")) {
+    const [pid, pgid] = line.trim().split(/\s+/).map(Number);
+    if (!want.has(pgid) || !(pid > 1) || pid === process.pid) continue;
+    if (!out.has(pgid)) out.set(pgid, []);
+    out.get(pgid).push(pid);
+  }
+  return out;
+}
+
+/** The environment entries of a process of this user ("KEY=value"), or null when they cannot be read. */
+function environOf(pid) {
+  try {
+    if (process.platform === "linux") return readFileSync(`/proc/${pid}/environ`, "latin1").split("\0");
+    // macOS and BSD: `ps -E` appends the environment (system binaries hide theirs).
+    const line = execFileSync("/bin/ps", ["-E", "-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] });
+    return line.split(/\s+/);
+  } catch {
+    return null;
+  }
+}
+
+/** True when the process carries this Gauss process's job marker in its environment. */
+function ownedByThisProcess(pid) {
+  return Boolean(environOf(pid)?.includes(`${JOB_OWNER_ENV}=${JOB_OWNER}`));
+}
+
+/** A job started as `GAUSS_KEEP_JOB=1 nohup CMD &` asked to outlive the session. */
+function keepRequested(pid) {
+  return Boolean(environOf(pid)?.some((e) => /^GAUSS_KEEP_JOB=(?:1|true|yes|on)$/i.test(e)));
+}
+
+/** When each tracked group's leader (the bash shell) was started, to recognise it later. */
+const groupSpawnedAt = new Map();
+
+function processStartMs(pid) {
+  try {
+    const start = execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+      env: { LC_ALL: "C", TZ: "UTC0" }, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const ms = Date.parse(`${start} UTC`);
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a live group is still the one the bash tool started. While any member of a process group lives, its id
+ * cannot be given to another process, so: a group whose leader is still there is ours when the leader started when
+ * ours did; a group whose leader is gone is ours when a member carries this process's job marker (programs such as
+ * node and browsers show it; system binaries hide their environment, and such a group is left alone).
+ */
+function groupOwned(pgid, pids) {
+  if (pids.includes(pgid)) {
+    const spawned = groupSpawnedAt.get(pgid);
+    const started = processStartMs(pgid);
+    return spawned !== undefined && started !== null && Math.abs(started - spawned) < 3000;
+  }
+  return pids.some(ownedByThisProcess);
+}
+
+/** Sends `sig` to every tracked group that is still ours (see groupOwned). */
+function signalOwned(pgids, sig) {
+  let hit = 0;
+  for (const [pgid, pids] of groupMembers(pgids)) {
+    if (!groupOwned(pgid, pids)) continue; // the id now belongs to someone else: never touched
+    if (pids.some(keepRequested)) continue; // the job asked to be kept
+    hit += 1;
+    killProcessGroup(pgid, sig);
+  }
+  return hit;
+}
+
+/**
+ * Stops background jobs this Gauss process started through the bash tool and left running (`nohup wrangler dev &`,
+ * preview servers, headless browsers), so a closed session leaves no orphans holding CPU, memory or files. Only
+ * processes that carry this process's job marker are signalled: an unrelated process that reused an id is never
+ * touched. `GAUSS_KEEP_DETACHED=1` keeps them.
+ */
+export async function reapProcessGroups(groups = globalTrackedProcessGroups, { graceMs = 1500, env = process.env } = {}) {
+  const snapshot = [...(groups || [])];
+  const clearAll = () => {
+    for (const pgid of snapshot) {
+      groups?.delete?.(pgid);
+      globalTrackedProcessGroups.delete(pgid);
+      groupSpawnedAt.delete(pgid);
+    }
+  };
+  if (snapshot.length === 0) return { reaped: 0, skipped: false };
+  if (process.platform === "win32" || keepDetachedEnabled(env)) {
+    clearAll();
+    return { reaped: 0, skipped: true };
+  }
+  const live = snapshot.filter(isProcessGroupAlive);
+  const reaped = live.length ? signalOwned(live, "SIGTERM") : 0;
+  if (reaped > 0) {
+    const deadline = performance.now() + Math.max(0, graceMs);
+    while (performance.now() < deadline && live.some(isProcessGroupAlive)) await new Promise((r) => setTimeout(r, 50));
+    const stubborn = live.filter(isProcessGroupAlive);
+    if (stubborn.length) signalOwned(stubborn, "SIGKILL");
+  }
+  clearAll();
+  return { reaped, skipped: false };
+}
+
+/** Synchronous variant for a forced exit (a second stop): SIGTERM only, same ownership rule. */
+export function reapProcessGroupsSync(groups = globalTrackedProcessGroups, { env = process.env } = {}) {
+  const snapshot = [...(groups || [])];
+  if (process.platform === "win32" || keepDetachedEnabled(env)) {
+    for (const pgid of snapshot) { groups?.delete?.(pgid); globalTrackedProcessGroups.delete(pgid); groupSpawnedAt.delete(pgid); }
+    return 0;
+  }
+  const live = snapshot.filter(isProcessGroupAlive);
+  const hit = live.length ? signalOwned(live, "SIGTERM") : 0;
+  for (const pgid of snapshot) { groups?.delete?.(pgid); globalTrackedProcessGroups.delete(pgid); groupSpawnedAt.delete(pgid); }
+  return hit;
 }
 
 export function validateBashArgs(args, defaultTimeoutS = DEFAULT_TIMEOUT_S) {
@@ -209,6 +358,7 @@ async function runBash(args, {
   env = process.env,
   signal,
   onStart,
+  processGroups = null,
 } = {}) {
   const checked = validateBashArgs(args, defaultTimeoutS);
   if (checked.error) {
@@ -250,6 +400,7 @@ async function runBash(args, {
   const childEnv = {
     ...env,
     ...utf8LocaleEnv(env),
+    [JOB_OWNER_ENV]: JOB_OWNER,
     PATH: env.PATH ? `${binPath}:${env.PATH}` : binPath,
   };
   // The pane's UI transcript belongs to Gauss itself; a tool must never write into it.
@@ -294,6 +445,11 @@ async function runBash(args, {
       detached: process.platform !== "win32",
       windowsHide: true,
     });
+    if (process.platform !== "win32" && child.pid > 1) {
+      globalTrackedProcessGroups.add(child.pid);
+      groupSpawnedAt.set(child.pid, Date.now());
+      processGroups?.add?.(child.pid);
+    }
 
     const resume = () => {
       paused = false;
@@ -366,6 +522,11 @@ async function runBash(args, {
       clearTimeout(timer);
       clearTimeout(drainTimer);
       signal?.removeEventListener("abort", onAbort);
+      if (process.platform !== "win32" && child.pid > 1 && !isProcessGroupAlive(child.pid)) {
+        globalTrackedProcessGroups.delete(child.pid);
+        groupSpawnedAt.delete(child.pid);
+        processGroups?.delete?.(child.pid);
+      }
       const durationMs = performance.now() - t0;
 
       const finalize = () => {

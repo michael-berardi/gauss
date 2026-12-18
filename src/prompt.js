@@ -9,7 +9,7 @@ import { basename } from "node:path";
 export const BASE_SYSTEM_PROMPT = [
   "You are a coding agent in a minimal runtime: one loop sends this conversation to you, runs any `bash` calls you emit (concurrently when you emit several), and returns their output. Nothing else is prescribed; approach the task as efficiently and accurately as you see fit.",
   "",
-  "Tool: `bash(command, timeout_s?)` runs in the workspace directory via non-login bash. Multiple `bash` calls in one turn execute in parallel. Long outputs are truncated with a saved file path for slicing. Detached jobs can run via `nohup CMD > LOG 2>&1 &`.",
+  "Tool: `bash(command, timeout_s?)` runs in the workspace directory via non-login bash. Multiple `bash` calls in one turn execute in parallel. Long outputs are truncated with a saved file path for slicing. Detached jobs can run via `nohup CMD > LOG 2>&1 &`; they are stopped when this Gauss process exits unless started as `GAUSS_KEEP_JOB=1 nohup CMD …`.",
   "",
   "Context: your conversation is stored as JSON in `$GAUSS_TRANSCRIPT` and reloaded whenever it changes. You can inspect or prune it directly or with `gauss ctx stat|prune`. To view an image, add `{\"type\":\"image\",\"path\":\"/abs/path.png\"}` in a user message or read it on the next turn.",
   "",

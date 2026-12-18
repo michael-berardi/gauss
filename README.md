@@ -42,7 +42,7 @@ macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/gauss/main/scripts/install.sh | sh
 ```
 
-The macOS and Linux installer checks the download before replacing an existing Gauss install and restores the old app if activation fails.
+The macOS and Linux installer verifies the download, unpacks each release into its own directory (`~/.local/share/gauss/versions/<version>`), and then atomically repoints the `gauss`, `gauss-claude` and `gauss-agy` launchers in `~/.local/bin` (`~/.local/share/gauss/app` is a compatibility link to the current version). Open Gauss sessions keep running their own version; new launches use the new one. If activation fails, the launchers are restored.
 
 Windows (PowerShell):
 
@@ -119,7 +119,7 @@ Gauss runs shell commands directly with your local user permissions and has **no
 
 ## Updates
 
-Interactive sessions print a short notice on stderr when a newer stable release exists. Run `gauss update` to install it or `gauss update --skip` to skip that version. Direct installer users can enable post-session updates with `gauss update --auto on` (off by default). Source checkouts are never overwritten. Details, `--check` exit codes, and rollback: [docs/updates.md](docs/updates.md).
+Interactive sessions print a short notice on stderr when a newer stable release exists. Run `gauss update` to install it or `gauss update --skip` to skip that version. Updates install immediately, even while other Gauss sessions are open: those sessions keep their version, new launches get the new one, and `gauss update --rollback` switches back to the previous version. Unused versions are removed once no session uses them. Direct installer users can enable post-session updates with `gauss update --auto on` (off by default). Source checkouts are never overwritten. Details, `--check` exit codes, and rollback: [docs/updates.md](docs/updates.md).
 
 ## Privacy
 

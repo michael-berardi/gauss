@@ -22,24 +22,16 @@ if [ "$NODE_MAJOR" -lt 22 ]; then
   exit 1
 fi
 
-# Read-only lock & ownership preflight before downloading: never replace an active Gauss installation.
-PREFLIGHT_ID=$(node - "$INSTALL_ROOT" <<'NODE'
+# Read-only preflight before downloading. Running Gauss sessions never block an
+# install: each release lives in its own versions/<version> directory and only
+# the launcher symlinks move. Only a concurrent update or cleanup blocks.
+node - "$INSTALL_ROOT" <<'NODE'
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const { basename, dirname, join, resolve } = require('node:path');
 
-const rawDir = resolve(process.argv[2]);
-const parentRaw = dirname(rawDir);
-if (!fs.existsSync(parentRaw)) process.exit(0);
-const existing = fs.lstatSync(rawDir, { throwIfNoEntry: false });
-if (!existing) process.exit(0);
-if (existing.isSymbolicLink() || !existing.isDirectory()) {
-  console.error(`gauss install: install destination is not a directory: ${rawDir}`);
-  process.exit(1);
-}
-// Canonicalize the existing leaf itself (critical on case-insensitive filesystems like macOS APFS).
-const lockTarget = fs.realpathSync.native(rawDir);
-const parent = dirname(lockTarget);
+const VERSION = /^\d+\.\d+\.\d+$/;
+const entry = (path) => fs.lstatSync(path, { throwIfNoEntry: false });
 
 function processStart(pid) {
   if (process.platform === 'win32') return null;
@@ -53,7 +45,10 @@ function processStart(pid) {
   return null;
 }
 
-function stale(pid, started) {
+const origin = String(Math.trunc(performance.timeOrigin));
+
+function stale(pid, started, instance) {
+  if (pid === process.pid) return instance !== origin;
   if (!Number.isSafeInteger(pid) || pid > 0x7fffffff) return false;
   try { process.kill(pid, 0); }
   catch (err) { return err.code === 'ESRCH'; }
@@ -62,22 +57,98 @@ function stale(pid, started) {
   return actual !== null && actual !== started;
 }
 
-const prefix = `${basename(lockTarget)}.`;
-for (const name of fs.readdirSync(parent)) {
-  if (!name.startsWith(prefix)) continue;
-  const match = /^(session|updating|pruning)-([1-9]\d*)(?:-(\d+)-(\d+)-[a-f0-9-]+)?$/.exec(name.slice(prefix.length));
-  if (!match) continue;
-  const [, other, pid, started] = match;
-  if (stale(Number(pid), started)) continue;
-  const msg = other === 'session'
-    ? 'Another Gauss session is running. Close it before updating.'
-    : 'Another Gauss update or cleanup is in progress.';
-  console.error(`gauss install: ${msg}`);
+// On-disk spelling of a path (case-insensitive file systems accept any case):
+// resolve the nearest existing ancestor natively, keep an existing leaf's own
+// entry name (it may be the `app` link, which must not be followed), and append
+// components that do not exist yet. Must match canonicalPath in update-install.js.
+function canonicalPath(path) {
+  const rest = [];
+  let dir = resolve(path);
+  while (!entry(dir)) {
+    const up = dirname(dir);
+    if (up === dir) return resolve(path);
+    rest.unshift(basename(dir));
+    dir = up;
+  }
+  try {
+    if (rest.length || dirname(dir) === dir) return join(fs.realpathSync.native(dir), ...rest);
+    const parent = fs.realpathSync.native(dirname(dir));
+    const name = basename(dir);
+    let names = [];
+    try { names = fs.readdirSync(parent); } catch { /* Keep the given name. */ }
+    if (names.includes(name)) return join(parent, name);
+    const want = entry(dir);
+    const same = names.find((other) => {
+      const st = entry(join(parent, other));
+      return st && st.dev === want.dev && st.ino === want.ino;
+    });
+    return join(parent, same || name);
+  } catch {
+    return resolve(path);
+  }
+}
+
+// An installation named `app` keeps <data>/versions, install.json and install.*
+// markers; any other name gets <data>/<name>.versions, <name>.install.json and
+// <name>.install.* so sibling custom installs never share state. Must match
+// installLayout in update-install.js.
+function layout(installDir) {
+  const app = canonicalPath(installDir);
+  const data = dirname(app);
+  const name = basename(app);
+  const ns = name === 'app' ? '' : `${name}.`;
+  return {
+    data, app, name,
+    versions: join(data, `${ns}versions`),
+    lock: join(data, `${ns}install`),
+    stateFile: join(data, `${ns}install.json`),
+    trash: name === 'app' ? '.gauss-trash-' : `.gauss-trash.${name}-`,
+  };
+}
+
+// `name` is a `<base>.<role>-...` marker; the prefix matches without regard to
+// case (a session started through a differently spelled path names it that way).
+function markerOf(name, base) {
+  const prefix = `${basename(base)}.`;
+  if (name.length <= prefix.length || name.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return null;
+  return /^(session|updating|pruning)-([1-9]\d*)(?:-(\d+)-(\d+)-[a-f0-9-]+)?$/.exec(name.slice(prefix.length));
+}
+
+// First live `${base}.<role>-...` marker with a role in `roles`; provably stale
+// markers are removed when `reap` is set (never by the read-only preflight).
+function scan(base, roles, own, reap) {
+  let names;
+  try { names = fs.readdirSync(dirname(base)); } catch { return null; }
+  for (const name of names) {
+    const file = join(dirname(base), name);
+    if (own && own.includes(file)) continue;
+    const match = markerOf(name, base);
+    if (!match || !roles.includes(match[1])) continue;
+    const [, role, pid, started, instance] = match;
+    if (stale(Number(pid), started, instance)) {
+      if (reap) { try { fs.rmSync(file, { force: true }); } catch { /* Best effort. */ } }
+    } else {
+      return role;
+    }
+  }
+  return null;
+}
+
+const rawDir = resolve(process.argv[2]);
+if (!fs.existsSync(dirname(rawDir))) process.exit(0);
+const { data, app, versions, lock } = layout(rawDir);
+const existing = entry(app);
+if (existing && (existing.isSymbolicLink()
+  ? (() => { const to = resolve(data, fs.readlinkSync(app)); return dirname(to) !== versions || !VERSION.test(basename(to)); })()
+  : !existing.isDirectory())) {
+  console.error(`gauss install: install destination is not a directory: ${rawDir}`);
   process.exit(1);
 }
-process.stdout.write(`${existing.dev}:${existing.ino}`);
+if (scan(lock, ['updating', 'pruning']) || scan(app, ['updating', 'pruning'])) {
+  console.error('gauss install: Another Gauss update or cleanup is in progress.');
+  process.exit(1);
+}
 NODE
-)
 
 TMPDIR_WORK=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
@@ -117,46 +188,22 @@ fi
 mkdir -p "$TMPDIR_WORK/extract"
 tar -xzf "$TMPDIR_WORK/$ARCHIVE" -C "$TMPDIR_WORK/extract"
 
-node - "$TMPDIR_WORK/extract/gauss" "$INSTALL_ROOT" "$BIN_DIR" "${TAG#v}" "$PREFLIGHT_ID" <<'NODE'
+node - "$TMPDIR_WORK/extract/gauss" "$INSTALL_ROOT" "$BIN_DIR" "${TAG#v}" <<'NODE'
 const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const { basename, dirname, join, resolve } = require('node:path');
-const [source, rawInstallDir, binDir, version, preflightId] = process.argv.slice(2).map((arg, i) => i < 3 ? resolve(arg) : arg);
+const [source, rawInstallDir, binDir, version] = process.argv.slice(2).map((arg, i) => i < 3 ? resolve(arg) : arg);
 const bins = ['gauss', 'gauss-claude', 'gauss-agy'];
-const entry = (path) => fs.lstatSync(path, { throwIfNoEntry: false });
 const stages = [];
-const moves = [];
+const undo = [];
 let preserveStages = false;
-let writerMarker = null;
+let writerMarkers = [];
+let L = null;
+const FIRST_VERSIONED = '0.11.11';
 
-function parseSemver(raw) {
-  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(raw || '').trim());
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-}
-
-function isStrictlyNewer(a, b) {
-  const va = parseSemver(a);
-  const vb = parseSemver(b);
-  if (!va || !vb) return false;
-  for (let i = 0; i < 3; i++) {
-    if (va[i] > vb[i]) return true;
-    if (va[i] < vb[i]) return false;
-  }
-  return false;
-}
-
-function stage(parent) {
-  const path = fs.mkdtempSync(join(parent, '.gauss-install-'));
-  stages.push(path);
-  return path;
-}
-
-function move(from, to) {
-  // Rename within one filesystem, without mv's implicit “move inside directory” behavior.
-  fs.renameSync(from, to);
-  moves.push([to, from]);
-}
+const VERSION = /^\d+\.\d+\.\d+$/;
+const entry = (path) => fs.lstatSync(path, { throwIfNoEntry: false });
 
 function processStart(pid) {
   if (process.platform === 'win32') return null;
@@ -182,22 +229,103 @@ function stale(pid, started, instance) {
   return actual !== null && actual !== started;
 }
 
-function findConflict(lockTarget, marker) {
-  const parent = dirname(lockTarget);
-  const prefix = `${basename(lockTarget)}.`;
-  for (const name of fs.readdirSync(parent)) {
-    const file = join(parent, name);
-    if (file === marker || !name.startsWith(prefix)) continue;
-    const match = /^(session|updating|pruning)-([1-9]\d*)(?:-(\d+)-(\d+)-[a-f0-9-]+)?$/.exec(name.slice(prefix.length));
-    if (!match) continue;
-    const [, other, pid, started, instance] = match;
+// On-disk spelling of a path (case-insensitive file systems accept any case):
+// resolve the nearest existing ancestor natively, keep an existing leaf's own
+// entry name (it may be the `app` link, which must not be followed), and append
+// components that do not exist yet. Must match canonicalPath in update-install.js.
+function canonicalPath(path) {
+  const rest = [];
+  let dir = resolve(path);
+  while (!entry(dir)) {
+    const up = dirname(dir);
+    if (up === dir) return resolve(path);
+    rest.unshift(basename(dir));
+    dir = up;
+  }
+  try {
+    if (rest.length || dirname(dir) === dir) return join(fs.realpathSync.native(dir), ...rest);
+    const parent = fs.realpathSync.native(dirname(dir));
+    const name = basename(dir);
+    let names = [];
+    try { names = fs.readdirSync(parent); } catch { /* Keep the given name. */ }
+    if (names.includes(name)) return join(parent, name);
+    const want = entry(dir);
+    const same = names.find((other) => {
+      const st = entry(join(parent, other));
+      return st && st.dev === want.dev && st.ino === want.ino;
+    });
+    return join(parent, same || name);
+  } catch {
+    return resolve(path);
+  }
+}
+
+// An installation named `app` keeps <data>/versions, install.json and install.*
+// markers; any other name gets <data>/<name>.versions, <name>.install.json and
+// <name>.install.* so sibling custom installs never share state. Must match
+// installLayout in update-install.js.
+function layout(installDir) {
+  const app = canonicalPath(installDir);
+  const data = dirname(app);
+  const name = basename(app);
+  const ns = name === 'app' ? '' : `${name}.`;
+  return {
+    data, app, name,
+    versions: join(data, `${ns}versions`),
+    lock: join(data, `${ns}install`),
+    stateFile: join(data, `${ns}install.json`),
+    trash: name === 'app' ? '.gauss-trash-' : `.gauss-trash.${name}-`,
+  };
+}
+
+// `name` is a `<base>.<role>-...` marker; the prefix matches without regard to
+// case (a session started through a differently spelled path names it that way).
+function markerOf(name, base) {
+  const prefix = `${basename(base)}.`;
+  if (name.length <= prefix.length || name.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return null;
+  return /^(session|updating|pruning)-([1-9]\d*)(?:-(\d+)-(\d+)-[a-f0-9-]+)?$/.exec(name.slice(prefix.length));
+}
+
+// First live `${base}.<role>-...` marker with a role in `roles`; provably stale
+// markers are removed when `reap` is set (never by the read-only preflight).
+function scan(base, roles, own, reap) {
+  let names;
+  try { names = fs.readdirSync(dirname(base)); } catch { return null; }
+  for (const name of names) {
+    const file = join(dirname(base), name);
+    if (own && own.includes(file)) continue;
+    const match = markerOf(name, base);
+    if (!match || !roles.includes(match[1])) continue;
+    const [, role, pid, started, instance] = match;
     if (stale(Number(pid), started, instance)) {
-      try { fs.rmSync(file, { force: true }); } catch { /* Cleanup is best effort. */ }
+      if (reap) { try { fs.rmSync(file, { force: true }); } catch { /* Best effort. */ } }
     } else {
-      return other;
+      return role;
     }
   }
   return null;
+}
+
+function parseSemver(raw) {
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(raw || '').trim());
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function isStrictlyNewer(a, b) {
+  const va = parseSemver(a);
+  const vb = parseSemver(b);
+  if (!va || !vb) return false;
+  for (let i = 0; i < 3; i++) {
+    if (va[i] > vb[i]) return true;
+    if (va[i] < vb[i]) return false;
+  }
+  return false;
+}
+
+function stage(parent) {
+  const path = fs.mkdtempSync(join(parent, '.gauss-install-'));
+  stages.push(path);
+  return path;
 }
 
 function readPkg(dir) {
@@ -206,25 +334,59 @@ function readPkg(dir) {
   try { return JSON.parse(fs.readFileSync(manifest, 'utf8')); } catch { return { invalid: true }; }
 }
 
+function validApp(dir, expected) {
+  const pkg = entry(dir)?.isDirectory() && readPkg(dir);
+  return Boolean(pkg && pkg.name === 'gauss-harness' && VERSION.test(pkg.version || '') && (!expected || pkg.version === expected) &&
+    !entry(join(dir, '.git')) && ['src/cli.js', ...bins.map(b => `bin/${b}`)].every(file => entry(join(dir, file))?.isFile()));
+}
+
+// True when a launcher or the `app` link refers into `dir` (link text or resolved path).
+function referenced(L, dir, binDir) {
+  const inside = (path) => path === dir || path.startsWith(`${dir}/`);
+  for (const link of [...bins.map((b) => join(binDir, b)), L.app]) {
+    if (!entry(link)?.isSymbolicLink()) continue;
+    try { if (inside(resolve(dirname(link), fs.readlinkSync(link)))) return true; } catch { /* Gone. */ }
+    try { if (inside(fs.realpathSync.native(link))) return true; } catch { /* Dangling. */ }
+  }
+  return false;
+}
+
+// Rename a prepared symlink over the old path: it always resolves to old or new.
+function relink(target, link, parent) {
+  const tmp = join(parent, `.gauss-link-${process.pid}-${randomUUID()}`);
+  fs.symlinkSync(target, tmp);
+  try { fs.renameSync(tmp, link); } catch (err) { fs.rmSync(tmp, { force: true }); throw err; }
+}
+
+// Rename out of sight first (a partial delete never leaves a half-valid version
+// visible), but never a directory a launcher or the `app` link still uses.
+function discard(L, dir, binDir) {
+  if (referenced(L, dir, binDir)) throw new Error(`kept ${dir} because a launcher still uses it`);
+  const trash = join(L.data, `${L.trash}${randomUUID()}`);
+  fs.renameSync(dir, trash);
+  try { fs.rmSync(trash, { recursive: true, force: true }); }
+  catch (error) { console.error(`gauss install: could not remove ${trash}: ${error.message}`); }
+}
+
 try {
   const pkg = readPkg(source) || {};
-  if (!entry(source)?.isDirectory() || pkg.name !== 'gauss-harness' || pkg.version !== version ||
+  if (!entry(source)?.isDirectory() || pkg.name !== 'gauss-harness' || pkg.version !== version || !VERSION.test(version) ||
       !['bin', 'src'].every(dir => entry(join(source, dir))?.isDirectory()) ||
       !['src/cli.js', ...bins.map(b => `bin/${b}`)].every(file => entry(join(source, file))?.isFile())) {
     throw new Error(`archive does not contain a complete Gauss ${version} app`);
   }
 
-  fs.mkdirSync(dirname(rawInstallDir), { recursive: true });
-  const installDir = rawInstallDir;
-  const existingBeforeLock = entry(installDir);
-  if (existingBeforeLock && (existingBeforeLock.isSymbolicLink() || !existingBeforeLock.isDirectory())) {
-    throw new Error(`install destination is not a directory: ${installDir}`);
+  // Releases before this one register no per-version session markers, so their
+  // sessions could be pruned under them: never activate one in this layout.
+  if (isStrictlyNewer(FIRST_VERSIONED, version)) {
+    throw new Error(`Gauss ${version} predates versioned installs (${FIRST_VERSIONED}) and cannot be installed by this installer. ` +
+      `Keep the current version, or install ${version} with a plain install (that release's own scripts/install.sh, into an empty GAUSS_INSTALL_DIR).`);
   }
-  // Canonicalize the existing leaf itself so case-insensitive aliases (e.g. APP vs app) share one lock namespace.
-  const lockTarget = existingBeforeLock
-    ? fs.realpathSync.native(installDir)
-    : join(fs.realpathSync.native(dirname(installDir)), basename(installDir));
-  const previous = `${installDir}.previous`;
+
+  fs.mkdirSync(dirname(rawInstallDir), { recursive: true });
+  // Canonicalize (on-disk spelling) so aliases and case variants share one lock namespace.
+  L = layout(rawInstallDir);
+  const { data, app, versions, lock, stateFile } = L;
 
   for (const b of bins) {
     const link = join(binDir, b);
@@ -232,103 +394,154 @@ try {
   }
   fs.mkdirSync(binDir, { recursive: true });
 
-  // Publish writer marker before scanning so concurrent sessions and updaters observe mutual exclusion.
-  const ownStart = processStart(process.pid) || '0';
-  writerMarker = `${lockTarget}.updating-${process.pid}-${ownStart}-${origin}-${randomUUID()}`;
-  fs.writeFileSync(writerMarker, '', { mode: 0o600, flag: 'wx' });
-
-  const busy = findConflict(lockTarget, writerMarker);
-  if (busy === 'session') throw new Error('Another Gauss session is running. Close it before updating.');
-  if (busy) throw new Error('Another Gauss update or cleanup is in progress.');
-
-  const installedNow = entry(installDir);
-  if (installedNow && (installedNow.isSymbolicLink() || !installedNow.isDirectory())) {
-    throw new Error(`install destination is not a directory: ${installDir}`);
-  }
-  if (preflightId && (!installedNow || `${installedNow.dev}:${installedNow.ino}` !== preflightId)) {
-    throw new Error('Gauss installation changed during download. Try again.');
-  }
-  if (!preflightId && installedNow) {
-    throw new Error('Gauss installation appeared during download. Try again.');
+  // `app` is either the versions compatibility link, absent, or a legacy real
+  // directory from an older single-directory install.
+  const appStat = entry(app);
+  let legacyPkg = null;
+  if (appStat?.isSymbolicLink()) {
+    const to = resolve(data, fs.readlinkSync(app));
+    if (dirname(to) !== versions || !VERSION.test(basename(to))) throw new Error(`install destination is not a directory: ${app}`);
+  } else if (appStat) {
+    if (!appStat.isDirectory()) throw new Error(`install destination is not a directory: ${app}`);
+    if (entry(join(app, '.git'))) throw new Error(`Refusing to overwrite a git checkout at ${app}`);
+    legacyPkg = readPkg(app);
+    if (legacyPkg && legacyPkg.name !== 'gauss-harness') throw new Error(`Refusing to overwrite unrecognized package at ${app}`);
+    if (!legacyPkg && !entry(join(app, 'bin', 'gauss'))?.isFile()) throw new Error(`Refusing to overwrite unrecognized directory at ${app}`);
   }
 
-  let installedPkg = null;
-  if (installedNow) {
-    if (entry(join(installDir, '.git'))) {
-      throw new Error(`Refusing to overwrite a git checkout at ${installDir}`);
-    }
-    installedPkg = readPkg(installDir);
-    if (installedPkg && installedPkg.name !== 'gauss-harness') {
-      throw new Error(`Refusing to overwrite unrecognized package at ${installDir}`);
-    }
-    if (!installedPkg && !entry(join(installDir, 'bin', 'gauss'))?.isFile()) {
-      throw new Error(`Refusing to overwrite unrecognized directory at ${installDir}`);
-    }
-    if (installedPkg?.version && isStrictlyNewer(installedPkg.version, version) && process.env.GAUSS_ALLOW_DOWNGRADE !== '1') {
-      throw new Error(`Refusing to downgrade Gauss ${installedPkg.version} to ${version} (set GAUSS_ALLOW_DOWNGRADE=1 to override).`);
-    }
+  // Publish the writer marker before scanning so concurrent updaters exclude each other.
+  // While a legacy directory exists, older Gauss versions look for app.<role> markers.
+  const suffix = `updating-${process.pid}-${processStart(process.pid) || '0'}-${origin}-${randomUUID()}`;
+  for (const marker of [`${lock}.${suffix}`, ...(appStat && !appStat.isSymbolicLink() ? [`${app}.${suffix}`] : [])]) {
+    fs.writeFileSync(marker, '', { mode: 0o600, flag: 'wx' });
+    writerMarkers.push(marker);
+  }
+  if (scan(lock, ['updating', 'pruning'], writerMarkers, true) || scan(app, ['updating', 'pruning'], writerMarkers, true)) {
+    throw new Error('Another Gauss update or cleanup is in progress.');
   }
 
+  // Where the launchers point now (versions/<x> or the legacy app directory).
+  let state = {};
+  try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {}; } catch { /* No state yet. */ }
+  let from = null;
+  try {
+    const dir = dirname(dirname(fs.realpathSync.native(join(binDir, 'gauss'))));
+    if (dirname(dir) === versions && VERSION.test(basename(dir))) from = basename(dir);
+    else if (dir === app && legacyPkg && VERSION.test(legacyPkg.version || '')) from = legacyPkg.version;
+  } catch { /* No launcher yet. */ }
+  const installed = from || (legacyPkg?.version) || (VERSION.test(state.current || '') ? state.current : null);
+  if (installed && isStrictlyNewer(installed, version) && process.env.GAUSS_ALLOW_DOWNGRADE !== '1') {
+    throw new Error(`Refusing to downgrade Gauss ${installed} to ${version} (set GAUSS_ALLOW_DOWNGRADE=1 to override).`);
+  }
+
+  const previous = `${app}.previous`;
   const prevStat = entry(previous);
   if (prevStat) {
-    if (prevStat.isSymbolicLink() || !prevStat.isDirectory() || entry(join(previous, '.git'))) {
-      throw new Error(`Refusing to replace unrecognized rollback directory: ${previous}`);
-    }
     const prevPkg = readPkg(previous);
-    if (!prevPkg || prevPkg.name !== 'gauss-harness' || !prevPkg.version) {
+    if (prevStat.isSymbolicLink() || !prevStat.isDirectory() || entry(join(previous, '.git')) ||
+        !prevPkg || prevPkg.name !== 'gauss-harness' || !prevPkg.version) {
       throw new Error(`Refusing to replace unrecognized rollback directory: ${previous}`);
     }
   }
 
-  // Same-version reinstall is idempotent: ensure launchers point at installDir without duplicating installDir into .previous.
-  const sameVersion = Boolean(installedPkg?.version && installedPkg.version === version);
-
-  const binStage = stage(binDir);
-  for (const b of bins) {
-    fs.symlinkSync(join(installDir, 'bin', b), join(binStage, b));
-  }
-
-  if (!sameVersion) {
-    const appStage = stage(dirname(installDir));
-    const candidate = join(appStage, 'app');
+  // 1. Place the immutable release directory (reuse an identical existing one).
+  fs.mkdirSync(versions, { recursive: true, mode: 0o755 });
+  const dest = join(versions, version);
+  if (entry(dest)) {
+    if (!validApp(dest, version)) throw new Error(`Refusing to replace unrecognized directory: ${dest}`);
+  } else {
+    const appStage = stage(data);
+    const candidate = join(appStage, 'gauss');
     fs.cpSync(source, candidate, { recursive: true });
     for (const b of bins) {
       const file = join(candidate, 'bin', b);
       fs.chmodSync(file, fs.statSync(file).mode | 0o111);
     }
-
-    // Re-verify no session or writer appeared during staging before mutating app or launchers.
-    const busyBeforeSwap = findConflict(lockTarget, writerMarker);
-    if (busyBeforeSwap === 'session') throw new Error('Another Gauss session is running. Close it before updating.');
-    if (busyBeforeSwap) throw new Error('Another Gauss update or cleanup is in progress.');
-
-    if (installedNow) {
-      if (prevStat) move(previous, join(appStage, 'old-rollback'));
-      move(installDir, previous);
-    }
-    move(candidate, installDir);
+    fs.renameSync(candidate, dest);
+    undo.push(() => { if (!preserveStages) discard(L, dest, binDir); }); // Never strand a launcher.
   }
 
+  // 2. Repoint each launcher atomically; restore the exact old entries on failure.
+  const binStage = stage(binDir);
   for (const b of bins) {
     const link = join(binDir, b);
-    if (entry(link)) move(link, join(binStage, `old-${b}`));
-    move(join(binStage, b), link);
+    const old = entry(link);
+    fs.symlinkSync(join(dest, 'bin', b), join(binStage, b));
+    if (old?.isSymbolicLink()) {
+      const target = fs.readlinkSync(link);
+      fs.renameSync(join(binStage, b), link);
+      undo.push(() => relink(target, link, binStage));
+    } else {
+      if (old) {
+        fs.renameSync(link, join(binStage, `old-${b}`));
+        undo.push(() => fs.renameSync(join(binStage, `old-${b}`), link));
+      }
+      fs.renameSync(join(binStage, b), link);
+      undo.push(() => fs.rmSync(link, { force: true }));
+    }
+  }
+
+  // 3. Point the compatibility link and record the versions.
+  if (!entry(app) || entry(app).isSymbolicLink()) relink(join(basename(versions), version), app, data);
+  const prior = from && from !== version ? from : (state.previous !== version && VERSION.test(state.previous || '') ? state.previous : null);
+  const tmpState = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpState, `${JSON.stringify({ current: version, previous: prior, updatedAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o644 });
+  fs.renameSync(tmpState, stateFile);
+  undo.length = 0; // Activated: everything below is best-effort cleanup.
+
+  // 4. Migrate the legacy directory once no session runs from it (they resolve app/src/...).
+  try {
+    if (entry(app)?.isDirectory() && !scan(app, ['session'], null, true) && validApp(app)) {
+      const legacyVersion = readPkg(app).version;
+      const slot = join(versions, legacyVersion);
+      if (!entry(slot) || validApp(slot, legacyVersion)) {
+        const away = entry(slot) ? join(data, `${L.trash}${randomUUID()}`) : slot;
+        const link = join(data, `.gauss-link-${process.pid}-${randomUUID()}`);
+        fs.symlinkSync(join(basename(versions), version), link);
+        try {
+          fs.renameSync(app, away);
+          try { fs.renameSync(link, app); }
+          catch (err) { fs.renameSync(away, app); throw err; }
+        } finally { fs.rmSync(link, { force: true }); }
+        if (away !== slot) fs.rmSync(away, { recursive: true, force: true });
+        if (!prior && legacyVersion !== version) {
+          fs.writeFileSync(tmpState, `${JSON.stringify({ current: version, previous: legacyVersion, updatedAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o644 });
+          fs.renameSync(tmpState, stateFile);
+        }
+      }
+    }
+  } catch (error) { console.error(`gauss install: legacy directory kept: ${error.message}`); }
+
+  // 5. Remove unused releases and single-directory leftovers (never live or foreign ones).
+  let finalState = {};
+  try { finalState = JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {}; } catch { /* Best effort. */ }
+  const keep = new Set([version, finalState.previous].filter(Boolean));
+  for (const name of fs.readdirSync(versions)) {
+    const dir = join(versions, name);
+    if (!VERSION.test(name) || keep.has(name) || referenced(L, dir, binDir) || !validApp(dir, name) || scan(dir, ['session'], null, true)) continue;
+    try { discard(L, dir, binDir); } catch (error) { console.error(`gauss install: could not remove ${dir}: ${error.message}`); }
+  }
+  if (!entry(app)?.isDirectory()) {
+    for (const name of fs.readdirSync(data)) {
+      const dir = join(data, name);
+      const rollbackPrefix = `${basename(app)}.rollback-`;
+      const leftover = name === `${basename(app)}.previous` || (name.startsWith(rollbackPrefix) && /^\d+$/.test(name.slice(rollbackPrefix.length)));
+      if (!leftover || !entry(dir)?.isDirectory() || entry(join(dir, '.git')) || readPkg(dir)?.name !== 'gauss-harness') continue;
+      try { discard(L, dir, binDir); } catch (error) { console.error(`gauss install: could not remove ${dir}: ${error.message}`); }
+    }
   }
 } catch (error) {
   console.error(`gauss install: ${error.message}`);
-  for (const [from, to] of moves.reverse()) {
-    try {
-      if (entry(to)) throw new Error(`destination is occupied: ${to}`);
-      fs.renameSync(from, to);
-    } catch (rollbackError) {
+  for (const step of undo.reverse()) {
+    try { step(); } catch (rollbackError) {
       preserveStages = true;
-      console.error(`gauss install: cannot restore ${from} to ${to}: ${rollbackError.message}`);
+      console.error(`gauss install: cannot restore previous state: ${rollbackError.message}`);
     }
   }
   process.exitCode = 1;
 } finally {
-  if (writerMarker) {
-    try { fs.rmSync(writerMarker, { force: true }); } catch { /* Best effort. */ }
+  for (const marker of writerMarkers) {
+    try { fs.rmSync(marker, { force: true }); } catch { /* Best effort. */ }
   }
   for (const path of stages) {
     if (preserveStages) {
@@ -341,4 +554,6 @@ try {
 }
 NODE
 
-echo "Installed gauss $TAG to $INSTALL_ROOT (linked in $BIN_DIR)."
+INSTALL_NAME=$(basename "$INSTALL_ROOT")
+if [ "$INSTALL_NAME" = app ]; then VERSIONS_NAME=versions; else VERSIONS_NAME="$INSTALL_NAME.versions"; fi
+echo "Installed gauss $TAG to $(dirname "$INSTALL_ROOT")/$VERSIONS_NAME/${TAG#v} (linked in $BIN_DIR)."
