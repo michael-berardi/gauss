@@ -3,6 +3,8 @@ import { headChars } from "./text.js";
 /** Provider errors as a person should see them: one clear sentence, no JSON or HTML, and never a key. */
 
 const HIDDEN = "[redacted]";
+/** What redacted text shows in place of a secret. */
+export const REDACTED = HIDDEN;
 const VALUE = "(?!//)[A-Za-z0-9_*./+=~-]{3,}[A-Za-z0-9_*/+=~-]";
 const KEY_SHAPES = [
   /\b(?:sk|pk|rk)-[A-Za-z0-9_*.-]{5,}[A-Za-z0-9_*-]/g, // most providers' API keys, also ones shortened with asterisks
@@ -86,4 +88,44 @@ export function describeError(err) {
   const code = parsed.code && !message.includes(parsed.code) ? parsed.code : "";
   const lead = [head, code].filter(Boolean).join(" ");
   return tidy(lead ? `${lead}: ${message}` : message);
+}
+
+/** Connection-level failure codes: nothing was received, so asking again later is safe. */
+const NETWORK_CODES = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH",
+  "ENETDOWN", "EHOSTDOWN", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
+]);
+const NETWORK_TEXT = /\bgetaddrinfo (?:ENOTFOUND|EAI_AGAIN)\b|\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\b|\bsocket hang up\b|\bnetwork (?:is )?(?:down|unreachable)\b/i;
+/** Failures that waiting does not fix: certificates, TLS setup, bad URLs, refused credentials. */
+const PERMANENT_CODE = /^(?:CERT_|ERR_TLS_|ERR_SSL_|ERR_INVALID_URL|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_(?:GET|VERIFY)_|ERR_OSSL_)/;
+const PERMANENT_TEXT = /\bcertificate\b|\bself[- ]signed\b|\b(?:401|403)\b|\bunauthori[sz]ed\b|\bforbidden\b|\binvalid[_ -]?api[_ -]?key\b|\binvalid_grant\b|\binvalid_token\b|\bauthentication\b/i;
+const PERMANENT_ERROR_CODE = /^(?:invalid_api_key|invalid_grant|invalid_token|invalid_request_error|authentication_error|permission_error|insufficient_quota)$/i;
+
+/**
+ * True for a lost or refused connection (DNS failure, reset, unreachable network) where no reply arrived. Anything in
+ * the cause chain with an HTTP status is an answer from the server, and a certificate, TLS or credential failure does
+ * not go away by waiting: neither counts. A bare "fetch failed" says nothing about the cause and does not count either.
+ */
+export function isTransientNetworkError(err) {
+  if (!err || typeof err !== "object") return false;
+  const chain = [];
+  const queue = [err];
+  const seen = new Set();
+  while (queue.length && seen.size < 8) {
+    const e = queue.shift();
+    if (!e || typeof e !== "object" || seen.has(e)) continue;
+    seen.add(e);
+    chain.push(e);
+    if (e.cause) queue.push(e.cause);
+    if (Array.isArray(e.errors)) queue.push(...e.errors.slice(0, 4));
+  }
+  const asStatus = (v) => (typeof v === "number" ? v : typeof v === "string" && /^\d{3}$/.test(v.trim()) ? Number(v) : NaN);
+  const hasStatus = (e) => [e.status, e.statusCode, e.response?.status].some((v) => asStatus(v) > 0);
+  if (chain.some(hasStatus)) return false;
+  // An answer the provider sent (an error event in a 200 stream) and a failure marked not to repeat (an interrupted
+  // token renewal) are never connection drops, whatever their text says.
+  if (chain.some((e) => e.providerReply === true || e.noRetry === true)) return false;
+  if (chain.some((e) => typeof e.code === "string" && PERMANENT_ERROR_CODE.test(e.code))) return false;
+  if (chain.some((e) => (typeof e.code === "string" && PERMANENT_CODE.test(e.code)) || (typeof e.message === "string" && PERMANENT_TEXT.test(e.message)))) return false;
+  return chain.some((e) => (typeof e.code === "string" && NETWORK_CODES.has(e.code)) || (typeof e.message === "string" && NETWORK_TEXT.test(e.message)));
 }

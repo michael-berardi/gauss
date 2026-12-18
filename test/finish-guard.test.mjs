@@ -897,3 +897,62 @@ test("the reply is on disk before the push is sent", async () => {
     assert.match(saved, /haven't fixed the parser/);
   } finally { made.cleanup(); }
 });
+
+test("a guard push cancelled after a steered network retry leaves no guard note behind, and no stale reply stands in", async () => {
+  let calls = 0;
+  let agentRef;
+  const ac = new AbortController();
+  const provider = {
+    name: "mock-finish-guard",
+    async complete() {
+      calls += 1;
+      if (calls === 1) return { content: [{ type: "text", text: OPEN_TEXT }], stopReason: "end_turn", usage: {} };
+      // The guard's follow-up hits a DNS failure; the operator steers in, then stops the turn during the wait.
+      setTimeout(() => agentRef.steer("do something else"), 5);
+      setTimeout(() => ac.abort(), 40);
+      throw Object.assign(new Error("getaddrinfo ENOTFOUND api.example.test"), { code: "ENOTFOUND" });
+    },
+  };
+  const { agent, cleanup } = makeAgent(provider, { networkRetry: { delaysMs: [500] } });
+  agentRef = agent;
+  try {
+    const out = await agent.runTurn("fix the parser", { signal: ac.signal }).catch((e) => ({ thrown: e }));
+    assert.ok(out.thrown || out.aborted || out.stopReason, "the turn ended");
+    assert.doesNotMatch(JSON.stringify(agent.transcript.messages), /FINISH GUARD/, "the cancelled push is gone");
+  } finally { cleanup(); }
+});
+
+test("a failed guard follow-up does not let the earlier reply stand when the operator has said something since", async () => {
+  let calls = 0;
+  let agentRef;
+  const provider = {
+    name: "mock-finish-guard",
+    async complete() {
+      calls += 1;
+      if (calls === 1) return { content: [{ type: "text", text: OPEN_TEXT }], stopReason: "end_turn", usage: {} };
+      agentRef.steer("check the docs too");
+      throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+    },
+  };
+  const { agent, cleanup } = makeAgent(provider, { networkRetry: false });
+  agentRef = agent;
+  try {
+    await assert.rejects(agent.runTurn("fix the parser"), /Service Unavailable/);
+  } finally { cleanup(); }
+  // Without steering, the earlier reply stands and the turn is final.
+  calls = 0;
+  const provider2 = {
+    name: "mock-finish-guard",
+    async complete() {
+      calls += 1;
+      if (calls === 1) return { content: [{ type: "text", text: OPEN_TEXT }], stopReason: "end_turn", usage: {} };
+      throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+    },
+  };
+  const second = makeAgent(provider2, { networkRetry: false });
+  try {
+    const out = await second.agent.runTurn("fix the parser");
+    assert.equal(out.text, OPEN_TEXT);
+    assert.equal(second.agent.turnState, "final");
+  } finally { second.cleanup(); }
+});

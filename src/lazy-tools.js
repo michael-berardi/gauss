@@ -1,6 +1,6 @@
 import { BASH_TOOL } from "./prompt.js";
 import { createTodoTool, hasActiveTodoPlan } from "./todo.js";
-import { createUsapManager } from "./usap.js";
+import { createUsapManager, USAP_DISPATCH_HINT } from "./usap.js";
 
 /**
  * Zero-cost lazy loader for Gauss interactive sessions (and opt-in --long).
@@ -89,6 +89,7 @@ export function createLazyToolset({
           "Tools now available from your next step: todo, usap_subagents, usap_hub.",
           "- todo: phased plan tracker (op: init|start|done|drop|rm|block|unblock|append|view) — init uses list:[{phase, items:[\"...\"]}] (or listJson on bridges that strip nested arrays); updates use task (substring, \"1\", or \"1.2\"), phase, or items; updates the pinned TUI plan panel.",
           "- usap_subagents: run independent tasks concurrently with bounded headless worker agents (goal, tasks:[{label, task}] or tasksJson, background?:true; poll via usap_hub). Always prefer usap_subagents over spawning raw CLI subagents via bash.",
+          USAP_DISPATCH_HINT,
         ].join("\n"),
         isError: false,
       };

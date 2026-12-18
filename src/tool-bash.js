@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import {
-  closeSync, createWriteStream, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync,
+  closeSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,43 @@ const MAX_ARG_BYTES = 100_000;
 const DRAIN_IDLE_MS = 400;
 const DRAIN_MAX_MS = 1_500;
 const DISK_BUFFER_BYTES = 4 * 1024 * 1024;
+/** A killed command is usually a long job: say once how to run it so the next call does not hit the same wall. */
+const TIMEOUT_HINT = "[timeout_s covers the whole command: check partial work before retrying; raise timeout_s, split it, or run it detached (`nohup CMD </dev/null > LOG 2>&1 & echo $!`) and poll LOG/PID]";
+
+let utf8CtypeCache;
+/**
+ * The UTF-8 character locale for this platform, or "" when none is known to exist. Without one, commands in an agent shell
+ * that has no locale (no LANG/LC_*) read UTF-8 as single bytes: macOS `pbcopy` turned "—" into "‚Äî" on the clipboard.
+ */
+function utf8Ctype(platform = process.platform) {
+  if (platform === "darwin") return "en_US.UTF-8"; // shipped with every macOS release
+  if (platform !== "linux") return "";
+  if (utf8CtypeCache !== undefined) return utf8CtypeCache;
+  let ok = existsSync("/usr/lib/locale/C.utf8") || existsSync("/usr/lib/locale/C.UTF-8");
+  if (!ok) {
+    try {
+      const glibc = process.report?.getReport?.()?.header?.glibcVersionRuntime;
+      if (!glibc) ok = true; // musl and other libcs understand C.UTF-8 without locale files
+      else {
+        const [major, minor] = String(glibc).split(".").map(Number);
+        ok = major > 2 || (major === 2 && minor >= 35); // glibc 2.35 builds C.UTF-8 in
+      }
+    } catch { ok = false; }
+  }
+  utf8CtypeCache = ok ? "C.UTF-8" : "";
+  return utf8CtypeCache;
+}
+
+/**
+ * Environment additions that give a locale-less command shell UTF-8 character handling. Only LC_CTYPE is set, and only
+ * when LANG, LC_ALL and LC_CTYPE are all unset, so messages, sorting and any locale the user chose stay as they were.
+ */
+export function utf8LocaleEnv(env = process.env, platform = process.platform) {
+  const has = (k) => typeof env?.[k] === "string" && env[k].trim() !== "";
+  if (has("LC_ALL") || has("LC_CTYPE") || has("LANG")) return {};
+  const ctype = utf8Ctype(platform);
+  return ctype ? { LC_CTYPE: ctype } : {};
+}
 
 /**
  * Smart head+tail output truncation:
@@ -212,6 +249,7 @@ async function runBash(args, {
   const binPath = binDirPath();
   const childEnv = {
     ...env,
+    ...utf8LocaleEnv(env),
     PATH: env.PATH ? `${binPath}:${env.PATH}` : binPath,
   };
   // The pane's UI transcript belongs to Gauss itself; a tool must never write into it.
@@ -340,6 +378,8 @@ async function runBash(args, {
         const extraLines = [];
         if (timedOut && clampedByCap) {
           extraLines.push(formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS: timeoutS, requestedTimeoutS }));
+        } else if (timedOut) {
+          extraLines.push(TIMEOUT_HINT);
         }
         if (held && !timedOut) {
           extraLines.push(`[a background process is still running${outPath ? `; its further output goes to ${outPath}` : ""}]`);

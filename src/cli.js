@@ -465,7 +465,8 @@ async function runSubcommand(sub, args, env = process.env) {
       import("./providers/claude-code/index.js"), import("./providers/agy/index.js"),
     ]);
     const cfg = loadConfig(env);
-    const cc = checkClaudeAuth({ command: env.GAUSS_CLAUDE_CODE_COMMAND || "claude", env });
+    const cc = await claudeDoctorStatus({ checkClaudeAuth, command: env.GAUSS_CLAUDE_CODE_COMMAND || "claude", env });
+    const openaiStatus = await openaiDoctorStatus(env);
     const agyCommand = env.GAUSS_AGY_BIN || "agy";
     let agyStatus = "not found";
     try {
@@ -485,7 +486,8 @@ async function runSubcommand(sub, args, env = process.env) {
       `gauss ${packageVersion()} (node ${process.version})`,
       `config:      ${configPath(env)}`,
       `route:       ${cfg.provider || "(unset)"} / ${cfg.model || "(unset)"}`,
-      `claude-code: ${cc.ok ? "ok" : `unavailable (${cc.detail.split("\n")[0]})`}`,
+      `claude-code: ${cc.ok ? `ok${cc.via ? ` (${cc.via})` : ""}` : `unavailable (${cc.detail.split("\n")[0]})`}`,
+      `openai:      ${openaiStatus}`,
       `agy:         ${agyStatus}`,
       ...agyUsageLines.map((line, i) => `${i === 0 ? "agy usage:  " : "            "} ${line}`),
     ].join("\n") + "\n");
@@ -782,8 +784,22 @@ async function runSession(opts, env, endSession, exitState = {}) {
 
     // Commands run in their own process groups, which a Ctrl-C in the terminal never reaches: stop the turn, and it stops them.
     let stopped = "";
-    const onStop = (sig) => {
-      if (stopped) process.exit(128 + (STOP_SIGNALS[sig] ?? 13));
+    let forced = 0;
+    const onStop = async (sig) => {
+      if (stopped) {
+        // A second stop quits at once, except while a sign-in renewal is in flight: that is finished and saved first
+        // (a third stop quits regardless), or the spent token would sign every tool out.
+        forced += 1;
+        const code = 128 + (STOP_SIGNALS[sig] ?? 13);
+        if (forced === 1) {
+          const auth = await import("./providers/chatgpt-auth.js");
+          if (auth.renewalsPending()) {
+            process.stderr.write("gauss: finishing a sign-in renewal before quitting (stop again to quit anyway)\n");
+            await auth.settleRenewals();
+          }
+        }
+        process.exit(code);
+      }
       stopped = sig;
       controller.abort(new Error(`stopped by ${sig}`));
     };
@@ -865,5 +881,71 @@ export async function runMain(argv, { name = "gauss", compatMode = "gauss" } = {
   }
   // Output to a pipe is written in the background: exiting at once would cut off whatever the reader has not taken yet.
   await new Promise((done) => process.stdout.write("", done));
+  // A sign-in renewal still in flight (a background worker's, say) is finished and saved before exiting. The session's
+  // own stop handlers are gone by now: until it is saved, a first stop only says so, and a second quits regardless.
+  try {
+    const auth = await import("./providers/chatgpt-auth.js");
+    if (auth.renewalsPending()) {
+      let stops = 0;
+      const onStop = () => {
+        stops += 1;
+        if (stops === 1) process.stderr.write(`${name}: finishing a sign-in renewal before quitting (stop again to quit anyway)\n`);
+        else process.exit(code);
+      };
+      const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+      for (const sig of signals) process.on(sig, onStop);
+      try { await auth.settleRenewals(); } finally { for (const sig of signals) process.off(sig, onStop); }
+    }
+  } catch { /* nothing to wait for */ }
   process.exit(code);
+}
+
+/** `claude auth status` exits 0 also when signed out: only an affirmative answer counts ("loggedIn": true). */
+export function claudeLoggedIn(res) {
+  if (!res?.ok) return false;
+  const text = String(res.detail || "").trim();
+  try { return JSON.parse(text)?.loggedIn === true; } catch { /* older CLIs print text */ }
+  // Text answers: only the documented affirmative line ("Logged in as …" / "Logged in using …") counts.
+  return /^\s*logged in (?:as|using|with|via)\b/im.test(text) && !/\bnot (?:currently )?logged in\b|logged in:\s*(?:false|no)\b/i.test(text);
+}
+
+/**
+ * The default Claude login, else the logins the local account router hands out (as sessions use them), so doctor
+ * does not call a working routed setup unavailable.
+ */
+async function claudeDoctorStatus({ checkClaudeAuth, command, env }) {
+  // The login Gauss itself would use: a pinned folder first (GAUSS_CLAUDE_CODE_CONFIG_DIR, as the provider reads it).
+  const pinned = String(env.GAUSS_CLAUDE_CODE_CONFIG_DIR || "").trim();
+  const own = checkClaudeAuth({ command, env: pinned ? { ...env, CLAUDE_CONFIG_DIR: pinned } : env });
+  if (claudeLoggedIn(own)) return { ok: true, detail: own.detail };
+  try {
+    const { accountRouterPath, createRouterCall } = await import("./providers/claude-code/accounts.js");
+    const router = createRouterCall(accountRouterPath(env), { timeoutMs: 10_000, env });
+    const status = router ? await router(["status"]) : null;
+    const accounts = Array.isArray(status?.providers?.claude?.accounts) ? status.providers.claude.accounts : [];
+    const signedIn = [];
+    for (const a of accounts) {
+      const dir = a?.launchEnv?.set?.CLAUDE_CONFIG_DIR || a?.configDir;
+      if (typeof dir !== "string" || !dir.startsWith("/")) continue;
+      if (claudeLoggedIn(checkClaudeAuth({ command, env: { ...env, CLAUDE_CONFIG_DIR: dir } }))) signedIn.push(a.label || a.id);
+    }
+    if (signedIn.length) return { ok: true, via: `account router: ${signedIn.join(", ")}` };
+  } catch { /* report the default login's state */ }
+  const detail = !own.ok ? own.detail : /^\s*\{/.test(String(own.detail || "")) ? "not signed in" : "sign-in state unknown";
+  return { ok: false, detail };
+}
+
+async function openaiDoctorStatus(env) {
+  const ways = [];
+  if (env.OPENAI_API_KEY) ways.push("OPENAI_API_KEY");
+  try {
+    const { readChatGptCredential } = await import("./providers/chatgpt-auth.js");
+    if (readChatGptCredential(env)) ways.push("ChatGPT sign-in");
+  } catch { /* unreadable store */ }
+  try {
+    const { findCodexAuthFile } = await import("./providers/codex-auth.js");
+    const file = await findCodexAuthFile({ env });
+    if (file) ways.push(`Codex sign-in (${file.replace(env.HOME || "\u0000", "~")})`);
+  } catch { /* router unavailable */ }
+  return ways.length ? `ok (${ways.join(", ")})` : "no key or sign-in (`gauss login`, or set OPENAI_API_KEY)";
 }

@@ -1,7 +1,7 @@
 import { randomBytes, createHash, randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, statSync, utimesSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /**
  * Sign in with ChatGPT ("ChatGPT plan usage") for the `openai` Responses provider at api.openai.com.
@@ -47,7 +47,7 @@ function ownerOnly(st) {
 }
 
 /** The whole auth.json object, or {} when absent. Throws a named error for an unsafe or unreadable file. */
-function readStore(file) {
+export function readStore(file) {
   let st;
   try {
     st = lstatSync(file);
@@ -66,14 +66,66 @@ function readStore(file) {
 
 /** Remove the saved ChatGPT OAuth credential under Steak Pi's lock, leaving other providers untouched. */
 export async function logoutChatGpt({ env = process.env } = {}) {
-  const file = authFile(env);
-  return withAuthLock(env, async () => {
+  return withAuthLock(env, async (file, { owned } = {}) => {
     const store = readStore(file);
     if (!store.openai || store.openai.type !== "oauth") return false;
     delete store.openai;
-    writeStoreAtomic(file, store);
+    writeStoreIfOwned(file, store, owned);
     return true;
   });
+}
+
+/**
+ * Throws when the ChatGPT sign-in store exists but cannot be trusted to say "no sign-in": not an owner-only regular file,
+ * not a JSON object, or an `openai` OAuth entry that is there but unusable. Used before choosing another credential,
+ * so a damaged sign-in is reported instead of silently replaced by a different account.
+ */
+export function assertChatGptStoreReadable(env = process.env) {
+  const file = authFile(env);
+  let real = file;
+  try { real = realpathSync(file); } catch (err) {
+    // A link whose target is gone (moved, unmounted), the store's or its folder's, is a store that cannot be read,
+    // not a missing sign-in.
+    if (err?.code === "ENOENT" && !danglingLinkOnPath(file)) return;
+    throw new Error(`ChatGPT sign-in store ${file} cannot be resolved: ${err?.code || err}`);
+  }
+  const data = readStoreValue(real);
+  if (data === undefined) return;
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(`ChatGPT sign-in store ${file} is not a JSON object`);
+  const entry = data.openai;
+  if (entry && typeof entry === "object" && entry.type === "oauth" && !(typeof entry.access === "string" && entry.access)) {
+    throw new Error(`ChatGPT sign-in in ${file} is malformed: ${CHATGPT_LOGIN_HINT}`);
+  }
+}
+
+function readStoreValue(file) {
+  let st;
+  try { st = lstatSync(file); } catch (err) {
+    if (err?.code === "ENOENT") return undefined;
+    throw new Error(`ChatGPT sign-in store ${file} cannot be inspected: ${err?.code || err}`);
+  }
+  if (!ownerOnly(st)) throw new Error(`ChatGPT sign-in store ${file} must be an owner-only (0600) regular file`);
+  try { return JSON.parse(readFileSync(file, "utf8")); } catch {
+    throw new Error(`ChatGPT sign-in store ${file} is not valid JSON`);
+  }
+}
+
+/** True when the file, or a folder above it, is a symbolic link whose target does not exist. */
+export function danglingLinkOnPath(file) {
+  let p = file;
+  for (let i = 0; i < 64; i++) {
+    let st = null;
+    try { st = lstatSync(p); } catch { /* not there: look further up */ }
+    if (st?.isSymbolicLink()) {
+      try { realpathSync(p); } catch { return true; }
+      return false; // a working link: what lies beyond it is simply absent
+    }
+    if (st) return false; // an existing real folder or file: nothing dangling above the missing part
+    const up = dirname(p);
+    if (up === p) return false;
+    p = up;
+  }
+  return false;
 }
 
 /** The `openai` OAuth entry, or null. Never throws for a missing or foreign-shaped entry. */
@@ -88,19 +140,42 @@ export function readChatGptCredential(env = process.env) {
   }
 }
 
-function writeStoreAtomic(file, data) {
+function stageStore(file, data) {
   const tmp = `${file}.gauss-${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
   const fd = openSync(tmp, "wx", 0o600);
   try {
-    writeSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+    const bytes = Buffer.from(`${JSON.stringify(data, null, 2)}\n`, "utf8");
+    // writeSync may write less than asked: a store cut short would lose every other sign-in in it.
+    for (let off = 0; off < bytes.length;) {
+      const n = writeSync(fd, bytes, off, bytes.length - off);
+      if (!(n > 0)) throw new Error(`Sign-in store ${file} could not be written`);
+      off += n;
+    }
     fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+  } catch (err) {
+    try { closeSync(fd); } catch { /* already closed */ }
+    try { unlinkSync(tmp); } catch { /* never made */ }
+    throw err;
   }
-  renameSync(tmp, file);
+  closeSync(fd);
+  return tmp;
+}
+
+export function writeStoreAtomic(file, data) {
+  renameSync(stageStore(file, data), file);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Error codes OAuth servers define (RFC 6749/6750 and OpenAI's refresh codes): only these are ever repeated. */
+const OAUTH_ERROR_CODES = new Set([
+  "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+  "access_denied", "server_error", "temporarily_unavailable", "invalid_token", "insufficient_scope", "expired_token",
+  "token_expired", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated", "authorization_pending",
+  "slow_down", "invalid_dpop_proof",
+]);
+export function oauthErrorCode(raw) {
+  return typeof raw === "string" && OAUTH_ERROR_CODES.has(raw) ? raw : "";
+}
 
 /**
  * Hold Steak Pi's auth.json lock (a `<file>.lock` directory, as proper-lockfile makes it) while `fn` runs.
@@ -108,47 +183,227 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * is stale and taken over, exactly as proper-lockfile does.
  */
 export async function withAuthLock(env, fn) {
-  const file = authFile(env);
   mkdirSync(piAgentDir(env), { recursive: true, mode: 0o700 });
-  const lock = `${file}.lock`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  return withStoreLock(authFile(env), fn);
+}
+
+/** Refresh the held lock this often: well inside the 10 s after which a proper-lockfile *sync* lock (Steak Pi's) is stale. */
+const LOCK_TOUCH_MS = 2_000;
+
+function stampLock(lock) {
+  const t = new Date();
+  utimesSync(lock, t, t);
+  return statSync(lock).mtimeMs;
+}
+
+/**
+ * The same proper-lockfile-style lock around any Steak Pi credential store, for an existing folder. Like proper-lockfile
+ * it locks `<realpath of file>.lock`, so a symlinked auth.json shares Steak Pi's lock. `fn(file, { owned })` runs while
+ * the lock is held; `owned()` is false once another process has taken the lock over (its mtime is no longer ours), and
+ * a writer must check it right before writing. A lock that is no longer ours is never touched or removed.
+ */
+export async function withStoreLock(file, fn, { waitMs = LOCK_WAIT_MS } = {}) {
+  let target = file;
+  try { target = realpathSync(file); } catch { /* not created yet: lock the path as given */ }
+  const lock = `${target}.lock`;
+  const deadline = Date.now() + waitMs;
   for (let attempt = 0; ; attempt++) {
     try {
       mkdirSync(lock);
       break;
     } catch (err) {
-      if (err?.code !== "EEXIST") throw new Error(`ChatGPT sign-in lock ${lock} cannot be taken: ${err?.code || err}`);
-      let age = 0;
-      try { age = Date.now() - statSync(lock).mtimeMs; } catch { continue; }
-      if (age > LOCK_STALE_MS) {
-        try { rmdirSync(lock); } catch { /* another process took it over */ }
-        continue;
-      }
-      if (Date.now() > deadline) throw new Error(`ChatGPT sign-in lock ${lock} is held by another process (Steak Pi?); try again`);
-      await sleep(Math.min(50 * 2 ** attempt, 1000));
+      if (err?.code !== "EEXIST") throw new Error(`Sign-in store lock ${lock} cannot be taken: ${err?.code || err}`);
     }
+    let age = 0;
+    let present = true;
+    try { age = Date.now() - statSync(lock).mtimeMs; } catch (err) {
+      if (err?.code !== "ENOENT") throw new Error(`Sign-in store lock ${lock} cannot be inspected: ${err?.code || err}`);
+      present = false; // released between the two calls
+    }
+    if (present && age > LOCK_STALE_MS) {
+      try { rmdirSync(lock); present = false; } catch (err) {
+        if (err?.code === "ENOENT") present = false;
+        // Anything else (say, a lock folder with files in it) is waited for like a live lock, within the deadline.
+      }
+    }
+    if (Date.now() > deadline) throw new Error(`Sign-in store lock ${lock} is held by another process (Steak Pi?); try again`);
+    await sleep(present ? Math.min(50 * 2 ** attempt, 1000) : 5);
   }
-  const touch = setInterval(() => { try { const t = new Date(); utimesSync(lock, t, t); } catch { /* lock gone */ } }, LOCK_STALE_MS / 3);
+  let ownMtime = 0;
+  let lost = false;
+  try { ownMtime = stampLock(lock); } catch { lost = true; }
+  const owned = () => {
+    if (lost) return false;
+    try { if (statSync(lock).mtimeMs !== ownMtime) lost = true; } catch { lost = true; }
+    return !lost;
+  };
+  const touch = setInterval(() => {
+    if (!owned()) { clearInterval(touch); return; }
+    try { ownMtime = stampLock(lock); } catch { lost = true; }
+  }, LOCK_TOUCH_MS);
   touch.unref?.();
   try {
-    return await fn(file);
+    // The real path throughout: renaming onto a symlink would replace the link, not the store it points at.
+    return await fn(target, { owned });
   } finally {
     clearInterval(touch);
-    try { rmdirSync(lock); } catch { /* already released */ }
+    if (owned()) {
+      try { rmdirSync(lock); } catch { /* already released */ }
+    }
   }
 }
 
-async function requestToken(body, fetchImpl, signal) {
-  const res = await fetchImpl(TOKEN_URL, {
+/**
+ * Writes `data` only while the lock is still ours and, with `expect`, only while the store still is what the caller
+ * read (`expect(currentStore)` true). Both are checked after the new file is staged and synced, right before the
+ * rename; a staged write that fails them is discarded.
+ */
+export function writeStoreIfOwned(file, data, owned, expect) {
+  const refuse = (why) => new Error(`Sign-in store ${file} ${why}; not writing`);
+  if (typeof owned === "function" && !owned()) throw refuse("lock was taken over by another process");
+  const tmp = stageStore(file, data);
+  try {
+    if (typeof owned === "function" && !owned()) throw refuse("lock was taken over by another process");
+    if (typeof expect === "function" && !expect(readStore(file))) throw refuse("changed while it was being renewed");
+    renameSync(tmp, file);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* renamed or gone */ }
+    throw err;
+  }
+}
+
+/**
+ * A token renewal must not be cut short by the turn that asked for it: once the provider has rotated the refresh
+ * token, the reply has to be read and saved, or the stored one is spent and both tools are signed out. So the turn's
+ * signal is only checked before sending; the exchange itself is bounded by its own timeout.
+ */
+export const RENEWAL_TIMEOUT_MS = 60_000;
+export function renewalSignal(turnSignal) {
+  turnSignal?.throwIfAborted?.();
+  return AbortSignal.timeout(RENEWAL_TIMEOUT_MS);
+}
+
+/**
+ * A renewal that was sent but whose answer never arrived may have rotated the refresh token at the provider: sending
+ * the stored one again could spend it a second time. Such an error is never retried automatically (`noRetry`).
+ */
+/**
+ * Refresh tokens whose renewal was sent without an answer, per store: this process never sends one of them again.
+ * The mark lapses by itself once the store holds a different token (Steak Pi renewed it, or a new sign-in).
+ */
+const uncertainRenewals = new Set();
+const renewalKey = (file, refresh) => `${file}\u0000${createHash("sha256").update(String(refresh)).digest("hex")}`;
+export function markRenewalUncertain(file, refresh) { uncertainRenewals.add(renewalKey(file, refresh)); }
+export function renewalUncertain(file, refresh) { return uncertainRenewals.has(renewalKey(file, refresh)); }
+
+/**
+ * One renewal per stored refresh token in this process, whatever the lock does: a caller that finds the same token
+ * already being renewed waits for that renewal's outcome instead of sending the token a second time.
+ */
+const renewalsInFlight = new Map();
+/**
+ * Waits (at most `timeoutMs`) for every renewal this process has in flight, so exiting never cuts off an exchange the
+ * provider may already have applied: the rotated token is saved first.
+ */
+export function renewalsPending() {
+  return renewalsInFlight.size > 0;
+}
+
+export async function settleRenewals(timeoutMs = RENEWAL_TIMEOUT_MS) {
+  if (renewalsInFlight.size === 0) return;
+  let timer;
+  await Promise.race([
+    Promise.allSettled([...renewalsInFlight.values()]),
+    new Promise((r) => { timer = setTimeout(r, timeoutMs); timer.unref?.(); }),
+  ]);
+  clearTimeout(timer);
+}
+
+export function renewalInFlight(file, refresh) {
+  return renewalsInFlight.get(renewalKey(file, refresh)) || null;
+}
+export function renewOnce(file, refresh, fn) {
+  const key = renewalKey(file, refresh);
+  const running = renewalsInFlight.get(key);
+  if (running) return running;
+  const flight = Promise.resolve().then(fn).finally(() => renewalsInFlight.delete(key));
+  renewalsInFlight.set(key, flight);
+  return flight;
+}
+
+/**
+ * Saves a completed renewal. If saving fails (no disk space, the lock lost, the store changed), the provider has
+ * already rotated the token: the old one is spent and the new one is gone, so the old one is marked and the failure
+ * is reported as uncertain, never repeated.
+ */
+export function commitRenewal(file, oldRefresh, what, save) {
+  try {
+    save();
+  } catch (err) {
+    markRenewalUncertain(file, oldRefresh);
+    throw uncertainRenewalError(what, err);
+  }
+}
+
+export function uncertainRenewalError(what, cause) {
+  return Object.assign(new Error(`${what} renewal was interrupted and may have taken effect; if requests keep failing, sign in again`, { cause }), { noRetry: true });
+}
+
+/** Connection failures that happen before a request leaves this machine: repeating such a renewal is safe. */
+const NOT_SENT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "UND_ERR_CONNECT_TIMEOUT"]);
+
+function connectFailure(e) {
+  if (!e || typeof e !== "object") return false;
+  // Several addresses tried (an AggregateError): its own code says nothing; every attempt must have failed to connect.
+  if (Array.isArray(e.errors) && e.errors.length > 0) return e.errors.every(connectFailure);
+  if (typeof e.code === "string" && NOT_SENT_CODES.has(e.code)) return true;
+  return e.code === "ETIMEDOUT" && e.syscall === "connect"; // the connection was never made
+}
+
+function neverSent(err) {
+  for (let e = err, i = 0; e && i < 4; e = e.cause, i++) {
+    if (connectFailure(e)) return true;
+  }
+  return false;
+}
+
+/**
+ * POST a token renewal and read its whole answer. A failure after the request may have been sent (reset, timeout, a
+ * body cut short) is an uncertain renewal: see uncertainRenewalError.
+ */
+export async function postRenewal(fetchImpl, url, init, what) {
+  let res;
+  try {
+    res = await fetchImpl(url, init);
+  } catch (err) {
+    if (neverSent(err)) throw err;
+    throw uncertainRenewalError(what, err);
+  }
+  let text;
+  try { text = await res.text(); } catch (err) { throw uncertainRenewalError(what, err); }
+  return { res, text };
+}
+
+async function requestToken(body, fetchImpl, signal, { renewal = false } = {}) {
+  const init = {
     method: "POST",
     headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
     body,
     signal,
-  });
-  const text = await res.text().catch(() => "");
+  };
+  let res;
+  let text;
+  if (renewal) {
+    ({ res, text } = await postRenewal(fetchImpl, TOKEN_URL, init, "ChatGPT sign-in"));
+    if (res.status >= 500) throw uncertainRenewalError("ChatGPT sign-in", new Error(`token server answered ${res.status}`));
+  } else {
+    res = await fetchImpl(TOKEN_URL, init);
+    text = await res.text().catch(() => "");
+  }
   if (!res.ok) {
     let code = "";
     try { code = JSON.parse(text)?.error || ""; } catch { /* not JSON */ }
+    code = oauthErrorCode(code); // a known code, never an echoed value
     const err = new Error(`ChatGPT token request failed (${res.status}${code ? ` ${code}` : ""})`);
     err.status = res.status;
     err.code = code;
@@ -158,6 +413,8 @@ async function requestToken(body, fetchImpl, signal) {
     const data = JSON.parse(text);
     if (data && typeof data === "object") return data;
   } catch { /* fall through */ }
+  // A 200 that cannot be read may still have rotated the token.
+  if (renewal) throw uncertainRenewalError("ChatGPT sign-in", new Error("token response is not a JSON object"));
   throw new Error("ChatGPT token response is not a JSON object");
 }
 
@@ -191,28 +448,50 @@ export async function chatGptAccessToken({ env = process.env, now = Date.now, fe
   const current = readChatGptCredential(env);
   if (!current) return "";
   if (fresh(current)) return current.access;
-  return withAuthLock(env, async (file) => {
+  let real = authFile(env);
+  try { real = realpathSync(real); } catch { /* as given */ }
+  const flight = typeof current.refresh === "string" ? renewalInFlight(real, current.refresh) : null;
+  if (flight) return flight;
+  return withAuthLock(env, async (file, { owned } = {}) => {
     const store = readStore(file);
     const entry = store.openai;
     if (!entry || entry.type !== "oauth") return "";
     if (fresh(entry)) return entry.access; // the other tool renewed it while we waited
+    if (typeof owned === "function" && !owned()) throw new Error("ChatGPT sign-in lock could not be held; try again");
     if (typeof entry.refresh !== "string" || !entry.refresh || typeof entry.clientId !== "string" || !entry.clientId) {
       throw new Error(`ChatGPT sign-in expired and has no refresh token: ${CHATGPT_LOGIN_HINT}`);
     }
+    if (renewalUncertain(file, entry.refresh)) {
+      throw uncertainRenewalError("An earlier ChatGPT sign-in", new Error("this refresh token was already sent once without an answer"));
+    }
+    return renewOnce(file, entry.refresh, async () => {
     let token;
+    let next;
     try {
       token = await requestToken(new URLSearchParams({
         grant_type: "refresh_token", client_id: entry.clientId, refresh_token: entry.refresh, resource: RESOURCE,
-      }), fetchImpl, signal);
+      }), fetchImpl, renewalSignal(signal), { renewal: true });
+      try {
+        next = credentialFrom(token, entry.clientId, now());
+      } catch (err) {
+        // A 200 whose tokens cannot be used may still have rotated the stored one.
+        throw uncertainRenewalError("ChatGPT sign-in", err);
+      }
     } catch (err) {
+      if (err?.noRetry) {
+        markRenewalUncertain(file, entry.refresh);
+        throw err;
+      }
       if (err.status === 400 || err.status === 401) {
         throw new Error(`ChatGPT sign-in expired and OpenAI refused to renew it (${err.code || err.status}): ${CHATGPT_LOGIN_HINT}`);
       }
-      throw new Error(`ChatGPT sign-in could not be renewed: ${err.message}`);
+      throw new Error(`ChatGPT sign-in could not be renewed: ${err.message}`, { cause: err });
     }
-    const next = credentialFrom(token, entry.clientId, now());
-    writeStoreAtomic(file, { ...store, openai: next });
+    commitRenewal(file, entry.refresh, "ChatGPT sign-in", () => {
+      writeStoreIfOwned(file, { ...readStore(file), openai: next }, owned, (cur) => cur.openai?.refresh === entry.refresh);
+    });
     return next.access;
+    });
   });
 }
 
@@ -293,7 +572,7 @@ export async function loginChatGpt({ env = process.env, configDir, notify, fetch
     }), fetchImpl, signal);
     if (typeof token.id_token !== "string" || !token.id_token.trim()) throw new Error("ChatGPT token response has no id_token");
     const credential = credentialFrom(token, clientId);
-    await withAuthLock(env, async (file) => writeStoreAtomic(file, { ...readStore(file), openai: credential }));
+    await withAuthLock(env, async (file, { owned } = {}) => writeStoreIfOwned(file, { ...readStore(file), openai: credential }, owned));
     return { scopes: credential.scopes };
   } finally {
     clearTimeout(timer);

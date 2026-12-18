@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { redactSecrets } from "./errors.js";
+import { isTransientNetworkError, redactSecrets } from "./errors.js";
 import { BASH_TOOL, buildSystemPrompt, buildWorkspaceHeader } from "./prompt.js";
 import { runBashBatch, runBashTool } from "./tool-bash.js";
 import { TranscriptStore, estimateTokens } from "./transcript.js";
@@ -96,6 +96,32 @@ function isAbortError(_err, signal) {
 
 /** Retries a host may take after provider errors without spending turns; past it they count, so a turn always ends. */
 const MAX_FREE_RECOVERIES = 16;
+
+/**
+ * Waits before asking again after a lost connection (DNS failure, reset, unreachable network) that came before any
+ * output: about ten minutes in all, so an outage like the 3.5-minute DNS loss seen on 2026-12-17 does not end the turn
+ * and leave the session idle until someone types "resume". A stop (Esc / abort) ends the wait at once.
+ */
+export const DEFAULT_NETWORK_RETRY_DELAYS_MS = Object.freeze([
+  2_000, 5_000, 10_000, 20_000, 30_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000,
+]);
+
+function networkRetryDelays(networkRetry, { env }) {
+  if (networkRetry === false || /^(?:0|false|off|no)$/i.test(String(env?.GAUSS_NETWORK_RETRY ?? "").trim())) return [];
+  if (networkRetry && typeof networkRetry === "object" && Array.isArray(networkRetry.delaysMs)) {
+    return networkRetry.delaysMs.map(Number).filter((ms) => Number.isFinite(ms) && ms >= 0).slice(0, 20);
+  }
+  return [...DEFAULT_NETWORK_RETRY_DELAYS_MS];
+}
+
+function sleepUnlessAborted(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
+    const onAbort = () => { clearTimeout(timer); resolve(false); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(true); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 async function runPool(items, concurrency, fn) {
   const results = new Array(items.length);
@@ -220,6 +246,7 @@ export class GaussAgent {
     transformContext = null,
     resolveTurn = null,
     onProviderError = null,
+    networkRetry,
     finishGuard,
     getTodos = null,
   }) {
@@ -273,6 +300,10 @@ export class GaussAgent {
     this.transformContext = transformContext;
     this.resolveTurn = resolveTurn;
     this.onProviderError = onProviderError;
+    // `networkRetry: false | true | { delaysMs }`; GAUSS_NETWORK_RETRY=0 opts out. Left unset, a host that routes failures
+    // itself (an `onProviderError` set now or later, as Carl does per turn) keeps deciding, and Gauss does not wait first.
+    this.networkRetryDelaysMs = networkRetryDelays(networkRetry, { env });
+    this.networkRetryExplicit = networkRetry !== undefined;
     // Finish guard: on by default; `finishGuard: false | { enabled, maxPushes, message }`,
     // `getTodos()` (or `finishGuard.getTodos`) as the host todo source, GAUSS_FINISH_GUARD=0 opts out.
     this.finishGuard = finishGuardSettings(finishGuard, env);
@@ -280,6 +311,7 @@ export class GaussAgent {
       : (finishGuard && typeof finishGuard === "object" && typeof finishGuard.getTodos === "function" ? finishGuard.getTodos : null);
     this.finishGuardPushes = 0;
     this._finishTodos = []; // the plan as last seen: it outlives a prompt ("continue") and, in meta.json, the process
+    this.credentialKind = ""; // the kind of credential this conversation's provider requests use (see the openai provider)
 
     if (this.persistSession && !this.lazyPersist) {
       mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
@@ -346,7 +378,15 @@ export class GaussAgent {
       if (meta.lastContextTokens) this.lastContextTokens = Number(meta.lastContextTokens);
       if (meta.lastCachedPct) this.lastCachedPct = Number(meta.lastCachedPct);
       if (meta.lastError && typeof meta.lastError === "object") this.lastError = meta.lastError;
+      // The kind of credential the conversation used (never the credential itself): a resumed session keeps it.
+      if (typeof meta.credentialKind === "string" && /^(?:key|chatgpt|codex|legacy|unbound)$/.test(meta.credentialKind)) {
+        this.credentialKind = meta.credentialKind === "unbound" ? "" : meta.credentialKind;
+      }
     }
+    // A conversation recorded before credential kinds were kept (Gauss 0.11.9 and earlier: no field at all) never
+    // moves to a sign-in it could not have used then: it is "legacy" until a request picks a kind the old rules allowed.
+    // This version always writes the field ("unbound" until a kind is chosen), so its own sessions are never legacy.
+    if (typeof meta?.credentialKind !== "string" && ok && this.transcript.messages.length > 0) this.credentialKind = "legacy";
     this._finishTodos = (ok && normalizeTodos(meta?.todos)) || [];
     if (ok) this.transcript.repairToolPairs();
     return ok;
@@ -368,6 +408,7 @@ export class GaussAgent {
       lastContextTokens: this.lastContextTokens,
       lastCachedPct: this.lastCachedPct,
       ...(this.lastError ? { lastError: this.lastError } : {}),
+      credentialKind: /^(?:key|chatgpt|codex|legacy)$/.test(this.credentialKind || "") ? this.credentialKind : "unbound",
       ...(openTodos(this._finishTodos).length > 0 ? { todos: this._finishTodos } : {}),
     });
   }
@@ -616,6 +657,8 @@ export class GaussAgent {
   }
 
   async clearSession() {
+    // A reply still on its way would land in the cleared conversation (and bind it): finish or stop the turn first.
+    if (this.busy) throw new Error("A turn is still running: stop it or wait before clearing the session.");
     const hadDiskSession = this.persistSession
       && (!this.lazyPersist || this.transcript.messages.length > 0 || existsSync(this.transcript.file) || existsSync(this.metaFile));
     this.transcript.messages = [];
@@ -630,6 +673,7 @@ export class GaussAgent {
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
     this._finishTodos = [];
+    this.credentialKind = "";
     this.lastError = null;
     if (hadDiskSession) {
       this._saveTranscript({ good: true });
@@ -642,6 +686,8 @@ export class GaussAgent {
 
   /** Start a fresh session, preserving the previous session's files on disk when persisted. */
   async newSession(sessionId = newSessionId()) {
+    // A reply still on its way would land in the new conversation (and bind it): finish or stop the turn first.
+    if (this.busy) throw new Error("A turn is still running: stop it or wait before starting a new session.");
     if (!isValidSessionId(sessionId)) throw new Error(`Invalid session ID: ${sessionId}`);
     const nextDir = resolveSessionDir(sessionId, this.env);
     if (this.persistSession && (existsSync(join(nextDir, "transcript.json")) || existsSync(join(nextDir, "transcript.last_good.json")))) {
@@ -674,6 +720,7 @@ export class GaussAgent {
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
     this._finishTodos = [];
+    this.credentialKind = "";
     this.lastError = null;
     this.startedAt = Date.now();
     if (this.persistSession && !this.lazyPersist) {
@@ -685,6 +732,7 @@ export class GaussAgent {
 
   /** Switch this agent to an existing persisted session on disk, preserving the current one. */
   async switchSession(sessionId) {
+    if (this.busy) return { ok: false, reason: "a turn is still running: stop it or wait before switching sessions" };
     if (!this.persistSession) return { ok: false, reason: "session persistence is disabled (--no-session)" };
     if (!isValidSessionId(sessionId)) return { ok: false, reason: `invalid session id: ${sessionId}` };
     const targetDir = resolveSessionDir(sessionId, this.env);
@@ -714,13 +762,28 @@ export class GaussAgent {
     this.steeredQueue = [];
     this.finishGuardPushes = 0;
     this._finishTodos = [];
+    this.credentialKind = "";
     this.lastError = null;
     this.startedAt = Date.now();
     const loaded = this.loadSession();
     return { ok: true, loaded, sessionId: this.sessionId, messages: this.transcript.messages.length, meta: readJsonSafe(this.metaFile, null) };
   }
 
-  async runTurn(userText, { signal, images = [] } = {}) {
+  /** True while a turn is running: the conversation cannot be switched under it. */
+  get busy() {
+    return (this._activeTurns || 0) > 0;
+  }
+
+  async runTurn(userText, opts = {}) {
+    this._activeTurns = (this._activeTurns || 0) + 1;
+    try {
+      return await this._runTurn(userText, opts);
+    } finally {
+      this._activeTurns -= 1;
+    }
+  }
+
+  async _runTurn(userText, { signal, images = [] } = {}) {
     const turnStart = Date.now();
     const isFirstTurn = this.transcript.messages.length === 0;
 
@@ -816,18 +879,26 @@ export class GaussAgent {
     let lastStopReason = "end_turn";
     let answered = false;
     let recoveries = 0;
+    let networkRetries = 0;
 
     // A push nobody answered (stopped, or its request failed) must not reach the next prompt as an order to keep working.
     const dropGuardNote = () => {
       if (!guardNote) return;
       this.pendingNotes = this.pendingNotes.filter((note) => note !== guardNote);
-      const last = this.transcript.messages.at(-1);
-      if (last?.role !== "user" || !Array.isArray(last.content)) return;
-      const kept = last.content
-        .map((p) => (p?.type === "text" && String(p.text).includes(guardNote) ? { ...p, text: p.text.replace(guardNote, () => "").trim() } : p))
-        .filter((p) => p?.type !== "text" || p.text);
-      if (kept.length > 0) last.content = kept;
-      else this.transcript.messages.pop();
+      // The push sits in a user message after the last reply; a message steered in later may follow it.
+      const msgs = this.transcript.messages;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (m?.role === "assistant") break;
+        if (m?.role !== "user" || !Array.isArray(m.content)) continue;
+        if (!m.content.some((p) => p?.type === "text" && String(p.text).includes(guardNote))) continue;
+        const kept = m.content
+          .map((p) => (p?.type === "text" && String(p.text).includes(guardNote) ? { ...p, text: p.text.replace(guardNote, () => "").trim() } : p))
+          .filter((p) => p?.type !== "text" || p.text);
+        if (kept.length > 0) m.content = kept;
+        else msgs.splice(i, 1);
+        break;
+      }
     };
     // A stopped turn that got no reply leaves no trace, so the next prompt never carries out the cancelled request; any
     // other ending only needs its tool calls paired. The message is found by identity (or its timestamp, once an adopted
@@ -1023,6 +1094,7 @@ export class GaussAgent {
         });
 
         let response;
+        let streamed = false;
         try {
           response = await stepProvider.complete({
             systemPrompt: stepSystemPrompt,
@@ -1034,7 +1106,23 @@ export class GaussAgent {
             cwd: this.cwd,
             sessionId: this.sessionId,
             signal: activeSignal,
-            onDelta: (delta) => this.onEvent({ type: "delta", ...delta }),
+            // This conversation's own record ("new" until a kind is chosen): the provider never takes another
+            // conversation's binding for it, even one with the same session id.
+            credentialKind: this.credentialKind || "new",
+            // Recorded before the request goes out, so a session that fails or stops mid-turn keeps its kind too.
+            onCredentialKind: (kind) => {
+              // Another turn of this conversation may have chosen first (overlapping runTurn calls): then this request
+              // is refused before anything is sent, never continued on another kind.
+              const have = this.credentialKind;
+              if (/^(?:key|chatgpt|codex)$/.test(have || "") && have !== kind) {
+                throw new Error(`This conversation already uses its ${have === "key" ? "API key" : have === "chatgpt" ? "ChatGPT sign-in" : "Codex sign-in"}; it is not continued on another kind of credential.`);
+              }
+              if (kind && kind !== have) {
+                this.credentialKind = kind;
+                this.saveMeta();
+              }
+            },
+            onDelta: (delta) => { streamed = true; this.onEvent({ type: "delta", ...delta }); },
             onNotice: (text) => this.onEvent({ type: "notice", text }),
           });
         } catch (err) {
@@ -1044,6 +1132,30 @@ export class GaussAgent {
             this.saveMeta();
             if (signal?.aborted) throw err;
             return abortedResult();
+          }
+          // The connection was lost before anything arrived: wait and ask again instead of ending the turn.
+          // After output has streamed, a repeat would show it twice, so that failure goes on as before.
+          const netDelays = !this.networkRetryExplicit && typeof this.onProviderError === "function" ? [] : this.networkRetryDelaysMs;
+          // A reply whose connection dropped before any text arrived is asked again the same way: some error in the
+          // chain says the connection was lost and its cause is a transient network failure, and none is a refusal.
+          const chain = [];
+          for (let e = err, i = 0; e && typeof e === "object" && i < 6; e = e.cause, i++) chain.push(e);
+          const lostBeforeOutput = chain.some((e) => e.connectionLost === true && isTransientNetworkError(e.cause))
+            && !chain.some((e) => e.providerReply === true);
+          if (!streamed && networkRetries < netDelays.length && (isTransientNetworkError(err) || lostBeforeOutput)) {
+            const waitMs = netDelays[networkRetries];
+            networkRetries += 1;
+            const why = redactSecrets(String(err?.message || err?.code || err)).split("\n")[0].slice(0, 160);
+            this.onEvent({
+              type: "notice",
+              text: `Network error (${why}); trying again in ${Math.round(waitMs / 1000)}s (${networkRetries}/${netDelays.length}).`,
+            });
+            await sleepUnlessAborted(waitMs, activeSignal);
+            // What the operator said during the wait goes out with the repeated call; the request is then no longer
+            // only the finish guard's, so an earlier reply can no longer stand in for it.
+            if (drainSteered() > 0) guardReply = null;
+            step -= 1; // a call that never reached the model is not a turn; a stop during the wait settles at the loop head
+            continue;
           }
           // Allow host router (e.g. Carl) to handle silent provider errors by switching to a fallback model mid-turn
           if (this.onProviderError) {
@@ -1073,15 +1185,17 @@ export class GaussAgent {
             }
           }
           // If the model corrupted transcript.json and the API rejected it, roll back cleanly once
-          if (this.persistSession && this.transcript.editPending && this.transcript.rollbackToLastGood()) {
+          if (!err?.noRetry && this.persistSession && this.transcript.editPending && this.transcript.rollbackToLastGood()) {
             this.pendingNotes.push(`[harness] API rejected your edited transcript.json (${err.message}); rolled back to last good state.`);
             this.onEvent({ type: "transcript_rollback", error: err.message });
             step -= 1; // the rejected call was not a turn either
             continue;
           }
           // Only the guard asked for this call, and the model had already answered: that reply stands, as without the guard.
-          if (guardReply) {
+          // ...unless the operator has said something since: then that reply answers nothing they are waiting for.
+          if (guardReply && this.steeredQueue.length === 0) {
             settleTranscript();
+            this.turnState = "final";
             this._saveTranscript({ good: true });
             this.saveMeta();
             this.onEvent({ type: "notice", text: `The finish guard's follow-up request failed (${String(err?.message || err).slice(0, 200)}); the reply before it stands.` });
@@ -1091,6 +1205,8 @@ export class GaussAgent {
         }
 
         this.transcript.markAccepted();
+        networkRetries = 0; // each outage gets the whole wait again
+        if (typeof response.credentialKind === "string" && response.credentialKind) this.credentialKind = response.credentialKind;
         this._adoptContextWindow(response.usage?.contextWindow || stepProvider?.contextWindow, {
           providerName: lastProvider,
           model: lastModel,

@@ -19,6 +19,7 @@ ChatGPT sign-in opens an OpenAI authorization page and uses a local callback. Ga
 
 - Direct API providers can use the environment variable you configure (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `--api-key-env`).
 - Without an API key, OpenAI Responses can use the ChatGPT sign-in shared with Steak Pi. The `openai` entry in `~/.pi/agent/auth.json` (or `PI_CODING_AGENT_DIR`) holds the tokens. Removing that entry signs both tools out. Gauss can store a device identifier in `~/.config/gauss/device.json` until you remove it.
+- With neither an API key nor that sign-in, OpenAI Responses requests to the default endpoint use the Codex sign-in Steak Pi keeps (the `openai-codex` entry of the same `auth.json`, or of the agent folder a local provider-account router names for `codex`) and go to the ChatGPT Codex backend (`chatgpt.com/backend-api/codex/responses`). A token about to expire is renewed under Steak Pi's lock and the rotated tokens are written back to that file. The token is never sent to a custom `--base-url`.
 - The `claude-code` and `agy` compatibility shims delegate authentication to the official `claude` and `agy` CLIs and **never read, copy, or store** their credential files.
 
 ## Local files and retention

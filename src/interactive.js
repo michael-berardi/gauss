@@ -1,5 +1,6 @@
 import { GaussAgent } from "./agent.js";
 import { createLazyToolset } from "./lazy-tools.js";
+import { USAP_DISPATCH_HINT } from "./usap.js";
 import { randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -33,6 +34,12 @@ function openBrowser(url) {
 function providerFamily(name) {
   const key = String(name || "").toLowerCase();
   return { "openai-codex": "openai", "openai-chat": "openai", "openai-compatible": "openai", claude: "claude-code", antigravity: "agy" }[key] || key;
+}
+
+/** The provider itself, aliases folded: unlike the family, Responses (`openai`) and Chat Completions stay apart. */
+function providerKind(name) {
+  const key = String(name || "").toLowerCase();
+  return { "openai-codex": "openai", "openai-compatible": "openai-chat", claude: "claude-code", antigravity: "agy" }[key] || key;
 }
 
 function copyToClipboard(text) {
@@ -203,9 +210,10 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     persistSession: agent.persistSession,
     preload: Boolean(opts.long),
     getWorkerDefaults: () => ({ provider: agent.provider?.name || "", cwd: agent.cwd, model: agent.model, effort: agent.effort }),
-    createWorkerAgent: async ({ cwd, provider: workerProviderName, model: workerModel, effort: workerEffort, tools: workerTools, maxTurns, persistSession, finishGuard, meter, onEvent: workerOnEvent }) => {
+    createWorkerAgent: async ({ cwd, provider: workerProviderName, model: workerModel, effort: workerEffort, tools: workerTools, systemPrompt, workspaceHeader, maxTurns, persistSession, finishGuard, meter, onEvent: workerOnEvent }) => {
       const targetProv = workerProviderName || agent.provider.name;
-      const ownEndpoint = providerFamily(targetProv) === providerFamily(opts.provider);
+      // Only the session's exact provider inherits its endpoint and key (a Responses worker never gets a Chat gateway's).
+      const ownEndpoint = providerKind(targetProv) === providerKind(opts.provider);
       const targetModel = workerModel || agent.model;
       const targetEffort = workerEffort !== undefined ? workerEffort : (providerFamily(targetProv) === providerFamily(agent.provider.name) ? agent.effort : "");
       const workerProvider = createProvider(targetProv, {
@@ -223,6 +231,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         effort: targetEffort,
         cwd,
         tools: workerTools,
+        systemPrompt,
+        workspaceHeader,
         maxTurns,
         bashTimeoutS: agent.bashTimeoutS,
         maxOutputChars: agent.maxOutputChars,
@@ -240,7 +250,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     onAutoActivate: () => {
       if (Array.isArray(agent.pendingNotes)) {
         agent.pendingNotes.push(
-          "[gauss] Loaded tools: todo, usap_subagents, usap_hub. Always prefer usap_subagents (and usap_hub) for parallel/delegated subagents instead of spawning raw CLI subagents via bash.",
+          `[gauss] Loaded tools: todo, usap_subagents, usap_hub. Always prefer usap_subagents (and usap_hub) for parallel/delegated subagents instead of spawning raw CLI subagents via bash. ${USAP_DISPATCH_HINT}`,
         );
       }
     },
@@ -319,6 +329,10 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         return;
       }
       case "/new": {
+        if (agent.busy) {
+          tui.note("a turn is still running: stop it (Esc) or wait, then /new", "warning");
+          return;
+        }
         await lazyTools?.resetSession?.({ clearTodo: !agent.persistSession, resetLoaded: true });
         const nextId = await agent.newSession();
         snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
@@ -479,6 +493,10 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         return;
       }
       case "/clear":
+        if (agent.busy) {
+          tui.note("a turn is still running: stop it (Esc) or wait, then /clear", "warning");
+          return;
+        }
         await lazyTools?.resetSession?.({ clearTodo: true });
         await agent.clearSession();
         tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
@@ -655,11 +673,13 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
             tui.note("No models found for your sign-ins. Use /login or enter /model <provider> <model> [effort] manually.", "warning");
             return;
           }
-          const current = choices.findIndex((c) => c.provider === providerFamily(agent.provider.name) && c.id === agent.model);
+          // "Current" means this exact provider (Responses and Chat Completions are different routes) and model.
+          const isCurrent = (c) => providerKind(c.provider) === providerKind(agent.provider.name) && c.id === agent.model;
+          const current = choices.findIndex(isCurrent);
           const picked = await tui.pick({
             title: "Select model",
             initial: current >= 0 ? current : 0,
-            items: choices.map((c) => ({ label: c.name, detail: `${c.provider} · ${c.id}${c.provider === providerFamily(agent.provider.name) && c.id === agent.model ? " · current" : ""}`, value: c })),
+            items: choices.map((c) => ({ label: c.name, detail: `${c.provider} · ${c.id}${isCurrent(c) ? " · current" : ""}`, value: c })),
           });
           if (!picked) return;
           let effort = agent.effort;
@@ -706,12 +726,41 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
     }
     const list = [];
     try {
-      if (readChatGptCredential(env)) {
+      // Sign-in models are served at OpenAI's own endpoint: a session whose openai route points at a custom endpoint
+      // would send them there instead, so they are not offered.
+      const defaultBase = (u) => !u || String(u).trim().replace(/\/+$/, "").toLowerCase() === "https://api.openai.com/v1";
+      const openaiAtCustomEndpoint = providerKind(opts.provider) === "openai" && !defaultBase(opts.baseUrl);
+      // A session already bound to one sign-in is offered only that sign-in's models (the other one would not serve it).
+      // The session's recorded kind (restored on resume) wins over what the environment offers now.
+      const { sessionCredentialKind } = await import("./providers/openai.js");
+      const boundKind = /^(?:key|chatgpt|codex|legacy)$/.test(agent.credentialKind || "") ? agent.credentialKind : sessionCredentialKind(agent.sessionId);
+      const keyOnRoute = Boolean(env[(providerKind(opts.provider) === "openai" && opts.apiKeyEnv) || "OPENAI_API_KEY"]);
+      if (openaiAtCustomEndpoint || boundKind === "key") {
+        /* the session's own endpoint or key governs the openai route */
+      } else if ((boundKind === "" || boundKind === "legacy") && keyOnRoute) {
+        /* an API key takes precedence on this route: sign-in models would go to the paid API */
+      } else if (boundKind !== "codex" && readChatGptCredential(env)) {
         try {
           for (const m of await listChatGptModels({ env })) list.push({ provider: "openai", ...m });
         } catch (err) {
           if (!exiting) tui.note(`ChatGPT models unavailable: ${describeError(err)}`, "warning");
         }
+      } else {
+        // A Codex sign-in (kept by Steak Pi) also serves the openai route: offer the models the shared catalogue lists
+        // for it, and the current model.
+        try {
+          const { codexCatalogModels, hasCodexSignIn } = await import("./providers/codex-auth.js");
+          // An API key wins over the sign-in on this route: then these models would go to the paid API instead.
+          const keyEnv = (providerKind(opts.provider) === "openai" && opts.apiKeyEnv) || "OPENAI_API_KEY";
+          if ((boundKind === "codex" || (!env[keyEnv] && !boundKind)) && await hasCodexSignIn({ env })) {
+            for (const m of codexCatalogModels(env)) list.push({ provider: "openai", ...m });
+            // The current model counts only on the Responses route at its default endpoint, where the Codex sign-in serves it.
+            if (agent.model && providerKind(agent.provider.name) === "openai" && defaultBase(opts.baseUrl)
+              && !list.some((m) => m.provider === "openai" && m.id === agent.model)) {
+              list.push({ provider: "openai", id: agent.model, name: agent.model, efforts: [], defaultEffort: null });
+            }
+          }
+        } catch { /* no usable Codex sign-in */ }
       }
       if (!exiting) {
         try {
@@ -761,7 +810,9 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
 
   async function switchModel(newProv, newModel, newEffort) {
         // The configured endpoint and key belong to the configured provider: another one must not get them.
-        const own = providerFamily(newProv) === providerFamily(opts.provider);
+        // The configured endpoint and key belong to that exact provider: a Responses model picked from a sign-in's
+        // list never inherits a Chat Completions gateway, nor the other way round.
+        const own = providerKind(newProv) === providerKind(opts.provider);
         const next = createProvider(newProv, {
           cwd: agent.cwd,
           model: newModel,
@@ -852,7 +903,24 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           exit();
           return;
         }
-        if (head.startsWith("/")) break; // slash commands run once the active turn settles
+        // Commands that would discard the conversation are refused now, not run later on a conversation that has moved on.
+        if (/^\/(?:clear|new)\b/.test(lower)) {
+          tui.queue.shift();
+          tui.note(`a turn is still running: stop it (Esc) or wait, then ${lower.split(/\s+/)[0]}`, "warning");
+          continue;
+        }
+        if (head.startsWith("/")) {
+          // Slash commands run once the active turn settles, but one that would discard the conversation is refused
+          // now wherever it sits in the queue.
+          for (let i = tui.queue.length - 1; i >= 1; i--) {
+            const cmd = tui.queue[i].trim().toLowerCase();
+            if (/^\/(?:clear|new)\b/.test(cmd)) {
+              tui.queue.splice(i, 1);
+              tui.note(`a turn is still running: stop it (Esc) or wait, then ${cmd.split(/\s+/)[0]}`, "warning");
+            }
+          }
+          break;
+        }
         tui.queue.shift();
         ui?.user(head);
         tui.user(head);

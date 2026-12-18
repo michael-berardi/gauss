@@ -111,7 +111,11 @@ export function createClaudeCodeProvider({
   let relay = null;
   let relayStarting = null;
   let tempDir = "";
+  let callChain = Promise.resolve();
+  let inFlight = 0; // requests submitted and not yet finished
+  let closeGeneration = 0; // bumped by close(): requests queued before it never run
   let initialUserPrefix = null;
+  let prefixLogin = null; // the login the captured prefix (and a warmed worker) belongs to
   let warmed = null;
   let warmTimer = null;
   let lastConfigKey = "";
@@ -135,8 +139,12 @@ export function createClaudeCodeProvider({
 
   async function ensureRelay() {
     if (!relay) {
+      const generation = closeGeneration;
       relayStarting ??= startRelay().finally(() => { relayStarting = null; });
-      relay = await relayStarting;
+      const started = await relayStarting;
+      // close() ran while it started: close() shuts that relay down; this request must not use it.
+      if (generation !== closeGeneration) throw new Error("Claude Code provider was closed while this request waited");
+      relay = started;
     }
     if (!tempDir) {
       const baseTmp = tmpRoot || tmpdir();
@@ -269,10 +277,14 @@ export function createClaudeCodeProvider({
     // Writing to a CLI that has already gone raises EPIPE here; its exit is what fails the turn.
     child.stdin?.on("error", () => {});
 
+    // The routed account this worker runs on: its usage and refusals belong to it, whatever is selected later.
+    const launchedAccountId = activeConfigDir === undefined ? accounts.current?.id : undefined;
+
     return {
       child,
       rl,
       listeners,
+      accountId: launchedAccountId,
       get stderr() { return stderr; },
       get exited() { return exited; },
       get exitCode() { return exitCode; },
@@ -286,6 +298,27 @@ export function createClaudeCodeProvider({
         killGroup(child);
       },
     };
+  }
+
+  /** Waits for the previous call to finish, or rejects as soon as this call is stopped. */
+  function waitTurn(previous, signal) {
+    if (!signal) return previous.then(() => {}, () => {});
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new Error("Turn aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      previous.then(() => {}, () => {}).then(() => { signal.removeEventListener("abort", onAbort); resolve(); });
+    });
+  }
+
+  /** A login's native instructions belong to that login: after any switch, they are captured again. */
+  function dropPrefixOfOtherLogin() {
+    const login = activeConfigDir ?? accounts.current?.configDir ?? accounts.current?.id ?? "";
+    if (prefixLogin !== null && prefixLogin !== login) {
+      discardWarmed();
+      initialUserPrefix = null;
+    }
+    prefixLogin = login;
   }
 
   /**
@@ -313,7 +346,8 @@ export function createClaudeCodeProvider({
     name: "claude-code",
 
     prewarm({ model, effort, systemPrompt, tools }) {
-      if (closed || !relay || !tempDir) return;
+      // A worker for the next conversation is never prepared while a request runs: it shares that request's files.
+      if (closed || !relay || !tempDir || inFlight > 0) return;
       const key = configKey({ model, effort, systemPrompt, tools });
       if (warmed && !warmed.exited && lastConfigKey === key) return;
       discardWarmed();
@@ -339,11 +373,39 @@ export function createClaudeCodeProvider({
     /** The window of the model last asked for, once the CLI has reported it. */
     get contextWindow() { return contextWindows.get(lastModel) || 0; },
 
+    /**
+     * One request at a time per provider: the login, the warmed worker, the prompt prefix and the relay are this
+     * provider's shared state, so an overlapping call waits for the one before it (or for its own stop) instead of
+     * changing them under it.
+     */
     async complete(req) {
+      // What the caller asked for is fixed now, not when the call's turn comes: the logins it names, and whether the
+      // provider is still open.
+      const dirs = typeof configDirs === "function" ? configDirs() : Array.isArray(configDirs) ? configDirs : null;
+      const explicitDirs = Array.isArray(dirs) ? [...dirs] : null;
+      const generation = closeGeneration;
+      const before = callChain;
+      let release;
+      callChain = new Promise((r) => { release = r; });
+      inFlight += 1;
+      try {
+        await waitTurn(before, req.signal);
+        if (generation !== closeGeneration) throw new Error("Claude Code provider was closed while this request waited");
+        return await this._complete(req, explicitDirs, generation);
+      } finally {
+        inFlight -= 1;
+        before.then(release, release); // the next call starts only after both this one and the one before it
+      }
+    },
+
+    async _complete(req, explicitDirs, generation = closeGeneration) {
       checkClaudeOverrides(env);
-      const explicitDirs = typeof configDirs === "function" ? configDirs() : Array.isArray(configDirs) ? configDirs : null;
+      const stillOpen = () => {
+        if (generation !== closeGeneration) throw new Error("Claude Code provider was closed while this request waited");
+      };
       if (explicitDirs && explicitDirs.length > 0) {
         await ensureRelay();
+        stillOpen();
         const now = Date.now();
         const ordered = explicitDirs.filter((d) => (dirCooldowns.get(d) || 0) <= now);
         const candidates = ordered.length > 0 ? ordered : explicitDirs;
@@ -379,29 +441,57 @@ export function createClaudeCodeProvider({
         }
         throw lastErr;
       }
+      // Leaving explicit logins for the account router: the last explicit folder, and a worker or prefix made for it,
+      // must not carry on into routed requests.
+      if (activeConfigDir !== undefined) {
+        activeConfigDir = undefined;
+        discardWarmed();
+        initialUserPrefix = null;
+      }
       await Promise.all([ensureRelay(), accounts.ensure(req.model)]);
+      stillOpen(); // closed while a login was being chosen: nothing is sent
+      dropPrefixOfOtherLogin();
+      // The last reserve check of this login failed: it is made again, on the critical path, before anything is sent.
+      if (accounts.reserveUnverified) {
+        reserveMove = null;
+        const moved = await accounts.checkReserve(req.model);
+        if (moved) { pendingNotice = moved; discardWarmed(); initialUserPrefix = null; req.onNotice?.(moved); }
+        await accounts.ensure(req.model);
+        stillOpen();
+        dropPrefixOfOtherLogin();
+      }
       // The reserve check runs beside the request (never on the critical path); a move applies to the next request.
+      // Once a move away from the current login has started, requests wait for it: none goes out on the account it leaves.
       if (reserveMove) {
-        const settled = await Promise.race([reserveMove, Promise.resolve(PENDING)]);
+        const settled = accounts.moving ? await reserveMove : await Promise.race([reserveMove, Promise.resolve(PENDING)]);
         if (settled !== PENDING) {
           reserveMove = null;
-          if (settled instanceof Error) throw settled;
-          if (settled) { pendingNotice = settled; discardWarmed(); initialUserPrefix = null; req.onNotice?.(settled); }
+          // A failed move from an account that is no longer the current one (a later selection replaced it) is
+          // history, not a reason to refuse this request.
+          if (settled.error && (!accounts.current?.id || accounts.current.id === settled.fromId)) throw settled.error;
+          if (settled.value) { pendingNotice = settled.value; discardWarmed(); initialUserPrefix = null; req.onNotice?.(settled.value); }
+          if (settled.value || settled.error) { await accounts.ensure(req.model); dropPrefixOfOtherLogin(); } // resolve again after a move
         }
       }
-      if (!reserveMove) reserveMove = accounts.checkReserve(req.model).catch((err) => err);
+      if (!reserveMove) {
+        const fromId = accounts.current?.id;
+        reserveMove = accounts.checkReserve(req.model).then((value) => ({ value, fromId }), (error) => ({ error, fromId }));
+      }
       for (let attempt = 0; ; attempt++) {
         let wrote = false;
         const onDelta = (d) => { wrote = true; req.onDelta?.(d); };
+        const ranOn = accounts.current?.id;
         try {
           return await this._attempt({ ...req, onDelta });
         } catch (err) {
           if (req.signal?.aborted || wrote || attempt >= 3 || !accounts.enabled || !isAccountAuthError(err)) {
             const out = new Error(describeClaudeError(err), { cause: err });
             if (err?.status) out.status = err.status;
+            if (err?.connectionLost) out.connectionLost = true;
+            if (err?.providerReply) out.providerReply = true;
             throw out;
           }
-          pendingNotice = await accounts.moveAfterFailure(req.model, err);
+          pendingNotice = await accounts.moveAfterFailure(req.model, err, ranOn);
           discardWarmed();
           initialUserPrefix = null; // re-capture the new login's static prefix
           req.onNotice?.(pendingNotice);
@@ -494,7 +584,8 @@ export function createClaudeCodeProvider({
             if (worker.exited) setTimeout(done, 5);
           });
         }
-        accounts.report(worker.rateLimitInfo);
+        // Only a routed worker has a router account; its usage is never attributed by what is selected now.
+        if (worker.accountId) accounts.report(worker.rateLimitInfo, undefined, worker.accountId);
         if (worker.overageDetected && !allowCredits) {
           throw new Error(
             "Claude Code billing guard: account reported usage-credit overage (isUsingOverage=true). "
@@ -516,10 +607,17 @@ export function createClaudeCodeProvider({
 
     async close() {
       closed = true;
+      closeGeneration += 1;
       discardWarmed();
+      // A relay still starting is closed too, once it is up: nothing may keep listening after close().
+      const starting = relayStarting;
       if (relay) {
         await relay.close();
         relay = null;
+      }
+      if (starting) {
+        const late = await starting.catch(() => null);
+        if (late && late !== relay) await late.close().catch(() => {});
       }
       if (tempDir) {
         try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }

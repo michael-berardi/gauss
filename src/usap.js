@@ -17,6 +17,8 @@ import { headChars, headUtf8Bytes } from "./text.js";
 
 export const USAP_MAX_CONCURRENCY = 12;
 export const USAP_MAX_WORKER_TURNS = 128;
+/** Default per-worker turn budget when neither the task nor the run sets `maxTurns`. */
+export const USAP_DEFAULT_WORKER_TURNS = 48;
 const MAX_RETAINED_COMPLETED_RUNS = 24;
 const MAX_SUMMARY_BYTES = 7_500;
 const MAX_SINGLE_WORKER_BYTES = 6_800;
@@ -111,17 +113,21 @@ function parseStrictBoolean(value, name, fallback) {
   return value;
 }
 
+const SCOPE_HINT = "Give editors nonempty ownedPaths per task; otherwise workers are instructed to be read-only (not sandboxed).";
+export const USAP_DISPATCH_HINT = `${SCOPE_HINT} For routing and examples use usap_subagents({action:"help"}).`;
+const WAIT_MS_SCHEMA = Object.freeze({ type: "integer", description: "Alternative wait timeout in milliseconds (1..120000; timeout_s takes precedence)" });
+
 export const USAP_DISPATCH_SCHEMA = Object.freeze({
   name: "usap_subagents",
   description:
-    "Run independent subtasks in parallel with bounded headless worker agents (USAP). Always prefer usap_subagents over spawning raw CLI subagents via bash. Set background:true to continue working and poll via usap_hub. On MCP bridges that strip nested array objects, pass tasksJson as a JSON-encoded array string.",
+    "Run independent subtasks in parallel with bounded headless worker agents (USAP). Always prefer usap_subagents over spawning raw CLI subagents via bash. Set background:true to continue working and poll via usap_hub. On MCP bridges that strip nested array objects, pass tasksJson as a JSON-encoded array string. " + USAP_DISPATCH_HINT,
   parameters: {
     type: "object",
     properties: {
       goal: { type: "string", description: "Shared goal for this parallel worker group" },
       tasks: {
         type: "array",
-        description: "Independent tasks to run in parallel (objects with label & task, or non-empty task strings). If an MCP bridge strips nested array objects, pass tasksJson instead.",
+        description: "Independent tasks to run in parallel ({ label, task } objects). If an MCP bridge strips nested array objects, pass tasksJson instead.",
         items: {
           type: "object",
           properties: {
@@ -134,7 +140,7 @@ export const USAP_DISPATCH_SCHEMA = Object.freeze({
             ownedPaths: { type: "array", items: { type: "string" }, description: "Prompt-level paths this worker owns for edits (disjoint across parallel writers)" },
             readPaths: { type: "array", items: { type: "string" }, description: "Prompt-level read-only scope paths" },
             allowBash: { type: "boolean", description: "Allow bash tool (default true; cannot override run-level allowBash:false)" },
-            maxTurns: { type: "integer", description: `Optional max turns per worker (default 24, max ${USAP_MAX_WORKER_TURNS})` },
+            maxTurns: { type: "integer", description: `Optional max turns per worker (default ${USAP_DEFAULT_WORKER_TURNS}, max ${USAP_MAX_WORKER_TURNS})` },
           },
           required: ["label", "task"],
         },
@@ -152,18 +158,24 @@ export const USAP_DISPATCH_SCHEMA = Object.freeze({
         type: "string",
         description: "Alias for tasksJson",
       },
+      task: { type: "string", description: "Shorthand for a one-worker dispatch: a complete self-contained task brief (used when `tasks` is omitted)" },
+      prompt: { type: "string", description: "Alias for the one-worker `task` shorthand" },
+      label: { type: "string", description: "Worker label for the one-worker `task` shorthand (default \"worker\")" },
+      ownedPaths: { type: "array", items: { type: "string" }, description: "Owned edit paths for the one-worker `task` shorthand" },
+      readPaths: { type: "array", items: { type: "string" }, description: "Read-only scope paths for the one-worker `task` shorthand" },
       provider: { type: "string", description: `Optional run-level default provider override for all workers (${SUPPORTED_PROVIDERS.join(", ")})` },
       model: { type: "string", description: "Optional run-level default model ID for all workers (pass `provider` separately to target another provider)" },
       effort: { type: "string", description: "Optional run-level default thinking effort override for all workers" },
       cwd: { type: "string", description: "Optional run-level default working directory for all workers" },
       allowBash: { type: "boolean", description: "Optional run-level bash permission (default true; false disables bash for all workers)" },
-      maxTurns: { type: "integer", description: `Optional run-level default max turns per worker (default 24, max ${USAP_MAX_WORKER_TURNS})` },
+      maxTurns: { type: "integer", description: `Optional run-level default max turns per worker (default ${USAP_DEFAULT_WORKER_TURNS}, max ${USAP_MAX_WORKER_TURNS})` },
       background: { type: "boolean", description: "Return immediately with runId and poll via usap_hub (default false)" },
       maxConcurrency: { type: "integer", description: `Max parallel workers (default 4, max ${USAP_MAX_CONCURRENCY})` },
-      action: { type: "string", enum: ["list", "status", "wait", "cancel", "help"], description: "Optional hub action (prefer usap_hub directly)" },
-      op: { type: "string", enum: ["list", "status", "wait", "cancel", "help"], description: "Alias for hub action (prefer usap_hub directly)" },
+      action: { type: "string", description: "Optional hub action: list | status | wait | cancel | help (prefer usap_hub directly)" },
+      op: { type: "string", description: "Alias for hub action (prefer usap_hub directly)" },
       runId: { type: "string", description: "Target runId when forwarding a hub action" },
       timeout_s: { type: "integer", description: "Wait timeout in seconds when forwarding wait" },
+      timeoutMs: WAIT_MS_SCHEMA,
       worker: { type: "string", description: "Worker label or 1-based index when forwarding status" },
       offset: { type: "integer", description: "Optional UTF-8 byte offset for paginated single-worker retrieval" },
       compact: { type: "boolean", description: "Compact summary without worker outputs when forwarding status" },
@@ -178,12 +190,13 @@ export const USAP_HUB_SCHEMA = Object.freeze({
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["list", "status", "wait", "cancel", "help"], description: "Hub action" },
+      action: { type: "string", description: "Hub action: list | status | wait | cancel | help (common aliases such as stop, tail or routes are accepted)" },
       runId: { type: "string", description: "Target runId (for status, wait, cancel)" },
       worker: { type: "string", description: "Optional worker label or 1-based index to retrieve full output for a single worker (for status)" },
       offset: { type: "integer", description: "Optional UTF-8 byte offset for paginated single-worker output retrieval (default 0)" },
       compact: { type: "boolean", description: "Return compact status without worker output bodies (default false)" },
       timeout_s: { type: "integer", description: "Optional wait timeout in seconds (1..120, default 60)" },
+      timeoutMs: WAIT_MS_SCHEMA,
     },
     required: ["action"],
     additionalProperties: false,
@@ -199,6 +212,14 @@ const HUB_ACTION_ALIASES = new Map([
   ["inspect", "status"],
   ["check", "status"],
   ["poll", "status"],
+  ["tail", "status"],
+  ["logs", "status"],
+  ["log", "status"],
+  ["output", "status"],
+  ["result", "status"],
+  ["results", "status"],
+  ["show", "status"],
+  ["view", "status"],
   ["wait", "wait"],
   ["await", "wait"],
   ["join", "wait"],
@@ -208,7 +229,15 @@ const HUB_ACTION_ALIASES = new Map([
   ["kill", "cancel"],
   ["help", "help"],
   ["?", "help"],
+  ["routes", "help"],
+  ["models", "help"],
+  ["providers", "help"],
+  ["usage", "help"],
+  ["options", "help"],
 ]);
+
+/** Brief list of valid hub actions plus accepted aliases, for error messages and help text. */
+export const HUB_ACTIONS_HINT = "list, status, wait, cancel, help (aliases: ls/runs -> list; get/inspect/check/poll/tail/logs/log/output/result/results/show/view -> status; await/join -> wait; stop/abort/kill -> cancel; ?/routes/models/providers/usage/options -> help)";
 
 export function normalizeHubAction(raw) {
   const key = String(raw || "").trim().toLowerCase();
@@ -330,20 +359,78 @@ function normalizeRawTasks(raw) {
   return normalized;
 }
 
+function firstNonEmptyText(...values) {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
+/** Goal for the one-worker shorthand: the task's first non-empty line, trimmed to ~120 chars. */
+function deriveGoalFromTask(taskText) {
+  const line = String(taskText || "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
+  if (line.length <= 120) return line;
+  return `${line.slice(0, 119).trimEnd()}…`;
+}
+
 /**
  * Pure normalization for `usap_subagents` inputs, shared by dispatch execution and TUI call labels.
  * Returns either `{ kind: "hub", ... }` for hub-action forwarding or `{ kind: "dispatch", ... }`.
  */
-export function normalizeUsapDispatchInput(input) {
+/**
+ * True when a tool-free worker's reply contains a tool invocation written out as markup (`<invoke name=…>`, possibly
+ * inside `<function_calls>`) on a line of its own, outside fenced code: text that only pretends a command ran.
+ */
+function hasInvocationMarkup(text) {
+  const prose = String(text || "").replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g, "$1");
+  return /(?:^|\n)[ \t]*(?:<function_calls\s*>\s*)?<invoke\s+name\s*=\s*["'][\w.-]+["']\s*>/i.test(prose);
+}
+
+/** An API's refusal of a request whose history holds tool calls but which defines no tools. */
+const MISSING_TOOLS_TEXT = [
+  /\bmust (?:also )?(?:define|declare|provide|include|specify) (?:the )?(?:tools|functions)\b/i,
+  /\b(?:tools|functions|tool definitions|function declarations) (?:are|is|must be|need to be) (?:required|defined|declared|provided|missing)\b/i,
+  /\brequires? (?:the )?(?:tools|tool definitions|function declarations)\b/i,
+  /\bmissing (?:tool|function) (?:definitions?|declarations?)\b/i,
+  /\bno (?:tools|tool definitions|function declarations) (?:were |are )?(?:defined|declared|provided|given)\b/i,
+];
+function isMissingToolsRefusal(err) {
+  if (!err || err.noRetry === true) return false;
+  // Every status in the cause chain must be absent or 400: a 401 or 5xx is not this refusal, whatever it says.
+  for (let e = err, i = 0; e && typeof e === "object" && i < 16; e = e.cause, i++) {
+    for (const v of [e.status, e.statusCode, e.response?.status]) {
+      const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v) : NaN;
+      if (Number.isFinite(n) && n !== 0 && n !== 400) return false;
+    }
+  }
+  const text = String(err.message || "");
+  if (/(?:\bnot\b|n't\b|\bnever\b|\bno longer\b)[^.;]{0,30}\b(?:require|need|use|support|allow)/i.test(text)) return false;
+  return MISSING_TOOLS_TEXT.some((re) => re.test(text));
+}
+
+/** The first value that is not blank: a blank `action` (a filled-in default) never hides the `op` beside it. */
+function firstNonBlank(...values) {
+  return values.find((v) => v !== undefined && v !== null && String(v).trim() !== "");
+}
+
+/** True when a call carries work to dispatch (a goal, tasks, or a single task/prompt). */
+function hasDispatchFields(input) {
   const obj = input && typeof input === "object" && !Array.isArray(input) ? input : {};
-  const rawAction = String(obj.action ?? obj.op ?? "").trim().toLowerCase();
-  const hasDispatchPayload = Boolean(
+  return Boolean(
     String(obj.goal || "").trim()
     || obj.tasks !== undefined
     || (typeof obj.tasksJson === "string" && obj.tasksJson.trim())
     || obj.workers !== undefined
-    || (typeof obj.workersJson === "string" && obj.workersJson.trim()),
+    || (typeof obj.workersJson === "string" && obj.workersJson.trim())
+    || (typeof obj.task === "string" && obj.task.trim())
+    || (typeof obj.prompt === "string" && obj.prompt.trim()),
   );
+}
+
+export function normalizeUsapDispatchInput(input) {
+  const obj = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const rawAction = String(firstNonBlank(obj.action, obj.op) ?? "").trim().toLowerCase();
+  const hasDispatchPayload = hasDispatchFields(obj);
 
   if (rawAction) {
     const canonicalAction = normalizeHubAction(rawAction);
@@ -356,8 +443,8 @@ export function normalizeUsapDispatchInput(input) {
     }
     if (!canonicalAction) {
       throw new Error(
-        `usap_subagents: unknown action/op "${rawAction}". `
-        + `To inspect/wait/cancel runs use usap_hub(action:"list"|"status"|"wait"|"cancel"|"help"); to start workers pass { goal, tasksJson }.`,
+        `usap_subagents: unknown action/op "${rawAction}". Valid hub actions: ${HUB_ACTIONS_HINT}. `
+        + `To inspect/wait/cancel runs use usap_hub(action:"list"|"status"|"wait"|"cancel"|"help"); to start workers pass { goal, tasksJson } (or a single \`task\` string).`,
       );
     }
     return {
@@ -365,13 +452,17 @@ export function normalizeUsapDispatchInput(input) {
       action: canonicalAction,
       runId: obj.runId ? String(obj.runId) : undefined,
       timeout_s: obj.timeout_s,
+      timeoutMs: obj.timeoutMs,
       worker: obj.worker !== undefined ? String(obj.worker) : undefined,
       offset: obj.offset,
       compact: obj.compact,
     };
   }
 
-  const goal = String(obj.goal || "").trim();
+  // One-worker shorthand: a top-level `task` (or `prompt`) string with no task array.
+  const topTask = [obj.task, obj.prompt].find((v) => typeof v === "string" && v.trim()) || "";
+  const topTaskText = topTask ? topTask.trim() : "";
+  const goal = firstNonEmptyText(obj.goal, obj.routeReason, obj.description) || deriveGoalFromTask(topTaskText);
   if (!goal) {
     throw new Error(
       "usap_subagents: `goal` is required (to inspect or control existing runs, call usap_hub with action:\"list\"|\"status\"|\"wait\"|\"cancel\")",
@@ -431,6 +522,17 @@ export function normalizeUsapDispatchInput(input) {
     raw = [];
   }
 
+  if (topTaskText && (!Array.isArray(raw) || raw.length === 0)) {
+    // Run-level fields (cwd/provider/model/effort/maxTurns/allowBash) already apply to this single worker
+    // through `defaults`; copying them onto the task too would double-resolve a relative cwd.
+    raw = [{
+      label: firstNonEmptyText(obj.label, obj.name) || "worker",
+      task: topTaskText,
+      ...(Array.isArray(obj.ownedPaths) ? { ownedPaths: obj.ownedPaths } : {}),
+      ...(Array.isArray(obj.readPaths) ? { readPaths: obj.readPaths } : {}),
+    }];
+  }
+
   const tasks = normalizeRawTasks(raw);
 
   return {
@@ -450,7 +552,9 @@ export function normalizeUsapDispatchInput(input) {
   };
 }
 
-function buildWorkerBrief(goal, task, maxTurns = 0) {
+const USAP_WRAP_UP_PROMPT = "[usap] Turn budget exhausted. Do not call tools. Reply now with a concise factual summary: what you completed, files changed, verification run, and what remains.";
+
+function buildWorkerBrief(goal, task, maxTurns = 0, allowBash = true) {
   const lines = [
     "You are a bounded parallel worker agent. The parent session owns final integration.",
     `Goal: ${goal}`,
@@ -459,12 +563,14 @@ function buildWorkerBrief(goal, task, maxTurns = 0) {
   if (Number.isInteger(maxTurns) && maxTurns > 0) {
     lines.push(`Turn budget: ${maxTurns} steps (reserve your final 1-2 steps for a concise summary of findings, edits, and verification).`);
   }
-  if (Array.isArray(task.ownedPaths) && task.ownedPaths.length > 0) {
+  if (!allowBash) {
+    lines.push("Use only the information supplied here. State what cannot be verified.");
+  } else if (Array.isArray(task.ownedPaths) && task.ownedPaths.length > 0) {
     lines.push(`Owned paths (only modify files within these paths): ${task.ownedPaths.join(", ")}`);
   } else {
     lines.push("Read-only worker: do NOT modify repository files; inspect and report concise findings.");
   }
-  if (Array.isArray(task.readPaths) && task.readPaths.length > 0) {
+  if (allowBash && Array.isArray(task.readPaths) && task.readPaths.length > 0) {
     lines.push(`Read scope: ${task.readPaths.join(", ")}`);
   }
   lines.push("", "Task:", String(task.task || "").trim(), "", "Keep your final reply concise, factual, and grounded in exact file paths/outputs.");
@@ -499,9 +605,12 @@ function formatUsapHelp(getDefaults) {
     "USAP subagents usage:",
     `- Session defaults: provider=${prov}, model=${model}${effort ? `, effort=${effort}` : ""}, cwd=${cwd}`,
     "- Dispatch: usap_subagents({ goal, tasks: [{ label, task, cwd?, provider?, model?, effort?, maxTurns?, allowBash?, ownedPaths?, readPaths? }], background?, maxConcurrency?, maxTurns?, provider?, model?, effort?, cwd?, allowBash? })",
+    `- ${SCOPE_HINT} Set allowBash:false for text-only workers.`,
     "- On MCP bridges that strip nested array objects, pass `tasksJson` (JSON-encoded array string) instead of `tasks`.",
     `- Cross-provider routing: pass \`provider\` and \`model\` as separate fields (never rely on \`provider/model\` without \`provider\`). Supported providers: ${SUPPORTED_PROVIDERS.join(", ")} (aliases: claude -> claude-code, antigravity -> agy).`,
-    '- Control runs: usap_hub({ action: "list"|"status"|"wait"|"cancel"|"help", runId?, worker?, offset?, compact?, timeout_s? }) (aliases: stop/abort/kill -> cancel, poll/inspect/check/get -> status, await/join -> wait, ls/runs -> list).',
+    "- Single worker shorthand: usap_subagents({ task, label?, goal?, cwd?, provider?, model?, effort?, maxTurns?, allowBash?, ownedPaths?, readPaths?, background? })",
+    `- Worker turn budget: default ${USAP_DEFAULT_WORKER_TURNS} per worker, max ${USAP_MAX_WORKER_TURNS}; a worker that exhausts it gets one tool-free wrap-up step to report its summary.`,
+    `- Control runs: usap_hub({ action, runId?, worker?, offset?, compact?, timeout_s? }) with action: ${HUB_ACTIONS_HINT}. wait also accepts timeoutMs (capped at 120s).`,
   ].join("\n");
 }
 
@@ -906,21 +1015,13 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
     const handleWorkerEvent = (ev) => {
       if (!ev || typeof ev !== "object") return;
       if (ev.type === "turn_start") {
-        worker.turns += 1;
-        if (childAgent && Array.isArray(childAgent.pendingNotes) && worker.maxTurns >= 3) {
-          const remainingAfter = worker.maxTurns - worker.turns;
-          if (remainingAfter === 2 && worker.maxTurns >= 6 && !worker._warnedNearLimit) {
-            worker._warnedNearLimit = true;
-            childAgent.pendingNotes.push(
-              `[usap] Turn budget warning: 2 steps remaining (${worker.turns}/${worker.maxTurns} used). Finish any final check and prepare your concise factual summary.`,
-            );
-          } else if (remainingAfter === 1 && !worker._warnedFinalTurn) {
-            worker._warnedFinalTurn = true;
-            childAgent.pendingNotes.push(
-              `[usap] Final turn (${worker.maxTurns}/${worker.maxTurns}): stop calling tools and return a concise factual summary of completed work, findings, modified file paths, test results, and any remaining items now.`,
-            );
-          }
+        // A call repeated after a network or provider error starts the same turn again: count it once.
+        if (Number.isFinite(ev.turn) && ev.turn === worker._lastTurnStart) {
+          notify();
+          return;
         }
+        if (Number.isFinite(ev.turn)) worker._lastTurnStart = ev.turn;
+        worker.turns += 1;
         notify();
       } else if (ev.type === "tool_start") {
         const callKey = ev.id || ev.toolCallId || `t-${++toolSeq}`;
@@ -945,6 +1046,21 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         worker.currentTool = remaining;
         notify();
       } else if (ev.type === "turn_end") {
+        // Budget notes are queued once a step's reply is accepted, so they reach the next step, never a repeat of this one.
+        if (childAgent && Array.isArray(childAgent.pendingNotes) && worker.maxTurns >= 3 && Number(ev.toolCount) > 0) {
+          const remainingAfter = worker.maxTurns - worker.turns;
+          if (remainingAfter === 2 && worker.maxTurns >= 6 && !worker._warnedNearLimit) {
+            worker._warnedNearLimit = true;
+            childAgent.pendingNotes.push(
+              `[usap] Turn budget warning: 2 steps remaining (${worker.turns}/${worker.maxTurns} used). Finish any final check and prepare your concise factual summary.`,
+            );
+          } else if (remainingAfter === 1 && !worker._warnedFinalTurn) {
+            worker._warnedFinalTurn = true;
+            childAgent.pendingNotes.push(
+              `[usap] Final turn (${worker.maxTurns}/${worker.maxTurns}): stop calling tools and return a concise factual summary of completed work, findings, modified file paths, test results, and any remaining items now.`,
+            );
+          }
+        }
         if (worker.activeTools.size === 0 && worker.currentTool) {
           worker.currentTool = "";
           notify();
@@ -969,6 +1085,10 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         model: worker.model,
         effort: worker.effort,
         tools,
+        ...(!worker.allowBash && {
+          systemPrompt: "You have no tools or workspace access. Answer from the supplied material; do not simulate tool calls or claim to have run commands.",
+          workspaceHeader: false,
+        }),
         maxTurns: worker.maxTurns,
         persistSession: false,
         finishGuard: false,
@@ -984,17 +1104,27 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         });
       }
 
-      const res = await childAgent.runTurn(buildWorkerBrief(run.goal, taskObj, worker.maxTurns), { signal: run.abort.signal });
+      const res = await childAgent.runTurn(buildWorkerBrief(run.goal, taskObj, worker.maxTurns, worker.allowBash), { signal: run.abort.signal });
       const textOut = String(res?.text || "").trim();
       const stopReason = String(res?.stopReason || "").trim().toLowerCase();
       if (run.abort.signal.aborted || res?.aborted || stopReason === "aborted" || stopReason === "cancelled" || stopReason === "canceled") {
         worker.status = "cancelled";
         if (textOut) worker.output = textOut;
       } else if (res?.maxTurnsReached) {
-        worker.status = "failed";
-        worker.error = `Reached maxTurns limit (${worker.maxTurns}) without completing`;
-        if (textOut) worker.output = textOut;
-      } else if (stopReason === "max_tokens" || stopReason === "length" || stopReason === "incomplete") {
+        // The worker stays running until its wrap-up summary is in: a status read in between never shows a result
+        // that is about to change.
+        worker.currentTool = "wrap-up summary";
+        notify();
+        const summary = await requestWrapUpSummary(run, childAgent);
+        if (run.abort.signal.aborted) {
+          worker.status = "cancelled"; // stopped while it was summarising
+        } else {
+          worker.status = "failed";
+          worker.error = `Reached maxTurns limit (${worker.maxTurns}) without completing`;
+        }
+        if (summary) worker.output = summary;
+        else if (textOut) worker.output = textOut;
+      } else if (stopReason === "max_tokens" || stopReason === "length" || stopReason === "incomplete" || stopReason === "model_context_window_exceeded") {
         worker.status = "failed";
         worker.error = `Worker output truncated (stopReason: "${stopReason}")`;
         if (textOut) worker.output = textOut;
@@ -1002,6 +1132,11 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         worker.status = "failed";
         worker.error = formatWorkerError(res?.error || res?.errorMessage || `Worker ended with stopReason "${stopReason || "error"}"`, worker);
         if (textOut) worker.output = textOut;
+      } else if (!worker.allowBash && hasInvocationMarkup(textOut)) {
+        // Literal command markup is not evidence of execution. Never replay it.
+        worker.status = "failed";
+        worker.error = "Worker emitted a shell invocation with tools disabled; no command executed";
+        worker.output = textOut;
       } else {
         worker.status = "done";
         worker.output = textOut || "(no text output)";
@@ -1021,6 +1156,49 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
       try { await childAgent?.close?.(); } catch { /* ignore */ }
       releaseOnce();
       notify();
+    }
+  }
+
+  /**
+   * One extra tool-free step after a worker exhausts its turn budget, so the parent gets the worker's
+   * real summary instead of "[stopped after max turns (N)]". Returns "" (keep prior output) when the run
+   * was aborted, the call throws, or the reply is empty / still a stop placeholder.
+   */
+  async function requestWrapUpSummary(run, childAgent) {
+    if (run.abort.signal.aborted || !childAgent || typeof childAgent.runTurn !== "function") return "";
+    try {
+      // runTurn counts steps per call, so maxTurns = 1 allows exactly one more model step; with no tools
+      // offered the model can only answer in text.
+      const offeredTools = childAgent.tools;
+      childAgent.tools = [];
+      childAgent.maxTurns = 1;
+      // Nothing runs during the wrap-up, also when the tools have to be offered again below: a call is answered, not run.
+      childAgent.beforeToolCall = async () => ({ block: true, reason: "[usap] Turn budget exhausted: tools are disabled. Reply with your summary." });
+      if (Array.isArray(childAgent.pendingNotes)) childAgent.pendingNotes.length = 0;
+      let wrap;
+      try {
+        wrap = await childAgent.runTurn(USAP_WRAP_UP_PROMPT, { signal: run.abort.signal });
+      } catch (err) {
+        if (run.abort.signal.aborted) return "";
+        // Some APIs refuse a history with tool calls and no tool definitions: ask once more with the tools offered,
+        // relying on the instruction alone. Only that refusal is asked again; anything else (an uncertain token
+        // renewal above all) is not repeated.
+        if (!Array.isArray(offeredTools) || offeredTools.length === 0 || !isMissingToolsRefusal(err)) throw err;
+        childAgent.tools = offeredTools;
+        wrap = await childAgent.runTurn(USAP_WRAP_UP_PROMPT, { signal: run.abort.signal });
+      }
+      if (run.abort.signal.aborted || wrap?.aborted) return "";
+      // A reply that still tried to call a tool is not a summary (its text is a preamble): keep what the worker said.
+      if (wrap?.maxTurnsReached) return "";
+      // A summary cut off (output limit, incomplete reply) would replace concrete findings with a fragment.
+      if (["max_tokens", "length", "incomplete", "model_context_window_exceeded", "content_filter", "refusal", "error", "failed"].includes(String(wrap?.stopReason || "").toLowerCase())) return "";
+      if (wrap?.error || wrap?.isError) return "";
+      const text = String(wrap?.text || "").trim();
+      if (!text || /^\[stopped after max turns \(\d+\)\]$/.test(text)) return "";
+      if (hasInvocationMarkup(text)) return ""; // a written-out tool call is no summary: nothing ran
+      return text;
+    } catch {
+      return "";
     }
   }
 
@@ -1049,7 +1227,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
     const rawRunModel = runDefaults.model || (runDefaults.provider && providerFamily(runDefaults.provider) !== providerFamily(parentProvider) ? "" : parentModel);
     const runModel = runDefaults.provider ? rawRunModel : stripSameProviderPrefix(rawRunModel, runProvider);
     const runAllowBash = runDefaults.allowBash !== undefined ? runDefaults.allowBash : true;
-    const runMaxTurns = runDefaults.maxTurns !== undefined ? runDefaults.maxTurns : 24;
+    const runMaxTurns = runDefaults.maxTurns !== undefined ? runDefaults.maxTurns : USAP_DEFAULT_WORKER_TURNS;
 
     const workers = parsed.tasks.map((t, idx) => {
       const taskRoute = parseProviderModel(t.model || "", t.provider || "");
@@ -1159,7 +1337,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
   }
 
   async function executeHub(input, signal, ctx, { forwarded = false } = {}) {
-    const rawAction = String(input?.action ?? input?.op ?? "").trim().toLowerCase();
+    const rawAction = String(firstNonBlank(input?.action, input?.op) ?? "").trim().toLowerCase();
     const action = normalizeHubAction(rawAction);
     if (action === "help") {
       return {
@@ -1177,7 +1355,15 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
       };
     }
     if (action !== "status" && action !== "wait" && action !== "cancel") {
-      return { output: `usap_hub: unknown action "${rawAction}". Valid actions: list, status, wait, cancel, help.`, isError: true };
+      return { output: `usap_hub: unknown action "${rawAction}". Valid actions: ${HUB_ACTIONS_HINT}.`, isError: true };
+    }
+    // Work to dispatch next to a cancel (or any action) is an ambiguous call, never a reason to stop the only run.
+    if (!forwarded && hasDispatchFields(input)) {
+      return {
+        output: `usap_hub: ambiguous request combining action "${rawAction}" with dispatch fields (goal/task/tasks). `
+          + "Dispatch workers with usap_subagents; use usap_hub only to list, inspect, wait for or cancel runs.",
+        isError: true,
+      };
     }
     let run;
     if (action === "cancel" && !input?.runId) {
@@ -1246,8 +1432,9 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
       };
     }
     if (action === "wait") {
-      const rawTimeout = input?.timeout_s !== undefined ? parseStrictPositiveInt(input.timeout_s, "timeout_s", { min: 1, max: 120, fallback: 60 }) : 60;
-      let waitMs = rawTimeout * 1000;
+      let waitMs = input.timeout_s === undefined && input.timeoutMs !== undefined
+        ? parseStrictPositiveInt(input.timeoutMs, "timeoutMs", { max: 120_000 })
+        : parseStrictPositiveInt(input.timeout_s, "timeout_s", { max: 120, fallback: 60 }) * 1000;
       const budgetMs = remainingToolBudgetMs(ctx);
       if (budgetMs > 0) waitMs = Math.min(waitMs, budgetMs);
       let timer;

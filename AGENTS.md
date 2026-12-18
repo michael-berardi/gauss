@@ -24,6 +24,7 @@ Carl imports Gauss programmatically through `src/index.js` (`package.json` `"mai
   - Mid-turn steering (`agent.steer(text, images)`) and cooperative cancellation (`agent.abort()`)
   - In-memory mode (`persistSession: false` without touching disk) and `workspaceHeader: false`
   - Zero-LLM deterministic compaction (`compactNow()`, `compactOverflow`)
+  - Pre-output network retry (`networkRetry: false | { delaysMs }`, `GAUSS_NETWORK_RETRY=0`), which stands aside whenever the host sets `onProviderError` (at construction or later) unless `networkRetry` is passed explicitly
 - Provider features:
   - Explicit `apiKey` (string or async function) and `headers` on `anthropic`, `openai`, `openai-chat`, `gemini`
   - HTTP `err.status` preserved on provider errors for upstream fallback routing

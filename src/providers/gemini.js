@@ -125,8 +125,9 @@ export function createGeminiProvider({
         let ev;
         try { ev = JSON.parse(data); } catch { return; }
         if (ev.error) {
-          const err = new Error(`Gemini API ${ev.error.code || ""}: ${ev.error.message || JSON.stringify(ev.error)}${ev.error.status ? ` (${ev.error.status})` : ""}`);
+          const err = new Error(redactSecrets(`Gemini API ${ev.error.code || ""}: ${ev.error.message || JSON.stringify(ev.error)}${ev.error.status ? ` (${ev.error.status})` : ""}`.slice(0, 2000), resolvedKey).slice(0, 500));
           if (Number(ev.error.code)) err.status = Number(ev.error.code);
+          err.providerReply = true; // reported inside the reply: not a lost connection, whatever the text says
           throw err;
         }
         const u = ev.usageMetadata;
@@ -169,10 +170,14 @@ export function createGeminiProvider({
         if (!["STOP", "MAX_TOKENS"].includes(finishReason)) throw new Error(`Gemini API returned no reply (${finishReason})`);
       }
 
+      // Text alone with no (or an unspecified) finish reason: the stream was cut off, not finished.
+      if ((!finishReason || finishReason === "FINISH_REASON_UNSPECIFIED") && calls.length === 0) throw incompleteStreamError("Gemini");
       const content = [];
       if (text) content.push({ type: "text", text });
       content.push(...calls);
-      return { content, stopReason: calls.length > 0 ? "tool_use" : finishReason === "MAX_TOKENS" ? "max_tokens" : "end_turn", usage };
+      // Text stopped by a filter (SAFETY, RECITATION, ...) is not a finished answer.
+      const filtered = finishReason && !["STOP", "MAX_TOKENS", "FINISH_REASON_UNSPECIFIED"].includes(finishReason);
+      return { content, stopReason: calls.length > 0 ? "tool_use" : finishReason === "MAX_TOKENS" ? "max_tokens" : filtered ? "content_filter" : "end_turn", usage };
     },
   };
 }
