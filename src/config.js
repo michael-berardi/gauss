@@ -83,6 +83,7 @@ export function loadConfig(env = process.env) {
     maxOutputChars: Number(env.GAUSS_MAX_OUTPUT_CHARS || cfg.maxOutputChars || 12000),
     maxParallelTools: Number(env.GAUSS_MAX_PARALLEL_TOOLS || cfg.maxParallelTools || 6),
     maxTurns: Number(env.GAUSS_MAX_TURNS || cfg.maxTurns || DEFAULT_MAX_TURNS),
+    explicitMaxTurns: Boolean(env.GAUSS_MAX_TURNS || cfg.maxTurns),
     maxRetries: Number(env.GAUSS_MAX_RETRIES || (cfg.maxRetries ?? 2)),
     autoCompact: Boolean(cfg.autoCompact ?? false),
     autoCompress: autoCompressConfig(cfg.autoCompress, env),

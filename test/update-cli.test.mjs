@@ -26,7 +26,7 @@ function fixture(t, location = ".local/share/gauss/app") {
   mkdirSync(bin, { recursive: true });
   mkdirSync(app, { recursive: true });
   for (const entry of ["bin", "src", "package.json"]) cpSync(new URL(`../${entry}`, import.meta.url), join(app, entry), { recursive: true });
-  symlinkSync(join(app, "bin/gauss"), shim);
+  for (const name of ["gauss", "gauss-claude", "gauss-agy"]) symlinkSync(join(app, "bin", name), join(bin, name));
   const release = join(home, "gauss");
   cpSync(app, release, { recursive: true });
   const pkg = JSON.parse(readFileSync(join(app, "package.json")));
@@ -69,13 +69,15 @@ function fixture(t, location = ".local/share/gauss/app") {
     assert.ifError(result.error);
     return result;
   }
-  const version = (root = app) => JSON.parse(readFileSync(join(root, "package.json"))).version;
+  const version = (root) => JSON.parse(readFileSync(join(root ?? dirname(dirname(fs.realpathSync(shim))), "package.json"))).version;
+  const versions = join(dirname(app), "versions");
+  const state = () => JSON.parse(readFileSync(join(dirname(app), "install.json"), "utf8"));
   const requests = () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [];
   async function workerDone() {
     for (let i = 0; i < 100 && !existsSync(join(home, "worker-done")); i++) await delay(40);
     assert.equal(existsSync(join(home, "worker-done")), true);
   }
-  return { home, app, bin, log, config, version, requests, pack, run, workerDone, preload };
+  return { home, app, bin, log, config, version, versions, state, requests, pack, run, workerDone, preload };
 }
 
 const session = ["--provider", "openai", "--model", "fixture", "--bare"];
@@ -88,11 +90,20 @@ test("explicit non-TTY update installs verified bytes for the next launch and ro
   assert.match(result.stdout, /Release notes/);
   assert.doesNotMatch(result.stdout, /curl|\[Y\/n\]/);
   assert.equal(f.run(["--version"]).stdout.trim(), latest);
-  assert.equal(f.version(f.app + ".previous"), current);
+  assert.equal(f.version(join(f.versions, latest)), latest);
+  assert.deepEqual(f.state(), { ...f.state(), current: latest, previous: current });
   assert.equal(existsSync(f.config), false);
+  // The CLI that installed ran from the legacy directory, so it stays until a
+  // versioned launch migrates it into versions/<current>.
+  assert.equal(f.version(f.app), current);
+  assert.equal(f.run([...session, "--no-session"], terminal).status, 0);
+  assert.ok(fs.lstatSync(f.app).isSymbolicLink());
+  assert.equal(f.version(join(f.versions, current)), current);
   assert.equal(f.run(["update", "--rollback"]).status, 0);
   assert.equal(f.version(), current);
-  assert.deepEqual(readdirSync(dirname(f.app)), ["app"]);
+  assert.equal(f.version(f.app), current);
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "install.json", "versions"]);
+  assert.deepEqual(readdirSync(f.versions).sort(), [current, latest].sort());
 });
 
 test("opt-in queues a detached verified update only at interactive exit", async t => {
@@ -129,9 +140,10 @@ test("TTY decline, install confirmation, opt-in and remembered default no", t =>
   assert.equal(again.status, 0, again.stderr);
   assert.doesNotMatch(again.stdout, /future updates/);
   assert.equal(f.version(), latest);
-  assert.equal(existsSync(f.app + ".previous"), true);
+  assert.equal(f.state().previous, current);
   assert.equal(f.run(session, terminal).status, 0);
-  assert.equal(existsSync(f.app + ".previous"), false);
+  // The rollback version stays available after a successful versioned launch.
+  assert.deepEqual(readdirSync(f.versions).sort(), [current, latest].sort());
   const second = fixture(t);
   assert.equal(second.run(["update"], { TTY: "1", input: "y\ny\n" }).status, 0);
   assert.match(second.run(["update", "--auto", "status"]).stdout, /on/);
@@ -329,19 +341,28 @@ test("failed auto-update leaves the CLI intact, logs the cause and falls back to
   assert.equal(existsSync(f.log), false);
 });
 
-test("active session blocks replacement and rollback; custom install path follows the executing CLI", t => {
+test("live sessions never block install or rollback; custom install path follows the executing CLI", t => {
   const f = fixture(t, "custom/app");
   const env = { GAUSS_INSTALL_DIR: f.app };
   const busy = `${f.app}.session-${process.pid}`;
   writeFileSync(busy, "");
-  assert.match(f.run(["update"], env).stderr, /session is running/);
-  assert.ok(f.requests().every(url => url.endsWith("/latest")));
-  assert.equal(f.version(), current);
+  const before = fs.statSync(join(f.app, "src/cli.js")).ino;
+  const result = f.run(["update"], env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(f.run(["--version"], env).stdout.trim(), latest);
+  assert.equal(fs.realpathSync(join(f.bin, "gauss")), join(fs.realpathSync(f.versions), latest, "bin/gauss"));
+  // The legacy directory a live session runs from is left exactly as it was.
+  assert.equal(f.version(f.app), current);
+  assert.equal(fs.statSync(join(f.app, "src/cli.js")).ino, before);
+  assert.equal(f.run(["update", "--rollback"], env).status, 0);
+  assert.equal(f.run(["--version"], env).stdout.trim(), current);
+  assert.equal(f.version(f.app), current);
   rmSync(busy);
   assert.equal(f.run(["update"], env).status, 0);
-  writeFileSync(busy, "");
-  assert.match(f.run(["update", "--rollback"], env).stderr, /session is running/);
   assert.equal(f.version(), latest);
+  assert.equal(f.run([...session, "--no-session"], { ...terminal, ...env }).status, 0);
+  assert.ok(fs.lstatSync(f.app).isSymbolicLink(), "migrated once the legacy session ended");
+  assert.equal(f.version(join(f.versions, current)), current);
 });
 
 // Hold the real critical section open while another CLI enters it. Only the
@@ -359,7 +380,7 @@ function assertNoAutoFailure(f) {
 }
 
 for (const late of [false, true]) {
-  test(`automatic update defers a session ${late ? "during" : "before"} download and retries on exit`, async t => {
+  test(`automatic update installs while a session is live ${late ? "during" : "before"} download`, async t => {
     const f = fixture(t);
     assert.equal(f.run(["update", "--auto", "on"]).status, 0);
     const marker = `${f.app}.session-${process.pid}`;
@@ -374,15 +395,18 @@ for (const late of [false, true]) {
     } else writeFileSync(marker, "");
     assert.equal(f.run(session, { ...terminal, BUSY: "1" }).status, 0);
     await f.workerDone();
-    assert.equal(f.version(), current);
+    assert.equal(f.version(), latest);
+    assert.equal(f.version(f.app), current, "the live legacy session keeps its files");
     assertNoAutoFailure(f);
-    assert.equal(f.requests().length, late ? 3 : 1);
+    assert.equal(JSON.parse(readFileSync(join(dirname(f.log), "update-check.json"))).autoPendingVersion, undefined);
+    assert.equal(f.requests().length, 3);
     rmSync(marker);
     rmSync(join(f.home, "worker-done"));
-    const retry = f.run(session, terminal);
-    assert.doesNotMatch(retry.stderr, /available/);
-    await f.workerDone();
-    assert.equal(f.version(), latest);
+    const after = f.run(session, terminal);
+    assert.equal(after.status, 0, after.stderr);
+    assert.doesNotMatch(after.stderr, /available/);
+    assert.equal(f.requests().length, 3, "nothing left to install");
+    assert.ok(fs.lstatSync(f.app).isSymbolicLink());
     assertNoAutoFailure(f);
   });
 }
@@ -402,8 +426,9 @@ test("an automatic writer defers if the launcher changes during download", async
   assert.equal(f.run(session, terminal).status, 0);
   await f.workerDone();
   assert.equal(f.requests().length, 3);
-  assert.equal(f.version(), current);
+  assert.equal(f.version(f.app), current);
   assert.ok(!existsSync(f.app + ".previous"));
+  assert.equal(existsSync(f.versions), false);
   assertNoAutoFailure(f);
 });
 
@@ -427,26 +452,35 @@ test("overlapping automatic updates activate once and keep the original rollback
   await f.workerDone();
   assert.equal(f.requests().length, 3, "atomic auto-worker claim prevents duplicate downloads");
   assert.equal(f.version(), latest);
-  assert.equal(fs.statSync(f.app + ".previous").ino, original);
+  assert.equal(f.state().previous, current);
   assertNoAutoFailure(f);
   const { runAutoUpdate, env } = await locks(f);
   await runAutoUpdate(latest, env); // Another worker starting after activation.
   assertNoAutoFailure(f);
   assert.equal(readFileSync(f.log, "utf8").match(/installed Gauss/g)?.length, 1);
-  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "app.previous"]);
+  assert.deepEqual(readdirSync(f.versions), [latest]);
+  // A versioned launch migrates the untouched legacy copy into versions/<current>.
+  assert.equal(f.run([...session, "--no-session"], terminal).status, 0);
+  assert.equal(fs.statSync(join(f.versions, current)).ino, original);
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "install.json", "versions"]);
 });
 
 test("locking: a live prune through an alias allows a session but excludes rollback and installation", async t => {
   const f = fixture(t);
+  assert.equal(f.run(["update"]).status, 0);
+  assert.equal(f.run([...session, "--no-session"], terminal).status, 0); // Migrates the legacy app.
+  assert.equal(f.run(["update", "--rollback"]).status, 0);
+  assert.equal(f.version(), current);
   const alias = join(f.home, "alias");
   symlinkSync(dirname(f.app), alias);
-  cpSync(f.app, f.app + ".previous", { recursive: true });
+  const extra = join(f.versions, "0.0.1");
+  cpSync(join(f.versions, latest), extra, { recursive: true });
+  writeFileSync(join(extra, "package.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(extra, "package.json"))), version: "0.0.1" }));
   const { startSession, pruneRollback, env } = await locks({ ...f, app: join(alias, "app") });
-  const previous = fs.realpathSync(f.app + ".previous");
   const rename = fs.renameSync;
   const nested = [];
   const mock = t.mock.method(fs, "renameSync", (from, to) => {
-    if (from === previous) {
+    if (from === fs.realpathSync(extra)) {
       nested.push(f.run([...session, "--no-session"], terminal), f.run(["update", "--rollback"]), f.run(["update"]));
     }
     return rename(from, to);
@@ -461,26 +495,29 @@ test("locking: a live prune through an alias allows a session but excludes rollb
     assert.match(writer.stderr, /in progress/);
   }
   assert.equal(f.version(), current);
+  assert.equal(existsSync(extra), false);
   const close = await startSession(env);
   try {
-    cpSync(f.app, f.app + ".previous", { recursive: true });
+    assert.ok(readdirSync(f.versions).some(name => name.startsWith(`${current}.session-${process.pid}-`)));
+    assert.equal(f.run(["update"]).status, 0, "an open session never blocks an update");
+    assert.equal(f.version(), latest);
     pruneRollback(env, current);
-    assert.equal(existsSync(f.app + ".previous"), false);
-    assert.match(f.run(["update"]).stderr, /session is running/);
+    assert.deepEqual(readdirSync(f.versions).filter(name => !name.includes(".session-")).sort(), [current, latest].sort());
   } finally { close(); }
-  assert.deepEqual(readdirSync(dirname(f.app)), ["app"]);
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "install.json", "versions"]);
+  assert.deepEqual(readdirSync(f.versions).sort(), [current, latest].sort());
 });
 
-// Interrupt the recursive delete after it has already destroyed package.json.
-// Only an atomically retired copy may ever be exposed to this operation.
+// Interrupt every recursive delete of a retired payload after it has already
+// destroyed package.json. Only an atomically retired copy may ever be exposed to this.
 function interruptCleanup(f) {
   appendFileSync(f.preload, `
     import fs from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
     const remove = fs.rmSync;
     fs.rmSync = (path, options) => {
-      if (process.env.INTERRUPT && options?.recursive && fs.existsSync(path + '/package.json')) {
-        fs.unlinkSync(path + '/package.json');
+      if (process.env.INTERRUPT && options?.recursive && /\\.retired-[^/]+\\/app$/.test(String(path))) {
+        fs.rmSync(path + '/package.json', { force: true });
         writeFileSync(home + '/interrupted', path);
         throw Object.assign(Error('fixture cleanup busy'), { code: 'EBUSY' });
       }
@@ -490,92 +527,93 @@ function interruptCleanup(f) {
   `);
 }
 
-for (const operation of ["prune", "install", "rollback"]) {
-  test(`retirement: interrupted ${operation} cleanup is logged and retried outside .previous`, t => {
-    const f = fixture(t);
-    const previous = f.app + ".previous";
-    cpSync(f.app, previous, { recursive: true });
-    const foreign = f.app + ".retired-abcdef";
-    mkdirSync(foreign);
-    writeFileSync(join(foreign, "keep"), "untouched");
-    symlinkSync(foreign, f.app + ".retired-123456");
-    interruptCleanup(f);
-    const args = operation === "prune" ? [...session, "--no-session"] : operation === "install" ? ["update"] : ["update", "--rollback"];
-    const result = f.run(args, { ...(operation === "prune" ? terminal : {}), INTERRUPT: "1" });
-    assert.equal(result.status, 0, result.stderr);
-    const interrupted = readFileSync(join(f.home, "interrupted"), "utf8");
-    assert.notEqual(interrupted, fs.realpathSync(f.app) + ".previous");
-    assert.equal(f.version(), operation === "install" ? latest : current);
-    if (operation === "install") assert.equal(f.version(previous), current);
-    else assert.equal(existsSync(previous), false);
-    assert.match(readFileSync(f.log, "utf8"), /fixture cleanup busy/);
-    assert.equal(existsSync(interrupted), true);
-    const retry = f.run(operation === "install" ? ["update", "--rollback"] : ["update"]);
-    assert.equal(retry.status, 0, retry.stderr);
-    assert.equal(existsSync(interrupted), false);
-    assert.equal(readFileSync(join(foreign, "keep"), "utf8"), "untouched");
-    assert.ok(fs.lstatSync(f.app + ".retired-123456").isSymbolicLink());
-  });
-}
-
-test("retirement: a session retries an interrupted prune but leaves unexpected content alone", t => {
+test("retirement: interrupted legacy cleanup is logged, retried, and leaves unexpected content alone", t => {
   const f = fixture(t);
-  cpSync(f.app, f.app + ".previous", { recursive: true });
+  const previous = f.app + ".previous";
+  cpSync(f.app, previous, { recursive: true });
+  const foreign = f.app + ".retired-abcdef";
+  mkdirSync(foreign);
+  writeFileSync(join(foreign, "keep"), "untouched");
+  symlinkSync(foreign, f.app + ".retired-123456");
+  assert.equal(f.run(["update"]).status, 0);
+  // Leftovers are only cleaned once the launchers point into versions/ and the
+  // legacy directory has been migrated by a versioned launch.
+  assert.equal(f.version(previous), current);
   interruptCleanup(f);
   const args = [...session, "--no-session"];
-  assert.equal(f.run(args, { ...terminal, INTERRUPT: "1" }).status, 0);
+  const result = f.run(args, { ...terminal, INTERRUPT: "1" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(fs.lstatSync(f.app).isSymbolicLink());
   const interrupted = readFileSync(join(f.home, "interrupted"), "utf8");
+  assert.notEqual(interrupted, fs.realpathSync(dirname(f.app)) + "/app.previous");
+  assert.equal(existsSync(previous), false);
+  assert.match(readFileSync(f.log, "utf8"), /fixture cleanup busy/);
+  assert.equal(existsSync(interrupted), true);
   const unknown = join(interrupted, "keep");
   writeFileSync(unknown, "not owned");
   assert.equal(f.run(args, terminal).status, 0);
   assert.equal(readFileSync(unknown, "utf8"), "not owned");
   rmSync(unknown);
-  assert.equal(f.run(args, terminal).status, 0);
-  assert.deepEqual(readdirSync(dirname(f.app)), ["app"]);
+  const retry = f.run(["update", "--rollback"]);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(existsSync(interrupted), false);
+  assert.equal(f.version(), current);
+  assert.equal(readFileSync(join(foreign, "keep"), "utf8"), "untouched");
+  assert.ok(fs.lstatSync(f.app + ".retired-123456").isSymbolicLink());
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "app.retired-123456", "app.retired-abcdef", "install.json", "versions"]);
 });
 
-test("retirement: failed install and rollback restore both directories, including their identities", t => {
+test("activation: a failed launcher switch restores every launcher and keeps both versions intact", t => {
   const f = fixture(t);
-  const previous = f.app + ".previous";
-  cpSync(f.app, previous, { recursive: true });
   const activeId = fs.statSync(f.app).ino;
-  const previousId = fs.statSync(previous).ino;
+  const target = join(f.bin, "gauss-agy");
   appendFileSync(f.preload, `
     import fs from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
-    const root = fs.realpathSync(${JSON.stringify(f.app)});
     const rename = fs.renameSync;
     let failed = false;
+    let restoring = false;
     fs.renameSync = (from, to) => {
-      if (to === root && !failed) {
+      if (to === ${JSON.stringify(target)} && process.env.FAIL && !failed) {
         failed = true;
         throw Error('fixture activation failed');
       }
-      if (to === root && process.env.FAIL_RESTORE) throw Error('fixture restore failed');
+      if (failed && to === ${JSON.stringify(join(f.bin, "gauss"))} && process.env.FAIL_RESTORE) throw Error('fixture restore failed');
       return rename(from, to);
     };
     syncBuiltinESMExports();
   `);
-  for (const args of [["update"], ["update", "--rollback"]]) {
-    const result = f.run(args);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /fixture activation failed/);
-    assert.equal(fs.statSync(f.app).ino, activeId);
-    assert.equal(fs.statSync(previous).ino, previousId);
-    assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "app.previous"]);
-  }
-  const result = f.run(["update"], { FAIL_RESTORE: "1" });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /fixture activation failed/);
-  assert.match(result.stderr, /fixture restore failed/);
-  assert.equal(fs.statSync(previous).ino, activeId);
-  const base = dirname(f.app);
-  const saved = readdirSync(base, { recursive: true }).find(path => fs.lstatSync(join(base, path)).ino === previousId);
-  assert.ok(saved, "kept the older rollback copy for recovery");
-  assert.equal(f.version(join(base, saved)), current);
+  const launchers = () => ["gauss", "gauss-claude", "gauss-agy"].map(b => fs.realpathSync(join(f.bin, b)));
+  const before = launchers();
+  const failed = f.run(["update"], { FAIL: "1" });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /fixture activation failed/);
+  assert.deepEqual(launchers(), before);
+  assert.equal(f.version(), current);
+  assert.equal(fs.statSync(f.app).ino, activeId);
+  assert.deepEqual(readdirSync(f.versions), [], "the unactivated copy is discarded");
+  assert.equal(existsSync(join(dirname(f.app), "install.json")), false);
+
+  assert.equal(f.run(["update"]).status, 0);
+  const installed = launchers();
+  const rollback = f.run(["update", "--rollback"], { FAIL: "1" });
+  assert.equal(rollback.status, 1);
+  assert.match(rollback.stderr, /fixture activation failed/);
+  assert.deepEqual(launchers(), installed);
+  assert.equal(f.version(), latest);
+  assert.equal(f.state().current, latest);
+
+  const broken = f.run(["update", "--rollback"], { FAIL: "1", FAIL_RESTORE: "1" });
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /fixture activation failed/);
+  assert.match(broken.stderr, /fixture restore failed/);
+  // Every launcher still resolves to a complete version kept for recovery.
+  for (const path of launchers()) assert.ok(existsSync(path));
+  assert.equal(f.version(join(f.versions, latest)), latest);
+  assert.equal(f.version(f.app), current);
 });
 
-test("retirement: failed receipt write leaves both installed copies intact", t => {
+test("retirement: failed receipt write during legacy cleanup keeps app.previous and the update intact", t => {
   const f = fixture(t);
   cpSync(f.app, f.app + ".previous", { recursive: true });
   appendFileSync(f.preload, `
@@ -591,14 +629,13 @@ test("retirement: failed receipt write leaves both installed copies intact", t =
     };
     syncBuiltinESMExports();
   `);
-  for (const args of [["update"], ["update", "--rollback"]]) {
-    const result = f.run(args);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /fixture receipt write failed/);
-    assert.equal(f.version(), current);
-    assert.equal(f.version(f.app + ".previous"), current);
-    assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "app.previous"]);
-  }
+  assert.equal(f.run(["update"]).status, 0);
+  assert.equal(f.run([...session, "--no-session"], terminal).status, 0);
+  assert.equal(f.version(), latest);
+  assert.match(readFileSync(f.log, "utf8"), /fixture receipt write failed/);
+  assert.equal(f.version(f.app + ".previous"), current);
+  assert.equal(f.version(join(f.versions, current)), current);
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "app.previous", "install.json", "versions"]);
 });
 
 test("retirement: rollback reverses the swap if the auto-update skip cannot be saved", t => {
@@ -619,8 +656,9 @@ test("retirement: rollback reverses the swap if the auto-update skip cannot be s
   assert.equal(result.status, 1);
   assert.match(result.stderr, /fixture skip write failed/);
   assert.equal(f.version(), latest);
-  assert.equal(f.version(f.app + ".previous"), current);
-  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "app.previous"]);
+  assert.deepEqual([f.state().current, f.state().previous], [latest, current]);
+  assert.equal(f.version(f.app), current);
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "install.json", "versions"]);
 });
 
 test("retirement: an unwritable log cannot mark a completed automatic install failed", async t => {
@@ -630,7 +668,7 @@ test("retirement: an unwritable log cannot mark a completed automatic install fa
   assert.equal(f.run(session, terminal).status, 0);
   await f.workerDone();
   assert.equal(f.version(), latest);
-  assert.equal(f.version(f.app + ".previous"), current);
+  assert.equal(f.state().previous, current);
   const cache = JSON.parse(readFileSync(join(dirname(f.log), "update-check.json")));
   assert.notEqual(cache.autoFailed, true);
   assert.notEqual(cache.autoFailedVersion, latest);
@@ -658,7 +696,7 @@ test("retirement: unmarked partial .previous and lookalike receipts are never er
 });
 
 for (const code of ["EPERM", "EIO"]) {
-  test(`locking: ${code} on an unrelated session allows startup but never authorizes a swap`, t => {
+  test(`locking: ${code} on an unrelated session allows startup and an update but keeps its directory`, t => {
     const f = fixture(t);
     const marker = `${f.app}.session-${process.pid}`;
     writeFileSync(marker, "");
@@ -670,9 +708,13 @@ for (const code of ["EPERM", "EIO"]) {
     `);
     const result = f.run(session, terminal);
     assert.equal(result.status, 0, result.stderr);
-    assert.match(f.run(["update"]).stderr, /session is running|cannot verify/i);
+    const update = f.run(["update"]);
+    assert.equal(update.status, 0, update.stderr);
+    assert.equal(f.run([...session, "--no-session"], terminal).status, 0);
     assert.equal(existsSync(marker), true);
-    assert.equal(f.version(), current);
+    assert.equal(f.version(), latest);
+    assert.ok(fs.lstatSync(f.app).isDirectory(), "an unproven session keeps the legacy directory");
+    assert.equal(f.version(f.app), current);
   });
 }
 
@@ -685,9 +727,11 @@ test("locking: same-PID leftovers do not collide, overlapping owners release onl
   try {
     first();
     first();
-    assert.match(f.run(["update"]).stderr, /session is running/);
+    const update = f.run(["update"]);
+    assert.equal(update.status, 0, update.stderr);
+    assert.ok(readdirSync(dirname(f.app)).some(name => name.startsWith(`app.session-${process.pid}-`)));
   } finally { second(); }
-  assert.deepEqual(readdirSync(dirname(f.app)), ["app"]);
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "install.json", "versions"]);
 });
 
 test("locking: startup waits for a real writer to finish and times out on a persistent one", t => {
@@ -718,30 +762,33 @@ test("locking: startup waits for a real writer to finish and times out on a pers
 test("locking: a real rollback excludes a second writer and protects its source from pruning", async t => {
   const f = fixture(t);
   assert.equal(f.run(["update"]).status, 0);
+  assert.equal(f.run([...session, "--no-session"], terminal).status, 0); // Migrate into versions/.
   const { rollback, pruneRollback, env } = await locks(f);
-  const root = fs.realpathSync(f.app);
+  const launcher = join(f.bin, "gauss");
   let entered = false;
   const rename = fs.renameSync;
   const mock = t.mock.method(fs, "renameSync", (from, to) => {
-    if (from === root) {
+    if (to === launcher && !entered) {
       entered = true;
       assert.match(f.run(["update", "--rollback"]).stderr, /update.*in progress/);
       pruneRollback(env, latest);
-      assert.equal(f.version(f.app + ".previous"), current);
+      assert.equal(f.version(join(f.versions, current)), current);
     }
     return rename(from, to);
   });
   syncBuiltinESMExports();
   try { rollback(env); }
   finally { mock.mock.restore(); syncBuiltinESMExports(); }
-  assert.equal(entered, true, "observed the protected rollback rename");
+  assert.equal(entered, true, "observed the protected rollback switch");
   assert.equal(f.version(), current);
-  assert.deepEqual(readdirSync(dirname(f.app)), ["app"]);
+  assert.deepEqual([f.state().current, f.state().previous], [current, latest]);
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "install.json", "versions"]);
+  assert.deepEqual(readdirSync(f.versions).sort(), [current, latest].sort());
 });
 
-test("locking: ambiguous PID reuse blocks replacement until the owner is proven gone", t => {
+test("locking: ambiguous PID reuse blocks a writer until the owner is proven gone", t => {
   const f = fixture(t);
-  const owner = `${f.app}.session-${process.pid}-1000-1000-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`;
+  const owner = `${f.app}.updating-${process.pid}-1000-1000-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`;
   writeFileSync(owner, "");
   appendFileSync(f.preload, `
     import cp from 'node:child_process';
@@ -755,15 +802,16 @@ test("locking: ambiguous PID reuse blocks replacement until the owner is proven 
     syncBuiltinESMExports();
     if (process.env.GONE) process.kill = () => { throw Object.assign(Error('gone'), {code:'ESRCH'}); };
   `);
-  assert.match(f.run(["update"]).stderr, /session is running/);
+  assert.match(f.run(["update"]).stderr, /update or cleanup is in progress/);
   assert.equal(f.version(), current);
   assert.equal(existsSync(owner), true);
   const result = f.run(["update"], process.platform === "win32" ? { GONE: "1" } : { REUSED: "1" });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(existsSync(owner), false);
-  writeFileSync(`${f.app}.updating-${process.pid}`, "");
+  writeFileSync(join(dirname(f.app), `install.updating-${process.pid}`), "");
   assert.equal(f.run(["update", "--rollback"], { GONE: "1" }).status, 0);
-  assert.deepEqual(readdirSync(dirname(f.app)), ["app"]);
+  assert.equal(f.version(), current);
+  assert.deepEqual(readdirSync(dirname(f.app)).sort(), ["app", "install.json", "versions"]);
 });
 
 test("locking: session is protected before provider imports and released even on initialization failure", t => {
@@ -787,35 +835,45 @@ test("in-session /update now releases the session lock and installs the verified
   assert.equal(f.version(), latest);
 });
 
-test("automatic update records durable pending deferral on busy session, surfaces it in status, and installs once the last blocker closes", async t => {
+test("automatic update installs while another session is open; only a concurrent writer defers it durably", async t => {
   const f = fixture(t);
   assert.equal(f.run(["update", "--auto", "on"]).status, 0);
   const { startSession, env } = await locks(f);
+  const cacheFile = join(dirname(f.log), "update-check.json");
 
-  // Hold a live session marker while another interactive session exits -> worker defers durably instead of disappearing silently.
+  // A concurrent writer (live PID, unknown start) appearing mid-download defers the worker durably.
+  const writer = join(dirname(f.app), `install.updating-${process.pid}-0-0-11111111-2222-3333-4444-555555555555`);
+  appendFileSync(f.preload, `
+    const offline = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      if (process.env.WRITER && url.endsWith('.tar.gz')) writeFileSync(${JSON.stringify(writer)}, '');
+      return offline(url, opts);
+    };
+  `);
+  assert.equal(f.run(session, { ...terminal, WRITER: "1" }).status, 0);
+  await f.workerDone();
+  assert.equal(f.version(), current);
+  const cache = JSON.parse(readFileSync(cacheFile, "utf8"));
+  assert.equal(cache.autoPendingVersion, latest);
+  assert.match(cache.autoDeferredReason, /update or cleanup is in progress/i);
+  const statusBusy = f.run(["update", "--auto", "status"]);
+  assert.equal(statusBusy.status, 0);
+  assert.match(statusBusy.stdout, new RegExp(`automatic updates: on \\(pending ${latest.replaceAll(".", "\\.")}`));
+  rmSync(writer);
+
+  // An open session never blocks: the next exit installs right away.
   const closeOther = await startSession(env);
   try {
-    assert.equal(f.run(session, terminal).status, 0);
+    rmSync(join(f.home, "worker-done"), { force: true });
+    const finalRun = f.run([...session, "--no-session"]);
+    assert.equal(finalRun.status, 0, finalRun.stderr);
     await f.workerDone();
-    assert.equal(f.version(), current);
-    const cache = JSON.parse(readFileSync(join(dirname(f.log), "update-check.json"), "utf8"));
-    assert.equal(cache.autoPendingVersion, latest);
-    assert.match(cache.autoDeferredReason, /session is running/i);
-
-    const statusBusy = f.run(["update", "--auto", "status"]);
-    assert.equal(statusBusy.status, 0);
-    assert.match(statusBusy.stdout, new RegExp(`automatic updates: on \\(pending ${latest.replaceAll(".", "\\.")}`));
+    assert.equal(f.version(), latest);
+    assert.equal(f.version(f.app), current, "the open legacy session keeps its directory");
   } finally {
     closeOther();
   }
-
-  // Now the final session (even a non-interactive headless run) exits with no remaining blockers -> pending auto-update installs once and clears deferral.
-  rmSync(join(f.home, "worker-done"), { force: true });
-  const finalRun = f.run([...session, "--no-session"]);
-  assert.equal(finalRun.status, 0, finalRun.stderr);
-  await f.workerDone();
-  assert.equal(f.version(), latest);
-  const cacheAfter = JSON.parse(readFileSync(join(dirname(f.log), "update-check.json"), "utf8"));
+  const cacheAfter = JSON.parse(readFileSync(cacheFile, "utf8"));
   assert.equal(cacheAfter.autoPendingVersion, undefined);
   const statusAfter = f.run(["update", "--auto", "status"]);
   assert.equal(statusAfter.stdout.trim(), "automatic updates: on");

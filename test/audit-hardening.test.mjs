@@ -1036,7 +1036,7 @@ test("USAP supports help action, hub action aliases, same-provider prefix stripp
 
   // 3. Empty status returns helpful message instead of unknown runId ""
   const emptyStatus = await mgr.hubTool.execute("h-empty", { action: "poll" });
-  assert.equal(emptyStatus.isError, true);
+  assert.equal(emptyStatus.isError, false, "no runs yet is an answer, not a failed call");
   assert.match(emptyStatus.output, /no subagent runs yet/i);
 
   // 4. Same-provider prefix stripped on non-gateway providers; cross-provider slash stays opaque and adds hint on failure

@@ -67,6 +67,8 @@ export {
   validateBashArgs,
   runBashTool,
   runBashBatch,
+  reapProcessGroups,
+  reapProcessGroupsSync,
 } from "./tool-bash.js";
 
 export {

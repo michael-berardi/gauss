@@ -1383,9 +1383,10 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
     }
     if (!run) {
       const rid = String(input?.runId || "").trim();
+      // Asking before anything was dispatched is an answer ("none yet"), not a failed call.
       return {
         output: rid ? `usap_hub: unknown runId "${rid}"` : "usap_hub: no subagent runs yet",
-        isError: true,
+        isError: Boolean(rid),
       };
     }
     if (action === "status") {

@@ -2,6 +2,30 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.11] - 2026-12-18
+
+### Fixed
+- **Updates install while Gauss sessions are open (`src/update-install.js`, `src/updates.js`, `scripts/install.sh`)**: `gauss update`, auto-update and `install.sh` used to refuse whenever any Gauss session was open ("Another Gauss session is running. Close it before updating"), so on a machine that always has sessions open an update never installed.
+  - On macOS and Linux each release now lives in its own directory, `~/.local/share/gauss/versions/<version>/`, which never changes once it is live.
+  - The launchers point straight at the current version, `app` becomes a link to it, and `install.json` records the current and previous version.
+  - An update installs beside the others and switches the links atomically. Open sessions keep running their own version, since Node loads their code from that version's directory, and new sessions start on the new one. Only another update, rollback or cleanup blocks it.
+  - A version is deleted only when it is neither current nor the rollback version and no live session runs from it.
+  - An installation in the old single-directory layout is migrated: the first update installs into `versions/` and points the launchers there, and the old `app` directory is moved into `versions/` once no session runs from it.
+  - `gauss update --rollback` switches back to the previous version. It refuses a version older than 0.11.11, since older releases cannot run beside others safely.
+  - Paths are taken in their on-disk spelling (case-insensitive macOS volumes).
+  - A custom install named other than `app` keeps its own `<name>.versions/`, state and locks, so sibling installs never prune each other.
+  - A failed rollback never leaves a launcher pointing at a missing directory.
+  - Windows, Homebrew, npm and managed installs behave as before.
+  - Gauss 0.11.10 and earlier still refuse while sessions are open, so the first move onto this version is `install.sh` (which works with sessions open) or closing all sessions once.
+- **No orphaned background jobs (`src/tool-bash.js`, `src/cli.js`, `src/agent.js`)**: jobs that bash commands start in the background (`nohup wrangler dev &`, preview servers, headless browsers) used to outlive the session and pile up, holding CPU, memory and repository files.
+  - The Gauss CLI now stops them when it exits.
+  - A job started as `GAUSS_KEEP_JOB=1 nohup CMD &` is kept, and `GAUSS_KEEP_DETACHED=1` keeps them all.
+  - Only processes this Gauss process started are signalled. A group whose leader is still running must have the same start time; otherwise a member must carry the process's job marker. An unrelated program that reuses one of their ids is never touched.
+  - Library hosts such as Carl keep their jobs unless they pass `reapBackgroundJobs: true` to `GaussAgent`.
+  - The system prompt says so.
+- **Interactive sessions no longer stop at 500 steps (`src/cli.js`)**: a long task used to end with "Stopped after max turns (500)" and wait for the operator to type "continue". An interactive session now works until the task is done (Esc stops it). A cap applies only when one is set (`--max-turns`, `GAUSS_MAX_TURNS`, config `maxTurns`) and to unattended runs (`-p`, JSON or RPC), which keep 500.
+- **USAP (`src/usap.js`)**: `usap_hub` status before anything was dispatched answers "no subagent runs yet" without flagging the call as an error.
+
 ## [0.11.10] - 2026-12-18
 
 From an audit of every Gauss session in the previous 48 hours (64 sessions, about 15,000 messages), done separately by Opus 5.5 and GPT-6.3 Astra.

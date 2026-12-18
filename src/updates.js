@@ -16,7 +16,9 @@ import {
  * - At most once per 24 h per machine, 0600 atomic cache file
  * - Strictly silent when non-TTY, CI, print/headless, JSON output, or GAUSS_NO_UPDATE_CHECK=1
  * - Stable semver comparison only (ignores prereleases, drafts, unparseable tags)
- * - SHA256SUMS verification + atomic swap + single rollback copy cleaned after 7 days / next run
+ * - SHA256SUMS verification. POSIX direct installs keep one immutable directory per release
+ *   (versions/<version>, see update-install.js); the single-directory swap below with one rollback
+ *   copy serves Windows and cleans up legacy POSIX `app.previous` leftovers
  * - Bounded update log (256 KB max)
  */
 

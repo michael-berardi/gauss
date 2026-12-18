@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isTransientNetworkError, redactSecrets } from "./errors.js";
 import { BASH_TOOL, buildSystemPrompt, buildWorkspaceHeader } from "./prompt.js";
-import { runBashBatch, runBashTool } from "./tool-bash.js";
+import { reapProcessGroups, runBashBatch, runBashTool } from "./tool-bash.js";
 import { TranscriptStore, estimateTokens } from "./transcript.js";
 import { compactDeterministic, compactOverflow, compactTopicShift } from "./compact.js";
 import { appendArchive, detectTopicShift, recallMessages, recallSession } from "./ultracompress.js";
@@ -247,6 +247,7 @@ export class GaussAgent {
     resolveTurn = null,
     onProviderError = null,
     networkRetry,
+    reapBackgroundJobs = false,
     finishGuard,
     getTodos = null,
   }) {
@@ -293,6 +294,8 @@ export class GaussAgent {
     this.meter = meter;
     this.rates = rates;
     this.env = env;
+    this._bashProcessGroups = new Set();
+    this.reapBackgroundJobs = reapBackgroundJobs === true;
     this.onEvent = onEvent;
     this.executeTool = executeTool;
     this.beforeToolCall = beforeToolCall;
@@ -551,6 +554,7 @@ export class GaussAgent {
       transcriptPath: this.transcript.file,
       env: this.env,
       signal,
+      processGroups: this._bashProcessGroups,
     };
   }
 
@@ -1496,6 +1500,9 @@ export class GaussAgent {
   }
 
   async close() {
+    // Background jobs this agent's bash calls left running end with it when the host asks for that
+    // (`reapBackgroundJobs: true`); the Gauss CLI ends every one of its own when it exits.
+    if (this.reapBackgroundJobs) await reapProcessGroups(this._bashProcessGroups, { env: this.env });
     if (this._tempOut) rmSync(this.outDir, { recursive: true, force: true });
     await this.provider?.close?.();
   }

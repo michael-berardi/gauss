@@ -295,7 +295,7 @@ Options:
   --session-id <id>           Pin a specific session ID (UUID or ASCII identifier)
   --no-session                Do not persist session metadata
   --output-format <fmt>       text | json (Claude) | stream-json | pi-json (--mode json)
-  --max-turns <N>             Maximum agent steps per turn (default 500)
+  --max-turns <N>             Maximum agent steps per turn (default: no limit in interactive sessions, 500 with -p)
   --auto-compact              Enable automatic zero-cost deterministic compaction
   --no-auto-compress          Disable automatic UltraCompress on unrelated topic shifts
   --no-snapshot               Disable turn-1 workspace directory header
@@ -585,6 +585,17 @@ async function readStdinAll() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/**
+ * Steps per turn. An interactive session works until the task is done (Esc stops it), like other coding agents: a
+ * step cap that ends a long task mid-way and waits for "continue" applies only when one is set (--max-turns,
+ * GAUSS_MAX_TURNS, config maxTurns), and to unattended runs (-p, JSON or RPC input/output).
+ */
+export function effectiveMaxTurns(opts, cfg) {
+  if (opts.maxTurns != null) return opts.maxTurns;
+  const interactive = !opts.print && !opts.prompt && opts.outputFormat === "text" && opts.inputFormat === "text";
+  return cfg.explicitMaxTurns || !interactive ? cfg.maxTurns : Infinity;
+}
+
 export async function runCli(argv, { compatMode = "gauss", env = process.env } = {}) {
   const opts = parseArgs(argv, { compatMode });
   if (opts.version) {
@@ -606,6 +617,10 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
   try {
     return await runSession(opts, env, endSession, exitState);
   } finally {
+    try {
+      const { reapProcessGroups } = await import("./tool-bash.js");
+      await reapProcessGroups(undefined, { env });
+    } catch { /* best-effort orphan cleanup */ }
     endSession();
     if (!exitState.updateHandled) {
       await retryPendingAutoUpdate(env).catch(() => {});
@@ -657,7 +672,7 @@ async function runSession(opts, env, endSession, exitState = {}) {
     effort: resolvedEffort,
     baseUrl: resolvedBaseUrl,
     apiKeyEnv: opts.apiKeyEnv || cfg.apiKeyEnv,
-    maxTurns: opts.maxTurns ?? cfg.maxTurns,
+    maxTurns: effectiveMaxTurns(opts, cfg),
     maxOutputTokens: opts.maxOutputTokens ?? cfg.maxOutputTokens,
     contextWindow: resolvedWindow.contextWindow,
     explicitContextWindow: resolvedWindow.explicit,
@@ -798,6 +813,10 @@ async function runSession(opts, env, endSession, exitState = {}) {
             await auth.settleRenewals();
           }
         }
+        try {
+          const { reapProcessGroupsSync } = await import("./tool-bash.js");
+          reapProcessGroupsSync(undefined, { env });
+        } catch { /* best-effort */ }
         process.exit(code);
       }
       stopped = sig;
