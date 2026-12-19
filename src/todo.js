@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
@@ -138,7 +138,16 @@ export function saveTodoState(sessionDir, state) {
   if (!sessionDir) return;
   const file = join(sessionDir, TODO_FILE);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  // Written whole then renamed: a crash or full disk mid-write leaves the previous plan, never a torn file that would
+  // read as "no plan" and switch the finish guard off.
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 export function hasActiveTodoPlan(sessionDir) {

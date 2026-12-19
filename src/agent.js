@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isTransientNetworkError, redactSecrets } from "./errors.js";
 import { BASH_TOOL, buildSystemPrompt, buildWorkspaceHeader } from "./prompt.js";
-import { reapProcessGroups, runBashBatch, runBashTool } from "./tool-bash.js";
+import * as bashTools from "./tool-bash.js";
 import { TranscriptStore, estimateTokens } from "./transcript.js";
 import { compactDeterministic, compactOverflow, compactTopicShift } from "./compact.js";
 import { appendArchive, detectTopicShift, recallMessages, recallSession } from "./ultracompress.js";
@@ -295,6 +295,7 @@ export class GaussAgent {
     this.rates = rates;
     this.env = env;
     this._bashProcessGroups = new Set();
+    this._heldOwner = Symbol("bash streams");
     this.reapBackgroundJobs = reapBackgroundJobs === true;
     this.onEvent = onEvent;
     this.executeTool = executeTool;
@@ -322,6 +323,7 @@ export class GaussAgent {
     }
 
     this.transcript = new TranscriptStore(this.sessionDir);
+    this._spillTurn = 0;
     this.usage = emptyUsage();
     this.lastContextTokens = 0;
     this.lastCachedPct = 0;
@@ -364,10 +366,17 @@ export class GaussAgent {
   }
 
   _saveTranscript(opts) {
-    if (!this.persistSession) return 0;
-    mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
-    mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
+    if (!this.persistSession || this.transcript.canSkipSave(opts)) return 0;
     return this.transcript.save(opts);
+  }
+
+  _loadTranscriptEdits() {
+    if (!this.persistSession || !this.transcript.savedSha) return;
+    const edit = this.transcript.loadIfEdited();
+    if (edit.note) {
+      this.pendingNotes.push(edit.note);
+      this.onEvent({ type: "transcript_edited", ...edit });
+    }
   }
 
   loadSession() {
@@ -377,7 +386,12 @@ export class GaussAgent {
       || ((existsSync(this.transcript.file) || existsSync(this.transcript.lastGoodFile)) && this.transcript.rollbackToLastGood());
     const meta = readJsonSafe(this.metaFile, null);
     if (meta && typeof meta === "object") {
+      // Claim a resumed session before the next turn without replacing its saved settings.
+      if (meta.sessionId === this.sessionId && meta.pid !== process.pid) {
+        writeJsonAtomic(this.metaFile, { ...meta, pid: process.pid });
+      }
       if (meta.usage) this.usage = { ...emptyUsage(), ...meta.usage };
+      if (Number.isSafeInteger(meta.spillTurn)) this._spillTurn = Math.max(this._spillTurn, meta.spillTurn);
       if (meta.lastContextTokens) this.lastContextTokens = Number(meta.lastContextTokens);
       if (meta.lastCachedPct) this.lastCachedPct = Number(meta.lastCachedPct);
       if (meta.lastError && typeof meta.lastError === "object") this.lastError = meta.lastError;
@@ -408,6 +422,7 @@ export class GaussAgent {
       turnState: this.turnState,
       updatedAt: new Date().toISOString(),
       usage: this.usage,
+      ...(this._spillTurn > 0 ? { spillTurn: this._spillTurn } : {}),
       lastContextTokens: this.lastContextTokens,
       lastCachedPct: this.lastCachedPct,
       ...(this.lastError ? { lastError: this.lastError } : {}),
@@ -449,7 +464,7 @@ export class GaussAgent {
   _drainSteered() {
     const queued = this.steeredQueue.splice(0);
     for (const parts of queued) {
-      this.transcript.messages.push({ role: "user", content: parts, timestamp: Date.now() });
+      this.transcript.appendUser({ role: "user", content: parts, timestamp: Date.now() });
       this.onEvent({ type: "steered", parts });
     }
     return queued.length;
@@ -477,9 +492,11 @@ export class GaussAgent {
       this._memoryArchive.push({ msg: m, est });
       this._memoryArchiveChars += est;
     }
-    while (this._memoryArchiveChars > MAX_MEM_ARCHIVE && this._memoryArchive.length > 1) {
-      this._memoryArchiveChars -= this._memoryArchive.shift().est;
+    let drop = 0;
+    while (this._memoryArchiveChars > MAX_MEM_ARCHIVE && drop < this._memoryArchive.length - 1) {
+      this._memoryArchiveChars -= this._memoryArchive[drop++].est;
     }
+    if (drop) this._memoryArchive.splice(0, drop);
   }
 
   /** Lossless BM25 recall across both UltraCompress-archived turns and live transcript messages. */
@@ -544,7 +561,7 @@ export class GaussAgent {
     return {
       cwd: this.cwd,
       outDir: this.outDir,
-      turn: this.usage.turns,
+      turn: this._spillTurn,
       defaultTimeoutS: this.bashTimeoutS,
       ...(maxTimeoutS > 0 ? { maxTimeoutS } : {}),
       ...(deadlineAt > 0 ? { deadlineAt } : {}),
@@ -555,6 +572,8 @@ export class GaussAgent {
       env: this.env,
       signal,
       processGroups: this._bashProcessGroups,
+      heldOwner: this._heldOwner,
+      tempOut: this._tempOut,
     };
   }
 
@@ -627,7 +646,7 @@ export class GaussAgent {
       } else if (typeof this.executeTool === "function") {
         rawResult = await this.executeTool({ id: tc.id, name: tc.name, input }, ctx);
       } else if (def && tc.name === "bash") {
-        rawResult = await runBashTool(input, { ...this._bashOptions(signal, tc.id, provider), callIndex });
+        rawResult = await bashTools.runBashTool(input, { ...this._bashOptions(signal, tc.id, provider), callIndex });
       } else if (!def && tc.name === "load_tools" && (toolsByName.has("todo") || toolsByName.has("usap_subagents"))) {
         const loaded = [...toolsByName.keys()].filter((n) => n !== "bash");
         rawResult = {
@@ -665,6 +684,7 @@ export class GaussAgent {
     if (this.busy) throw new Error("A turn is still running: stop it or wait before clearing the session.");
     const hadDiskSession = this.persistSession
       && (!this.lazyPersist || this.transcript.messages.length > 0 || existsSync(this.transcript.file) || existsSync(this.metaFile));
+    this.transcript.markAccepted({ deferBackup: true });
     this.transcript.messages = [];
     this.usage = emptyUsage();
     this.lastContextTokens = 0;
@@ -713,6 +733,7 @@ export class GaussAgent {
       mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
     }
     this.transcript = new TranscriptStore(this.sessionDir);
+    this._spillTurn = 0;
     this.usage = emptyUsage();
     this.lastContextTokens = 0;
     this.lastCachedPct = 0;
@@ -755,6 +776,7 @@ export class GaussAgent {
     this.metaFile = join(targetDir, "meta.json");
     mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
     this.transcript = new TranscriptStore(this.sessionDir);
+    this._spillTurn = 0;
     this.usage = emptyUsage();
     this.lastContextTokens = 0;
     this.lastCachedPct = 0;
@@ -770,25 +792,28 @@ export class GaussAgent {
     this.lastError = null;
     this.startedAt = Date.now();
     const loaded = this.loadSession();
+    if (!existsSync(this.metaFile)) this.saveMeta();
     return { ok: true, loaded, sessionId: this.sessionId, messages: this.transcript.messages.length, meta: readJsonSafe(this.metaFile, null) };
   }
 
   /** True while a turn is running: the conversation cannot be switched under it. */
   get busy() {
-    return (this._activeTurns || 0) > 0;
+    return Boolean(this._turnRunning);
   }
 
   async runTurn(userText, opts = {}) {
-    this._activeTurns = (this._activeTurns || 0) + 1;
+    if (this.busy) throw new Error("GaussAgent is busy: a turn is still running. Wait for it or use steer().");
+    this._turnRunning = true;
     try {
       return await this._runTurn(userText, opts);
     } finally {
-      this._activeTurns -= 1;
+      this._turnRunning = false;
     }
   }
 
   async _runTurn(userText, { signal, images = [] } = {}) {
     const turnStart = Date.now();
+    this._loadTranscriptEdits(); // don't overwrite an edit made between turns with the next prompt
     const isFirstTurn = this.transcript.messages.length === 0;
 
     // UltraCompress auto-compress: when a new prompt starts an unrelated task and prior
@@ -852,7 +877,7 @@ export class GaussAgent {
     for (const img of images) parts.push(img);
 
     const userMsg = { role: "user", content: parts, timestamp: Date.now() };
-    this.transcript.messages.push(userMsg);
+    this.transcript.appendUser(userMsg);
     // Finish guard state. The operator speaking again (a steered message) starts a new request with its own push budget.
     let operatorSaid = userText;
     let finishGuardPushes = 0; // in this turn
@@ -899,6 +924,7 @@ export class GaussAgent {
         const kept = m.content
           .map((p) => (p?.type === "text" && String(p.text).includes(guardNote) ? { ...p, text: p.text.replace(guardNote, () => "").trim() } : p))
           .filter((p) => p?.type !== "text" || p.text);
+        this.transcript.markDirty();
         if (kept.length > 0) m.content = kept;
         else msgs.splice(i, 1);
         break;
@@ -910,8 +936,7 @@ export class GaussAgent {
     const settleTranscript = () => {
       dropGuardNote();
       if (activeSignal.aborted && !answered) {
-        const idx = this.transcript.messages.findLastIndex((m) => m === userMsg || (m?.role === "user" && m.timestamp === userMsg.timestamp));
-        if (idx >= 0) this.transcript.messages.splice(idx, 1);
+        this.transcript.removeUser(userMsg);
       }
       this.transcript.repairToolPairs();
     };
@@ -963,14 +988,7 @@ export class GaussAgent {
         }
         step += 1;
 
-        // Adopt any external/model edit to transcript.json (persisted sessions only)
-        if (this.persistSession) {
-          const editCheck = this.transcript.loadIfEdited();
-          if (editCheck.note) {
-            this.pendingNotes.push(editCheck.note);
-            this.onEvent({ type: "transcript_edited", ...editCheck });
-          }
-        }
+        this._loadTranscriptEdits();
 
         // Resolve per-step provider/model/systemPrompt/tools when host supplies a router hook
         let stepProvider = this.provider;
@@ -1039,6 +1057,7 @@ export class GaussAgent {
 
         // Attach any pending harness notes to the latest tool result or user message (never creating dangling roles)
         if (this.pendingNotes.length > 0) {
+          this.transcript.markDirty();
           const noteBlock = this.pendingNotes.splice(0).join("\n");
           const last = this.transcript.messages.at(-1);
           if (last?.role === "tool") {
@@ -1115,8 +1134,7 @@ export class GaussAgent {
             credentialKind: this.credentialKind || "new",
             // Recorded before the request goes out, so a session that fails or stops mid-turn keeps its kind too.
             onCredentialKind: (kind) => {
-              // Another turn of this conversation may have chosen first (overlapping runTurn calls): then this request
-              // is refused before anything is sent, never continued on another kind.
+              // Never continue the same conversation on a different kind of credential.
               const have = this.credentialKind;
               if (/^(?:key|chatgpt|codex)$/.test(have || "") && have !== kind) {
                 throw new Error(`This conversation already uses its ${have === "key" ? "API key" : have === "chatgpt" ? "ChatGPT sign-in" : "Codex sign-in"}; it is not continued on another kind of credential.`);
@@ -1208,7 +1226,7 @@ export class GaussAgent {
           throw err;
         }
 
-        this.transcript.markAccepted();
+        this.transcript.markAccepted({ deferBackup: true }); // the reply is saved with the edit below
         networkRetries = 0; // each outage gets the whole wait again
         if (typeof response.credentialKind === "string" && response.credentialKind) this.credentialKind = response.credentialKind;
         this._adoptContextWindow(response.usage?.contextWindow || stepProvider?.contextWindow, {
@@ -1319,6 +1337,9 @@ export class GaussAgent {
           return finishedResult(assistantMsg);
         }
 
+        // Spill files outlive clearSession() and the usage counter. All calls in this batch share one sequence number.
+        this._spillTurn = Math.max(this._spillTurn + 1, this.usage.turns);
+
         // Save before executing tools so the model can inspect/edit transcript.json during bash calls
         this._saveTranscript({ good: true });
 
@@ -1360,8 +1381,7 @@ export class GaussAgent {
             }
           }
 
-          if (bashCalls.length > 0) mkdirSync(this.outDir, { recursive: true, mode: 0o700 });
-          const batchResults = await runBashBatch(
+          const batchResults = await bashTools.runBashBatch(
             bashCalls.map((b) => ({
               args: b.args,
               deadlineAt: typeof stepProvider?.getToolDeadline === "function" ? Number(stepProvider.getToolDeadline(b.tc.id) || 0) : 0,
@@ -1438,14 +1458,7 @@ export class GaussAgent {
         // If any user message was steered in while tools were running, append it before the next model call
         drainSteered();
 
-        // Check if any bash call edited transcript.json mid-turn; if not, persist the new tool results
-        if (this.persistSession) {
-          const midEdit = this.transcript.loadIfEdited();
-          if (midEdit.note) {
-            this.pendingNotes.push(midEdit.note);
-            this.onEvent({ type: "transcript_edited", ...midEdit });
-          }
-        }
+        this._loadTranscriptEdits(); // a tool may have changed the file since the pre-execution save
         this._saveTranscript({ good: !this.transcript.editPending });
         this.saveMeta();
       }
@@ -1502,7 +1515,8 @@ export class GaussAgent {
   async close() {
     // Background jobs this agent's bash calls left running end with it when the host asks for that
     // (`reapBackgroundJobs: true`); the Gauss CLI ends every one of its own when it exits.
-    if (this.reapBackgroundJobs) await reapProcessGroups(this._bashProcessGroups, { env: this.env });
+    bashTools.closeHeldStreams?.(this._bashProcessGroups, this._heldOwner);
+    if (this.reapBackgroundJobs) await bashTools.reapProcessGroups(this._bashProcessGroups, { env: this.env });
     if (this._tempOut) rmSync(this.outDir, { recursive: true, force: true });
     await this.provider?.close?.();
   }

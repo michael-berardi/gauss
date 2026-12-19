@@ -85,9 +85,15 @@ async function postStream({ endpoint, headers, key, payload, capField, caps, sig
 }
 
 /** A call's arguments, or a mark that they never parsed. */
-function parseToolInput(raw) {
-  if (!String(raw || "").trim()) return { input: {} };
-  try { return { input: JSON.parse(raw) }; } catch { return { input: {}, inputError: BAD_TOOL_INPUT }; }
+function parseToolInput(raw, truncated = false) {
+  // Some compatible servers omit arguments for a no-argument call. At a token limit,
+  // absence is ambiguous: require a complete object (including an explicit {}).
+  if (!truncated && !String(raw || "").trim()) return { input: {} };
+  try {
+    const input = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (input && typeof input === "object" && !Array.isArray(input)) return { input };
+  } catch { /* not a complete JSON object */ }
+  return { input: {}, inputError: BAD_TOOL_INPUT };
 }
 
 function isJson(text) {
@@ -332,7 +338,7 @@ export function createOpenAiChatProvider({
       }
       if (text) content.push({ type: "text", text });
       for (const tc of toolCalls.sort((a, b) => a.idx - b.idx)) {
-        content.push({ type: "tool_use", id: tc.id || `call_${Math.random().toString(36).slice(2, 10)}`, name: tc.name, ...parseToolInput(tc.args) });
+        content.push({ type: "tool_use", id: tc.id || `call_${Math.random().toString(36).slice(2, 10)}`, name: tc.name, ...parseToolInput(tc.args, finishReason === "length") });
       }
 
       return {
@@ -565,6 +571,7 @@ export function createOpenAiResponsesProvider({
       let stopReason = "end_turn";
       let finished = false;
       let refused = false;
+      let incomplete = false;
       const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
       const decoder = new TextDecoder();
 
@@ -581,9 +588,10 @@ export function createOpenAiResponsesProvider({
           refused = true;
           if (!text && typeof ev.refusal === "string") text = ev.refusal;
         } else if (ev.type === "response.output_item.done" && ev.item?.type === "function_call") {
-          calls.push({ type: "tool_use", id: ev.item.call_id || ev.item.id, name: ev.item.name, ...parseToolInput(ev.item.arguments) });
+          calls.push(ev.item); // the terminal event tells us whether missing arguments are safe
         } else if ((ev.type === "response.completed" || ev.type === "response.incomplete" || ev.type === "response.done") && ev.response) {
           finished = true;
+          incomplete = ev.type === "response.incomplete" || ev.response.status === "incomplete";
           const u = ev.response.usage || {};
           const cached = u.input_tokens_details?.cached_tokens || 0;
           usage.input = Math.max(0, (u.input_tokens || 0) - cached);
@@ -612,7 +620,10 @@ export function createOpenAiResponsesProvider({
 
       const content = [];
       if (text) content.push({ type: "text", text });
-      content.push(...calls);
+      for (const item of calls) {
+        const args = item.status === "incomplete" ? { input: {}, inputError: BAD_TOOL_INPUT } : parseToolInput(item.arguments, incomplete);
+        content.push({ type: "tool_use", id: item.call_id || item.id, name: item.name, ...args });
+      }
       return { content, stopReason: calls.length > 0 ? "tool_use" : refused ? "refusal" : stopReason, usage, model, credentialKind: source || bound || undefined };
     },
   };

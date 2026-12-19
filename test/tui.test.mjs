@@ -627,3 +627,84 @@ test("editor: holding delete/backspace for >1.3 s clears the whole input; separa
   }
   assert.ok(tui.buf.startsWith("first\n"), "typing another key resets hold-delete timer");
 });
+
+// ---- incremental history layout & click targets past the history cap ------------------------------------------------
+
+function burstTui() {
+  const vt = new VirtualTerm(90, 24);
+  const { input, output } = makeTtyPair(vt);
+  const tui = new GaussTui({ input, output, env: { TERM: "xterm-256color" }, model: { name: "m", effort: "high" } });
+  tui.start();
+  const burst = (label) => {
+    tui.turnStart();
+    tui.toolStart({ id: label, name: "bash", command: `echo ${label}` });
+    tui.toolEnd({ id: label, exitCode: 0, durationMs: 5, isError: false, output: `${label}-out` });
+    tui.turnEnd({ ok: true });
+  };
+  const screenRow = (needle) => vt.screenLines().findIndex((l) => l.includes(needle)) + 1;
+  const burstOf = (idx) => tui.log[idx]?.burst?.calls?.[0]?.id;
+  return { vt, tui, burst, screenRow, burstOf };
+}
+
+test("new history lines extend the click-target layout without re-rendering the whole history", (t) => {
+  const { tui } = burstTui();
+  t.after(() => tui.close());
+  let calls = 0;
+  tui.commit(() => { calls += 1; return [[["counted block", ""]]]; });
+  tui.flush();
+  const before = calls;
+  for (let i = 0; i < 200; i++) {
+    tui.plain(`line ${i}`);
+    tui.flush();
+  }
+  assert.equal(calls, before, "an old block is not rendered again for each new line");
+  // A width change still measures everything once.
+  tui._burstLayoutCache = { ...tui._burstLayoutCache, width: tui._burstLayoutCache.width + 1 };
+  tui.flush();
+  tui.render(true);
+  assert.ok(calls > before);
+});
+
+test("after the oldest history is dropped, clicking a burst still opens that burst", (t) => {
+  const { tui, burst, screenRow, burstOf } = burstTui();
+  t.after(() => tui.close());
+  for (let i = 0; tui.log.length < 4490 && i < 4600; i++) tui.plain(`filler ${i}`);
+  burst("burst-A");
+  burst("burst-B");
+  tui.flush();
+  const len = tui.log.length;
+  let n = 0;
+  while (tui.log.length >= len - 1 && n++ < 20) tui.plain(`after ${n}`); // until the batch trim happens
+  assert.ok(tui.log.length <= 4001, `history trimmed in one batch (now ${tui.log.length})`);
+  tui.flush();
+  const rowA = screenRow("burst-A");
+  assert.ok(rowA > 0, "burst A is on screen");
+  const span = tui.lastBurstSpans.find((sp) => rowA >= sp.startRow && rowA <= sp.endRow);
+  assert.ok(span, "the row burst A is drawn on is its click target");
+  assert.equal(burstOf(span.logIndex), "burst-A");
+  tui._handleSgrMouse(`\x1b[<0;5;${rowA}M`);
+  const a = tui.log.find((e) => e.burst?.calls?.[0]?.id === "burst-A");
+  const b = tui.log.find((e) => e.burst?.calls?.[0]?.id === "burst-B");
+  assert.equal(a.burst.expanded, true);
+  assert.equal(b.burst.expanded, false);
+});
+
+test("history dropped between a frame and a click does not shift the click onto another block", (t) => {
+  const { tui, burst, screenRow } = burstTui();
+  t.after(() => tui.close());
+  for (let i = 0; tui.log.length < 4490 && i < 4600; i++) tui.plain(`filler ${i}`);
+  burst("burst-A");
+  burst("burst-B");
+  tui.flush();
+  const rowB = screenRow("burst-B");
+  assert.ok(rowB > 0);
+  const len = tui.log.length;
+  let n = 0;
+  while (tui.log.length >= len - 1 && n++ < 20) tui.plain(`after ${n}`); // trimmed, not yet drawn
+  const span = tui.lastBurstSpans.find((sp) => rowB >= sp.startRow && rowB <= sp.endRow);
+  assert.ok(span);
+  assert.equal(tui.log[span.logIndex].burst.calls[0].id, "burst-B", "the stale target's index followed the trim");
+  tui._handleSgrMouse(`\x1b[<0;5;${rowB}M`);
+  assert.equal(tui.log.find((e) => e.burst?.calls?.[0]?.id === "burst-B").burst.expanded, true);
+  assert.equal(tui.log.find((e) => e.burst?.calls?.[0]?.id === "burst-A").burst.expanded, false);
+});

@@ -48,6 +48,9 @@ export const HOLD_DELETE_CLEAR_MS = 1300;
 const HOLD_DELETE_GAP_MS = 200;
 
 const FRAME_MS = 33;
+/** History entries kept for replay after a resize; the oldest are dropped LOG_TRIM_BATCH at a time past the limit. */
+const LOG_MAX = 4000;
+const LOG_TRIM_BATCH = 500;
 /** While a window edge is dragged, redraw when it rests: every step would replay the whole conversation. */
 const RESIZE_REST_MS = 80;
 /** How long a lone Esc waits to be told apart from an escape sequence (node's default is half a second). */
@@ -299,8 +302,10 @@ export class GaussTui {
     this.lastTodoRowSpan = null; // { startRow, endRow } in 1-based terminal rows
     this.lastBurstSpans = []; // [{ logIndex, startRow, endRow }] in 1-based terminal rows
     this.viewportScrollTop = 0; // monotonic physical scrollback offset since last full-screen clear
-    this._burstLayoutCache = null;
+    this._burstLayoutCache = null; // { width, burstRev, committedPhys, entries: [{ entry, startOffset, lineCount }] }
     this._logRevision = 0;
+    this._burstRev = 0; // bumped whenever a committed burst expands or collapses
+    this._logSeq = 0; // sequence number of the next history entry: logIndex = entry._seq - log[0]._seq
     this._keyStream = null;
     this._decoder = null;
     this._escBuf = "";
@@ -384,30 +389,79 @@ export class GaussTui {
 
   /** Commit a block rendered by `fn(width)`; it is replayed at the new width after a resize. */
   commit(fn) {
-    this.log.push({ fn });
-    if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
-    this._logRevision += 1;
     const w = this.width;
-    for (const r of fn(w)) {
+    const rows = fn(w);
+    for (const r of rows) {
       const p = this._paintRow(r, w);
       this.pending.push(p.text);
       this.lastCommittedBlank = p.blank;
     }
+    this._pushLog({ fn }, rows.length, w);
     this.schedule();
   }
 
   commitMd(line) {
     if (!this.md.inFence && !String(line).trim() && this.lastCommittedBlank) return;
-    this.log.push({ md: line });
-    if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
-    this._logRevision += 1;
     const w = this.width;
-    for (const r of this.md.line(line, w)) {
+    const rows = this.md.line(line, w);
+    for (const r of rows) {
       const p = this._paintRow(r, w);
       this.pending.push(p.text);
       this.lastCommittedBlank = p.blank;
     }
+    this._pushLog({ md: line }, rows.length, w);
     this.schedule();
+  }
+
+  /**
+   * Adds a history entry whose `rows` were just painted at `width`. The click-target layout is extended in place (no pass
+   * over the whole history per line); past LOG_MAX + LOG_TRIM_BATCH entries the oldest are dropped in one batch.
+   */
+  _pushLog(entry, rows = 0, width = this.width) {
+    entry._seq = this._logSeq++;
+    entry._rows = rows;
+    this.log.push(entry);
+    this._logRevision += 1;
+    const c = this._burstLayoutCache;
+    if (c) {
+      if (c.width !== width || c.burstRev !== this._burstRev) this._burstLayoutCache = null;
+      else {
+        if (entry.burst && rows > 0) c.entries.push({ entry, startOffset: c.committedPhys, lineCount: rows });
+        c.committedPhys += rows;
+      }
+    }
+    if (this.log.length > LOG_MAX + LOG_TRIM_BATCH) this._trimLog();
+  }
+
+  /** Drops the oldest entries down to LOG_MAX, shifting the layout so click targets stay on the rows they were drawn on. */
+  _trimLog() {
+    const drop = this.log.length - LOG_MAX;
+    if (drop <= 0) return;
+    const removed = this.log.splice(0, drop);
+    let rows = 0;
+    for (const e of removed) rows += e._rows || 0;
+    // Those rows are still in the terminal's scrollback: move the scroll origin with them.
+    this.viewportScrollTop = Math.max(0, this.viewportScrollTop - rows);
+    const c = this._burstLayoutCache;
+    if (c) {
+      const dropped = new Set(removed);
+      c.committedPhys = Math.max(0, c.committedPhys - rows);
+      c.entries = c.entries
+        .filter((x) => !dropped.has(x.entry))
+        .map((x) => ({ ...x, startOffset: x.startOffset - rows }));
+      if (c.entries.some((x) => x.startOffset < 0)) this._burstLayoutCache = null;
+    }
+    // Targets from the last frame keep their screen rows; their indexes move with the history.
+    this.lastBurstSpans = this.lastBurstSpans
+      .map((sp) => ({ ...sp, logIndex: sp.entry ? this._logIndexOf(sp.entry) : sp.logIndex - drop }))
+      .filter((sp) => sp.logIndex >= 0);
+  }
+
+  /** Current index of a history entry, or -1 once it has been dropped. */
+  _logIndexOf(entry) {
+    if (!entry || !this.log.length) return -1;
+    const i = entry._seq - this.log[0]._seq;
+    return i >= 0 && i < this.log.length && this.log[i] === entry ? i : this.log.indexOf(entry);
   }
 
   replay(width) {
@@ -541,8 +595,7 @@ export class GaussTui {
     this.textBuf = "";
     this.burst = null;
     this.md.reset();
-    this.log.push({ mdReset: true });
-    this._logRevision += 1; // a reply stopped inside a code block ends there, also when replayed
+    this._pushLog({ mdReset: true }, 0); // a reply stopped inside a code block ends there, also when replayed
     if (this.live && !this.tickTimer) {
       this.tickTimer = setInterval(() => this.schedule(), 1000);
       this.tickTimer.unref?.();
@@ -690,15 +743,14 @@ export class GaussTui {
     if (!b) return;
     this.burst = null;
     const entry = { burst: b, fn: (w) => this.burstRows(b, false, w) };
-    this.log.push(entry);
-    if (this.log.length > 4000) this.log.splice(0, this.log.length - 4000);
-    this._logRevision += 1;
     const w = this.width;
-    for (const r of entry.fn(w)) {
+    const rows = entry.fn(w);
+    for (const r of rows) {
       const p = this._paintRow(r, w);
       this.pending.push(p.text);
       this.lastCommittedBlank = p.blank;
     }
+    this._pushLog(entry, rows.length, w);
     this.schedule();
   }
 
@@ -713,6 +765,7 @@ export class GaussTui {
     }
     if (!target) return false;
     target.expanded = !target.expanded;
+    this._burstRev += 1;
     if (this.live) {
       this.pending = [];
       this._clear = true;
@@ -1679,27 +1732,26 @@ export class GaussTui {
   }
 
   _updateBurstSpans(width, height, livePhys) {
-    let burstSig = "";
-    for (let i = 0; i < this.log.length; i++) {
-      if (this.log[i]?.burst) burstSig += `${i}:${this.log[i].burst.expanded ? 1 : 0};`;
-    }
     let committedPhys = 0;
     let entries = [];
     const cached = this._burstLayoutCache;
-    if (cached && cached.width === width && cached.logRev === this._logRevision && cached.burstSig === burstSig) {
+    if (cached && cached.width === width && cached.burstRev === this._burstRev) {
+      // Kept current by _pushLog/_trimLog: no pass over the history.
       committedPhys = cached.committedPhys;
       entries = cached.entries;
     } else {
+      // Width changed or a burst expanded/collapsed: measure the whole history once.
       const md = createMarkdown(this.P);
       for (let i = 0; i < this.log.length; i++) {
         const e = this.log[i];
-        if (e.mdReset) { md.reset(); continue; }
+        if (e.mdReset) { e._rows = 0; md.reset(); continue; }
         const rendered = e.md !== undefined ? md.line(e.md, width) : e.fn(width);
         const lineCount = rendered.length;
-        if (e.burst && lineCount > 0) entries.push({ logIndex: i, startOffset: committedPhys, lineCount });
+        e._rows = lineCount;
+        if (e.burst && lineCount > 0) entries.push({ entry: e, startOffset: committedPhys, lineCount });
         committedPhys += lineCount;
       }
-      this._burstLayoutCache = { width, logRev: this._logRevision, burstSig, committedPhys, entries };
+      this._burstLayoutCache = { width, burstRev: this._burstRev, committedPhys, entries };
     }
     // Terminal scrollback is irreversible until a full clear/replay: shrinking livePhys never pulls scrolled rows back.
     this.viewportScrollTop = Math.max(this.viewportScrollTop, committedPhys + livePhys - height);
@@ -1707,11 +1759,14 @@ export class GaussTui {
     const liveTopScreenRow = Math.max(1, committedPhys - scrollOffset + 1);
     const spans = [];
     for (let i = entries.length - 1; i >= 0; i--) {
-      const { logIndex, startOffset, lineCount } = entries[i];
+      const { entry, startOffset, lineCount } = entries[i];
       const sRow = startOffset - scrollOffset + 1;
       const eRow = startOffset + lineCount - scrollOffset;
-      if (eRow < 1 || sRow >= liveTopScreenRow) continue;
-      spans.push({ logIndex, startRow: Math.max(1, sRow), endRow: Math.min(liveTopScreenRow - 1, eRow) });
+      if (eRow < 1) break; // entries run top to bottom: everything earlier is above the screen too
+      if (sRow >= liveTopScreenRow) continue;
+      const logIndex = this._logIndexOf(entry);
+      if (logIndex < 0) continue;
+      spans.push({ logIndex, entry, startRow: Math.max(1, sRow), endRow: Math.min(liveTopScreenRow - 1, eRow) });
     }
     this.lastBurstSpans = spans;
     return liveTopScreenRow;
@@ -1842,7 +1897,10 @@ export class GaussTui {
     }
     const hit = this.lastBurstSpans.find((sp) => row >= sp.startRow && row <= sp.endRow);
     if (hit) {
-      this.toggleBurst(hit.logIndex);
+      // By entry, not by index: history trimmed since the last frame must not open a different block.
+      const idx = hit.entry ? this._logIndexOf(hit.entry) : hit.logIndex;
+      if (idx < 0) return true;
+      this.toggleBurst(idx);
       return true;
     }
     return true;

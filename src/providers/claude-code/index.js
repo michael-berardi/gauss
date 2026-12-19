@@ -101,6 +101,7 @@ export function createClaudeCodeProvider({
   configDirs,
   allowUsageCredits,
   idleTimeoutMs = 180_000,
+  startupTimeoutMs = 60_000,
   warmTtlMs = 120_000,
   accountRouter,
   log,
@@ -117,6 +118,7 @@ export function createClaudeCodeProvider({
   let initialUserPrefix = null;
   let prefixLogin = null; // the login the captured prefix (and a warmed worker) belongs to
   let warmed = null;
+  let activeWorker = null;
   let warmTimer = null;
   let lastConfigKey = "";
   const contextWindows = new Map(); // learned per model
@@ -132,7 +134,7 @@ export function createClaudeCodeProvider({
   async function startRelay() {
     // Loaded on first use: node's HTTP server is most of what importing Gauss used to cost, and few callers need it.
     const { ClaudeTurnRelay } = await import("./relay.js");
-    const started = new ClaudeTurnRelay({ upstreamBase, idleTimeoutMs, allowApiKey: env.GAUSS_CLAUDE_CODE_ALLOW_OVERRIDES === "1" });
+    const started = new ClaudeTurnRelay({ upstreamBase, idleTimeoutMs, startupTimeoutMs, allowApiKey: env.GAUSS_CLAUDE_CODE_ALLOW_OVERRIDES === "1" });
     await started.start();
     return started;
   }
@@ -411,6 +413,7 @@ export function createClaudeCodeProvider({
         const candidates = ordered.length > 0 ? ordered : explicitDirs;
         let lastErr;
         for (let i = 0; i < candidates.length; i++) {
+          stillOpen();
           const dir = candidates[i];
           if (activeConfigDir !== dir) {
             activeConfigDir = dir;
@@ -478,6 +481,7 @@ export function createClaudeCodeProvider({
         reserveMove = accounts.checkReserve(req.model).then((value) => ({ value, fromId }), (error) => ({ error, fromId }));
       }
       for (let attempt = 0; ; attempt++) {
+        stillOpen();
         let wrote = false;
         const onDelta = (d) => { wrote = true; req.onDelta?.(d); };
         const ranOn = accounts.current?.id;
@@ -547,11 +551,7 @@ export function createClaudeCodeProvider({
         throw err;
       }
 
-      const onAbort = () => {
-        relay?.finishTurn();
-        worker.kill();
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
+      activeWorker = worker;
 
       const exitFail = new Promise((_, reject) => {
         const handler = (ev) => {
@@ -598,8 +598,10 @@ export function createClaudeCodeProvider({
 
         return reply;
       } finally {
-        signal?.removeEventListener("abort", onAbort);
-        worker.kill();
+        if (activeWorker === worker) {
+          activeWorker = null;
+          worker.kill();
+        }
         // The CLI may die before its request settles; release the relay so the next turn can start.
         if (!turn.settled) relay?.finishTurn();
       }
@@ -608,6 +610,8 @@ export function createClaudeCodeProvider({
     async close() {
       closed = true;
       closeGeneration += 1;
+      activeWorker?.kill();
+      activeWorker = null;
       discardWarmed();
       // A relay still starting is closed too, once it is up: nothing may keep listening after close().
       const starting = relayStarting;

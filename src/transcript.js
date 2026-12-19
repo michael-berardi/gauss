@@ -86,6 +86,11 @@ export function validateMessages(items) {
   return null;
 }
 
+// Harness notes can change the last message's content while the provider judges an edit.
+function copyTailMessage(m) {
+  return Array.isArray(m.content) ? { ...m, content: m.content.slice() } : { ...m };
+}
+
 export class TranscriptStore {
   constructor(sessionDir) {
     this.sessionDir = sessionDir;
@@ -95,28 +100,76 @@ export class TranscriptStore {
     this.savedSha = "";
     this.savedStamp = "";
     this.savedLen = 0;
+    this._version = 0;
+    this._savedVersion = -1;
+    this.savedMessages = null;
+    this.goodSha = "";
+    this.rollbackTail = [];
     this.editPending = false;
     this.editCount = 0;
   }
 
+  // Operator messages arriving while an edit awaits validation also belong to the unedited conversation.
+  appendUser(message) {
+    this.messages.push(message);
+    this.markDirty();
+    if (this.editPending) this.rollbackTail.push(copyTailMessage(message));
+  }
+
+  removeUser(message) {
+    const remove = (messages) => {
+      let index = messages.lastIndexOf(message);
+      if (index < 0) index = messages.findLastIndex((m) => m.role === "user" && m.timestamp === message.timestamp);
+      if (index >= 0) messages.splice(index, 1);
+    };
+    remove(this.messages);
+    this.markDirty();
+    if (this.editPending) remove(this.rollbackTail);
+  }
+
+  // The agent appends or replaces messages, marking the few in-place edits explicitly.
+  // Public save() also checks the bytes: hosts can mutate arbitrary nested content.
+  markDirty() {
+    this._version += 1;
+  }
+
+  canSkipSave({ good = true } = {}) {
+    return this._version === this._savedVersion
+      && this.messages === this.savedMessages && this.messages.length === this.savedLen
+      && (!good || this.editPending || (this.goodSha === this.savedSha && existsSync(this.lastGoodFile)))
+      && existsSync(this.file);
+  }
+
   save({ good = true } = {}) {
     const raw = Buffer.from(`${JSON.stringify({ version: 1, messages: this.messages }, null, 2)}\n`, "utf8");
-    writeAtomic(this.file, raw);
-    this.savedSha = sha256(raw);
-    this.savedStamp = fileStamp(this.file);
+    const sha = sha256(raw);
+    const changed = sha !== this.savedSha || !existsSync(this.file);
+    if (changed) {
+      writeAtomic(this.file, raw);
+      this.savedSha = sha;
+      this.savedStamp = fileStamp(this.file);
+    }
+    // On a no-op leave the stamp alone: an external edit must still be seen by loadIfEdited().
+    this.savedMessages = this.messages;
+    this._savedVersion = this._version;
     this.savedLen = this.messages.length;
-    if (good && !this.editPending) {
-      cloneFile(this.file, this.lastGoodFile);
+    if (good && !this.editPending && (this.goodSha !== sha || !existsSync(this.lastGoodFile))) {
+      // When promoting an earlier save, the file could already contain another (unseen) external edit.
+      if (changed) cloneFile(this.file, this.lastGoodFile);
+      else writeAtomic(this.lastGoodFile, raw);
+      this.goodSha = sha;
       try { chmodSync(this.lastGoodFile, 0o600); } catch { /* ignore */ }
     }
     return raw.length;
   }
 
-  markAccepted() {
+  markAccepted({ deferBackup = false } = {}) {
     if (this.editPending) {
       this.editPending = false;
-      if (existsSync(this.file)) {
+      this.rollbackTail = [];
+      if (!deferBackup && existsSync(this.file)) {
         cloneFile(this.file, this.lastGoodFile);
+        this.goodSha = this.savedSha;
       }
     }
   }
@@ -124,6 +177,7 @@ export class TranscriptStore {
   loadExisting() {
     if (!existsSync(this.file)) return false;
     try {
+      const stamp = fileStamp(this.file);
       const raw = readFileSync(this.file);
       const parsed = JSON.parse(raw.toString("utf8"));
       const items = Array.isArray(parsed) ? parsed : parsed?.messages;
@@ -131,7 +185,11 @@ export class TranscriptStore {
       if (err) return false;
       this.messages = items;
       this.savedSha = sha256(raw);
+      this.savedStamp = stamp;
       this.savedLen = items.length;
+      this.savedMessages = this.messages;
+      this._savedVersion = this._version;
+      this.markAccepted({ deferBackup: true });
       return true;
     } catch {
       return false;
@@ -163,7 +221,12 @@ export class TranscriptStore {
       const err = validateMessages(items);
       if (err) throw new Error(err);
       const before = this.savedLen;
+      // The edit may remove the calls themselves. Pair repair then drops their results,
+      // and saving the candidate advances savedLen. Keep the original tail until accepted.
+      if (!this.editPending) this.rollbackTail = tail.map(copyTailMessage);
       this.messages = [...items, ...tail];
+      this.markDirty();
+      this.savedLen = items.length;
       this.savedSha = nextSha;
       this.editPending = true;
       this.editCount += 1;
@@ -177,6 +240,7 @@ export class TranscriptStore {
         note: `[harness] adopted edited transcript.json (${before} -> ${items.length} items${tail.length ? `, +${tail.length} current-turn items kept` : ""}).`,
       };
     } catch (err) {
+      this.markDirty();
       this.savedSha = nextSha;
       return {
         edited: false,
@@ -194,8 +258,9 @@ export class TranscriptStore {
       const parsed = JSON.parse(raw.toString("utf8"));
       const items = Array.isArray(parsed) ? parsed : parsed?.messages;
       if (validateMessages(items)) return false;
-      this.messages = items;
-      this.editPending = false;
+      this.messages = items.concat(this.rollbackTail);
+      this.repairToolPairs();
+      this.markAccepted({ deferBackup: true });
       this.save({ good: true });
       return true;
     } catch {
@@ -242,7 +307,7 @@ export class TranscriptStore {
       }
       out.push(...later);
     }
-    this.messages = out;
+    if (repaired) this.messages = out;
     return repaired;
   }
 }

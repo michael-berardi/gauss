@@ -754,6 +754,15 @@ async function runSession(opts, env, endSession, exitState = {}) {
 
   if (resuming) agent.loadSession();
 
+  // Best-effort disk cleanup of long-inactive sessions and stale temporary folders: off the start-up path, at most once
+  // every 6 hours, never with --no-session, never the current session or one a live process still owns.
+  if (opts.persistSession) {
+    try {
+      const { scheduleSessionGc } = await import("./session-gc.js");
+      scheduleSessionGc({ env, currentSessionDir: () => agent.sessionDir, persistSession: true });
+    } catch { /* cleanup is optional */ }
+  }
+
   const runningVersion = packageVersion();
   // Headless print mode
   if (opts.print || opts.prompt) {

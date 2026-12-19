@@ -28,6 +28,7 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
   // and prompts starting with `-` are never misparsed as flags.
   args.push(`-p=${String(prompt ?? "")}`);
 
+  signal?.throwIfAborted();
   const child = spawn(command, args, {
     cwd,
     env: { ...env },
@@ -39,6 +40,7 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
   let stderr = "";
   let text = "";
   let resultError = "";
+  let resultSeen = false;
   let nextConversationId = conversationId || "";
   const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
 
@@ -70,10 +72,11 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
         onDelta?.({ kind: "text", text: su.text_delta });
       }
     } else if (ev.event === "result" && ev.result) {
+      resultSeen = true;
       const r = ev.result;
       if (r.conversation_id) nextConversationId = r.conversation_id;
-      if (r.status === "ERROR" || r.error) {
-        resultError = String(r.error || "agy headless returned ERROR");
+      if (["ERROR", "FAILED", "CANCELLED", "CANCELED", "INTERRUPTED"].includes(r.status) || r.error) {
+        resultError = String(r.error || `agy headless returned ${r.status}`);
       }
       if (typeof r.response === "string" && !text) text = r.response;
       const u = r.usage || {};
@@ -94,6 +97,8 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
       text += ev.delta.text;
       onDelta?.({ kind: "text", text: ev.delta.text });
     } else if (ev.type === "result") {
+      resultSeen = true;
+      if (ev.is_error) resultError = String(ev.result || "agy headless returned ERROR");
       if (typeof ev.result === "string" && !text) text = ev.result;
       const u = ev.usage || {};
       usage.input = u.input_tokens ?? u.inputTokens ?? usage.input;
@@ -102,12 +107,17 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
     }
   });
 
-  const exitCode = await new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", resolve);
-  });
-  signal?.removeEventListener("abort", onAbort);
-  rl.close();
+  let exitCode;
+  try {
+    exitCode = await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    rl.close();
+  }
+  signal?.throwIfAborted();
 
   if (resultError && !text) {
     throw new Error(`agy headless error: ${resultError}`);
@@ -118,7 +128,7 @@ export async function runAgyHeadless({ command = "agy", model, effort, prompt, c
 
   return {
     content: text ? [{ type: "text", text }] : [],
-    stopReason: "end_turn",
+    stopReason: resultError || exitCode !== 0 || !resultSeen ? "incomplete" : "end_turn",
     usage,
     conversationId: nextConversationId,
   };

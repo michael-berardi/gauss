@@ -2,6 +2,27 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [0.11.12] - 2026-12-19
+
+Audited, optimized, and cross-reviewed by GPT-6.3 Astra and Claude Opus 5.5 across core runtime, providers, bash execution, TUI, and disk/memory efficiency.
+
+### Fixed
+- **Truncated OpenAI tool calls never execute (`src/providers/openai.js`)**: incomplete Chat Completions (`finish_reason: "length"`) and Responses (`status: "incomplete"`) tool calls—including calls with absent or empty arguments—are now rejected before execution instead of running with empty `{}`.
+- **Transcript edit rollback preserves completed tool results (`src/agent.js`, `src/transcript.js`)**: rolling back a rejected transcript edit now retains the pre-edit unsaved tail and repairs assistant/tool_result pairs before retrying, and monotonic dirty tracking prevents skipped saves after remove-plus-append sequences that leave array length unchanged.
+- **Overlapping turns guarded (`src/agent.js`, `src/providers/agy/acp-session.js`)**: concurrent `runTurn`/`prompt` calls on the same `GaussAgent` are rejected cleanly instead of clobbering `activeAbort` or ACP's single event waiter (parallel tool execution within a turn is unchanged). Partial ACP temp directories are cleaned up if initialization fails.
+- **USAP cancellation & concurrency cap (`src/usap.js`)**: timed-out non-cooperative workers remain in a draining registry so global concurrency slots are not bypassed after `cancelAll`, with a bounded draining ceiling so permanently hung workers cannot wedge slots forever.
+- **Provider process & abort hygiene (`src/providers/agy/headless.js`, `src/providers/claude-code/index.js`, `src/providers/claude-code/relay.js`)**: pre-aborted signals no longer spawn AGY headless processes or leak abort listeners, interrupted partials propagate instead of returning `end_turn`, and the Claude Code shim tracks/kills active workers on `close()` with a startup watchdog before the CLI contacts the relay.
+- **Update cache lock reliability (`src/updates.js`, `src/update-install.js`)**: all update-cache mutations serialize under the shared lock with stale `.lock.reap` cleanup and bounded lock age recovery against PID reuse.
+- **Atomic plan persistence (`src/todo.js`)**: `todo.json` is now written atomically via temp file + rename so a crash mid-write cannot corrupt the plan or disable the finish guard.
+- **Bash result metadata & spill-failure fallback (`src/tool-bash.js`)**: timeout and cancellation results now include compatible `aborted` and `timeoutS` fields, spill-file open failures fall back losslessly in memory without duplicating chunks, and capped outputs never misreport full output or leak the cap footer into head previews.
+- **TUI click-target drift after trimming (`src/tui/app.js`)**: collapsed tool burst click targets now track the block object instead of shifting indices when history trims past 4,500 entries.
+
+### Performance & Disk Efficiency
+- **Bounded bash output spills & no tiny useless files (`src/tool-bash.js`, `src/agent.js`)**: small non-truncated commands (up to ~64 KiB) stay in memory instead of writing tens of thousands of tiny `out/` files; spilled files are capped at 32 MiB by default (`GAUSS_MAX_SAVED_BYTES` / `maxSavedBytes`) while continuing to drain child pipes cleanly. Agent-scoped `closeHeldStreams()` cleanly closes held background writers on `agent.close()` without affecting sibling agents.
+- **Safe automatic session & temp-dir cleanup (`src/session-gc.js`, `src/cli.js`)**: interactive CLI sessions run a conservative, throttled background sweep removing `out/` spill directories from inactive sessions older than 14 days (`GAUSS_SESSION_TTL_DAYS`, `0` disables) and stale dead-PID `gauss-out-*` / `gauss-agy-*` temp directories, while always preserving transcripts, snapshots, UltraCompress archives, live PIDs, active/resumed sessions, and in-memory `persistSession: false` mode.
+- **Incremental TUI layout (`src/tui/app.js`)**: streaming new lines updates row counts incrementally instead of re-measuring all 4,000 history entries on every line (~1.06 ms -> ~0.002 ms per line).
+- **Reduced transcript write amplification (`src/transcript.js`, `src/agent.js`)**: skips redundant unchanged disk rewrites and uses linear `splice()` for archive trimming.
+
 ## [0.11.11] - 2026-12-18
 
 ### Fixed

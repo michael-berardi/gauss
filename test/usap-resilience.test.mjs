@@ -521,3 +521,78 @@ test("a wrap-up that ran out of context window is no summary", async () => {
   assert.doesNotMatch(res.output, /CUT-OFF-SUMMARY/);
   await mgr.close();
 });
+
+test("clearing a timed-out run hides it but holds its slot until the child closes", async () => {
+  const running = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  let starts = 0;
+  const mgr = createUsapManager({ getDefaults: defaults, maxGlobalConcurrency: 1, createAgent: async () => ({
+    async runTurn() {
+      if (++starts === 1) { running.resolve(); await release.promise; }
+      return { text: "ok" };
+    },
+    async close() { closing.resolve(); await closed.promise; },
+  }) });
+  const fallback = setTimeout(() => { release.resolve(); closed.resolve(); }, 3000);
+  try {
+    await mgr.dispatchTool.execute("first", { task: "one", background: true });
+    await running.promise;
+    await mgr.cancelAll({ clear: true, timeoutMs: 10 });
+    assert.deepEqual(mgr.snapshot(), []);
+    const next = mgr.dispatchTool.execute("next", { task: "two" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(starts, 1);
+    release.resolve();
+    await closing.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(starts, 1);
+    closed.resolve();
+    assert.equal((await next).details.run.done, 1);
+    assert.equal(starts, 2);
+  } finally {
+    clearTimeout(fallback);
+    release.resolve(); closed.resolve();
+    await mgr.close();
+  }
+});
+
+test("a wedged child eventually yields its slot exactly once, even if it later closes", async (t) => {
+  const warning = t.mock.method(console, "warn", () => {});
+  const stuck = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const nextStarted = Promise.withResolvers();
+  const finishNext = Promise.withResolvers();
+  let starts = 0;
+  const mgr = createUsapManager({ getDefaults: defaults, maxGlobalConcurrency: 1, createAgent: async () => ({
+    async runTurn() {
+      if (++starts === 1) { started.resolve(); await stuck.promise; }
+      else if (starts === 2) { nextStarted.resolve(); await finishNext.promise; }
+      return { text: "ok" };
+    },
+  }) });
+  const fallback = setTimeout(() => { stuck.resolve(); finishNext.resolve(); }, 3000);
+  try {
+    const first = mgr.dispatchTool.execute("first", { task: "one" });
+    await started.promise;
+    await mgr.cancelAll({ clear: true, timeoutMs: 5, drainTimeoutMs: 50 });
+    const next = mgr.dispatchTool.execute("next", { task: "two" });
+    assert.equal(starts, 1);
+    await nextStarted.promise;
+    assert.equal(warning.mock.callCount(), 1);
+    assert.match(warning.mock.calls[0].arguments[0], /forcibly released/);
+    assert.equal((await first).details.run.state, "cancelled");
+    const last = mgr.dispatchTool.execute("last", { task: "three" });
+    stuck.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(starts, 2, "late completion must not release the second worker's slot");
+    finishNext.resolve();
+    await Promise.all([next, last]);
+    assert.equal(starts, 3);
+  } finally {
+    clearTimeout(fallback);
+    stuck.resolve(); finishNext.resolve();
+    await mgr.close();
+  }
+});

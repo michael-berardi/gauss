@@ -25,10 +25,11 @@ const STRIPPED_RES_HEADERS = new Set(["connection", "transfer-encoding", "server
 const RETRYABLE_STATUS = new Set([500, 502, 503, 504, 529]);
 
 export class ClaudeTurnRelay {
-  constructor({ upstreamBase = "https://api.anthropic.com", idleTimeoutMs = 180_000, allowApiKey = false } = {}) {
+  constructor({ upstreamBase = "https://api.anthropic.com", idleTimeoutMs = 180_000, startupTimeoutMs = 60_000, allowApiKey = false } = {}) {
     this.upstreamBase = new URL(upstreamBase);
     this.allowApiKey = allowApiKey;
     this.idleTimeoutMs = idleTimeoutMs;
+    this.startupTimeoutMs = Number.isFinite(startupTimeoutMs) && startupTimeoutMs > 0 ? startupTimeoutMs : 60_000;
     this.prefix = `/${randomBytes(12).toString("hex")}`;
     this.baseUrl = "";
     this.closed = false;
@@ -67,7 +68,7 @@ export class ClaudeTurnRelay {
       throw new Error("Claude Code turn relay is busy with another turn");
     }
     const controller = new AbortController();
-    const onAbort = () => controller.abort(signal?.reason || new Error("Turn cancelled"));
+    const onAbort = () => this.finishTurn(signal?.reason || new Error("Turn cancelled"));
     signal?.addEventListener("abort", onAbort, { once: true });
 
     let resolveDone;
@@ -77,13 +78,24 @@ export class ClaudeTurnRelay {
       rejectDone = reject;
     });
 
+    // A caller may abandon the turn before awaiting it (for example, if writing to the CLI fails).
+    done.catch(() => {});
+    // The upstream idle watchdog only starts after a request arrives. Bound the CLI startup gap too.
+    const startup = setTimeout(() => {
+      this.finishTurn(new Error(`Claude Code CLI startup timeout (${this.startupTimeoutMs}ms): no complete request reached the relay`));
+    }, this.startupTimeoutMs);
+    startup.unref?.();
     this.turn = {
+      startup,
       used: false,
       transformPayload,
       unmapToolName,
       onDelta,
       controller,
-      cleanupSignal: () => signal?.removeEventListener("abort", onAbort),
+      cleanupSignal: () => {
+        clearTimeout(startup);
+        signal?.removeEventListener("abort", onAbort);
+      },
       state: {
         blocks: [],
         toolJson: new Map(),
@@ -99,11 +111,11 @@ export class ClaudeTurnRelay {
     return this.turn;
   }
 
-  finishTurn() {
+  finishTurn(reason = new Error("Claude Code turn cancelled")) {
     if (!this.turn) return;
     const t = this.turn;
-    t.cleanupSignal();
-    t.controller.abort();
+    this._failTurn(t, reason);
+    t.controller.abort(reason);
     for (const s of this.sockets) {
       try { s.destroy(); } catch { /* ignore */ }
     }
@@ -112,7 +124,7 @@ export class ClaudeTurnRelay {
 
   async close() {
     this.closed = true;
-    this.finishTurn();
+    this.finishTurn(new Error("Claude Code turn relay closed"));
     await new Promise((resolve) => {
       if (!this.server.listening) return resolve();
       this.server.closeAllConnections?.();
@@ -158,9 +170,11 @@ export class ClaudeTurnRelay {
       return;
     }
 
-    const rawBody = await this.readBody(req);
-    let bodyBuf = rawBody;
+    let bodyBuf;
     try {
+      const rawBody = await this.readBody(req);
+      clearTimeout(t.startup);
+      if (t.controller.signal.aborted) return;
       const payload = JSON.parse(rawBody.toString("utf8"));
       if (t.transformPayload) {
         t.transformPayload(payload);

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync,
+  renameSync, rmdirSync, rmSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -125,6 +125,73 @@ export async function fetchLatestRelease({ slug = repoSlug(), apiBase = "https:/
   }
 }
 
+// All cache writers (including the detached installer) use the same short, synchronous
+// read-modify-write section. Never hold the lock across a network request or an await.
+function tryCacheLock(file) {
+  const lock = `${file}.lock`;
+  const reap = `${lock}.reap`;
+  try {
+    // A writer can die after unlinking the lock but before removing its guard.
+    const guard = lstatSync(reap, { throwIfNoEntry: false });
+    if (guard?.isDirectory() && Date.now() - guard.mtimeMs > 30_000) rmdirSync(reap);
+  } catch { /* only remove an empty, stale directory */ }
+  try {
+    writeFileSync(lock, String(process.pid), { mode: 0o600, flag: "wx" });
+    const id = identity(lstatSync(lock));
+    return () => {
+      // A process suspended past the hard ceiling must not unlock its successor.
+      try { if (identity(lstatSync(lock)) === id) rmSync(lock, { force: true }); } catch { /* best effort */ }
+    };
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
+  }
+  // Only one contender may reap a dead writer; recheck inside the guard so an old
+  // observation cannot remove a newer owner's lock. A crashed reaper and a
+  // reused writer pid must not block this short synchronous section forever.
+  try {
+    if (Date.now() - lstatSync(lock).mtimeMs < 5000) return null;
+    mkdirSync(reap, { mode: 0o700 });
+    try {
+      const age = Date.now() - lstatSync(lock).mtimeMs;
+      if (age < 5000) return null;
+      if (age <= 60_000) {
+        const pid = Number(readFileSync(lock, "utf8"));
+        if (Number.isSafeInteger(pid) && pid > 0) {
+          try { process.kill(pid, 0); return null; }
+          catch (err) { if (err.code !== "ESRCH") return null; }
+        }
+      }
+      rmSync(lock, { force: true });
+    } finally { rmdirSync(reap); }
+  } catch { /* another contender or the owner got there first */ }
+  return null;
+}
+
+export function mutateUpdateCache(env, mutate, { asyncWait = false } = {}) {
+  const file = updateCacheFile(env);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + (asyncWait ? 2000 : 500);
+  function attempt() {
+    let pause;
+    for (;;) {
+      const release = tryCacheLock(file);
+      if (release) {
+        try {
+          const next = mutate(readJsonSafe(file, {}));
+          if (next) writeJsonAtomic(file, next, 0o600);
+          return next;
+        } finally { release(); }
+      }
+      if (Date.now() >= deadline) return null; // never write a stale snapshot without ownership
+      if (asyncWait) return new Promise((resolve) => setTimeout(resolve, 15)).then(attempt);
+      // Notice and configuration APIs are synchronous. Sleep only on cross-process contention.
+      pause ??= new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(pause, 0, 0, 5);
+    }
+  }
+  return attempt();
+}
+
 export async function checkForUpdate({
   currentVersion = packageVersion(),
   force = false,
@@ -151,46 +218,21 @@ export async function checkForUpdate({
     };
   }
 
-  const withCacheLock = async (fn, fallback) => {
-    const lockFile = `${cachePath}.lock`;
-    mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
-    let acquired = false;
-    const deadline = Date.now() + 2000;
-    while (Date.now() < deadline) {
-      try {
-        writeFileSync(lockFile, String(process.pid), { mode: 0o600, flag: "wx" });
-        acquired = true;
-        break;
-      } catch (err) {
-        if (err?.code !== "EEXIST") break;
-        try {
-          const st = statSync(lockFile);
-          if (Date.now() - st.mtimeMs > 5000) rmSync(lockFile, { force: true });
-        } catch { /* retry */ }
-        await new Promise((r) => setTimeout(r, 15));
-      }
-    }
-    if (!acquired) return fallback();
-    try { return fn(); }
-    finally { try { rmSync(lockFile, { force: true }); } catch { /* ignore */ } }
-  };
-
   try {
     const rel = await fetchLatestRelease({ slug, apiBase, fetchImpl });
-    return await withCacheLock(() => {
-      const onDisk = readJsonSafe(cachePath, cached);
+    const merge = (onDisk) => {
       const diskHasStable = Boolean(onDisk?.latest && parseStableSemver(onDisk.latest));
       const keepDiskVersion = Boolean(diskHasStable && (!rel.version || isStrictlyNewer(onDisk.latest, rel.version)));
       const effectiveLatest = keepDiskVersion ? onDisk.latest : rel.version;
       const effectiveNotes = keepDiskVersion ? String(onDisk.notes || "") : rel.notes.slice(0, 2000);
       const keepPending = Boolean(onDisk?.autoPendingVersion && effectiveLatest && isStrictlyNewer(effectiveLatest, currentVersion));
       const keepFailed = onDisk?.autoFailedVersion && onDisk.autoFailedVersion === effectiveLatest ? onDisk.autoFailedVersion : undefined;
-      const nextCache = {
+      return {
         checkedAt: Math.max(nowMs, Number(onDisk?.checkedAt || 0)),
         latest: effectiveLatest,
         notes: effectiveNotes,
-        lastNoticeAt: Math.max(Number(cached.lastNoticeAt || 0), Number(onDisk?.lastNoticeAt || 0)),
-        lastNoticeVersion: onDisk?.lastNoticeVersion || cached.lastNoticeVersion || "",
+        lastNoticeAt: Number(onDisk?.lastNoticeAt || 0),
+        lastNoticeVersion: onDisk?.lastNoticeVersion || "",
         ...(keepFailed ? { autoFailedVersion: keepFailed } : {}),
         ...(keepPending ? {
           autoPendingVersion: effectiveLatest,
@@ -199,42 +241,27 @@ export async function checkForUpdate({
         } : {}),
         error: null,
       };
-      writeJsonAtomic(cachePath, nextCache, 0o600);
-      return {
-        ok: true,
-        fromCache: false,
-        current: currentVersion,
-        latest: effectiveLatest,
-        available: Boolean(effectiveLatest && isStrictlyNewer(effectiveLatest, currentVersion)),
-        notes: effectiveNotes,
-        assets: keepDiskVersion ? [] : rel.assets,
-        error: null,
-      };
-    }, () => {
-      const onDisk = readJsonSafe(cachePath, cached);
-      const effectiveLatest = (onDisk?.latest && parseStableSemver(onDisk.latest) && (!rel.version || isStrictlyNewer(onDisk.latest, rel.version)))
-        ? onDisk.latest : rel.version;
-      return {
-        ok: true,
-        fromCache: false,
-        current: currentVersion,
-        latest: effectiveLatest,
-        available: Boolean(effectiveLatest && isStrictlyNewer(effectiveLatest, currentVersion)),
-        notes: effectiveLatest === onDisk?.latest ? String(onDisk?.notes || "") : rel.notes,
-        assets: effectiveLatest === rel.version ? rel.assets : [],
-        error: null,
-      };
-    });
+    };
+    const updated = await mutateUpdateCache(env, merge, { asyncWait: true }) ?? merge(readJsonSafe(cachePath, {}));
+    return {
+      ok: true,
+      fromCache: false,
+      current: currentVersion,
+      latest: updated.latest,
+      available: Boolean(updated.latest && isStrictlyNewer(updated.latest, currentVersion)),
+      notes: updated.notes,
+      assets: updated.latest === rel.version ? rel.assets : [],
+      error: null,
+    };
   } catch (err) {
-    await withCacheLock(() => {
-      const onDisk = readJsonSafe(cachePath, cached);
+    await mutateUpdateCache(env, (onDisk) => {
       const keepPending = Boolean(onDisk?.autoPendingVersion && onDisk?.latest && isStrictlyNewer(onDisk.latest, currentVersion));
-      const nextCache = {
+      return {
         checkedAt: Math.max(nowMs, Number(onDisk?.checkedAt || 0)),
-        latest: onDisk?.latest || cached.latest || null,
-        notes: onDisk?.notes ?? cached.notes ?? "",
-        lastNoticeAt: Math.max(Number(cached.lastNoticeAt || 0), Number(onDisk?.lastNoticeAt || 0)),
-        lastNoticeVersion: onDisk?.lastNoticeVersion || cached.lastNoticeVersion || "",
+        latest: onDisk?.latest || null,
+        notes: onDisk?.notes ?? "",
+        lastNoticeAt: Number(onDisk?.lastNoticeAt || 0),
+        lastNoticeVersion: onDisk?.lastNoticeVersion || "",
         ...(onDisk?.autoFailedVersion ? { autoFailedVersion: onDisk.autoFailedVersion } : {}),
         ...(keepPending ? {
           autoPendingVersion: onDisk.autoPendingVersion,
@@ -243,8 +270,7 @@ export async function checkForUpdate({
         } : {}),
         error: err.message || String(err),
       };
-      writeJsonAtomic(cachePath, nextCache, 0o600);
-    }, () => {});
+    }, { asyncWait: true });
     return {
       ok: false,
       fromCache: false,
@@ -269,23 +295,26 @@ export function shouldShowNotice({ latest, current = packageVersion(), nowMs = D
 }
 
 export function recordNoticeShown(latest, { nowMs = Date.now(), env = process.env } = {}) {
-  const file = updateCacheFile(env);
-  const cached = readJsonSafe(file, {});
-  writeJsonAtomic(file, { ...cached, lastNoticeAt: nowMs, lastNoticeVersion: latest }, 0o600);
+  mutateUpdateCache(env, (cached) => {
+    if (isStrictlyNewer(cached.lastNoticeVersion, latest)) return;
+    if (cached.lastNoticeVersion === latest && cached.lastNoticeAt >= nowMs) return;
+    return { ...cached, lastNoticeAt: nowMs, lastNoticeVersion: latest };
+  });
 }
 
-function clearPendingAutoInCache(env) {
-  const file = updateCacheFile(env);
-  const cached = readJsonSafe(file, null);
-  if (!cached || (cached.autoPendingVersion === undefined && cached.autoDeferredAt === undefined && cached.autoDeferredReason === undefined)) return;
-  const { autoPendingVersion: _p, autoDeferredAt: _a, autoDeferredReason: _r, ...rest } = cached;
-  writeJsonAtomic(file, rest, 0o600);
+export function clearPendingAutoInCache(env, version) {
+  mutateUpdateCache(env, (cached) => {
+    if (version && cached.autoPendingVersion && cached.autoPendingVersion !== version) return;
+    if (cached.autoPendingVersion === undefined && cached.autoDeferredAt === undefined && cached.autoDeferredReason === undefined) return;
+    const { autoPendingVersion: _p, autoDeferredAt: _a, autoDeferredReason: _r, ...rest } = cached;
+    return rest;
+  });
 }
 
 export function setSkippedVersion(version, env = process.env) {
   const cfg = loadConfig(env);
   saveConfigPatch({ updates: { ...cfg.updates, skippedVersion: version } }, env);
-  clearPendingAutoInCache(env);
+  clearPendingAutoInCache(env, version);
 }
 
 export function setAutoUpdate(enabled, env = process.env) {

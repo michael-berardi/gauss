@@ -441,3 +441,23 @@ test("a step that is gone never widens into its phase; phase ids must be unique"
   unchanged(ph, { op: "rm", phase: "Test", id: "2" }, /names no task|not found|not in phase/);
   unchanged(plan("x"), { todos: [{ phase: "API", id: "p1", items: ["a"] }, { phase: "UI", id: "p1", items: ["b"] }] }, /phase id "p1" appears twice/);
 });
+
+test("todo.json is written atomically: no temp files left, a failed write keeps nothing half-written", async (t) => {
+  const { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { saveTodoState, loadTodoState, TODO_FILE } = await import("../src/todo.js");
+  const dir = mkdtempSync(join(tmpdir(), "gauss-todo-atomic-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = applyTodoOp(emptyTodoState(), { op: "add", phase: "P1", items: ["one", "two"] }).state || emptyTodoState();
+  saveTodoState(dir, state);
+  saveTodoState(dir, state);
+  assert.deepEqual(readdirSync(dir), [TODO_FILE]);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, TODO_FILE), "utf8")), state);
+  assert.deepEqual(loadTodoState(dir), loadTodoState(dir));
+  // The rename cannot replace a folder: the write fails and leaves no temp file behind.
+  const blocked = join(dir, "blocked");
+  mkdirSync(join(blocked, TODO_FILE, "x"), { recursive: true });
+  assert.throws(() => saveTodoState(blocked, state));
+  assert.deepEqual(readdirSync(blocked), [TODO_FILE]);
+});

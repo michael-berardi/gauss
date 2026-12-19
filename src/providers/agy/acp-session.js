@@ -120,9 +120,6 @@ function extractFailureText(value, depth = 0) {
 }
 
 function createBridgeAgentDir(toolNames, { maxToolTimeoutS = 0 } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-"));
-  const agentsDir = join(dir, ".agents", "agents", AGENT_NAME);
-  mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
   const usapRule = toolNames.includes("usap_subagents")
     ? " For parallel or delegated subtasks, always prefer `usap_subagents` (and `usap_hub`) over spawning raw CLI subagents via `bash`."
     : toolNames.includes("load_tools")
@@ -142,10 +139,18 @@ commandExecutionPolicy: off
 ---
 You are operating inside the Gauss minimal agent harness. Use only \`call_mcp_tool\` for tools exposed by the ${MCP_SERVER_NAME} MCP server${toolNames.length ? ` (${toolNames.join(", ")}${toolNames.includes("load_tools") ? ", plus any tools loaded via load_tools" : ""})` : ""}. Do not call \`list_resources\`, \`read_resource\`, \`manage_task\`, or any native file, shell, browser, or subagent tool.${usapRule}${deadlineRule}
 `;
-  const file = join(agentsDir, "agent.md");
-  writeFileSync(file, agentMd, { mode: 0o600 });
-  try { chmodSync(dir, 0o700); } catch { /* ignore */ }
-  return { dir, agentName: AGENT_NAME, logFile: join(dir, "acp.log") };
+  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-"));
+  try {
+    const agentsDir = join(dir, ".agents", "agents", AGENT_NAME);
+    mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(agentsDir, "agent.md"), agentMd, { mode: 0o600 });
+    try { chmodSync(dir, 0o700); } catch { /* ignore */ }
+    return { dir, agentName: AGENT_NAME, logFile: join(dir, "acp.log") };
+  } catch (err) {
+    // Not yet assigned to the session: close() cannot remove it.
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* original error wins */ }
+    throw err;
+  }
 }
 
 function killGroup(child) {
@@ -1088,7 +1093,15 @@ export class AgyAcpSession {
     return usage;
   }
 
-  async nextStep({ onDelta, signal } = {}) {
+  async nextStep(opts) {
+    // One consumer owns both the queue waiter and any pending parallel tool batch.
+    if (this.readingStep) throw new Error("Antigravity ACP session is busy with another step");
+    this.readingStep = true;
+    try { return await this._nextStep(opts); }
+    finally { this.readingStep = false; }
+  }
+
+  async _nextStep({ onDelta, signal } = {}) {
     let text = "";
     let thinking = "";
     const toolCalls = [];

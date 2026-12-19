@@ -913,6 +913,8 @@ function attachEventObserver(childAgent, handler) {
 
 export function createUsapManager({ createAgent, getDefaults, onChange, maxGlobalConcurrency = USAP_MAX_CONCURRENCY } = {}) {
   const runs = new Map();
+  // Cleared runs are hidden, but keep their slots through close (up to the drain ceiling).
+  const draining = new Set();
   const globalLimit = Math.max(1, Math.min(USAP_MAX_CONCURRENCY, Number(maxGlobalConcurrency || USAP_MAX_CONCURRENCY)));
   let globalActive = 0;
   const globalWaiters = [];
@@ -986,15 +988,8 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
     }
 
     const granted = await acquireSlot(run.abort.signal);
-    let slotReleased = false;
-    const releaseOnce = () => {
-      if (slotReleased) return;
-      slotReleased = true;
-      worker._releaseSlot = null;
-      releaseSlot();
-    };
     if (!granted || run.abort.signal.aborted) {
-      if (granted) releaseOnce();
+      if (granted) releaseSlot();
       worker.status = "cancelled";
       worker.currentTool = "";
       worker.activeTools.clear();
@@ -1002,8 +997,12 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
       notify();
       return;
     }
-    worker._releaseSlot = releaseOnce;
 
+    // A late close after forced release must not give away a subsequent worker's slot.
+    worker.releaseSlot = () => {
+      worker.releaseSlot = null;
+      releaseSlot();
+    };
     worker.status = "running";
     worker.startedAt = Date.now();
     notify();
@@ -1096,6 +1095,10 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         onEvent: ctorOnEvent,
       });
 
+      if (run.abort.signal.aborted) {
+        worker.status = "cancelled";
+        return;
+      }
       // Deterministic, zero-LLM worker progress telemetry (never triggers on text/thinking deltas).
       // Compose cleanly if createAgent ignored `onEvent` or already wrapped another callback.
       if (childAgent && typeof childAgent === "object" && childAgent.onEvent !== ctorOnEvent) {
@@ -1154,7 +1157,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
       worker.endedAt = Date.now();
       try { restoreObserver?.(); } catch { /* ignore */ }
       try { await childAgent?.close?.(); } catch { /* ignore */ }
-      releaseOnce();
+      worker.releaseSlot?.();
       notify();
     }
   }
@@ -1314,8 +1317,12 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         await runWorker(run, w);
       }
     });
-    run.promise = Promise.all(pool).finally(() => {
+    const forced = Promise.withResolvers();
+    run.forceDrain = forced.resolve;
+    run.promise = Promise.race([Promise.all(pool), forced.promise]).finally(() => {
+      clearTimeout(run.drainTimer);
       detachParentAbort();
+      draining.delete(run);
       // Invariant: a settled run never leaves workers queued or running.
       for (const w of run.workers) {
         if (w.status === "queued" || w.status === "running") {
@@ -1537,12 +1544,14 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
     },
   };
 
-  async function cancelAll({ clear = false, timeoutMs = 5_000 } = {}) {
-    const settling = [];
-    for (const run of runs.values()) {
+  async function cancelAll({ clear = false, timeoutMs = 5_000, drainTimeoutMs = Math.max(30_000, timeoutMs * 5) } = {}) {
+    // Snapshot once: a new dispatch during the grace period does not belong to this cancellation.
+    const cancelled = [...runs.values()];
+    const settling = [...draining].map((run) => run.promise);
+    for (const run of cancelled) {
       if (run.state === "running") {
         run.abort.abort(new Error("Session closed"));
-        if (run.promise) settling.push(run.promise.catch(() => {}));
+        if (run.promise) settling.push(run.promise);
       }
     }
     if (settling.length > 0) {
@@ -1556,15 +1565,21 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         clearTimeout(timer);
       }
     }
-    for (const run of runs.values()) {
-      for (const w of run.workers) {
-        if (w._releaseSlot) w._releaseSlot();
-      }
+    for (const run of cancelled) {
+      if (clear) runs.delete(run.runId);
+      if (run.state !== "running" || draining.has(run)) continue;
+      draining.add(run);
+      run.drainTimer = setTimeout(() => {
+        for (const worker of run.workers) {
+          if (!worker.releaseSlot) continue;
+          worker.releaseSlot();
+          console.warn(`[usap] ${run.runId}: worker did not drain after ${drainTimeoutMs}ms; forcibly released its slot`);
+        }
+        run.forceDrain(); // also settle any foreground waiters on a wedged child
+      }, drainTimeoutMs);
+      run.drainTimer.unref?.();
     }
-    if (clear) {
-      runs.clear();
-      notify();
-    }
+    if (clear) notify();
   }
 
   return {

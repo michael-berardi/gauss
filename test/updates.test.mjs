@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -158,5 +160,74 @@ test("verified install refuses checksum mismatch, performs atomic swap, rolls ba
     assert.ok(readFileSync(updateLogFile(env)).length <= MAX_LOG_BYTES);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a crashed cache reaper and a minute-old lock with a reused pid cannot jam writes", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-update-stale-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { GAUSS_CACHE_DIR: dir };
+  const file = updateCacheFile(env);
+  const lock = `${file}.lock`;
+  const reap = `${lock}.reap`;
+  writeFileSync(lock, String(process.pid));
+  mkdirSync(reap);
+  for (const [path, age] of [[lock, 61_000], [reap, 31_000]]) {
+    const stale = new Date(Date.now() - age);
+    utimesSync(path, stale, stale);
+  }
+  recordNoticeShown("2.0.0", { nowMs: 1234, env });
+  assert.equal(JSON.parse(readFileSync(file)).lastNoticeAt, 1234);
+  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(reap), false);
+});
+
+test("notice waits for the cache writer and merges the installer state under the same lock", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-update-lock-"));
+  const env = { GAUSS_CACHE_DIR: dir, GAUSS_CONFIG_DIR: join(dir, "cfg") };
+  const file = updateCacheFile(env);
+  const lock = `${file}.lock`;
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(file, JSON.stringify({ latest: "1.0.0" }));
+  const writer = new Worker(`
+    const { workerData: { file, lock }, parentPort } = require("node:worker_threads");
+    const { writeFileSync, rmSync } = require("node:fs");
+    writeFileSync(lock, String(process.pid), { flag: "wx" });
+    parentPort.postMessage("locked");
+    setTimeout(() => {
+      writeFileSync(file, JSON.stringify({ latest: "2.0.0", autoPendingVersion: "2.0.0", autoDeferredReason: "busy" }));
+      rmSync(lock);
+    }, 50);
+  `, { eval: true, workerData: { file, lock } });
+  const exited = once(writer, "exit");
+  await once(writer, "message");
+  recordNoticeShown("2.0.0", { nowMs: 1234, env });
+  await exited;
+  const read = () => JSON.parse(readFileSync(file));
+  assert.deepEqual(read(), { latest: "2.0.0", autoPendingVersion: "2.0.0", autoDeferredReason: "busy", lastNoticeAt: 1234, lastNoticeVersion: "2.0.0" });
+  setSkippedVersion("1.0.0", env);
+  assert.equal(read().autoPendingVersion, "2.0.0");
+  setAutoUpdate(false, env);
+  assert.equal(read().autoPendingVersion, undefined);
+  assert.equal(read().lastNoticeAt, 1234);
+  assert.equal(existsSync(lock), false);
+});
+
+test("an in-flight release check cannot undo a notice reset by the installer", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-update-merge-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { GAUSS_CACHE_DIR: dir };
+  const file = updateCacheFile(env);
+  for (const failed of [false, true]) {
+    recordNoticeShown("2.0.0", { nowMs: 2345, env });
+    await checkForUpdate({ currentVersion: "1.0.0", env, force: true, fetchImpl: async () => {
+      writeFileSync(file, JSON.stringify({ latest: "2.0.0", autoFailedVersion: "2.0.0", lastNoticeAt: 0 }));
+      if (failed) throw new Error("offline");
+      return { ok: true, json: async () => ({ tag_name: "v2.0.0" }) };
+    } });
+    const saved = JSON.parse(readFileSync(file));
+    assert.equal(saved.lastNoticeAt, 0);
+    assert.equal(saved.autoFailedVersion, "2.0.0");
+    assert.equal(Boolean(saved.error), failed);
   }
 });

@@ -10,8 +10,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { binDirPath, homeDir, loadConfig, packageVersion, readJsonSafe, repoSlug, writeJsonAtomic } from "./config.js";
 import {
-  USER_AGENT, appendBoundedLog, cleanupStaleRollback, defaultInstallDir, installVerifiedRelease,
-  isStrictlyNewer, logCleanupFailure, parseSha256Sums, retiredSlots, retryRetired, rollbackInstall,
+  USER_AGENT, appendBoundedLog, cleanupStaleRollback, clearPendingAutoInCache, defaultInstallDir, installVerifiedRelease,
+  isStrictlyNewer, logCleanupFailure, mutateUpdateCache, parseSha256Sums, retiredSlots, retryRetired, rollbackInstall,
   setSkippedVersion, shouldCheckAutomatically, updateCacheFile, verifySha256,
 } from "./updates.js";
 
@@ -766,7 +766,7 @@ export async function installRelease({ current, latest }, env, automatic = false
           return commit();
         }, automatic),
       });
-    clearAutoDeferred(env);
+    clearAutoDeferred(env, latest);
     return res;
   } finally {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
@@ -823,27 +823,18 @@ function autoAllowed(latest, env) {
     failedVersion !== latest && shouldCheckAutomatically({ env, isTty: true }) && installKind(env) === "direct";
 }
 
-function clearAutoDeferred(env) {
-  const file = updateCacheFile(env);
-  const cached = readJsonSafe(file, null);
-  if (!cached || (cached.autoPendingVersion === undefined && cached.autoDeferredAt === undefined && cached.autoDeferredReason === undefined)) return;
-  const { autoPendingVersion: _p, autoDeferredAt: _a, autoDeferredReason: _r, ...rest } = cached;
-  try { writeJsonAtomic(file, rest, 0o600); } catch { /* Best effort; never fail a completed install. */ }
+function clearAutoDeferred(env, latest) {
+  try { clearPendingAutoInCache(env, latest); } catch { /* Best effort; never fail a completed install. */ }
 }
 
 function recordAutoDeferred(latest, err, env) {
-  if (loadConfig(env).updates.auto !== true) return;
-  const file = updateCacheFile(env);
-  const cached = readJsonSafe(file, {});
-  if (cached.latest !== latest) return;
   const reason = String(err?.message || "Another Gauss update or cleanup is in progress.").slice(0, 200);
   try {
-    writeJsonAtomic(file, {
-      ...cached,
-      autoPendingVersion: latest,
-      autoDeferredAt: Date.now(),
-      autoDeferredReason: reason,
-    }, 0o600);
+    mutateUpdateCache(env, (cached) => {
+      const cfg = loadConfig(env).updates;
+      if (cfg.auto !== true || cfg.skippedVersion === latest || cached.latest !== latest) return;
+      return { ...cached, autoPendingVersion: latest, autoDeferredAt: Date.now(), autoDeferredReason: reason };
+    });
   } catch { /* Best effort; retry still runs on the next session close. */ }
 }
 
@@ -867,12 +858,11 @@ export function pendingAutoUpdate(env = process.env) {
 
 function autoFailure(latest, err, env) {
   if (loadConfig(env).updates.auto !== true) return;
-  const file = updateCacheFile(env);
-  const cached = readJsonSafe(file, {});
-  if (cached.latest === latest) {
+  mutateUpdateCache(env, (cached) => {
+    if (cached.latest !== latest) return;
     const { autoPendingVersion: _p, autoDeferredAt: _a, autoDeferredReason: _r, ...rest } = cached;
-    writeJsonAtomic(file, { ...rest, autoFailedVersion: latest, lastNoticeAt: 0 });
-  }
+    return { ...rest, autoFailedVersion: latest, lastNoticeAt: 0 };
+  });
   appendBoundedLog(`Failed to install ${latest}: ${err.message}`, env);
 }
 
@@ -1009,12 +999,12 @@ export async function runAutoUpdate(latest, env) {
       try {
         const current = packageVersion();
         if (current === latest || (versioned && !isStrictlyNewer(latest, installedVersion(env)))) {
-          clearAutoDeferred(env);
+          clearAutoDeferred(env, latest);
           return versioned ? undefined : validateApp(root, latest);
         }
         const installed = await installRelease({ latest, current }, env, true);
         if (installed) {
-          clearAutoDeferred(env);
+          clearAutoDeferred(env, latest);
           appendBoundedLog(`installed Gauss ${latest}`, env);
         }
         return;

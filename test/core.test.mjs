@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GaussAgent } from "../src/agent.js";
-import { formatToolOutput, runBashBatch, runBashTool } from "../src/tool-bash.js";
+import {
+  closeHeldStreams, DEFAULT_MAX_SAVED_BYTES, formatToolOutput, heldStreamCount, resolveMaxSavedBytes, runBashBatch, runBashTool,
+} from "../src/tool-bash.js";
 import { TranscriptStore } from "../src/transcript.js";
 import { compactDeterministic, compactOverflow } from "../src/compact.js";
 import { runContextCli } from "../src/context-cli.js";
@@ -468,4 +470,181 @@ test("compactDeterministic preserves exit/timeout failure tags on compacted erro
   ];
   const res2 = compactDeterministic(spoofMsgs, { keepRecent: 3, minToolChars: 200 });
   assert.match(res2.messages[2].content, /· error \(exit 7\)/);
+});
+
+// ---- bash saved output: only when useful, never unbounded ----------------------------------------------------------
+
+test("short bash output leaves no saved file; shortened output keeps its exact full copy", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-bash-save-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outDir = join(dir, "out");
+  const short = await runBashTool({ command: "echo hello; echo oops >&2; exit 3" }, { cwd: dir, outDir, turn: 1, callIndex: 0 });
+  assert.match(short.output, /hello/);
+  assert.equal(short.outPath, "");
+  assert.equal(existsSync(outDir), false, "no out/ folder for short output");
+  // 20 KB from memory, longer than the 4000-char result: saved whole.
+  const mid = await runBashTool({ command: "head -c 20000 /dev/zero | tr '\\0' 'y'" }, { cwd: dir, outDir, turn: 1, callIndex: 1, maxOutputChars: 4000 });
+  assert.ok(mid.outPath.endsWith("t001_c1.txt"));
+  assert.equal(statSync(mid.outPath).size, 20000);
+  assert.match(mid.output, new RegExp(mid.outPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.deepEqual(readdirSync(outDir), ["t001_c1.txt"]);
+  // keepOutput restores the old always-save behaviour.
+  const kept = await runBashTool({ command: "echo keep" }, { cwd: dir, outDir, turn: 1, callIndex: 2, keepOutput: true });
+  assert.equal(readFileSync(kept.outPath, "utf8"), "keep\n");
+});
+
+test("the saved copy stops at its byte cap while the command runs to the end", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-bash-cap-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(DEFAULT_MAX_SAVED_BYTES, 32 * 1024 * 1024);
+  assert.equal(resolveMaxSavedBytes(undefined, {}), DEFAULT_MAX_SAVED_BYTES);
+  assert.equal(resolveMaxSavedBytes(undefined, { GAUSS_MAX_SAVED_BYTES: "4096" }), 4096);
+  assert.equal(resolveMaxSavedBytes(1000, { GAUSS_MAX_SAVED_BYTES: "4096" }), 1000);
+  const cmd = "echo FIRST; head -c 3000000 /dev/zero | tr '\\0' 'x'; echo; echo LAST-LINE";
+  const r = await runBashTool({ command: cmd }, { cwd: dir, outDir: join(dir, "out"), maxSavedBytes: 1024 * 1024 });
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.savedCapped, true);
+  assert.equal(r.totalBytes, 3000017);
+  const size = statSync(r.outPath).size;
+  assert.ok(size >= 1024 * 1024 && size < 1024 * 1024 + 100, `capped file size ${size}`);
+  assert.match(readFileSync(r.outPath, "utf8").slice(-60), /\[saved copy capped at 1 MiB\]\n$/);
+  assert.match(r.output, /^FIRST\n/);
+  assert.match(r.output, /LAST-LINE$/, "the real end of the output is still shown");
+  assert.match(r.output, /3000017 bytes total/);
+  assert.match(r.output, /saved copy capped at 1 MiB/);
+  // Through the environment too.
+  const e = await runBashTool({ command: "head -c 200000 /dev/zero | tr '\\0' 'z'" }, { cwd: dir, outDir: join(dir, "out"), callIndex: 1, env: { ...process.env, GAUSS_MAX_SAVED_BYTES: "70000" } });
+  assert.equal(e.savedCapped, true);
+  assert.ok(statSync(e.outPath).size < 70100);
+});
+
+test("timeout and cancellation results carry aborted and timeoutS", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-bash-abort-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const timed = await runBashTool({ command: "sleep 10", timeout_s: 1 }, { cwd: dir });
+  assert.equal(timed.timedOut, true);
+  assert.equal(timed.aborted, false);
+  assert.equal(timed.timeoutS, 1);
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 200);
+  const cancelled = await runBashTool({ command: "sleep 10", timeout_s: 30 }, { cwd: dir, signal: ac.signal });
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.aborted, true);
+  assert.equal(cancelled.timeoutS, 30);
+  const pre = await runBashTool({ command: "echo never", timeout_s: 5 }, { cwd: dir, signal: AbortSignal.abort() });
+  assert.equal(pre.aborted, true);
+  assert.equal(pre.timeoutS, 5);
+});
+
+test("closeHeldStreams closes writers held open by background processes", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-bash-held-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = await runBashTool({ command: "(sleep 30) & echo $!" }, { cwd: dir, outDir: join(dir, "out") });
+  const pid = Number(r.output.split("\n")[0]);
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } });
+  assert.match(r.output, /background process is still running; its further output goes to /);
+  assert.ok(existsSync(r.outPath), "held output has a file to go to");
+  assert.ok(heldStreamCount() >= 1);
+  assert.ok(closeHeldStreams() >= 1);
+  assert.equal(heldStreamCount(), 0);
+  assert.equal(closeHeldStreams(), 0);
+});
+
+test("closeHeldStreams(ownerPgids) only closes streams owned by the given process groups", async () => {
+  const { closeHeldStreams, heldStreamCount } = await import("../src/tool-bash.js");
+  const dir = mkdtempSync(join(tmpdir(), "gauss-held-scope-"));
+  const g1 = new Set();
+  const g2 = new Set();
+  const base = heldStreamCount();
+  try {
+    const r1 = await runBashTool(
+      { command: "sleep 30 >/dev/null 2>&1 & echo one" },
+      { cwd: dir, outDir: join(dir, "out1"), turn: 1, callIndex: 0, processGroups: g1 },
+    );
+    const r2 = await runBashTool(
+      { command: "sleep 30 >/dev/null 2>&1 & echo two" },
+      { cwd: dir, outDir: join(dir, "out2"), turn: 1, callIndex: 1, processGroups: g2 },
+    );
+    // Use an explicit stdout-inheriting child so pipes stay held
+    const r3 = await runBashTool(
+      { command: "sh -c 'sleep 30' & echo three" },
+      { cwd: dir, outDir: join(dir, "out3"), turn: 1, callIndex: 2, processGroups: g1 },
+    );
+    const r4 = await runBashTool(
+      { command: "sh -c 'sleep 30' & echo four" },
+      { cwd: dir, outDir: join(dir, "out4"), turn: 1, callIndex: 3, processGroups: g2 },
+    );
+    assert.ok(heldStreamCount() >= base + 2, `expected >=2 held streams, got ${heldStreamCount() - base}`);
+    const closed1 = closeHeldStreams(g1);
+    assert.ok(closed1 >= 1);
+    assert.ok(heldStreamCount() >= base + 1, "agent 2 held stream must stay open when agent 1 closes");
+    const closed2 = closeHeldStreams(g2);
+    assert.ok(closed2 >= 1);
+    assert.equal(heldStreamCount(), base);
+    void r1; void r2; void r3; void r4;
+  } finally {
+    const { reapProcessGroups } = await import("../src/tool-bash.js");
+    closeHeldStreams(g1);
+    closeHeldStreams(g2);
+    await reapProcessGroups(g1);
+    await reapProcessGroups(g2);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("failed spills keep buffered output and count the crossing chunk only once", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-bash-spill-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const expected = formatToolOutput(`START${"x".repeat(100000)}END`, { maxChars: 4000 });
+  const command = "printf START; head -c 100000 /dev/zero | tr '\\0' x; printf END";
+  for (const failure of ["mkdir", "open"]) {
+    const outDir = join(dir, failure);
+    if (failure === "mkdir") writeFileSync(outDir, "not a directory");
+    else mkdirSync(join(outDir, "t001_c0.txt"), { recursive: true }); // asynchronous EISDIR
+    const result = await runBashTool({ command }, { cwd: dir, outDir, maxOutputChars: 4000, maxSavedBytes: 16 });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.outPath, "");
+    assert.equal(result.savedCapped, undefined);
+    assert.equal(result.output, expected, failure);
+  }
+});
+
+test("capped memory and streamed copies never promise full output or show the saved-file footer", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-bash-smallcap-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const size of [20_000, 100_000]) {
+    const result = await runBashTool({ command: `head -c ${size} /dev/zero | tr '\\0' x; printf END` }, {
+      cwd: dir, outDir: join(dir, "out"), maxSavedBytes: 16, maxOutputChars: 4000,
+    });
+    assert.equal(result.savedBytes, 16);
+    assert.match(readFileSync(result.outPath, "utf8"), /^x{16}\n\[saved copy capped at 16 B\]\n$/);
+    assert.match(result.output, /saved copy capped at 16 B/);
+    assert.doesNotMatch(result.output, /full output|\[saved copy capped at/);
+    assert.match(result.output, /END$/);
+  }
+});
+
+test("an agent closes its detached descendant's pipes even after the shell pgid disappears", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-held-detached-"));
+  const agents = [1, 2].map(() => new GaussAgent({ cwd: dir, persistSession: false }));
+  const pids = [];
+  t.after(async () => {
+    for (const pid of pids) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+    for (const agent of agents) await agent.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const count = heldStreamCount();
+  for (const agent of agents) {
+    const command = `"${process.execPath}" -e 'const c = require("node:child_process").spawn("sleep", ["30"], { detached: true, stdio: "inherit" }); console.log(c.pid); c.unref()'`;
+    const result = await runBashTool({ command }, agent._bashOptions());
+    const pid = Number(result.output.split("\n")[0]);
+    assert.ok(Number.isInteger(pid) && pid > 1);
+    pids.push(pid);
+    assert.equal(agent._bashProcessGroups.size, 0);
+  }
+  assert.equal(heldStreamCount(), count + 2);
+  await agents[0].close();
+  assert.equal(heldStreamCount(), count + 1);
+  await agents[1].close();
+  assert.equal(heldStreamCount(), count);
 });

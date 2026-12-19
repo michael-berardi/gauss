@@ -437,6 +437,9 @@ test("a command that cannot be started is that call's error, and a very long one
   assert.match(nul.output, /NUL/);
   const long = await runBashTool({ command: `cat <<'EOF' | wc -c\n${"x".repeat(1_300_000)}\nEOF` }, opts);
   assert.equal(long.output.trim(), "1300001");
+  // A working directory that is a file cannot be entered. (Short output leaves no saved copy, so make the file here.)
+  mkdirSync(join(dir, "out"), { recursive: true });
+  writeFileSync(join(dir, "out", "t001_c0.txt"), "1300001\n");
   assert.ok((await runBashTool({ command: "echo hi" }, { cwd: join(dir, "out", "t001_c0.txt") })).isError);
 });
 

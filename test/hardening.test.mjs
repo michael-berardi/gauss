@@ -1,13 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GaussAgent, BASH_TOOL, TranscriptStore, runBashTool, compactDeterministic, createClaudeCodeProvider, createAgyProvider, createAnthropicProvider, createGeminiProvider, createOpenAiChatProvider, createOpenAiResponsesProvider, toAnthropicMessages, toChatMessages } from "../src/index.js";
 import { ClaudeTurnRelay } from "../src/providers/claude-code/relay.js";
-import { isDeclaredBridgeCall } from "../src/providers/agy/acp-session.js";
+import { runAgyHeadless } from "../src/providers/agy/headless.js";
+import { AgyAcpSession, isDeclaredBridgeCall } from "../src/providers/agy/acp-session.js";
 import { buildAgyPrompt } from "../src/providers/agy/index.js";
 
 const user = (text) => ({ role: "user", content: [{ type: "text", text }] });
@@ -694,4 +697,200 @@ test("host tools receive the provider's single-call deadline in ctx", async () =
     { id: "d1", maxToolTimeoutS: 170, deadlineAt: 1_700_000_000_000 },
     { id: "d2", maxToolTimeoutS: 170, deadlineAt: undefined },
   ]);
+});
+
+test("a token limit never turns missing arguments into an executable empty object", async (t) => {
+  const args = [undefined, "", "  ", '{"n":', "{}", '{"n":1}'];
+  const baseUrl = await serve(t, async (req, res) => {
+    await body(req);
+    if (req.url.endsWith("/responses")) {
+      sse(res, [
+        ...args.map((a, i) => ({ type: "response.output_item.done", item: { type: "function_call", call_id: `c${i}`, name: "act", arguments: a } })),
+        { type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } },
+      ]);
+    } else {
+      const tool_calls = args.map((a, index) => ({ index, id: `c${index}`, function: { name: "act", arguments: a } }));
+      sse(res, [{ choices: [{ delta: { tool_calls } }] }, { choices: [{ delta: {}, finish_reason: "length" }] }, "[DONE]"]);
+    }
+  });
+  for (const create of [createOpenAiChatProvider, createOpenAiResponsesProvider]) {
+    const ran = [];
+    const agent = agentWith(null, {
+      provider: create({ baseUrl, apiKey: "k" }), maxTurns: 1,
+      tools: [{ name: "act", execute(id, input) { ran.push([id, input]); return { output: "ok" }; } }],
+    });
+    const res = await agent.runTurn("go");
+    assert.deepEqual(ran, [["c4", {}], ["c5", { n: 1 }]]);
+    assert.deepEqual(res.messages.filter((m) => m.role === "tool").map((m) => m.is_error), [true, true, true, true, false, false]);
+  }
+});
+
+test("a rejected edit cannot erase completed results, even when it deleted their calls", async (t) => {
+  const dir = scratch(t);
+  let step = 0;
+  const ran = [];
+  const agent = agentWith(async ({ messages }) => {
+    if (++step === 1) return reply([call("a", "act"), call("b", "act")], "tool_use");
+    if (step === 2) {
+      assert.equal(messages[0].content[0].text, "rejected");
+      throw Object.assign(new Error("invalid messages"), { status: 400 });
+    }
+    assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "tool", "tool", "user"]);
+    assert.deepEqual(messages.slice(2, 4).map((m) => [m.tool_use_id, m.content]), [["a", "done a"], ["b", "done b"]]);
+    assert.equal(messages.at(-1).content[0].text, "steered");
+    assert.match(JSON.stringify(messages.at(-1)), /rolled back/);
+    return reply(text("ok"));
+  }, {
+    persistSession: true, sessionDir: dir, maxTurns: 2,
+    tools: [{ name: "act", execute(id) {
+      ran.push(id);
+      if (id === "a") {
+        writeFileSync(agent.transcript.file, JSON.stringify([user("rejected")]));
+        agent.steer("steered");
+      }
+      return { output: `done ${id}` };
+    } }],
+  });
+  assert.equal((await agent.runTurn("go")).text, "ok");
+  assert.deepEqual(ran, ["a", "b"]);
+  assert.equal(agent.transcript.repairToolPairs(), 0);
+  assert.deepEqual(JSON.parse(readFileSync(agent.transcript.lastGoodFile)).messages.map((m) => m.role), ["user", "assistant", "tool", "tool", "user", "assistant"]);
+});
+
+test("replacing a user message at the saved length still writes both transcript copies", (t) => {
+  const agent = agentWith(async () => reply(text("ok")), { sessionDir: scratch(t), persistSession: true });
+  const store = agent.transcript;
+  const first = user("removed");
+  store.appendUser(first);
+  agent._saveTranscript();
+  assert.equal(store.canSkipSave(), true);
+  store.removeUser(first);
+  store.appendUser(user("replacement"));
+  assert.equal(store.canSkipSave(), false);
+  agent._saveTranscript();
+  for (const file of [store.file, store.lastGoodFile]) {
+    assert.deepEqual(JSON.parse(readFileSync(file)).messages, [user("replacement")]);
+  }
+  assert.equal(store.canSkipSave(), true);
+});
+
+test("unchanged snapshots skip writes without concealing an external edit or a nested host mutation", async (t) => {
+  const agent = agentWith(async () => reply(call("a", "act"), "tool_use"), {
+    maxTurns: 1, sessionDir: scratch(t), persistSession: true, tools: [{ name: "act", execute: () => ({ output: "ok" }) }],
+  });
+  const store = agent.transcript;
+  const save = store.save.bind(store);
+  let saves = 0;
+  store.save = (opts) => { saves++; return save(opts); };
+  await agent.runTurn("go");
+  assert.equal(saves, 3, "user, assistant, results; no redundant max-turns save");
+  const stamp = () => [store.file, store.lastGoodFile].map((path) => statSync(path, { bigint: true }).ctimeNs);
+  const before = stamp();
+  store.save();
+  assert.deepEqual(stamp(), before);
+  store.messages[0].content[0].text = "new";
+  store.save();
+  assert.equal(JSON.parse(readFileSync(store.file)).messages[0].content[0].text, "new");
+  writeFileSync(store.file, JSON.stringify([user("edited")]));
+  agent._saveTranscript();
+  assert.equal(store.loadIfEdited().edited, true);
+  assert.equal(store.messages[0].content[0].text, "edited");
+});
+
+test("overlapping turns cannot replace the first turn's abort signal or ACP waiter", async () => {
+  const agent = agentWith(async ({ signal }) => {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    signal.throwIfAborted();
+  });
+  const first = agent.runTurn("first");
+  await assert.rejects(agent.runTurn("second"), /busy/);
+  assert.equal(agent.busy, true);
+  assert.equal(agent.abort(), true);
+  assert.equal((await first).aborted, true);
+  assert.equal(agent.busy, false);
+  assert.deepEqual(agent.transcript.messages, []);
+  const acp = new AgyAcpSession();
+  const step = acp.nextStep();
+  await assert.rejects(acp.nextStep(), /busy/);
+  acp.events.push({ kind: "text", text: "one" });
+  acp.events.push({ kind: "prompt_done" });
+  assert.deepEqual((await step).content, [text("one")]);
+  await acp.close();
+});
+
+test("a cleared session does not overwrite a prior spill file", async (t) => {
+  let n = 0;
+  const dir = scratch(t);
+  const make = () => agentWith(async () => reply(call("a", "bash", { command: `echo run-${++n}; seq 1 5000` }), "tool_use"), {
+    sessionDir: dir, persistSession: true, maxTurns: 1, maxOutputChars: 1000,
+  });
+  const agent = make();
+  const first = (await agent.runTurn("go")).messages.at(-1).out_path;
+  assert.match(first, /t001_c0\.txt$/);
+  await agent.clearSession();
+  const second = (await agent.runTurn("go")).messages.at(-1).out_path;
+  await agent.clearSession();
+  const resumed = make();
+  assert.equal(resumed.loadSession(), true);
+  const third = (await resumed.runTurn("again")).messages.at(-1).out_path;
+  assert.equal(new Set([first, second, third]).size, 3);
+  assert.match(readFileSync(first, "utf8"), /^run-1/);
+  assert.match(readFileSync(second, "utf8"), /^run-2/);
+  await resumed.close();
+  await agent.close();
+});
+
+test("AGY headless checks abort before spawn, removes listeners on errors and marks partial replies", async (t) => {
+  const dir = scratch(t);
+  const stop = new AbortController();
+  const missing = join(dir, "missing");
+  await assert.rejects(runAgyHeadless({ command: missing, signal: AbortSignal.abort(new Error("already stopped")) }), /already stopped/);
+  await assert.rejects(runAgyHeadless({ command: missing, signal: stop.signal }), /ENOENT/);
+  assert.equal(getEventListeners(stop.signal, "abort").length, 0);
+  const command = script(dir, "agy", `console.log(JSON.stringify({ type: "content_block_delta", delta: { text: "partial" } })); process.exitCode = 1;`);
+  const res = await runAgyHeadless({ command, signal: stop.signal });
+  assert.equal(res.stopReason, "incomplete");
+  assert.deepEqual(res.content, [text("partial")]);
+  await assert.rejects(runAgyHeadless({ command, signal: stop.signal, onDelta: () => stop.abort(new Error("interrupted")) }), /interrupted/);
+  assert.equal(getEventListeners(stop.signal, "abort").length, 0);
+});
+
+test("Claude Code: a stuck CLI is killed on close or startup timeout and the relay rejects pending turns", { timeout: 10_000 }, async (t) => {
+  const relay = new ClaudeTurnRelay();
+  const turn = relay.beginTurn();
+  await relay.close();
+  await assert.rejects(turn.done, /closed/);
+  for (const close of [true, false]) {
+    const dir = scratch(t);
+    const pidFile = join(dir, "pid");
+    const command = script(dir, "claude", `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`);
+    const provider = createClaudeCodeProvider({ command, startupTimeoutMs: close ? 5000 : 1500, env: { PATH: process.env.PATH }, accountRouter: null });
+    t.after(() => provider.close());
+    const result = assert.rejects(provider.complete({ systemPrompt: "s", messages: [user("hi")], tools: [], model: "m" }), close ? /closed/ : /startup timeout/);
+    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await delay(10);
+    const pid = Number(readFileSync(pidFile));
+    if (close) await provider.close();
+    await result;
+    for (let i = 0; i < 100; i++) {
+      try { process.kill(pid, 0); } catch { break; }
+      await delay(10);
+    }
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  }
+});
+
+test("edits between turns are checked before the next prompt is saved; rollback keeps the new prompt", async (t) => {
+  let n = 0;
+  const agent = agentWith(async ({ messages }) => {
+    if (++n === 2) {
+      assert.equal(messages[0].content[0].text, "edited");
+      throw new Error("invalid edit");
+    }
+    if (n === 3) assert.deepEqual(messages.map((m) => m.content[0].text), ["first", "ok", "second"]);
+    return reply(text("ok"));
+  }, { sessionDir: scratch(t), persistSession: true });
+  await agent.runTurn("first");
+  writeFileSync(agent.transcript.file, JSON.stringify([user("edited")]));
+  await agent.runTurn("second");
+  assert.equal(n, 3);
 });
