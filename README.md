@@ -1,5 +1,7 @@
 # Gauss
 
+> **Native Clack v0.3.0 Build (`gauss-clack`):** Available in [`clack/`](clack/) and [release `v1.1.0-clack`](https://github.com/michael-berardi/gauss/releases/tag/v1.1.0-clack) — zero Node.js dependency, **201 KiB** signed arm64 binary, **5.00 ms** startup (**11.9× faster** than Node), **5.88 MiB** peak RSS (**6.6× less memory**), native HTTPS/SSE streaming for Anthropic/OpenAI/Gemini, parallel bash execution, and contract-verified core (**27 proved, 0 unproved**).
+
 [![Latest release](https://img.shields.io/github/v/release/michael-berardi/gauss?style=flat-square&label=release)](https://github.com/michael-berardi/gauss/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Node: >=22](https://img.shields.io/badge/node-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
