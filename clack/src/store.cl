@@ -1,8 +1,13 @@
-// On disk we use Gauss's provider-neutral message format. Never split a
-// contiguous assistant/tool group, even when several commands ran at once.
+// On disk we use Gauss's provider-neutral message format (version 1).
+// Never split a contiguous assistant/tool group, even when several commands ran at once.
+extern "C" {
+    #[axiom] fn getpid() -> i32;
+    #[axiom] fn kill(pid: i32, sig: i32) -> i32;
+}
+
 pub fn load(path: String) -> Json {
     if path == "" || !std::fs::exists(path.clone()) {
-        return j::parse_json("{\"messages\":[],\"todos\":[]}");
+        return j::parse_json("{\"version\":1,\"messages\":[],\"todos\":[]}");
     }
     let data = std::fs::read_to_string(path.clone());
     if data.is_err() { j::fatal(format!("cannot read {}",path)); }
@@ -12,15 +17,142 @@ pub fn load(path: String) -> Json {
     if !root.get("messages").is_array() { j::fatal("transcript must have a messages array"); }
     if !root.has("todos") { root.set("todos",j::arr()); }
     if !root.get("todos").is_array() { j::fatal("invalid todos array"); }
+    root.set("version",j::num(1));
     root
 }
 
 pub fn save(path: String, root: &Json) {
     if path == "" { return; }
+    root.set("version",j::num(1));
     let dir = std::path::parent(path.clone());
     if std::fs::create_dir_all(dir).is_err() || std::fs::write_atomic(path.clone(),j::dump(root)).is_err() {
         j::fatal(format!("cannot write {}",path));
     }
+}
+
+fn is_dedicated_session_transcript(path: String) -> bool {
+    if path == "" { return false; }
+    if std::path::file_name(path.clone()) != "transcript.json" { return false; }
+    let dir = std::path::parent(path);
+    let sid = std::path::file_name(dir);
+    config::is_valid_session_id(sid)
+}
+
+fn active_other_owner(meta_path: String, my_pid: i64) -> bool {
+    if !std::fs::is_file(meta_path.clone()) { return false; }
+    let raw = std::fs::read_to_string(meta_path);
+    if raw.is_err() { return false; }
+    let parsed = std::json::parse(raw.unwrap());
+    if parsed.is_err() { return false; }
+    let existing: Json = parsed.unwrap();
+    if j::text(&existing,"turnState") != "running" { return false; }
+    let other_pid = j::int(&existing,"pid");
+    if other_pid <= 0 || other_pid == my_pid { return false; }
+    let rc = unsafe { kill(other_pid as i32, 0) };
+    rc == 0
+}
+
+pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: String) {
+    let path = j::text(cfg,"session");
+    if !is_dedicated_session_transcript(path.clone()) { return; }
+    let dir = std::path::parent(path.clone());
+    let sid = std::path::file_name(dir.clone());
+    if std::fs::create_dir_all(dir.clone()).is_err() { return; }
+    let my_pid = unsafe { getpid() } as i64;
+    let meta_path = std::path::join(dir,"meta.json");
+    if active_other_owner(meta_path.clone(),my_pid) { return; }
+    let meta = j::obj();
+    j::put(&meta,"sessionId",sid);
+    meta.set("pid",j::num(my_pid));
+    j::put(&meta,"cwd",j::text(cfg,"cwd"));
+    j::put(&meta,"provider",j::text(cfg,"provider"));
+    j::put(&meta,"model",j::text(cfg,"model"));
+    j::put(&meta,"effort",j::text(cfg,"effort"));
+    j::put(&meta,"turnState",turn_state);
+    if err_msg != "" { j::put(&meta,"errorMessage",err_msg); }
+    meta.set("updatedAtMs",j::num(std::time::unix_ms()));
+    let ui = j::field(cfg,"ui");
+    let usage = j::obj();
+    let inp = j::int(&ui,"input");
+    let cr = j::int(&ui,"cacheRead");
+    let cw = j::int(&ui,"cacheWrite");
+    let out_tok = j::int(&ui,"output");
+    usage.set("input",j::num(inp));
+    usage.set("cacheRead",j::num(cr));
+    usage.set("cacheWrite",j::num(cw));
+    usage.set("output",j::num(out_tok));
+    let usd = j::decimal(&ui,"costUsd");
+    usage.set("costUsd",std::Json::float(usd));
+    meta.set("usage",usage);
+    let ctx = j::int(&ui,"contextTokens");
+    meta.set("lastContextTokens",j::num(ctx));
+    let prompt_tok = inp + cr + cw;
+    let cached_pct = if prompt_tok > 0 && (cr + cw) > 0 { (cr * 100) / prompt_tok } else { 0 };
+    meta.set("lastCachedPct",j::num(cached_pct));
+    meta.set("todos",j::field(root,"todos"));
+    let _ = std::fs::write_atomic(meta_path,j::dump(&meta));
+}
+
+
+// Atomic POSIX mkdir(2) single-writer turn lock (portable across macOS & Linux).
+fn lock_path_for(session_path: String) -> String {
+    if session_path == "" { return ""; }
+    if is_dedicated_session_transcript(session_path.clone()) {
+        return std::path::join(std::path::parent(session_path), ".turn.lock");
+    }
+    format!("{}.turn.lock", session_path)
+}
+
+fn try_create_lock(lpath: String, my_pid: i64) -> bool {
+    let dir = std::path::parent(lpath.clone());
+    if std::fs::create_dir_all(dir).is_err() { return false; }
+    let mut args: Vec<String> = Vec::new();
+    args.push(lpath.clone());
+    let res = std::process::run_timeout("/bin/mkdir", args, "/", 1000);
+    if res.code != 0 { return false; }
+    let pid_file = std::path::join(lpath, "pid");
+    let _ = std::fs::write_atomic(pid_file, format!("{}", my_pid));
+    true
+}
+
+pub fn acquire_turn_lock(cfg: &Json) -> bool {
+    let lpath = lock_path_for(j::text(cfg,"session"));
+    if lpath == "" { return true; }
+    let my_pid = unsafe { getpid() } as i64;
+    if try_create_lock(lpath.clone(), my_pid) {
+        j::put(cfg, "turn_lock_path", lpath);
+        return true;
+    }
+    // Wait briefly if another process just created the dir and is writing its pid file.
+    let pid_file = std::path::join(lpath.clone(), "pid");
+    let mut raw = std::fs::read_to_string(pid_file.clone());
+    if raw.is_err() {
+        std::time::sleep_ms(25);
+        raw = std::fs::read_to_string(pid_file);
+    }
+    if raw.is_ok() {
+        let holder = raw.unwrap().trim().parse_i64().unwrap_or(0);
+        if holder > 0 && holder != my_pid {
+            let alive = unsafe { kill(holder as i32, 0) };
+            if alive == 0 { return false; }
+            let _ = std::fs::remove_dir_all(lpath.clone());
+            if try_create_lock(lpath.clone(), my_pid) {
+                j::put(cfg, "turn_lock_path", lpath);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn release_turn_lock(cfg: &Json) {
+    let lpath = j::text(cfg, "turn_lock_path");
+    if lpath == "" { return; }
+    let _ = std::fs::remove_dir_all(lpath);
+    j::put(cfg, "turn_lock_path", "");
+}
+pub fn write_meta(cfg: &Json, root: &Json, turn_state: String) {
+    write_meta_state(cfg,root,turn_state,"");
 }
 
 pub fn estimate(chars: i64) -> i64 {
@@ -138,4 +270,33 @@ pub fn inspect(op: String, path: String) {
 fn utf8_boundaries() {
     assert_eq!(preview("a😂b",3),"a");
     assert_eq!(char_count("a😂b"),3);
+}
+
+#[test]
+fn save_writes_version_one_and_meta() {
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-store-test-{}", std::time::monotonic_ns()));
+    let sid = "20261220110000-abcdef01";
+    let sdir = std::path::join(dir.clone(), sid);
+    let tpath = std::path::join(sdir.clone(), "transcript.json");
+    let root = load(tpath.clone());
+    assert_eq!(j::int(&root, "version"), 1);
+    save(tpath.clone(), &root);
+    let loaded = load(tpath.clone());
+    assert_eq!(j::int(&loaded, "version"), 1);
+    let cfg = j::obj();
+    j::put(&cfg, "session", tpath);
+    j::put(&cfg, "cwd", "/tmp");
+    j::put(&cfg, "provider", "agy");
+    j::put(&cfg, "model", "gemini-4-neon");
+    j::put(&cfg, "effort", "high");
+    write_meta(&cfg, &loaded, "idle");
+    let mpath = std::path::join(sdir.clone(), "meta.json");
+    assert!(std::fs::is_file(mpath.clone()));
+    let meta = j::parse_json(std::fs::read_to_string(mpath).unwrap());
+    assert_eq!(j::text(&meta, "sessionId"), sid);
+    assert_eq!(j::text(&meta, "turnState"), "idle");
+    // Arbitrary --session meta.json must NEVER overwrite itself with metadata
+    let bogus = std::path::join(dir.clone(), "meta.json");
+    assert!(!is_dedicated_session_transcript(bogus));
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -895,13 +895,36 @@ fn editor_escape(st: &Json, history: &Json, chunk: String, at: usize) -> usize {
     let mut k = lead + 1;
     while k < n && (b[k] as i64) >= 48 && (b[k] as i64) < 64 { k = k + 1; }
     if k >= n { st.set("carry",jstr(chunk.slice(at,n))); return n; }
-    editor_apply(st,history,csi_action(b[k] as i64,chunk.slice(lead + 1,k)));
+    let fin = b[k] as i64;
+    let params = chunk.slice(lead + 1,k);
+    if fin == 126 && params == "200" {
+        st.set("pasting",jnum(1));
+        return k + 1;
+    }
+    if fin == 126 && params == "201" {
+        st.set("pasting",jnum(0));
+        return k + 1;
+    }
+    if jint(st,"pasting") == 0 {
+        editor_apply(st,history,csi_action(fin,params));
+    }
     k + 1
 }
 
 /// Apply one chunk of raw input to the editor state `st`
-/// ({buf, cur, hist, draft, carry, done}); `done` becomes 1 submit, 2 cancel, 3 EOF.
+/// ({buf, cur, hist, draft, carry, done, pasting}); `done` becomes 1 submit, 2 cancel, 3 EOF.
 /// Pure state transition: no terminal I/O, so every key path is unit-testable.
+fn valid_utf8_prefix(s: String, at: usize, len: usize) -> bool {
+    let b = s.as_bytes();
+    let mut k: usize = 1;
+    while k < len && at + k < b.len() {
+        let c = b[at + k] as i64;
+        if c < 128 || c >= 192 { return false; }
+        k = k + 1;
+    }
+    true
+}
+
 pub fn editor_feed(st: &Json, history: &Json, input: String) {
     let chunk = format!("{}{}",jtext(st,"carry"),input);
     st.set("carry",jstr(""));
@@ -912,13 +935,31 @@ pub fn editor_feed(st: &Json, history: &Json, input: String) {
         let v = b[i] as i64;
         let mut next = i + 1;
         if v == 27 { next = editor_escape(st,history,chunk.clone(),i); }
-        else if v < 32 || v == 127 { editor_apply(st,history,ctrl_action(v)); }
+        else if jint(st,"pasting") != 0 {
+            if v == 13 || v == 10 || v == 9 {
+                editor_insert(st," ");
+            } else if v >= 32 && v != 127 {
+                if v < 128 || v >= 192 {
+                    let len = seq_len(v) as usize;
+                    if len > 1 && !valid_utf8_prefix(chunk.clone(),i,len) { next = i + 1; }
+                    else if i + len > n { st.set("carry",jstr(chunk.slice(i,n))); next = n; }
+                    else { editor_insert(st,chunk.slice(i,i + len)); next = i + len; }
+                }
+            }
+        } else if v < 32 || v == 127 { editor_apply(st,history,ctrl_action(v)); }
         else if v < 128 || v >= 192 {
             let len = seq_len(v) as usize;
-            if i + len > n { st.set("carry",jstr(chunk.slice(i,n))); next = n; }
+            if len > 1 && !valid_utf8_prefix(chunk.clone(),i,len) { next = i + 1; }
+            else if i + len > n { st.set("carry",jstr(chunk.slice(i,n))); next = n; }
             else { editor_insert(st,chunk.slice(i,i + len)); next = i + len; }
         }
         i = next;
+    }
+    if i < n {
+        st.set("carry",jstr(chunk.slice(i,n)));
+        st.set("has_unread",jnum(1));
+    } else {
+        st.set("has_unread",jnum(0));
     }
 }
 
@@ -930,6 +971,8 @@ pub fn editor_state(history: &Json) -> Json {
     st.set("draft",jstr(""));
     st.set("carry",jstr(""));
     st.set("done",jnum(0));
+    st.set("pasting",jnum(0));
+    st.set("has_unread",jnum(0));
     st
 }
 
@@ -1211,4 +1254,16 @@ fn editor_frame_scrolls() {
 fn prompt_line_without_terminal_reads_plain_lines() {
     // The test harness runs without a terminal on stdin.
     assert!(!is_interactive());
+}
+
+#[test]
+fn bracketed_paste_preserves_multiline_and_paths() {
+    let hist = jarr();
+    let st = editor_state(&hist);
+    editor_feed(&st, &hist, "\x1b[200~'/tmp/Shot 10.36.png'\ncheck this\x1b[201~");
+    assert_eq!(jint(&st, "done"), 0);
+    assert_eq!(jint(&st, "pasting"), 0);
+    assert_eq!(jtext(&st, "buf"), "'/tmp/Shot 10.36.png' check this");
+    editor_feed(&st, &hist, "\r");
+    assert_eq!(jint(&st, "done"), 1);
 }

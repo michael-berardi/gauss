@@ -58,13 +58,31 @@ fn declared(name: String) -> bool {
     name == "bash" || name == "todo" || name == "usap_subagents" || name == "usap_hub"
 }
 
-fn mcp(cfg: &Json, root: &Json, msg: &Json) -> String {
+fn summarize_call(name: String, args: &Json) -> String {
+    if name == "bash" {
+        let mut cmd = j::text(args,"command");
+        if cmd == "" { cmd = j::text(args,"cmd"); }
+        return tui::summarize_shell_cmd(cmd,80);
+    }
+    if name == "todo" {
+        let mut op = j::text(args,"op");
+        if op == "" { op = j::text(args,"action"); }
+        return op;
+    }
+    if name == "usap_subagents" { return j::text(args,"goal"); }
+    j::text(args,"action")
+}
+
+fn mcp(cfg: &Json, root: &Json, msg: &Json, events_ch: i64, steer_ch: i64) -> String {
     let method = j::text(msg,"method");
     let params = j::field(msg,"params");
     let reply = rpc_reply(msg);
     let mut result = j::obj();
     if method == "initialize" {
-        result = j::parse_json("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"gauss-tools\",\"version\":\"2.1.2\"}}");
+        result = j::parse_json("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"gauss-tools\"}}");
+        let sinfo = j::field(&result,"serverInfo");
+        j::put(&sinfo,"version",j::version());
+        result.set("serverInfo",sinfo);
         if params.has("protocolVersion") { result.set("protocolVersion",j::field(&params,"protocolVersion")); }
     } else if method == "tools/list" { result.set("tools",request::declarations("mcp")); }
     else if method == "tools/call" {
@@ -73,16 +91,67 @@ fn mcp(cfg: &Json, root: &Json, msg: &Json) -> String {
             rpc_error(&reply,-32602,"undeclared tool or invalid arguments");
             return j::dump(&reply);
         }
+        let call_id = format!("mcp-{}",std::time::monotonic_ns());
+        let args = j::field(&params,"arguments");
+        let summary = summarize_call(name.clone(),&args);
+        let started = std::time::unix_ms();
+        if events_ch >= 0 {
+            let ev = j::obj();
+            j::put(&ev,"event","tool_start");
+            j::put(&ev,"id",call_id.clone());
+            j::put(&ev,"name",name.clone());
+            j::put(&ev,"summary",summary.clone());
+            ev.set("input",j::copy(&args));
+            std::sync::channel_send(events_ch,j::dump(&ev));
+        }
         let call = j::obj();
-        j::put(&call,"name",name);
-        j::put(&call,"id",format!("mcp-{}",std::time::monotonic_ns()));
-        call.set("input",j::field(&params,"arguments"));
+        j::put(&call,"name",name.clone());
+        j::put(&call,"id",call_id.clone());
+        call.set("input",j::copy(&args));
         let calls = j::single(call);
         let outputs = j::arr();
         tools::execute(root,&calls,&outputs,cfg,std::time::monotonic_ns());
         let out = j::item(&outputs,0);
-        result.set("content",j::single(j::block(j::text(&out,"content"))));
-        result.set("isError",j::flag(j::truth(&out,"is_error")));
+        let mut content = j::text(&out,"content");
+        let is_err = j::truth(&out,"is_error");
+        let elapsed_ms = std::time::unix_ms() - started;
+
+        // Deliver any queued mid-turn steering messages inside the MCP tool result
+        let mut steers = String::new();
+        let delivered = j::arr();
+        if steer_ch >= 0 {
+            while true {
+                match std::sync::channel_try_recv(steer_ch) {
+                    Some(s) => {
+                        if s.trim() != "" {
+                            if steers != "" { steers.push_str("\n"); }
+                            steers.push_str(s.clone());
+                            delivered.push(j::strval(s));
+                        }
+                    }
+                    None => { break; }
+                }
+            }
+        }
+        let raw_content = content.clone();
+        if steers != "" {
+            content.push_str(format!("\n\n[New message from the user while you were working]\n{}",steers));
+        }
+        if events_ch >= 0 {
+            let ev = j::obj();
+            j::put(&ev,"event","tool_end");
+            j::put(&ev,"id",call_id);
+            j::put(&ev,"name",name);
+            j::put(&ev,"summary",summary);
+            j::put(&ev,"content",raw_content);
+            ev.set("is_error",j::flag(is_err));
+            ev.set("elapsed_ms",j::num(elapsed_ms));
+            ev.set("todos",j::field(root,"todos"));
+            if delivered.len() > 0 { ev.set("delivered_steers",delivered); }
+            std::sync::channel_send(events_ch,j::dump(&ev));
+        }
+        result.set("content",j::single(j::block(content)));
+        result.set("isError",j::flag(is_err));
     } else if method != "ping" {
         rpc_error(&reply,-32601,"method not found");
         return j::dump(&reply);
@@ -95,7 +164,7 @@ fn http_reply(fd: i64, status: String, body: String) {
     std::net::write(fd,format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,body.len(),body));
 }
 
-fn serve(fd: i64, cfg: &Json, root: &Json, token: String) {
+fn serve(fd: i64, cfg: &Json, root: &Json, token: String, events_ch: i64, steer_ch: i64) {
     let mut wire = String::new();
     let start = std::time::unix_ms();
     while !wire.contains("\r\n\r\n") {
@@ -131,21 +200,23 @@ fn serve(fd: i64, cfg: &Json, root: &Json, token: String) {
     let msg: Json = parsed.unwrap();
     if j::text(&msg,"jsonrpc") != "2.0" { http_reply(fd,"400 Bad Request",""); return; }
     if !msg.has("id") { http_reply(fd,"202 Accepted",""); return; }
-    http_reply(fd,"200 OK",mcp(cfg,root,&msg));
+    http_reply(fd,"200 OK",mcp(cfg,root,&msg,events_ch,steer_ch));
 }
 
 fn bridge_loop(channel: i64) -> i64 {
     let cfg = j::parse_json(std::sync::channel_recv(channel).unwrap());
     let root = j::field(&cfg,"bridge-root");
     let listener = j::int(&cfg,"listener");
+    let events_ch = j::int(&cfg,"events-ch");
+    let steer_ch = j::int(&cfg,"steer-ch");
     while true {
         match std::sync::channel_try_recv(channel) {
-            Some(stop) => { break; }
+            Some(stop) => { let _ = stop; break; }
             None => {}
         }
         if readable(listener,50) {
             let fd = std::net::tcp_accept(listener);
-            if fd >= 0 { serve(fd,&cfg,&root,j::text(&cfg,"token")); std::net::close(fd); }
+            if fd >= 0 { serve(fd,&cfg,&root,j::text(&cfg,"token"),events_ch,steer_ch); std::net::close(fd); }
         }
     }
     std::net::close(listener);
@@ -156,21 +227,27 @@ fn bridge_loop(channel: i64) -> i64 {
 fn bridge_start(cfg: &Json, root: &Json) -> Json {
     let listener = std::net::tcp_listen("127.0.0.1",0);
     let port = listener_port(listener);
-    if listener < 0 || port <= 0 { agent::fail("agy: cannot bind loopback MCP listener"); }
+    if listener < 0 || port <= 0 { return j::obj(); }
     let channel = std::sync::channel_new();
+    let events_ch = std::sync::channel_new();
+    let steer_ch = std::sync::channel_new();
     let token = nonce();
     let info = j::copy(cfg);
-    // The bridge thread must not paint over the ACP thread's live composer.
+    // Bridge thread never paints TUI or touches ui_transcript directly; it streams structured events to main thread.
     info.set("tui",j::flag(false));
+    info.set("bridge_mode",j::flag(true));
     info.set("display_log",j::arr());
+    info.set("steer",j::obj());
     let temp = j::obj();
     temp.set("todos",j::field(root,"todos"));
     info.set("bridge-root",temp);
     info.set("listener",j::num(listener));
+    info.set("events-ch",j::num(events_ch));
+    info.set("steer-ch",j::num(steer_ch));
     j::put(&info,"token",token.clone());
     std::sync::channel_send(channel,j::dump(&info));
     let thread = std::thread::spawn(bridge_loop,channel);
-    if thread < 1 { agent::fail("agy: cannot start MCP listener"); }
+    if thread < 1 { std::net::close(listener); std::sync::channel_drop(channel); std::sync::channel_drop(events_ch); std::sync::channel_drop(steer_ch); return j::obj(); }
     let server = j::parse_json("{\"type\":\"http\",\"name\":\"gauss-tools\"}");
     let header = j::parse_json("{\"name\":\"Authorization\"}");
     j::put(&header,"value",format!("Bearer {}",token));
@@ -178,18 +255,112 @@ fn bridge_start(cfg: &Json, root: &Json) -> Json {
     server.set("headers",j::single(header));
     let bridge = j::obj();
     bridge.set("channel",j::num(channel));
+    bridge.set("events",j::num(events_ch));
+    bridge.set("steer",j::num(steer_ch));
     bridge.set("thread",j::num(thread));
     bridge.set("server",server);
     bridge
 }
 
-fn bridge_end(bridge: &Json, root: &Json) {
+fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) {
+    let events_ch = j::int(bridge,"events");
+    if events_ch >= 0 {
+        while true {
+            match std::sync::channel_try_recv(events_ch) {
+                Some(raw) => {
+                    let parsed = std::json::parse(raw);
+                    if parsed.is_ok() {
+                        let ev: Json = parsed.unwrap();
+                        let kind = j::text(&ev,"event");
+                        if kind == "tool_start" {
+                            let id = j::text(&ev,"id");
+                            let name = j::text(&ev,"name");
+                            let summary = j::text(&ev,"summary");
+                            let input = j::field(&ev,"input");
+                            tui_chrome::tool_start(cfg,id.clone(),name.clone(),summary);
+                            ui_transcript::emit_tool_call(cfg,id,name,&input);
+                        } else if kind == "tool_end" {
+                            let id = j::text(&ev,"id");
+                            let name = j::text(&ev,"name");
+                            let summary = j::text(&ev,"summary");
+                            let content = j::text(&ev,"content");
+                            let is_err = j::truth(&ev,"is_error");
+                            let elapsed_ms = j::int(&ev,"elapsed_ms");
+                            let todos = j::field(&ev,"todos");
+                            if todos.is_array() {
+                                root.set("todos",todos.clone());
+                                cfg.set("live_todos",todos);
+                            }
+                            let err_line = if is_err { tui_chrome::first_error_snippet(content.clone(),120) } else { String::new() };
+                            tui_chrome::tool_end(cfg,id.clone(),name.clone(),summary,!is_err,elapsed_ms,err_line);
+                            ui_transcript::emit_tool_result(cfg,id,name,content,is_err);
+                            let deliv = j::field(&ev,"delivered_steers");
+                            if deliv.is_array() && deliv.len() > 0 {
+                                let rec = if cfg.get("agy_consumed_steers").is_array() { j::field(cfg,"agy_consumed_steers") } else { j::arr() };
+                                let mut di: usize = 0;
+                                while di < deliv.len() {
+                                    let stxt = j::item(&deliv,di).as_str();
+                                    let sblocks = images::user_content_blocks(stxt.clone());
+                                    if j::truth(cfg,"tui") { tui_chrome::render_user_blocks(cfg,stxt.clone(),&sblocks); }
+                                    ui_transcript::emit_user(cfg,stxt.clone());
+                                    rec.push(j::strval(stxt));
+                                    di = di + 1;
+                                }
+                                cfg.set("agy_consumed_steers",rec);
+                            }
+                            store::write_meta(cfg,root,"running");
+                        }
+                    }
+                }
+                None => { break; }
+            }
+        }
+    }
+    let steer_ch = j::int(bridge,"steer");
+    if steer_ch >= 0 {
+        let queued = tui_chrome::pop_steering(cfg);
+        let mut i: usize = 0;
+        while i < queued.len() {
+            std::sync::channel_send(steer_ch,queued[i].clone());
+            i = i + 1;
+        }
+    }
+}
+
+fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) {
     let channel = j::int(bridge,"channel");
+    let events_ch = j::int(bridge,"events");
+    let steer_ch = j::int(bridge,"steer");
     std::sync::channel_send(channel,"stop");
     std::thread::join(j::int(bridge,"thread"));
+    drain_bridge(cfg,root,bridge);
+    // Any steering message sent to bridge that never had a subsequent tool call returns to steer.queue so it is NEVER dropped!
+    if steer_ch >= 0 && cfg.has("steer") {
+        let steer = j::field(cfg,"steer");
+        let q = j::field(&steer,"queue");
+        let mut restored = false;
+        while true {
+            match std::sync::channel_try_recv(steer_ch) {
+                Some(s) => {
+                    if s.trim() != "" { q.push(j::strval(s)); restored = true; }
+                }
+                None => { break; }
+            }
+        }
+        if restored {
+            steer.set("queue",q);
+            cfg.set("steer",steer);
+        }
+    }
     let temp = j::parse_json(std::sync::channel_recv(channel).unwrap());
-    root.set("todos",j::field(&temp,"todos"));
+    let todos = j::field(&temp,"todos");
+    if todos.is_array() {
+        root.set("todos",todos.clone());
+        cfg.set("live_todos",todos);
+    }
     std::sync::channel_drop(channel);
+    std::sync::channel_drop(events_ch);
+    std::sync::channel_drop(steer_ch);
 }
 
 fn bridge_call(call: &Json) -> bool {
@@ -295,8 +466,6 @@ fn scan_transcript(state: &Json) {
     let mut offset = j::int(&cursor,"offset");
     if size < offset { cursor = j::obj(); offset = 0; }
     if size <= offset || size - offset > 67108864 { return; }
-    // Clack 0.4 has no seek. Read new bytes only, bounding the scan and
-    // never passing the provider's session id to a shell.
     let mut args: Vec<String> = Vec::new();
     args.push("-c");
     args.push(format!("+{}",offset + 1));
@@ -330,6 +499,38 @@ fn acp_usage(state: &Json, u: &Json, end: bool) {
     stream::reported_cost(state,u);
 }
 
+fn build_live_step(state: &Json) -> Json {
+    let step = j::obj();
+    let exact = j::field(state,"cursor");
+    if j::int(&exact,"contextTokens") > 0 {
+        step.set("input",j::field(&exact,"input"));
+        step.set("cacheRead",j::field(&exact,"cacheRead"));
+        step.set("cacheWrite",j::num(0));
+        step.set("output",j::field(&exact,"output"));
+        step.set("contextTokens",j::field(&exact,"contextTokens"));
+    } else {
+        step.set("input",j::num(j::int(state,"input")));
+        step.set("cacheRead",j::num(j::int(state,"cacheRead")));
+        step.set("cacheWrite",j::num(j::int(state,"cacheWrite")));
+        step.set("output",j::num(j::int(state,"output")));
+        let mut ctx = j::int(state,"contextTokens");
+        if ctx <= 0 { ctx = j::int(state,"input") + j::int(state,"cacheRead") + j::int(state,"cacheWrite"); }
+        step.set("contextTokens",j::num(ctx));
+    }
+    let win = j::int(state,"contextWindow");
+    if win > 0 { step.set("contextWindow",j::num(win)); }
+    if state.has("costUsd") { step.set("costUsd",j::field(state,"costUsd")); }
+    step
+}
+
+fn push_live_usage(cfg: &Json, root: &Json, state: &Json, base_ui: &Json) {
+    let step = build_live_step(state);
+    if j::int(&step,"contextTokens") > 0 || j::int(&step,"input") > 0 || j::int(&step,"output") > 0 {
+        tui_chrome::sync_live_usage(cfg,base_ui,&step);
+        store::write_meta(cfg,root,"running");
+    }
+}
+
 fn final_usage(state: &Json, response: &Json) {
     let usage = j::field(response,"usage");
     acp_usage(state,&usage,true);
@@ -350,32 +551,67 @@ fn final_usage(state: &Json, response: &Json) {
     if ctx > 0 { state.set("contextTokens",j::num(ctx)); }
 }
 
-fn acp_update(cfg: &Json, state: &Json, update: &Json) {
+fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Json) {
     let tag = j::text(update,"sessionUpdate");
     if tag == "agent_message_chunk" {
-        tui_chrome::set_phase(cfg,"responding");
         let content = j::field(update,"content");
-        let mut text = j::text(state,"text");
-        text.push_str(j::text(&content,"text"));
-        j::put(state,"text",text);
+        let chunk = j::text(&content,"text");
+        if chunk != "" {
+            let mut text = j::text(state,"text");
+            text.push_str(chunk.clone());
+            j::put(state,"text",text);
+            tui_chrome::stream_chunk(cfg,chunk);
+        } else {
+            tui_chrome::set_phase(cfg,"responding");
+        }
     } else if tag == "usage_update" {
         let nested = j::field(update,"usage");
         acp_usage(state,&nested,false);
         acp_usage(state,update,false);
         scan_transcript(state);
+        push_live_usage(cfg,root,state,base_ui);
     } else if tag == "agent_thought_chunk" { tui_chrome::set_phase(cfg,"thinking"); }
     else if tag == "tool_call" { tui_chrome::set_phase(cfg,"running"); }
 }
 
-fn acp(cfg: &Json, h: i64, id: i64, method: String, params: Json, state: &Json) -> Json {
+fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: &Json, h: i64) -> Option<String> {
+    let start = std::time::monotonic_ns();
+    let mut last_scan = j::int(state,"last_scan_ns");
+    if last_scan <= 0 { last_scan = start; state.set("last_scan_ns",j::num(last_scan)); }
+    let mut empty: i64 = 0;
+    while std::time::monotonic_ns() - start < 300000000000 {
+        drain_bridge(cfg,root,bridge);
+        tui_chrome::poll_steering(cfg);
+        if tui_chrome::steer_cancelled(cfg) { return None; }
+        let now = std::time::monotonic_ns();
+        if now - last_scan >= 1500000000 {
+            last_scan = now;
+            state.set("last_scan_ns",j::num(last_scan));
+            scan_transcript(state);
+            push_live_usage(cfg,root,state,base_ui);
+        }
+        let began = std::time::monotonic_ns();
+        match std::process::pipe_read_line(h,80) {
+            Some(line) => { return Some(line); }
+            None => {
+                if std::time::monotonic_ns() - began < 40000000 { empty = empty + 1; } else { empty = 0; }
+                if empty >= 3 { break; }
+            }
+        }
+    }
+    None
+}
+
+fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, method: String, params: Json, state: &Json) -> Json {
     let req = j::parse_json("{\"jsonrpc\":\"2.0\"}");
     req.set("id",j::num(id));
     j::put(&req,"method",method);
     req.set("params",params);
     if !std::process::pipe_write(h,format!("{}\n",j::dump(&req))) { return j::obj(); }
     while true {
-        match stream::provider_line(cfg,h) {
+        match acp_poll_line(cfg,root,bridge,state,base_ui,h) {
             Some(line) => {
+                drain_bridge(cfg,root,bridge);
                 let parsed = std::json::parse(line);
                 if parsed.is_ok() {
                     let msg: Json = parsed.unwrap();
@@ -390,7 +626,7 @@ fn acp(cfg: &Json, h: i64, id: i64, method: String, params: Json, state: &Json) 
                     } else if kind == "session/update" {
                         let p = j::field(&msg,"params");
                         let update = j::field(&p,"update");
-                        acp_update(cfg,state,&update);
+                        acp_update(cfg,root,state,base_ui,&update);
                     }
                 }
             }
@@ -401,9 +637,83 @@ fn acp(cfg: &Json, h: i64, id: i64, method: String, params: Json, state: &Json) 
     j::obj()
 }
 
-fn acp_session(h: i64, cfg: &Json, msgs: &Json, bridge: &Json, state: &Json) -> bool {
-    let init = j::parse_json("{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"gauss\",\"version\":\"2.1.2\"}}");
-    let hello = acp(cfg,h,1,"initialize",init,state);
+fn format_prompt_blocks(msgs: &Json) -> Json {
+    let out = j::arr();
+    let img_blocks = j::arr();
+    let mut text = String::new();
+    if msgs.len() == 1 {
+        let first = j::item(msgs,0);
+        let blocks = j::blocks(&first);
+        text = j::plain(&blocks);
+        let mut n: usize = 0;
+        while n < blocks.len() {
+            let b = j::item(&blocks,n);
+            if j::text(&b,"type") == "image" { img_blocks.push(b); }
+            n = n + 1;
+        }
+    } else {
+        let mut i: usize = 0;
+        while i < msgs.len() {
+            let m = j::item(msgs,i);
+            let role = j::text(&m,"role");
+            let is_last = i + 1 == msgs.len();
+            if role == "user" {
+                let blocks = j::blocks(&m);
+                let plain = j::plain(&blocks);
+                if is_last {
+                    if text != "" { text.push_str("\n\n---\n\n"); }
+                    text.push_str(plain);
+                } else {
+                    if text != "" { text.push_str("\n\n"); }
+                    text.push_str(format!("User: {}",plain));
+                }
+                let mut n: usize = 0;
+                while n < blocks.len() {
+                    let b = j::item(&blocks,n);
+                    if j::text(&b,"type") == "image" { img_blocks.push(b); }
+                    n = n + 1;
+                }
+            } else if role == "assistant" {
+                let blocks = j::blocks(&m);
+                let plain = j::plain(&blocks);
+                if plain != "" {
+                    if text != "" { text.push_str("\n\n"); }
+                    text.push_str(format!("Assistant: {}",store::preview(plain,4000)));
+                }
+            } else if role == "tool" {
+                let body = store::preview(j::text(&m,"content"),1500);
+                if text != "" { text.push_str("\n\n"); }
+                text.push_str(format!("Result of {}: {}",j::text(&m,"name"),body));
+            }
+            i = i + 1;
+        }
+    }
+    if text != "" { out.push(j::block(text)); }
+    let mut k: usize = 0;
+    while k < img_blocks.len() {
+        let raw = j::item(&img_blocks,k);
+        let resolved = images::resolve_image_block(&raw);
+        if j::text(&resolved,"type") == "image" {
+            let p = j::obj();
+            j::put(&p,"type","image");
+            j::put(&p,"mimeType",j::text(&resolved,"mime"));
+            j::put(&p,"data",j::text(&resolved,"data"));
+            out.push(p);
+        } else {
+            out.push(resolved);
+        }
+        k = k + 1;
+    }
+    if out.len() == 0 { out.push(j::block(" ")); }
+    out
+}
+
+fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, state: &Json, base_ui: &Json) -> bool {
+    let init = j::parse_json("{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"gauss\"}}");
+    let cinfo = j::field(&init,"clientInfo");
+    j::put(&cinfo,"version",j::version());
+    init.set("clientInfo",cinfo);
+    let hello = acp(cfg,root,bridge,base_ui,h,1,"initialize",init,state);
     if j::int(&hello,"protocolVersion") != 1 { return false; }
     let create = j::obj();
     j::put(&create,"cwd",j::text(cfg,"cwd"));
@@ -415,7 +725,7 @@ fn acp_session(h: i64, cfg: &Json, msgs: &Json, bridge: &Json, state: &Json) -> 
     let meta = j::obj();
     meta.set("antigravity",ag);
     create.set("_meta",meta);
-    let session = acp(cfg,h,2,"session/new",create,state);
+    let session = acp(cfg,root,bridge,base_ui,h,2,"session/new",create,state);
     let sid = j::text(&session,"sessionId");
     if sid == "" { return false; }
     j::put(state,"transcript",transcript_path(sid.clone()));
@@ -433,21 +743,16 @@ fn acp_session(h: i64, cfg: &Json, msgs: &Json, bridge: &Json, state: &Json) -> 
             j::put(&change,"sessionId",sid.clone());
             j::put(&change,"configId",key);
             j::put(&change,"value",value);
-            acp(cfg,h,4 + (i as i64),"session/set_config_option",change,state);
+            acp(cfg,root,bridge,base_ui,h,4 + (i as i64),"session/set_config_option",change,state);
             if j::truth(state,"failed") { return false; }
         }
         i = i + 1;
     }
     let prompt = j::obj();
     j::put(&prompt,"sessionId",sid);
-    let mut text = j::dump(msgs);
-    if msgs.len() == 1 {
-        let first = j::item(msgs,0);
-        let blocks = j::blocks(&first);
-        text = j::plain(&blocks);
-    }
-    prompt.set("prompt",j::single(j::block(text)));
-    let response = acp(cfg,h,3,"session/prompt",prompt,state);
+    prompt.set("prompt",format_prompt_blocks(msgs));
+    let response = acp(cfg,root,bridge,base_ui,h,3,"session/prompt",prompt,state);
+    drain_bridge(cfg,root,bridge);
     final_usage(state,&response);
     if j::text(state,"text") == "" { j::put(state,"text",j::text(&response,"text")); }
     !j::truth(state,"failed") && j::text(state,"text") != ""
@@ -459,7 +764,7 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     let dir = std::path::join(std::env::temp_dir(),format!("gauss-agy-{}",nonce()));
     let folder = std::path::join(dir.clone(),".agents/agents/gauss-bridge");
     let spec = "---\nname: gauss-bridge\ndescription: Gauss MCP bridge\ntools: []\nexcludeDefaultComponents: true\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: off\n---\nUse only the declared gauss-tools MCP tools. Never call native tools.\n";
-    if std::fs::create_dir_all(folder.clone()).is_err() || std::fs::write_atomic(std::path::join(folder,"agent.md"),spec).is_err() { agent::fail("agy: cannot create isolated agent"); }
+    if std::fs::create_dir_all(folder.clone()).is_err() || std::fs::write_atomic(std::path::join(folder,"agent.md"),spec).is_err() { return stream::provider_error(cfg,"agy: cannot create isolated agent"); }
     let mut args: Vec<String> = Vec::new();
     args.push("acp");
     args.push("--agent");
@@ -468,19 +773,27 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     args.push("--disable-telemetry");
     args.push("--add-dir");
     args.push(j::text(cfg,"cwd"));
-    let h = usap::spawn_pipe(cfg,agy_bin(),args,dir.clone());
+    let bin = agy_bin();
+    if bin.contains("/") && !std::fs::is_file(bin.clone()) { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,format!("agy binary not found: {}",bin)); }
+    let h = usap::spawn_pipe(cfg,bin,args,dir.clone());
     if h < 1 { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"could not launch agy acp"); }
+    let base_ui = j::copy(&j::field(cfg,"ui"));
     let bridge = bridge_start(cfg,root);
+    if !bridge.has("server") { std::process::pipe_close_stdin(h); usap::finish_pipe(cfg,h,true); std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"agy: cannot start loopback MCP listener"); }
     let state = j::parse_json("{\"order\":[]}");
-    let ok = acp_session(h,cfg,msgs,&bridge,&state);
+    let ok = acp_session(h,cfg,root,msgs,&bridge,&state,&base_ui);
     std::process::pipe_close_stdin(h);
     usap::finish_pipe(cfg,h,true);
-    bridge_end(&bridge,root);
+    bridge_end(&bridge,root,cfg);
+    tui_chrome::clear_active_tools(cfg);
     std::fs::remove_dir_all(dir);
+    // Restore base_ui right before stream::finish so final authoritative totals are added exactly once.
+    if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
     if !ok { if tui_chrome::steer_cancelled(cfg) { return j::arr(); } return stream::provider_error(cfg,"agy ACP failed; check GAUSS_AGY_BIN, login, and HTTP MCP support"); }
     let text = j::text(&state,"text");
-    if !j::truth(cfg,"json") { agent::display(cfg,text.clone()); }
-    stream::finish(cfg,state,text,total,turn)
+    let blocks = stream::finish(cfg,state,text.clone(),total,turn);
+    if !j::truth(cfg,"json") { agent::display(cfg,text); }
+    blocks
 }
 
 #[test]

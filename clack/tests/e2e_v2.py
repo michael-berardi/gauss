@@ -13,6 +13,8 @@ Exit status: 0 all passed, 1 at least one test failed, 2 the binary is missing.
 """
 import argparse
 import json
+import os as _os, re as _re
+CLACK_VERSION = _re.search(r'^version = "([^"]+)"', open(_os.path.join(_os.path.dirname(__file__), '..', 'clack.toml')).read(), _re.M).group(1)
 import os
 import queue
 import re
@@ -384,19 +386,19 @@ def claude_events(*blocks):
 
 
 def test_version_and_help(c):
-    assert c.invoke('--version').stdout.strip() == 'gauss 2.1.2'
-    assert c.invoke('-V').stdout.strip() == 'gauss 2.1.2'
+    assert c.invoke('--version').stdout.strip() == f"gauss {CLACK_VERSION}"
+    assert c.invoke('-V').stdout.strip() == f"gauss {CLACK_VERSION}"
     text = c.invoke('--help').stdout
     for word in PROVIDERS + ['doctor', '--rpc', 'ctx']:
         assert re.search(r'(?<![\w-])' + re.escape(word) + r'(?![\w-])', text), f'--help does not mention {word!r}'
-    assert 'gauss 2.1.2' in text
-    return '--version is "gauss 2.1.2"; --help lists 7 providers, doctor, --rpc'
+    assert f"gauss {CLACK_VERSION}" in text
+    return '--version is f"gauss {CLACK_VERSION}"; --help lists 7 providers, doctor, --rpc'
 
 
 def test_doctor(c):
     info = json.loads(c.invoke('doctor', '--json').stdout)
     assert isinstance(info, dict) and info, info
-    assert '2.1.2' in json.dumps(info)
+    assert CLACK_VERSION in json.dumps(info)
     providers = info.get('providers')
     assert isinstance(providers, dict) and set(PROVIDERS) <= set(providers), providers
     # The harness supplies mock CLIs and a Codex auth file, and no API keys.
@@ -405,7 +407,7 @@ def test_doctor(c):
     keyed = json.loads(c.invoke('--json', 'doctor', env=c.env(ANTHROPIC_API_KEY='x', CODEX_HOME=c.root / 'none')).stdout)
     assert keyed['providers']['anthropic'] is True and keyed['providers']['openai-codex'] is False, keyed
     human = c.invoke('doctor').stdout
-    assert '2.1.2' in human and all(p in human for p in PROVIDERS), human
+    assert CLACK_VERSION in human and all(p in human for p in PROVIDERS), human
     assert not c.server.requests or True
     return 'doctor --json exits 0 with provider readiness for all 7 providers'
 
@@ -789,7 +791,7 @@ def test_symlink_dispatch(c):
         link = links / name
         if not link.is_symlink():
             link.symlink_to(c.bin)
-        assert c.invoke('--version', exe=link).stdout.strip() == 'gauss 2.1.2'
+        assert c.invoke('--version', exe=link).stdout.strip() == f"gauss {CLACK_VERSION}"
     c.serve()
     c.set_claude(claude_events('via gauss-claude'))
     p = c.invoke('--model', 'm', '--cwd', work, '--no-persist', '-p', 'hi', exe=links / 'gauss-claude')

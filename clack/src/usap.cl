@@ -49,6 +49,7 @@ fn update_worker(job: &Json, status: String, output: String) {
         while i < workers.len() {
             let row = j::item(&workers,i);
             if (i as i64) == j::int(job,"index") {
+                if status == "running" { row.set("startedAt",j::num(std::time::unix_ms())); }
                 j::put(&row,"status",status.clone());
                 j::put(&row,"output",store::preview(output.clone(),16384));
             }
@@ -255,10 +256,15 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         job.set("index",j::num(i as i64));
         job.set("pipe-lock",j::field(cfg,"pipe-lock"));
         job.set("state-lock",j::field(cfg,"state-lock"));
+        let wmodel = j::text(&job,"model");
+        let weffort = j::text(&job,"effort");
         jobs.push(job);
         let row = j::obj();
         j::put(&row,"label",label);
         j::put(&row,"status","queued");
+        j::put(&row,"model",wmodel);
+        j::put(&row,"effort",weffort);
+        row.set("startedAt",j::num(std::time::unix_ms()));
         workers.push(row);
         i = i + 1;
     }
@@ -319,4 +325,25 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     }
     let run = wait_run(file,timeout);
     j::put(result,"content",j::dump(&run));
+}
+
+pub fn active_runs_snapshot(cfg: &Json) -> Json {
+    let active = j::arr();
+    let dir = j::text(cfg,"run-dir");
+    if dir == "" { return active; }
+    let entries = std::fs::read_dir(dir.clone());
+    if entries.is_err() { return active; }
+    let names: Vec<String> = entries.unwrap();
+    let mut i: usize = 0;
+    while i < names.len() {
+        let name = names[i].clone();
+        if name.starts_with("usap-") && name.ends_with(".json") {
+            let run = read_state(std::path::join(dir.clone(),name));
+            if j::text(&run,"state") == "running" {
+                active.push(run);
+            }
+        }
+        i = i + 1;
+    }
+    active
 }

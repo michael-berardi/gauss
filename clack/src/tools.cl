@@ -146,6 +146,32 @@ fn run_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
     stream::wait_worker(cfg,inbox,events,thread)
 }
 
+fn tool_summary(name: String, args: &Json) -> String {
+    if name == "bash" { return tui::summarize_shell_cmd(j::text(args,"command"),80); }
+    if name == "todo" { return j::text(args,"op"); }
+    if name == "usap_subagents" { return j::text(args,"goal"); }
+    j::text(args,"action")
+}
+
+fn announce_start(cfg: &Json, call: &Json, args: &Json) {
+    if !j::truth(cfg,"tui") || j::truth(cfg,"bridge_mode") { return; }
+    let cname = j::text(call,"name");
+    tui_chrome::tool_start(cfg,j::text(call,"id"),cname.clone(),tool_summary(cname,args));
+}
+
+fn announce_end(cfg: &Json, root: &Json, call: &Json, args: &Json, result: &Json, start: i64) {
+    if j::truth(cfg,"bridge_mode") { return; }
+    let name = j::text(call,"name");
+    if name == "todo" { cfg.set("live_todos",j::field(root,"todos")); }
+    let is_err = j::truth(result,"is_error");
+    let content = j::text(result,"content");
+    if j::truth(cfg,"tui") {
+        let err_line = if is_err { tui_chrome::first_error_snippet(content.clone(),120) } else { String::new() };
+        tui_chrome::tool_end(cfg,j::text(call,"id"),name.clone(),tool_summary(name.clone(),args),!is_err,std::time::unix_ms() - start,err_line);
+    }
+    ui_transcript::emit_tool_result(cfg,j::text(call,"id"),name,content,is_err);
+}
+
 pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
     let start = std::time::unix_ms();
     let jobs = j::arr();
@@ -153,6 +179,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
     while i < calls.len() {
         let call = j::item(calls,i);
         let args = j::field(&call,"input");
+        announce_start(cfg,&call,&args);
         if j::text(&call,"name") == "bash" && command(&args) != "" {
             let job = j::obj();
             j::put(&job,"cmd",command(&args));
@@ -198,14 +225,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             j::put(&result,"content","unknown tool or missing command");
             result.set("is_error",j::flag(true));
         }
-        if j::truth(cfg,"tui") {
-            let mut summary = j::text(&args,"action");
-            if name == "bash" { summary = tui::summarize_shell_cmd(j::text(&args,"command"),80); }
-            if name == "todo" { summary = j::text(&args,"op"); }
-            if name == "usap_subagents" { summary = j::text(&args,"goal"); }
-            tui_chrome::render_tool_burst(cfg,name,summary,!j::truth(&result,"is_error"),std::time::unix_ms() - start);
-        }
-        ui_transcript::emit_tool_result(cfg,j::text(&call,"id"),j::text(&call,"name"),j::text(&result,"content"),j::truth(&result,"is_error"));
+        announce_end(cfg,root,&call,&args,&result,start);
         msgs.push(result);
         i = i + 1;
     }

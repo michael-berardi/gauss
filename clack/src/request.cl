@@ -54,14 +54,43 @@ fn tool_part(m: &Json, gem: bool) -> Json {
 
 fn gem_part(b: &Json) -> Json {
     let p = j::obj();
-    if j::text(b,"type") == "tool_use" {
+    let kind = j::text(b,"type");
+    if kind == "tool_use" {
         let f = j::obj();
         j::put(&f,"name",j::text(b,"name"));
         f.set("args",j::field(b,"input"));
         p.set("functionCall",f);
+    } else if kind == "image" {
+        let resolved = images::resolve_image_block(b);
+        if j::text(&resolved,"type") == "image" {
+            let inline = j::obj();
+            j::put(&inline,"mimeType",j::text(&resolved,"mime"));
+            j::put(&inline,"data",j::text(&resolved,"data"));
+            p.set("inlineData",inline);
+        } else {
+            j::put(&p,"text",j::text(&resolved,"text"));
+        }
     } else { j::put(&p,"text",j::text(b,"text")); }
     if b.has("thoughtSignature") { p.set("thoughtSignature",j::field(b,"thoughtSignature")); }
     p
+}
+
+fn anthropic_part(b: &Json) -> Json {
+    if j::text(b,"type") == "image" {
+        let resolved = images::resolve_image_block(b);
+        if j::text(&resolved,"type") == "image" {
+            let p = j::obj();
+            j::put(&p,"type","image");
+            let src = j::obj();
+            j::put(&src,"type","base64");
+            j::put(&src,"media_type",j::text(&resolved,"mime"));
+            j::put(&src,"data",j::text(&resolved,"data"));
+            p.set("source",src);
+            return p;
+        }
+        return resolved;
+    }
+    j::copy(b)
 }
 
 // Anthropic and Gemini both require one user turn for parallel results.
@@ -88,7 +117,7 @@ fn grouped(msgs: &Json, gem: bool) -> Json {
             while n < blocks.len() {
                 let b = j::item(&blocks,n);
                 if gem { parts.push(gem_part(&b)); }
-                else { parts.push(b); }
+                else { parts.push(anthropic_part(&b)); }
                 n = n + 1;
             }
         }
@@ -121,6 +150,57 @@ fn openai_call(b: &Json, chat: bool) -> Json {
     fun
 }
 
+fn has_image_block(blocks: &Json) -> bool {
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        let b = j::item(blocks,i);
+        if j::text(&b,"type") == "image" { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn openai_multimodal_parts(blocks: &Json, chat: bool) -> Json {
+    let parts = j::arr();
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        let b = j::item(blocks,i);
+        let kind = j::text(&b,"type");
+        if kind == "text" {
+            let txt = j::text(&b,"text");
+            if txt != "" {
+                let p = j::obj();
+                j::put(&p,"type",if chat { "text" } else { "input_text" });
+                j::put(&p,"text",txt);
+                parts.push(p);
+            }
+        } else if kind == "image" {
+            let resolved = images::resolve_image_block(&b);
+            if j::text(&resolved,"type") == "image" {
+                let url = format!("data:{};base64,{}",j::text(&resolved,"mime"),j::text(&resolved,"data"));
+                let p = j::obj();
+                if chat {
+                    j::put(&p,"type","image_url");
+                    let iu = j::obj();
+                    j::put(&iu,"url",url);
+                    p.set("image_url",iu);
+                } else {
+                    j::put(&p,"type","input_image");
+                    j::put(&p,"image_url",url);
+                }
+                parts.push(p);
+            } else {
+                let p = j::obj();
+                j::put(&p,"type",if chat { "text" } else { "input_text" });
+                j::put(&p,"text",j::text(&resolved,"text"));
+                parts.push(p);
+            }
+        }
+        i = i + 1;
+    }
+    parts
+}
+
 fn openai_messages(msgs: &Json, chat: bool, system: String) -> Json {
     let out = j::arr();
     if chat { out.push(j::message("system",j::strval(system))); }
@@ -144,6 +224,11 @@ fn openai_messages(msgs: &Json, chat: bool, system: String) -> Json {
         } else if role != "system" {
             let blocks = j::blocks(&m);
             let text = j::plain(&blocks);
+            if role == "user" && has_image_block(&blocks) {
+                let parts = openai_multimodal_parts(&blocks,chat);
+                out.push(j::message("user",parts));
+                continue;
+            }
             let row = j::message(role,j::strval(text.clone()));
             if !chat && text != "" { out.push(row.clone()); }
             let calls = j::arr();

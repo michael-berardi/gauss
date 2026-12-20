@@ -302,9 +302,9 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64) -> String {
                     if !event.has("type") && envelope.has("event") { j::put(&event,"type",j::text(&envelope,"event")); }
                     let delta = decode(provider.clone(),state,&event);
                     if emit && delta != "" { std::io::print(delta.clone()); std::io::flush(); }
-                    if delta != "" && !state.has("text_seen") {
-                        if events >= 0 { std::sync::channel_send(events,"responding"); }
-                        state.set("text_seen",j::flag(true));
+                    if delta != "" {
+                        if events >= 0 { std::sync::channel_send(events,format!("delta:{}",delta)); }
+                        if !state.has("text_seen") { state.set("text_seen",j::flag(true)); }
                     }
                     text.push_str(delta);
                 }
@@ -356,6 +356,7 @@ pub fn wait_worker(cfg: &Json, inbox: i64, events: i64, thread: i64) -> String {
         match std::sync::channel_try_recv(events) {
             Some(msg) => {
                 if msg == "responding" { tui_chrome::set_phase(cfg,"responding"); }
+                else if msg.starts_with("delta:") { tui_chrome::stream_chunk(cfg,msg.slice(6,msg.len())); }
                 else { result = msg; break; }
             }
             None => { std::time::sleep_ms(35); }
@@ -372,6 +373,7 @@ fn interactive_http(cfg: &Json, msgs: &Json) -> Json {
     let events = std::sync::channel_new();
     let info = j::copy(cfg);
     info.set("display_log",j::arr());
+    info.set("steer",j::obj());
     info.set("events",j::num(events));
     std::sync::channel_send(inbox,j::dump(&info));
     std::sync::channel_send(inbox,j::dump(msgs));
@@ -380,9 +382,10 @@ fn interactive_http(cfg: &Json, msgs: &Json) -> Json {
 }
 
 pub fn provider_error(cfg: &Json, message: String) -> Json {
-    if !j::truth(cfg,"tui") { agent::fail(message); return j::arr(); }
+    j::put(cfg,"last_error",message.clone());
+    ui_transcript::emit_end(cfg,"error",message.clone());
     j::put(cfg,"phase","error");
-    tui_chrome::render_note(cfg,message,"error");
+    if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,message,"error"); }
     j::arr()
 }
 
@@ -453,17 +456,14 @@ pub fn finish(cfg: &Json, state: Json, text: String, total: &Json, turn: i64) ->
     let cost = priced(&state,&rates);
     state.set("costUsd",std::Json::float(cost));
     add_usage(total,&state);
-    if j::truth(cfg,"tui") {
-        // Update session totals once per provider response, not once per delta
-        // or once per prompt. Context occupancy is the latest step, not a sum.
-        let ui = j::field(cfg,"ui");
-        add_usage(&ui,&state);
-        let prompt = j::int(&state,"input") + j::int(&state,"cacheRead") + j::int(&state,"cacheWrite");
-        let ctx = j::int(&state,"contextTokens");
-        if ctx <= 0 && prompt > 0 { ui.set("contextTokens",j::num(prompt)); }
-        if prompt == 0 && ctx > j::int(&ui,"occupancyFallback") { ui.set("occupancyFallback",j::num(ctx)); }
-        cfg.set("ui",ui);
-    }
+    // Always update session usage totals (both TUI and non-TUI) so meta.json stays accurate.
+    let ui = if cfg.get("ui").is_object() { j::field(cfg,"ui") } else { j::obj() };
+    add_usage(&ui,&state);
+    let prompt = j::int(&state,"input") + j::int(&state,"cacheRead") + j::int(&state,"cacheWrite");
+    let ctx = j::int(&state,"contextTokens");
+    if ctx <= 0 && prompt > 0 { ui.set("contextTokens",j::num(prompt)); }
+    if prompt == 0 && ctx > j::int(&ui,"occupancyFallback") { ui.set("occupancyFallback",j::num(ctx)); }
+    cfg.set("ui",ui);
     canonical(cfg,state,text,turn)
 }
 

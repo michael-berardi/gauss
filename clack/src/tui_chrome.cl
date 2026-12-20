@@ -34,7 +34,7 @@ fn fg_code(role: String, light: bool, tc: bool) -> String {
             if role == "bright" { return "38;5;255"; }
             if role == "text" { return "38;5;252"; }
             if role == "muted" { return "38;5;247"; }
-            if role == "dim" { return "38;5;242"; }
+            if role == "dim" { return "38;5;60"; }
             if role == "accent" { return "38;5;146"; }
             if role == "success" { return "38;5;108"; }
             if role == "warning" { return "38;5;180"; }
@@ -58,7 +58,7 @@ fn fg_code(role: String, light: bool, tc: bool) -> String {
             if role == "bright" { return "38;5;234"; }
             if role == "text" { return "38;5;236"; }
             if role == "muted" { return "38;5;240"; }
-            if role == "dim" { return "38;5;242"; }
+            if role == "dim" { return "38;5;60"; }
             if role == "accent" { return "38;5;60"; }
             if role == "success" { return "38;5;29"; }
             if role == "warning" { return "38;5;94"; }
@@ -349,29 +349,192 @@ pub fn markdown_themed_line(line: String, width: i64, in_fence: bool, color: boo
     format!(" {}", style_inline_md(text, "text", false, color))
 }
 
-// ---- 5. Tool burst row (muted neutral style) ----
+// ---- 5. Tool burst row & live step tree (Node Gauss / Steak Pi parity) ----
+
+fn is_explore_summary(sum: String) -> bool {
+    let s = sum.trim().to_lower();
+    s.starts_with("cat ") || s.starts_with("head ") || s.starts_with("tail ")
+        || s.starts_with("nl ") || s.starts_with("grep ") || s.starts_with("rg ")
+        || s.starts_with("ls ") || s == "ls" || s.starts_with("find ")
+        || s.starts_with("sed -n ") || s.starts_with("wc ") || s.starts_with("stat ")
+        || s.starts_with("git status") || s.starts_with("git diff") || s.starts_with("git log")
+        || s.starts_with("git show") || s.starts_with("git branch") || s.starts_with("pwd")
+        || s.starts_with("which ") || s.starts_with("ps ") || s.starts_with("read ")
+}
+
+pub fn first_error_snippet(content: String, max_cols: i64) -> String {
+    let lines = content.lines();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let t = clean_single(lines[i].clone());
+        if t != "" && !t.starts_with("[exit ") && !t.starts_with("[truncated") {
+            return tui::truncate(t, if max_cols < 12 { 12 } else { max_cols });
+        }
+        i = i + 1;
+    }
+    ""
+}
 
 pub fn tool_burst_row(name: String, summary: String, ok: bool, elapsed_ms: i64, width: i64, color: bool) -> String {
     let w = if width < 16 { 16 } else { width };
-    let mark = if ok { p_style("✓", "success", false, color) } else { p_style("✗", "error", false, color) };
-    let time = fmt_elapsed_short(elapsed_ms);
     let label = clean_single(name);
     let sum = clean_single(summary);
-    let detail = if label == "bash" && sum != "" { sum } else if sum != "" { format!("{} {}", label, sum) } else { label };
-    let time_part = format!(" · {}", time);
-    let room = w - 5 - tui::width_of(time_part.clone());
+    let explore = ok && label == "bash" && is_explore_summary(sum.clone());
+    let mark = if !ok {
+        p_style("!", "error", true, color)
+    } else if explore {
+        p_style("•", "dim", false, color)
+    } else {
+        p_style("✓", "success", false, color)
+    };
+    let verb = if !ok { "" } else if explore { "Explored " } else if label == "bash" { "Ran " } else { "" };
+    let detail = if label == "bash" && sum != "" {
+        format!("{}{}", verb, sum)
+    } else if sum != "" {
+        format!("{} {}", label, sum)
+    } else {
+        label
+    };
+    let time_part = if elapsed_ms >= 50 { format!(" · {}", fmt_elapsed_short(elapsed_ms)) } else { String::new() };
+    let room = w - 4 - tui::width_of(time_part.clone());
     let shown = tui::truncate(detail, if room < 4 { 4 } else { room });
-    format!("   {} {}{}", mark, p_style(shown, if ok { "muted" } else { "error" }, false, color), p_style(time_part, "dim", false, color))
+    format!("  {} {}{}", mark, p_style(shown, if ok { "muted" } else { "error" }, false, color), p_style(time_part, "dim", false, color))
 }
 
-pub fn render_tool_burst(cfg: &Json, name: String, summary: String, ok: bool, elapsed_ms: i64) {
+pub fn render_tool_burst_detail(cfg: &Json, name: String, summary: String, ok: bool, elapsed_ms: i64, err_line: String) {
     let entry = j::obj();
     j::put(&entry,"kind","tool");
     j::put(&entry,"name",name);
     j::put(&entry,"text",summary);
+    j::put(&entry,"err",err_line);
     entry.set("ok",j::flag(ok));
     entry.set("ms",j::num(elapsed_ms));
     commit(cfg,entry);
+}
+
+pub fn render_tool_burst(cfg: &Json, name: String, summary: String, ok: bool, elapsed_ms: i64) {
+    render_tool_burst_detail(cfg,name,summary,ok,elapsed_ms,"");
+}
+
+// ---- 5b. Rounded USAP Subagents panel (exact match to src/tui/usap-panel.js) ----
+
+fn usap_worker_line(wk: &Json, inner: i64, now_ms: i64, color: bool) -> String {
+    let st = j::text(wk, "status");
+    let lbl = clean_single(j::text(wk, "label"));
+    let model = clean_single(j::text(wk, "model"));
+    let icon = if st == "completed" || st == "done" { "✓" }
+        else if st == "failed" || st == "cancelled" { "!" }
+        else if st == "queued" { "○" }
+        else { "·" };
+    let icon_role = if st == "completed" || st == "done" { "success" }
+        else if st == "failed" || st == "cancelled" { "error" }
+        else if st == "queued" { "muted" }
+        else { "accent" };
+    let started = j::int(wk, "startedAt");
+    let dur = if st == "running" && started > 0 && now_ms >= started {
+        format!("running · {}", fmt_elapsed_short(now_ms - started))
+    } else { st.clone() };
+    let right_w = tui::width_of(dur.clone());
+    let left_budget = inner - 3 - right_w;
+    let mut left_txt = lbl.clone();
+    if model != "" && left_budget > tui::width_of(lbl.clone()) + 6 {
+        left_txt = format!("{}  {}", lbl, model);
+    }
+    let left_fit = tui::truncate(left_txt, if left_budget > 4 { left_budget } else { 4 });
+    let gap = inner - 2 - tui::width_of(left_fit.clone()) - right_w;
+    let pad = if gap > 1 { rep(" ", gap) } else { " " };
+    format!(
+        "{} {} {}{}{}{}",
+        p_style("│", "rule", false, color),
+        p_style(icon, icon_role, st == "failed", color),
+        p_style(left_fit, if st == "running" { "bright" } else { "muted" }, false, color),
+        pad,
+        p_style(dur, "dim", false, color),
+        p_style(" │", "rule", false, color)
+    )
+}
+
+fn usap_counts(runs: &Json, rows_data: &Json) -> Json {
+    let mut working: i64 = 0;
+    let mut queued: i64 = 0;
+    let mut done: i64 = 0;
+    let mut failed: i64 = 0;
+    let mut total: i64 = 0;
+    let mut r: usize = 0;
+    while r < runs.len() {
+        let run = j::item(runs, r);
+        let workers = j::field(&run, "workers");
+        let mut i: usize = 0;
+        while i < workers.len() {
+            let wk = j::item(&workers, i);
+            let st = j::text(&wk, "status");
+            total = total + 1;
+            if st == "running" { working = working + 1; }
+            else if st == "queued" { queued = queued + 1; }
+            else if st == "completed" || st == "done" { done = done + 1; }
+            else if st == "failed" || st == "cancelled" { failed = failed + 1; }
+            rows_data.push(wk);
+            i = i + 1;
+        }
+        r = r + 1;
+    }
+    let c = j::obj();
+    c.set("working", j::num(working));
+    c.set("queued", j::num(queued));
+    c.set("done", j::num(done));
+    c.set("failed", j::num(failed));
+    c.set("total", j::num(total));
+    c
+}
+
+pub fn usap_box_text(runs: &Json, width: i64, color: bool) -> String {
+    if width < 24 || !runs.is_array() || runs.len() == 0 { return String::new(); }
+    let w = clamp_cols(width);
+    if w < 24 { return String::new(); }
+    let inner = w - 4;
+    let rows_data = j::arr();
+    let c = usap_counts(runs, &rows_data);
+    let working = j::int(&c, "working");
+    let queued = j::int(&c, "queued");
+    let total = j::int(&c, "total");
+    if total == 0 || (working == 0 && queued == 0) { return String::new(); }
+
+    let mut head_plain = format!(" Subagents · {} working", working);
+    if queued > 0 { head_plain.push_str(format!(" · {} queued", queued)); }
+    head_plain.push_str(format!(" · {}/{} done ", j::int(&c, "done"), total));
+    if j::int(&c, "failed") > 0 { head_plain.push_str(format!("· {} failed ", j::int(&c, "failed"))); }
+    let head_fit = tui::truncate(head_plain, inner);
+    let head_w = tui::width_of(head_fit.clone());
+    let right_dashes = if w - 3 - head_w > 0 { w - 3 - head_w } else { 0 };
+    let mut out = format!(
+        "{}{}{}",
+        p_style("╭─", "rule", false, color),
+        p_style(head_fit, "accent", true, color),
+        p_style(format!("{}╮", rep("─", right_dashes)), "rule", false, color)
+    );
+    let now_ms = std::time::unix_ms();
+    let max_rows: usize = 5;
+    let shown = if rows_data.len() > max_rows { max_rows } else { rows_data.len() };
+    let mut k: usize = 0;
+    while k < shown {
+        let wk = j::item(&rows_data, k);
+        out.push_str(format!("\n{}", usap_worker_line(&wk, inner, now_ms, color)));
+        k = k + 1;
+    }
+    if rows_data.len() > shown {
+        let more = format!("+{} more subagents", rows_data.len() - shown);
+        let more_fit = tui::truncate(more, inner);
+        let gap = inner - tui::width_of(more_fit.clone());
+        out.push_str(format!(
+            "\n{} {}{}{}",
+            p_style("│", "rule", false, color),
+            p_style(more_fit, "dim", false, color),
+            rep(" ", if gap > 0 { gap } else { 0 }),
+            p_style(" │", "rule", false, color)
+        ));
+    }
+    out.push_str(format!("\n{}", p_style(format!("╰{}╯", rep("─", w - 2)), "rule", false, color)));
+    out
 }
 
 // ---- 6. Rounded TODO panel box (exact match to src/tui/todo-panel.js) ----
@@ -629,6 +792,7 @@ fn thinking_levels() -> Vec<String> {
 
 pub fn slash_complete(buf: String) -> String {
     if !buf.starts_with("/") { return buf; }
+    if buf.len() > 1 && buf.slice(1, buf.len()).contains("/") { return buf; }
     if buf.starts_with("/thinking ") {
         let arg = buf.slice(10, buf.len()).to_lower();
         let levels = thinking_levels();
@@ -659,6 +823,7 @@ pub fn slash_menu_rows(buf: String, current_effort: String, hint: String, width:
     let w = if width < 24 { 24 } else { width };
     let pad_s = if w >= 6 { "   " } else { " " };
     let pad_w = tui::width_of(pad_s);
+    if buf.starts_with("/") && buf.len() > 1 && buf.slice(1, buf.len()).contains("/") { return rows; }
 
     if buf.starts_with("/thinking ") {
         let arg = buf.slice(10, buf.len()).to_lower();
@@ -736,7 +901,14 @@ fn entry_rows(entry: &Json, cols: i64, color: bool) -> String {
     if kind == "user" { return format!("{}\n",user_band_text(text,cols,color)); }
     if kind == "note" { return format!("{}\n",note_text(text,j::text(entry,"tone"),cols,color)); }
     if kind == "tool" {
-        return tool_burst_row(j::text(entry,"name"),text,j::truth(entry,"ok"),j::int(entry,"ms"),cols,color);
+        let mut row = tool_burst_row(j::text(entry,"name"),text,j::truth(entry,"ok"),j::int(entry,"ms"),cols,color);
+        let err = j::text(entry,"err");
+        if !j::truth(entry,"ok") && err != "" {
+            let sub = tui::truncate(clean_single(err), if cols > 8 { cols - 6 } else { 6 });
+            row.push_str(format!("
+    {}", p_style(sub, "dim", false, color)));
+        }
+        return row;
     }
     let mut out = String::new();
     let mut fence = false;
@@ -810,12 +982,113 @@ pub fn start_screen(cfg: &Json, reset: bool) {
     cfg.set("display_log",j::arr());
     cfg.set("ui",j::obj());
     cfg.set("live_rows",j::num(0));
+    cfg.set("active_tools",j::arr());
+    j::put(cfg,"live_stream","");
     j::put(cfg,"phase","ready");
     if reset { cfg.set("draw_cols",j::num(0)); return; }
     let cols = tui::term_width();
     cfg.set("draw_cols",j::num(cols));
     cfg.set("draw_rows",j::num(terminal_height()));
-    std::io::eprint(format!("\x1b[?2026h\x1b[?25l{}\r\n\r\n\x1b[?2026l",header_row(cols,tui::use_color())));
+    std::io::eprint(format!("\x1b[?2004h\x1b[?2026h\x1b[?25l{}\r\n\r\n\x1b[?2026l",header_row(cols,tui::use_color())));
+}
+
+pub fn end_screen(cfg: &Json) {
+    if !j::truth(cfg,"tui") { return; }
+    clear_working_banner(cfg);
+    std::io::eprint("\x1b[?2004l\x1b[?25h");
+}
+
+pub fn render_user_blocks(cfg: &Json, text: String, blocks: &Json) {
+    let badges = images::badges_for_blocks(blocks);
+    let shown = if badges != "" { format!("{}  {}", text, badges) } else { text };
+    render_user_band(cfg, shown);
+}
+
+fn utf8_tail(s: String, limit: usize) -> String {
+    if s.len() <= limit { return s; }
+    let bytes = s.as_bytes();
+    let mut start = s.len() - limit;
+    while start < s.len() {
+        let b = bytes[start] as i64;
+        if b < 128 || b >= 192 { break; }
+        start = start + 1;
+    }
+    s.slice(start, s.len())
+}
+
+pub fn stream_chunk(cfg: &Json, chunk: String) {
+    if !j::truth(cfg,"tui") || chunk == "" { return; }
+    let mut cur = j::text(cfg,"live_stream");
+    cur.push_str(chunk);
+    if cur.len() > 2400 { cur = utf8_tail(cur, 2400); }
+    j::put(cfg,"live_stream",cur);
+    j::put(cfg,"phase","responding");
+    cfg.set("dirty",j::flag(true));
+    poll_steering(cfg);
+}
+
+pub fn clear_live_stream(cfg: &Json) {
+    j::put(cfg,"live_stream","");
+}
+
+pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
+    if !j::truth(cfg,"tui") { return; }
+    let list = if cfg.get("active_tools").is_array() { j::field(cfg,"active_tools") } else { j::arr() };
+    let item = j::obj();
+    j::put(&item,"id",id);
+    j::put(&item,"name",name);
+    j::put(&item,"summary",clean_single(summary));
+    item.set("started",j::num(std::time::unix_ms()));
+    list.push(item);
+    cfg.set("active_tools",list);
+    j::put(cfg,"phase","running");
+    cfg.set("dirty",j::flag(true));
+    poll_steering(cfg);
+}
+
+pub fn tool_end(cfg: &Json, id: String, name: String, summary: String, ok: bool, elapsed_ms: i64, err_line: String) {
+    if !j::truth(cfg,"tui") { return; }
+    let list = if cfg.get("active_tools").is_array() { j::field(cfg,"active_tools") } else { j::arr() };
+    let next = j::arr();
+    let mut i: usize = 0;
+    while i < list.len() {
+        let item = j::item(&list,i);
+        if j::text(&item,"id") != id { next.push(item); }
+        i = i + 1;
+    }
+    cfg.set("active_tools",next.clone());
+    render_tool_burst_detail(cfg,name,summary,ok,elapsed_ms,err_line);
+    if next.len() == 0 { j::put(cfg,"phase","thinking"); }
+    cfg.set("dirty",j::flag(true));
+    poll_steering(cfg);
+}
+
+pub fn clear_active_tools(cfg: &Json) {
+    cfg.set("active_tools",j::arr());
+    j::put(cfg,"live_stream","");
+}
+
+pub fn sync_live_usage(cfg: &Json, base_ui: &Json, step: &Json) {
+    if !j::truth(cfg,"tui") { return; }
+    let ui = j::copy(base_ui);
+    let inp = j::int(&ui,"input") + j::int(step,"input");
+    let out_tok = j::int(&ui,"output") + j::int(step,"output");
+    let cr = j::int(&ui,"cacheRead") + j::int(step,"cacheRead");
+    let cw = j::int(&ui,"cacheWrite") + j::int(step,"cacheWrite");
+    ui.set("input",j::num(inp));
+    ui.set("output",j::num(out_tok));
+    ui.set("cacheRead",j::num(cr));
+    ui.set("cacheWrite",j::num(cw));
+    let ctx = j::int(step,"contextTokens");
+    if ctx > 0 { ui.set("contextTokens",j::num(ctx)); }
+    let win = j::int(step,"contextWindow");
+    if win > 0 { ui.set("contextWindow",j::num(win)); }
+    let step_usd = j::decimal(step,"costUsd");
+    if step_usd > 0.0 {
+        ui.set("costUsd",std::Json::float(j::decimal(&ui,"costUsd") + step_usd));
+    }
+    cfg.set("ui",ui);
+    cfg.set("dirty",j::flag(true));
 }
 
 fn commit(cfg: &Json, entry: Json) {
@@ -831,6 +1104,7 @@ fn commit(cfg: &Json, entry: Json) {
 }
 
 pub fn render_assistant(cfg: &Json, text: String) {
+    j::put(cfg,"live_stream","");
     let entry = j::obj();
     j::put(&entry,"kind","assistant");
     j::put(&entry,"text",text);
@@ -862,6 +1136,134 @@ pub fn set_context(cfg: &Json, tokens: i64) {
     cfg.set("ui",ui);
 }
 
+fn live_stream_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let raw = j::text(cfg,"live_stream");
+    if raw == "" { return out; }
+    let lines = raw.lines();
+    let max_lines: usize = 5;
+    let start = if lines.len() > max_lines { lines.len() - max_lines } else { 0 };
+    let mut i = start;
+    while i < lines.len() {
+        let line = clean_single(lines[i].clone());
+        if line != "" {
+            let fit = tui::truncate(line, if cols > 4 { cols - 2 } else { 4 });
+            out.push(format!(" {}", p_style(fit, "text", false, color)));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn active_tool_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if !cfg.get("active_tools").is_array() { return out; }
+    let list = j::field(cfg,"active_tools");
+    if list.len() == 0 { return out; }
+    let now_ms = std::time::unix_ms();
+    let cap: usize = 3;
+    let shown = if list.len() > cap { cap } else { list.len() };
+    let mut i: usize = 0;
+    while i < shown {
+        let item = j::item(&list,i);
+        let name = clean_single(j::text(&item,"name"));
+        let sum = clean_single(j::text(&item,"summary"));
+        let started = j::int(&item,"started");
+        let dur = if started > 0 && now_ms >= started {
+            format!(" · {}", fmt_elapsed_short(now_ms - started))
+        } else { String::new() };
+        let detail = if name == "bash" && sum != "" {
+            format!("Running {}", sum)
+        } else if sum != "" {
+            format!("Running {} {}", name, sum)
+        } else {
+            format!("Running {}", name)
+        };
+        let room = cols - 5 - tui::width_of(dur.clone());
+        let fit = tui::truncate(detail, if room > 4 { room } else { 4 });
+        out.push(format!(
+            "  {} {}{}",
+            p_style("◆", "accent", true, color),
+            p_style(fit, "muted", false, color),
+            p_style(dur, "dim", false, color)
+        ));
+        i = i + 1;
+    }
+    if list.len() > shown {
+        out.push(format!("  {}", p_style(format!("… +{} more running", list.len() - shown), "dim", false, color)));
+    }
+    out
+}
+
+pub fn empty_composer_line(color: bool) -> String {
+    // Hardware cursor rests on col 3 right after `╰─ `, followed by 2 blank cells and dim `Message`
+    // (exact match to Node Gauss src/tui/app.js & ut-coordinator cleanup_input_clear).
+    format!("{} {}", p_style("╰─ ","accent",false,color), p_style("Message","dim",false,color))
+}
+
+fn append_panel_box(out: &Json, box_txt: String, band_count: i64, height: i64) {
+    if box_txt == "" { return; }
+    let n = box_txt.split("\n").len() as i64;
+    let above = j::int(out,"rows");
+    if above + n + band_count + 1 < height {
+        let mut body = j::text(out,"body");
+        body.push_str(box_txt.replace("\n","\r\n"));
+        body.push_str("\r\n");
+        j::put(out,"body",body);
+        out.set("rows",j::num(above + n));
+    }
+}
+
+fn append_live_lines(out: &Json, lines: Vec<String>, band_count: i64, height: i64) {
+    let mut above = j::int(out,"rows");
+    let mut body = j::text(out,"body");
+    let mut i: usize = 0;
+    while i < lines.len() && above + band_count + 2 < height {
+        body.push_str(lines[i].clone());
+        body.push_str("\r\n");
+        above = above + 1;
+        i = i + 1;
+    }
+    j::put(out,"body",body);
+    out.set("rows",j::num(above));
+}
+
+fn usap_panel_sig(runs: &Json) -> String {
+    if !runs.is_array() || runs.len() == 0 { return ""; }
+    let rows_data = j::arr();
+    let c = usap_counts(runs, &rows_data);
+    let working = j::int(&c, "working");
+    let queued = j::int(&c, "queued");
+    if working == 0 && queued == 0 { return ""; }
+    format!("{}:{}:{}:{}:{}", working, queued, j::int(&c, "done"), j::int(&c, "failed"), std::time::unix_ms() / 1000)
+}
+
+fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: i64, color: bool) -> Json {
+    let out = j::obj();
+    j::put(&out,"body","");
+    out.set("rows",j::num(0));
+    let phase = j::text(cfg,"phase");
+    if phase == "thinking" || phase == "running" || phase == "responding" {
+        append_live_lines(&out,live_stream_rows(cfg,cols,color),band_count,height);
+        append_live_lines(&out,active_tool_rows(cfg,cols,color),band_count,height);
+    }
+    let usap_runs = usap::active_runs_snapshot(cfg);
+    let ubox = usap_box_text(&usap_runs,cols,color);
+    j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
+    append_panel_box(&out,ubox,band_count,height);
+    let todos = j::field(cfg,"live_todos");
+    append_panel_box(&out,todo_box_text(&todos,cols,color),band_count,height);
+    let above = j::int(&out,"rows");
+    if above + band_count < height {
+        let mut body = j::text(&out,"body");
+        body.push_str(band.replace("\n","\r\n"));
+        body.push_str("\r\n");
+        j::put(&out,"body",body);
+        out.set("rows",j::num(above + band_count));
+    }
+    out
+}
+
 fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let color = tui::use_color();
     let cols = tui::term_width();
@@ -872,27 +1274,14 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let metrics = usage_metrics(cfg);
     let band = status_band_text(j::text(cfg,"model"),j::text(cfg,"effort"),j::text(cfg,"phase"),j::int(cfg,"elapsed"),&metrics,cols,color);
     let band_count: i64 = if band.contains("\n") { 2 } else { 1 };
-    let mut above: i64 = 0;
-    let todos = j::field(cfg,"live_todos");
-    let tbox = todo_box_text(&todos,cols,color);
-    if tbox != "" {
-        let n = tbox.split("\n").len() as i64;
-        if n + band_count < height {
-            frame.push_str(tbox.replace("\n","\r\n"));
-            frame.push_str("\r\n");
-            above = n;
-        }
-    }
-    if band_count < height {
-        frame.push_str(band.replace("\n","\r\n"));
-        frame.push_str("\r\n");
-        above = above + band_count;
-    }
-    frame.push_str(p_style("╰─ ","accent",false,color));
+    let top = composer_above(cfg,cols,height,band,band_count,color);
+    frame.push_str(j::text(&top,"body"));
+    let above = j::int(&top,"rows");
     let mut x: i64 = 3;
     if buf == "" {
-        frame.push_str(p_style(" Message","dim",false,color));
+        frame.push_str(empty_composer_line(color));
     } else {
+        frame.push_str(p_style("╰─ ","accent",false,color));
         let before = tui::tail_fit(tui::sanitize(buf.slice(0,cur)),cols - 4);
         x = x + tui::width_of(before.clone());
         let after = tui::head_fit(tui::sanitize(buf.slice(cur,buf.len())),cols - x);
@@ -939,6 +1328,21 @@ pub fn working(cfg: &Json, root: &Json, status: String) {
 pub fn begin_turn_steering(cfg: &Json) {
     if !j::truth(cfg, "tui") || !tui::is_interactive() { return; }
     cfg.set("started",j::num(std::time::monotonic_ns() / 1000000));
+    cfg.set("active_tools",j::arr());
+    j::put(cfg,"live_stream","");
+    let prev_queue = j::arr();
+    if cfg.has("steer") {
+        let old = j::field(cfg,"steer");
+        let oq = j::field(&old,"queue");
+        if oq.is_array() {
+            let mut qi: usize = 0;
+            while qi < oq.len() {
+                let s = j::item(&oq, qi).as_str();
+                if s.trim() != "" { prev_queue.push(j::strval(s)); }
+                qi = qi + 1;
+            }
+        }
+    }
     let steer = j::obj();
     steer.set("buf", j::strval(""));
     steer.set("cur", j::num(0));
@@ -946,11 +1350,20 @@ pub fn begin_turn_steering(cfg: &Json) {
     steer.set("draft", j::strval(""));
     steer.set("carry", j::strval(""));
     steer.set("done", j::num(0));
-    steer.set("queue", j::arr());
+    steer.set("pasting", j::num(0));
+    steer.set("has_unread", j::num(0));
+    steer.set("queue", prev_queue);
     steer.set("cancel", j::flag(false));
+    let pending_in = j::text(cfg, "pending_input");
+    if pending_in != "" {
+        steer.set("carry", j::strval(pending_in));
+        steer.set("has_unread", j::num(1));
+        j::put(cfg, "pending_input", "");
+    }
     let raw_ok = if j::truth(cfg, "session_raw") { true } else { std::term::raw_enter() };
     steer.set("raw", j::flag(raw_ok));
     cfg.set("steer", steer);
+    if j::int(&j::field(cfg, "steer"), "has_unread") != 0 { poll_steering(cfg); }
 }
 
 pub fn poll_steering(cfg: &Json) {
@@ -959,10 +1372,16 @@ pub fn poll_steering(cfg: &Json) {
     if !j::truth(&steer, "raw") { return; }
     let empty_hist = j::arr();
     let mut reads: i64 = 0;
-    while reads < 32 {
-        let key = std::term::read_key(0);
-        if key.len() == 0 { break; }
-        reads = reads + 1;
+    while reads < 64 {
+        let mut key = String::new();
+        if j::int(&steer, "has_unread") != 0 {
+            steer.set("has_unread", j::num(0));
+            reads = reads + 1;
+        } else {
+            key = std::term::read_key(0);
+            if key.len() == 0 { break; }
+            reads = reads + 1;
+        }
         tui::editor_feed(&steer, &empty_hist, key);
         let done = j::int(&steer, "done");
         if done == 1 {
@@ -1043,6 +1462,7 @@ pub fn steer_cancelled(cfg: &Json) -> bool {
 }
 
 pub fn end_turn_steering(cfg: &Json) {
+    clear_active_tools(cfg);
     if !cfg.has("steer") { return; }
     let steer = j::field(cfg, "steer");
     clear_working_banner(cfg);
@@ -1065,7 +1485,46 @@ pub fn end_turn_steering(cfg: &Json) {
 
 /// Interactive raw-mode bottom composer matching Node Gauss.
 /// Returns Some(line) on Enter, Some("") if cancelled, None on EOF / double Ctrl-C.
+fn take_queued_steer(cfg: &Json, history: &Json) -> String {
+    if !cfg.has("steer") { return ""; }
+    let steer = j::field(cfg, "steer");
+    let q = j::field(&steer, "queue");
+    if !q.is_array() || q.len() == 0 { return ""; }
+    let first = j::item(&q, 0).as_str();
+    let rest = j::arr();
+    let mut qi: usize = 1;
+    while qi < q.len() { rest.push(j::item(&q, qi)); qi = qi + 1; }
+    steer.set("queue", rest);
+    cfg.set("steer", steer);
+    if first.trim() != "" {
+        history.push(j::strval(first.clone()));
+        return first;
+    }
+    ""
+}
+
+fn feed_composer_key(st: &Json, history: &Json, key: String) {
+    let use_tab = key.contains("\t") && j::int(st, "pasting") == 0 && !key.contains("\x1b[200~") && j::text(st, "buf").starts_with("/");
+    if !use_tab { tui::editor_feed(st, history, key); return; }
+    let parts = key.split("\t");
+    let mut pi: usize = 0;
+    while pi < parts.len() && j::int(st, "done") == 0 {
+        if parts[pi] != "" { tui::editor_feed(st, history, parts[pi].clone()); }
+        if pi + 1 < parts.len() && j::int(st, "done") == 0 {
+            let cur_buf = j::text(st, "buf");
+            let completed = slash_complete(cur_buf.clone());
+            if completed != cur_buf {
+                st.set("buf", j::strval(completed.clone()));
+                st.set("cur", j::num(completed.len() as i64));
+            }
+        }
+        pi = pi + 1;
+    }
+}
+
 pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String> {
+    let queued = take_queued_steer(cfg, history);
+    if queued != "" { return Some(queued); }
     if !std::io::is_tty() { return std::io::read_line(); }
     if !tui::is_interactive() { return std::io::read_line(); }
     if !j::truth(cfg, "session_raw") && !std::term::raw_enter() {
@@ -1077,6 +1536,11 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
         st.set("buf", j::strval(carried_draft.clone()));
         st.set("cur", j::num(carried_draft.len() as i64));
         j::put(cfg, "pending_draft", "");
+    }
+    let pending_in = j::text(cfg, "pending_input");
+    if pending_in != "" {
+        j::put(cfg, "pending_input", "");
+        feed_composer_key(&st, history, pending_in);
     }
     let mut hint = String::new();
     let mut ctrlc_empty: i64 = 0;
@@ -1091,7 +1555,8 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
             if j::text(&st, "carry") == "\x1b" { st.set("carry", j::strval("")); }
             if std::time::monotonic_ns() - began < 20000000 { idle = idle + 1; } else { idle = 0; }
             if idle >= 25 { st.set("done", j::num(3)); }
-            if resized(cfg) { render_composer_block(cfg,&st,hint.clone()); }
+            let usap_runs_idle = usap::active_runs_snapshot(cfg);
+            if resized(cfg) || usap_panel_sig(&usap_runs_idle) != j::text(cfg, "usap_sig") { render_composer_block(cfg,&st,hint.clone()); }
         } else {
             idle = 0;
             let kb = key.as_bytes();
@@ -1107,24 +1572,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
             }
             ctrlc_empty = 0;
             hint = String::new();
-            if key.contains("\t") {
-                let parts = key.split("\t");
-                let mut pi: usize = 0;
-                while pi < parts.len() && j::int(&st, "done") == 0 {
-                    if parts[pi] != "" { tui::editor_feed(&st, history, parts[pi].clone()); }
-                    if pi + 1 < parts.len() && j::int(&st, "done") == 0 {
-                        let cur_buf = j::text(&st, "buf");
-                        let completed = slash_complete(cur_buf.clone());
-                        if completed != cur_buf {
-                            st.set("buf", j::strval(completed.clone()));
-                            st.set("cur", j::num(completed.len() as i64));
-                        }
-                    }
-                    pi = pi + 1;
-                }
-            } else {
-                tui::editor_feed(&st, history, key);
-            }
+            feed_composer_key(&st, history, key);
             if j::int(&st, "done") == 2 {
                 st.set("done", j::num(0));
                 st.set("buf", j::strval(""));
@@ -1140,6 +1588,10 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
     if !j::truth(cfg, "session_raw") { std::term::raw_exit(); }
     let done = j::int(&st, "done");
     if done == 3 { return None; }
+    if j::int(&st, "has_unread") != 0 {
+        let tail = j::text(&st, "carry");
+        if tail != "" { j::put(cfg, "pending_input", tail); }
+    }
     let line = j::text(&st,"buf");
     if line.trim() != "" { history.push(j::strval(line.clone())); }
     Some(line)
@@ -1185,6 +1637,7 @@ fn copy_to_clipboard(text: String) -> bool {
 pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
     let line = raw_line.trim();
     if !line.starts_with("/") { return 0; }
+    if images::extract_image_paths(line.clone()).len() > 0 { return 0; }
     let mut cmd = line.clone();
     let mut arg = String::new();
     let sp: i64 = line.find(" ");
@@ -1221,8 +1674,10 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         root.set("turn", j::num(0));
         root.set("sessionUsage",j::obj());
         root.set("usage",j::obj());
+        cfg.set("live_todos", j::arr());
         start_screen(cfg,true);
         store::save(j::text(cfg, "session"), root);
+        store::write_meta(cfg, root, "idle");
         render_note(cfg, "Conversation cleared.", "muted");
         return 1;
     }
@@ -1238,7 +1693,10 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         root.set("turn", j::num(0));
         root.set("sessionUsage",j::obj());
         root.set("usage",j::obj());
+        cfg.set("live_todos", j::arr());
         start_screen(cfg,true);
+        store::save(j::text(cfg, "session"), root);
+        store::write_meta(cfg, root, "idle");
         render_note(cfg, "Started a new session.", "muted");
         return 1;
     }
@@ -1275,8 +1733,11 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         start_screen(cfg,true);
         root.set("usage",j::field(&loaded,"usage"));
         root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
+        cfg.set("live_todos", j::field(root, "todos"));
         if root.get("sessionUsage").is_object() { cfg.set("ui",j::field(root,"sessionUsage")); }
+        else if root.get("usage").is_object() { cfg.set("ui",j::field(root,"usage")); }
         else { set_context(cfg,j::int(&st,"tokens")); }
+        store::write_meta(cfg, root, "idle");
         render_note(cfg, format!("Resumed {} ({} messages, ~{} tok).", arg, j::int(&st, "messages"), fmt_tokens(j::int(&st, "tokens"))), "accent");
         return 1;
     }
@@ -1507,4 +1968,21 @@ fn chrome_token_and_elapsed_formatters() {
     assert_eq!(fmt_elapsed_short(65000), "1m 5s");
     assert_eq!(clamp_pct(30000, 1000000), 3);
     assert_eq!(clamp_pct(2000000, 1000000), 100);
+}
+
+#[test]
+fn chrome_empty_composer_matches_coordinator_contract() {
+    let plain = empty_composer_line(false);
+    assert_eq!(plain, "╰─  Message");
+    let runs = j::parse_json("[{\"state\":\"running\",\"workers\":[{\"label\":\"audit-home\",\"model\":\"gpt-6.3\",\"status\":\"running\",\"startedAt\":0},{\"label\":\"audit-blog\",\"model\":\"gpt-6.3\",\"status\":\"queued\",\"startedAt\":0}]}]");
+    let ubox = usap_box_text(&runs, 72, false);
+    assert!(ubox.contains("Subagents · 1 working · 1 queued · 0/2 done"));
+    assert!(ubox.contains("audit-home"));
+    assert!(ubox.contains("audit-blog"));
+    let exp = tool_burst_row("bash", "git status -s", true, 120, 80, false);
+    assert!(exp.contains("• Explored git status -s"));
+    let cmd = tool_burst_row("bash", "npm run build", true, 1200, 80, false);
+    assert!(cmd.contains("✓ Ran npm run build"));
+    let fail = tool_burst_row("bash", "false", false, 50, 80, false);
+    assert!(fail.contains("! false"));
 }

@@ -103,6 +103,20 @@ pub fn emit_user(cfg: &Json, text: String) {
     emit_message(cfg, &msg);
 }
 
+pub fn emit_tool_call(cfg: &Json, call_id: String, name: String, input: &Json) {
+    if !cfg.has("ui_transcript") { return; }
+    let p = j::obj();
+    j::put(&p, "type", "toolCall");
+    j::put(&p, "id", call_id);
+    j::put(&p, "name", name);
+    p.set("arguments", j::copy(input));
+    let msg = j::obj();
+    j::put(&msg, "role", "assistant");
+    msg.set("content", j::single(p));
+    j::put(&msg, "stopReason", "tool_use");
+    emit_message(cfg, &msg);
+}
+
 pub fn emit_assistant(cfg: &Json, blocks: &Json, stop_reason: String) {
     if !cfg.has("ui_transcript") { return; }
     let parts = j::arr();
@@ -138,18 +152,31 @@ pub fn emit_assistant(cfg: &Json, blocks: &Json, stop_reason: String) {
 
 pub fn emit_tool_result(cfg: &Json, call_id: String, name: String, content: String, is_error: bool) {
     if !cfg.has("ui_transcript") { return; }
+    let p = j::obj();
+    j::put(&p, "type", "text");
+    j::put(&p, "text", cut_text(content));
     let msg = j::obj();
     j::put(&msg, "role", "toolResult");
     j::put(&msg, "toolCallId", call_id);
     j::put(&msg, "toolName", name);
     msg.set("isError", j::flag(is_error));
-    msg.set("content", j::single(j::block(cut_text(content))));
+    msg.set("content", j::single(p));
+    emit_message(cfg, &msg);
+}
+
+pub fn emit_end(cfg: &Json, stop_reason: String, error_msg: String) {
+    if !cfg.has("ui_transcript") { return; }
+    let msg = j::obj();
+    j::put(&msg, "role", "assistant");
+    msg.set("content", j::arr());
+    if stop_reason != "" { j::put(&msg, "stopReason", stop_reason); }
+    if error_msg != "" { j::put(&msg, "errorMessage", cut_text(error_msg)); }
     emit_message(cfg, &msg);
 }
 
 #[test]
 fn ui_transcript_uuid_validation() {
-    assert!(valid_uuid("236df9d1-0e89-4d8c-8411-8560399f6c96"));
+    assert!(valid_uuid("12345678-1234-1234-1234-123456789abc"));
     assert!(!valid_uuid("not-a-uuid"));
     assert!(!valid_uuid(""));
 }

@@ -1,3 +1,4 @@
+mod images;
 mod config;
 mod ui_transcript;
 mod update;
@@ -15,6 +16,10 @@ mod tools;
 mod request;
 mod stream;
 mod agent;
+
+extern "C" {
+    #[axiom] fn sigignore(sig: i32) -> i32;
+}
 
 fn usage() {
     println!("gauss {} — native coding agent (runs model-provided Bash commands)", j::version());
@@ -100,6 +105,7 @@ fn option(cfg: &Json, flag: String, value: String) {
 }
 
 fn setup(cfg: &Json) {
+    let _ = unsafe { sigignore(13) };
     let provider = j::text(cfg, "provider");
     workspace(cfg);
     ui_transcript::open_log(cfg);
@@ -207,6 +213,13 @@ fn main() {
     if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }
     setup(&cfg);
     let root = store::load(j::text(&cfg, "session"));
+    if root.get("sessionUsage").is_object() { cfg.set("ui", j::field(&root, "sessionUsage")); }
+    else if root.get("usage").is_object() { cfg.set("ui", j::field(&root, "usage")); }
+    let sess_path = j::text(&cfg, "session");
+    if sess_path != "" && !std::fs::exists(sess_path.clone()) {
+        store::save(sess_path, &root);
+    }
+    store::write_meta(&cfg, &root, "idle");
     usap::init(&cfg, args[0].clone());
     if j::truth(&cfg, "rpc") {
         compress::rpc_loop(&cfg, &root);
@@ -238,6 +251,7 @@ fn interactive(cfg: &Json, root: &Json) {
         if init_msgs.len() > 0 {
             let st = store::stats(&init_msgs);
             if root.get("sessionUsage").is_object() { cfg.set("ui",j::field(root,"sessionUsage")); }
+            else if root.get("usage").is_object() { cfg.set("ui",j::field(root,"usage")); }
             else { tui_chrome::set_context(cfg,j::int(&st,"tokens")); }
             tui_chrome::render_note(cfg,
                 format!("Resumed session ({} messages, ~{} tok).", j::int(&st, "messages"), tui_chrome::fmt_tokens(j::int(&st, "tokens"))),
@@ -259,7 +273,8 @@ fn interactive(cfg: &Json, root: &Json) {
                     let action = tui_chrome::handle_slash(cfg, root, trimmed.clone());
                     if action == 2 { break; }
                     if action == 1 { continue; }
-                    tui_chrome::render_user_band(cfg,trimmed.clone());
+                    let preview_blocks = images::user_content_blocks(line.clone());
+                    tui_chrome::render_user_blocks(cfg,trimmed.clone(),&preview_blocks);
                 } else if trimmed == "/exit" || trimmed == "/quit" {
                     break;
                 }
@@ -268,6 +283,6 @@ fn interactive(cfg: &Json, root: &Json) {
             None => { break; }
         }
     }
-    if tty_tui { std::io::eprint("\x1b[?25h"); }
+    if tty_tui { tui_chrome::end_screen(cfg); }
     if j::truth(cfg, "session_raw") { std::term::raw_exit(); }
 }

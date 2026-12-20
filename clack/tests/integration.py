@@ -1,3 +1,4 @@
+import re
 """Real native requests against local SSE fixtures; never contact provider APIs."""
 import json
 import os
@@ -309,7 +310,8 @@ print(json.dumps(dict(text=prompt.split('Task: ')[-1])))
 
 if __name__ == '__main__':
     os.environ.pop('GAUSS_TRANSCRIPT',None)
-    assert invoke('--version') == 'gauss 2.1.2\n'
+    expected_ver = re.search(r'^version = "([^"]+)"', open(os.path.join(os.path.dirname(__file__), '..', 'clack.toml')).read(), re.M).group(1)
+    assert invoke('--version') == f'gauss {expected_ver}\n'
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1',0), Server) as server:
         work = Path(tmp).resolve()
         threading.Thread(target=server.serve_forever, daemon=True).start()
