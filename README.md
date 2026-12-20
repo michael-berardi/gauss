@@ -1,7 +1,5 @@
 # Gauss
 
-> **Native Clack v0.3.0 Build (`gauss-clack`):** Available in [`clack/`](clack/) and [release `v1.1.0-clack`](https://github.com/michael-berardi/gauss/releases/tag/v1.1.0-clack) — zero Node.js dependency, **201 KiB** signed arm64 binary, **5.00 ms** startup (**11.9× faster** than Node), **5.88 MiB** peak RSS (**6.6× less memory**), native HTTPS/SSE streaming for Anthropic/OpenAI/Gemini, parallel bash execution, and contract-verified core (**27 proved, 0 unproved**).
-
 [![Latest release](https://img.shields.io/github/v/release/michael-berardi/gauss?style=flat-square&label=release)](https://github.com/michael-berardi/gauss/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Node: >=22](https://img.shields.io/badge/node-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
@@ -9,7 +7,7 @@
 
 **One shell tool, model-managed context, and zero dependencies — a minimal coding-agent harness.**
 
-[Benchmarks](#benchmarks) · [Install](#install) · [Quick start](#quick-start) · [Compatibility shims](#compatibility-shims-claude-code-antigravity-pi) · [SDK](#programmatic-sdk) · [Privacy](#privacy)
+[Benchmarks](#benchmarks) · [Install](#install) · [Quick start](#quick-start) · [Compatibility shims](#compatibility-shims-claude-code-antigravity-pi) · [SDK](#programmatic-sdk) · [Native binary](#native-clack-binary-gauss-clack) · [Privacy](#privacy)
 
 Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** gives the model a ~125-word descriptive runtime prompt, one lean `bash` tool, direct control over its own JSON transcript, and a compact per-turn meter — then fixes the real-world bottlenecks left on the table:
 
@@ -114,6 +112,31 @@ The Antigravity shim keeps the model and its thinking level apart, as ACP does: 
 ## Programmatic SDK
 
 Gauss is also an embeddable Node.js ESM engine (`gauss-harness`) with custom multi-tool definitions, parallel tool execution, host hooks (`beforeTurn`, `beforeToolCall`, `afterToolCall`, `onTextDelta`), deterministic overflow compaction, and provider reasoning-block replay. It powers [Carl](https://github.com/michael-berardi/carl), replacing 117 packages (118.1 MB) with one zero-dependency package (0.29 MB).
+
+## Native Clack Binary (gauss-clack)
+
+Everything above is the Node.js Gauss: the `gauss` command and the `gauss-harness` SDK in `src/`. The [`clack/`](clack/) directory holds a second, independent build of the core agent loop, written in [Clack 0.4.0](https://github.com/michael-berardi/clack) and compiled to one native executable. It never starts Node.js or Python: it uses the Clack runtime, the system's libcurl and `/bin/bash`.
+
+`gauss-clack` covers the loop itself: streaming over HTTPS/SSE to Anthropic, OpenAI (Responses and Chat Completions) and Gemini, parallel `bash` calls, a saved JSON transcript, and `ctx stat|prune|compact`. The TUI, the Claude Code and Antigravity shims, updates and the SDK hooks remain Node.js only.
+
+| | Node.js `gauss` | `gauss-clack` |
+|---|---:|---:|
+| Startup | 59.67 ms | **5.00 ms** (11.9× faster) |
+| Peak memory (RSS) | 38.66 MiB | **5.88 MiB** (6.6× lower) |
+| Runtime to install | Node.js >= 22 | none |
+
+Measured on macOS arm64 for release [`v1.1.0-clack`](https://github.com/michael-berardi/gauss/releases/tag/v1.1.0-clack), a Developer ID signed 201,688-byte binary. `clack verify clack` reports `27 proved, 46 runtime checked, 0 unproved` for the contracts on the todo list, the finish guard and compaction.
+
+Download `gauss-clack-1.1.0-macos-arm64.tar.gz` and `SHA256SUMS` from that release, or build it from a checkout:
+
+```sh
+clack build --release -o clack/build/gauss-clack clack
+clack/build/gauss-clack --help
+clack/build/gauss-clack --provider anthropic --model "$MODEL" -p 'Describe this project'
+bash clack/tests/test_gauss_clack.sh    # tests, contracts, local API fixtures, benchmark vs Node
+```
+
+Like the Node.js CLI, it selects no default provider or model, and it runs model-written commands with your permissions and no sandbox. Options and session handling: [clack/README.md](clack/README.md).
 
 ## Security
 

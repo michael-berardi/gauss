@@ -7,7 +7,7 @@ mod stream;
 mod agent;
 
 fn usage() {
-    println!("gauss-clack 1.1.0 — native coding agent (runs model-provided Bash commands)");
+    println!("gauss-clack 1.2.0 — native coding agent (runs model-provided Bash commands)");
     println!("Usage: gauss-clack --provider <anthropic|openai|openai-chat|gemini> --model <id> [options]");
     println!("       gauss-clack ctx stat|prune|compact [path]");
     println!("  -p, --prompt <text>    Run once (otherwise read stdin line by line)");
@@ -79,7 +79,7 @@ fn main() {
     while i < args.len() {
         let flag = args[i].clone();
         i = i + 1;
-        if flag == "--version" || flag == "-V" { println!("gauss-clack 1.1.0"); return; }
+        if flag == "--version" || flag == "-V" { println!("gauss-clack 1.2.0"); return; }
         if flag == "--help" || flag == "-h" { usage(); return; }
         if flag == "ctx" {
             if i >= args.len() { j::fatal("expected ctx stat|prune|compact [path]"); }
