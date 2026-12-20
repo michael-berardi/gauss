@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."
 unset GAUSS_TRANSCRIPT GAUSS_PROVIDER GAUSS_MODEL GAUSS_BASE_URL GAUSS_CONTEXT_WINDOW
-CLACK="${CLACK:-$HOME/.local/bin/clack}"
-mkdir -p clack/build
+CLACK="${CLACK:-clack}"
 "$CLACK" verify --strict .
 "$CLACK" test .
-"$CLACK" build --release -o clack/build/gauss .
-test "$(clack/build/gauss --version)" = 'gauss 2.0.1'
-clack/build/gauss doctor --json
-python3 clack/tests/integration.py clack/build/gauss
+"$CLACK" build --release --strict .
+bin="$PWD/.clack-out/gauss"
+version=$(awk -F'"' '/^version = / { print $2 }' clack.toml)
+test "$("$bin" --version)" = "gauss $version"
+"$bin" doctor --json
+python3 tests/integration.py "$bin"
+python3 tests/e2e_v2.py --bin "$bin"
+python3 tests/test_tui_pty.py "$bin"
+python3 tests/test_live_chrome.py "$bin"

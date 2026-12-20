@@ -229,29 +229,25 @@ fn main() {
 
 fn interactive(cfg: &Json, root: &Json) {
     let history = j::arr();
-    let ui = j::obj();
     let init_msgs = j::field(root, "messages");
-    if init_msgs.len() > 0 {
-        let st = store::stats(&init_msgs);
-        ui.set("ctx_tokens", j::num(j::int(&st, "tokens")));
-    }
     let tty_tui = tui::is_interactive() && !j::truth(cfg, "json");
     if tty_tui {
         cfg.set("tui", j::flag(true));
         if std::term::raw_enter() { cfg.set("session_raw", j::flag(true)); }
-        tui_chrome::render_header();
+        tui_chrome::start_screen(cfg,false);
         if init_msgs.len() > 0 {
             let st = store::stats(&init_msgs);
-            tui_chrome::render_note(
+            if root.get("sessionUsage").is_object() { cfg.set("ui",j::field(root,"sessionUsage")); }
+            else { tui_chrome::set_context(cfg,j::int(&st,"tokens")); }
+            tui_chrome::render_note(cfg,
                 format!("Resumed session ({} messages, ~{} tok).", j::int(&st, "messages"), tui_chrome::fmt_tokens(j::int(&st, "tokens"))),
                 "muted"
             );
         }
-        std::io::eprintln("");
     }
     while true {
         let line_opt = if tty_tui {
-            tui_chrome::prompt_composer(cfg, root, &ui, &history)
+            tui_chrome::prompt_composer(cfg, root, &history)
         } else {
             tui::prompt_line("gauss> ", &history)
         };
@@ -260,27 +256,18 @@ fn interactive(cfg: &Json, root: &Json) {
                 let trimmed = line.trim();
                 if trimmed == "" { continue; }
                 if tty_tui {
-                    let action = tui_chrome::handle_slash(cfg, root, &ui, trimmed.clone());
+                    let action = tui_chrome::handle_slash(cfg, root, trimmed.clone());
                     if action == 2 { break; }
-                    if action == 1 {
-                        std::io::eprintln("");
-                        continue;
-                    }
-                    tui_chrome::render_user_band(trimmed.clone());
-                    tui_chrome::render_working_banner(cfg, root, &ui, "Thinking", 0);
+                    if action == 1 { continue; }
+                    tui_chrome::render_user_band(cfg,trimmed.clone());
                 } else if trimmed == "/exit" || trimmed == "/quit" {
                     break;
                 }
                 agent::run_prompt(cfg, root, line);
-                if tty_tui {
-                    tui_chrome::clear_working_banner(cfg);
-                    let usage = j::field(root, "usage");
-                    tui_chrome::record_turn_usage(&ui, &usage);
-                    std::io::eprintln("");
-                }
             }
             None => { break; }
         }
     }
+    if tty_tui { std::io::eprint("\x1b[?25h"); }
     if j::truth(cfg, "session_raw") { std::term::raw_exit(); }
 }

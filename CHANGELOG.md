@@ -2,6 +2,14 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.2] - 2026-12-20
+
+### Fixed
+- **Zero floating cursor artifacts & live working composer (`clack/src/tui_chrome.cl`)**: idle and active turns now share one synchronized composer/status-band renderer (`\x1b[?2026h...\x1b[?25h\x1b[?2026l`), keeping `╰─  Message` visible and cursor parked inside the composer while thinking/responding/running tools, with live elapsed seconds (`◆ thinking 1s`) and mid-turn steering drafts preserved seamlessly across turn completion.
+- **Native Escape cancel & immediate provider interrupt (`clack/src/tui_chrome.cl`, `clack/src/stream.cl`, `clack/src/agy.cl`, `clack/src/claude_code.cl`)**: bare `Escape` (as well as `Ctrl-C`) cancels an active turn immediately (matching Node Gauss and UltraTerm `cancelKeys`), killing in-flight provider pipes cleanly with `■ stopped` and no spurious error banner.
+- **Full semantic history replay on terminal resize (`clack/src/tui_chrome.cl`)**: resizing in tmux/UltraTerm replays the header, user bands, tool summaries, replies, TODO panel, and status band cleanly at the new width without duplicating `◆ GAUSS` or wrapping lines.
+- **AGY transcript + ACP usage, 1.05M context window & `$cost` telemetry (`clack/src/agy.cl`, `clack/src/stream.cl`, `clack/src/config.cl`, `clack/src/tui_chrome.cl`)**: parses Antigravity `PLANNER_RESPONSE` transcript deltas (deduplicated by `step_index`) with ACP `usage_update` fallback, reports `1.05M` for 1,048,576-token models, tracks cumulative `tok`, `% cache`, and provider/rate-computed `$cost` across turns, and renders responsive 1-line/2-line status bands.
+
 ## [2.1.1] - 2026-12-20
 
 ### Fixed

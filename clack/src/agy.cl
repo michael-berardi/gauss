@@ -64,7 +64,7 @@ fn mcp(cfg: &Json, root: &Json, msg: &Json) -> String {
     let reply = rpc_reply(msg);
     let mut result = j::obj();
     if method == "initialize" {
-        result = j::parse_json("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"gauss-tools\",\"version\":\"2.1.1\"}}");
+        result = j::parse_json("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"gauss-tools\",\"version\":\"2.1.2\"}}");
         if params.has("protocolVersion") { result.set("protocolVersion",j::field(&params,"protocolVersion")); }
     } else if method == "tools/list" { result.set("tools",request::declarations("mcp")); }
     else if method == "tools/call" {
@@ -160,6 +160,9 @@ fn bridge_start(cfg: &Json, root: &Json) -> Json {
     let channel = std::sync::channel_new();
     let token = nonce();
     let info = j::copy(cfg);
+    // The bridge thread must not paint over the ACP thread's live composer.
+    info.set("tui",j::flag(false));
+    info.set("display_log",j::arr());
     let temp = j::obj();
     temp.set("todos",j::field(root,"todos"));
     info.set("bridge-root",temp);
@@ -232,14 +235,146 @@ fn permission(msg: &Json) -> Json {
     reply
 }
 
-fn acp(h: i64, id: i64, method: String, params: Json, state: &Json) -> Json {
+// AGY creates one ACP session per completion. The cursor (including partial
+// line position and seen step IDs) lives for precisely that session.
+fn transcript_path(sid: String) -> String {
+    if sid.len() != 36 { return ""; }
+    let mut i: usize = 0;
+    while i < 36 {
+        let part = sid.slice(i,i + 1);
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if part != "-" { return ""; }
+        } else if !"0123456789ABCDEFabcdef".contains(part) { return ""; }
+        i = i + 1;
+    }
+    let mut home = j::env("HOME");
+    if home == "" { home = std::env::home_dir(); }
+    if home == "" { return ""; }
+    std::path::join(home,format!(".gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript.jsonl",sid))
+}
+
+fn token_field(record: &Json, aliases: String) -> i64 {
+    let names = aliases.split(" ");
+    let mut i: usize = 0;
+    while i < names.len() {
+        let mut n = j::int(record,names[i].clone());
+        if n == 0 { n = j::text(record,names[i].clone()).parse_i64().unwrap_or(0); }
+        if n > 0 && n <= 1000000000 { return n; }
+        i = i + 1;
+    }
+    0
+}
+
+fn planner_step(cursor: &Json, line: String) {
+    if !line.contains("PLANNER_RESPONSE") { return; }
+    let parsed = std::json::parse(line);
+    if parsed.is_err() { return; }
+    let step: Json = parsed.unwrap();
+    if j::text(&step,"type") != "PLANNER_RESPONSE" { return; }
+    if step.get("step_index").is_int() {
+        let key = format!("step:{}",j::int(&step,"step_index"));
+        if cursor.has(key.clone()) { return; }
+        cursor.set(key,j::flag(true));
+    }
+    let input = token_field(&step,"input_tokens");
+    let read = token_field(&step,"cache_read_tokens");
+    let output = token_field(&step,"output_tokens");
+    let used = input + read + output;
+    if used == 0 { return; }
+    cursor.set("input",j::num(j::int(cursor,"input") + input));
+    cursor.set("cacheRead",j::num(j::int(cursor,"cacheRead") + read));
+    cursor.set("output",j::num(j::int(cursor,"output") + output));
+    cursor.set("contextTokens",j::num(used));
+}
+
+fn scan_transcript(state: &Json) {
+    let path = j::text(state,"transcript");
+    if path == "" || !std::fs::is_file(path.clone()) { return; }
+    let size = std::fs::file_size(path.clone());
+    let mut cursor = j::field(state,"cursor");
+    let mut offset = j::int(&cursor,"offset");
+    if size < offset { cursor = j::obj(); offset = 0; }
+    if size <= offset || size - offset > 67108864 { return; }
+    // Clack 0.4 has no seek. Read new bytes only, bounding the scan and
+    // never passing the provider's session id to a shell.
+    let mut args: Vec<String> = Vec::new();
+    args.push("-c");
+    args.push(format!("+{}",offset + 1));
+    args.push(path);
+    let result = std::process::run_timeout("/usr/bin/tail",args,"/",1500);
+    if result.code != 0 { return; }
+    let lines = result.stdout.split("\n");
+    let mut i: usize = 0;
+    while i + 1 < lines.len() {
+        planner_step(&cursor,lines[i].clone());
+        offset = offset + (lines[i].len() as i64) + 1;
+        i = i + 1;
+    }
+    cursor.set("offset",j::num(offset));
+    state.set("cursor",cursor);
+}
+
+fn acp_meter(state: &Json, u: &Json, aliases: String, key: String) {
+    let n = token_field(u,aliases);
+    if n > 0 { state.set(key,j::num(n)); }
+}
+
+fn acp_usage(state: &Json, u: &Json, end: bool) {
+    acp_meter(state,u,"inputTokens input_tokens","input");
+    acp_meter(state,u,"cachedReadTokens cacheReadTokens cache_read_tokens cachedTokens","cacheRead");
+    acp_meter(state,u,"cachedWriteTokens cacheWriteTokens cache_write_tokens","cacheWrite");
+    acp_meter(state,u,"outputTokens output_tokens","output");
+    acp_meter(state,u,"size contextWindow maxTokens","contextWindow");
+    acp_meter(state,u,"used totalTokens total_tokens contextTokens","contextTokens");
+    if !end { acp_meter(state,u,"used totalTokens total_tokens","lastOccupancy"); }
+    stream::reported_cost(state,u);
+}
+
+fn final_usage(state: &Json, response: &Json) {
+    let usage = j::field(response,"usage");
+    acp_usage(state,&usage,true);
+    stream::reported_cost(state,response);
+    scan_transcript(state);
+    let exact = j::field(state,"cursor");
+    if j::int(&exact,"contextTokens") > 0 {
+        state.set("input",j::field(&exact,"input"));
+        state.set("cacheRead",j::field(&exact,"cacheRead"));
+        state.set("cacheWrite",j::num(0));
+        state.set("output",j::field(&exact,"output"));
+        state.set("contextTokens",j::field(&exact,"contextTokens"));
+    }
+    let last = j::int(state,"lastOccupancy");
+    let mut ctx = j::int(state,"contextTokens");
+    if ctx <= 0 { ctx = j::int(state,"input") + j::int(state,"cacheRead") + j::int(state,"cacheWrite"); }
+    if last > 0 && last < ctx { ctx = last; }
+    if ctx > 0 { state.set("contextTokens",j::num(ctx)); }
+}
+
+fn acp_update(cfg: &Json, state: &Json, update: &Json) {
+    let tag = j::text(update,"sessionUpdate");
+    if tag == "agent_message_chunk" {
+        tui_chrome::set_phase(cfg,"responding");
+        let content = j::field(update,"content");
+        let mut text = j::text(state,"text");
+        text.push_str(j::text(&content,"text"));
+        j::put(state,"text",text);
+    } else if tag == "usage_update" {
+        let nested = j::field(update,"usage");
+        acp_usage(state,&nested,false);
+        acp_usage(state,update,false);
+        scan_transcript(state);
+    } else if tag == "agent_thought_chunk" { tui_chrome::set_phase(cfg,"thinking"); }
+    else if tag == "tool_call" { tui_chrome::set_phase(cfg,"running"); }
+}
+
+fn acp(cfg: &Json, h: i64, id: i64, method: String, params: Json, state: &Json) -> Json {
     let req = j::parse_json("{\"jsonrpc\":\"2.0\"}");
     req.set("id",j::num(id));
     j::put(&req,"method",method);
     req.set("params",params);
     if !std::process::pipe_write(h,format!("{}\n",j::dump(&req))) { return j::obj(); }
     while true {
-        match std::process::pipe_read_line(h,180000) {
+        match stream::provider_line(cfg,h) {
             Some(line) => {
                 let parsed = std::json::parse(line);
                 if parsed.is_ok() {
@@ -255,16 +390,7 @@ fn acp(h: i64, id: i64, method: String, params: Json, state: &Json) -> Json {
                     } else if kind == "session/update" {
                         let p = j::field(&msg,"params");
                         let update = j::field(&p,"update");
-                        let tag = j::text(&update,"sessionUpdate");
-                        if tag == "agent_message_chunk" {
-                            let content = j::field(&update,"content");
-                            let mut text = j::text(state,"text");
-                            text.push_str(j::text(&content,"text"));
-                            j::put(state,"text",text);
-                        } else if tag == "usage_update" {
-                            state.set("input",j::num(j::int(&update,"inputTokens")));
-                            state.set("output",j::num(j::int(&update,"outputTokens")));
-                        }
+                        acp_update(cfg,state,&update);
                     }
                 }
             }
@@ -276,8 +402,8 @@ fn acp(h: i64, id: i64, method: String, params: Json, state: &Json) -> Json {
 }
 
 fn acp_session(h: i64, cfg: &Json, msgs: &Json, bridge: &Json, state: &Json) -> bool {
-    let init = j::parse_json("{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"gauss\",\"version\":\"2.1.1\"}}");
-    let hello = acp(h,1,"initialize",init,state);
+    let init = j::parse_json("{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"gauss\",\"version\":\"2.1.2\"}}");
+    let hello = acp(cfg,h,1,"initialize",init,state);
     if j::int(&hello,"protocolVersion") != 1 { return false; }
     let create = j::obj();
     j::put(&create,"cwd",j::text(cfg,"cwd"));
@@ -289,9 +415,11 @@ fn acp_session(h: i64, cfg: &Json, msgs: &Json, bridge: &Json, state: &Json) -> 
     let meta = j::obj();
     meta.set("antigravity",ag);
     create.set("_meta",meta);
-    let session = acp(h,2,"session/new",create,state);
+    let session = acp(cfg,h,2,"session/new",create,state);
     let sid = j::text(&session,"sessionId");
     if sid == "" { return false; }
+    j::put(state,"transcript",transcript_path(sid.clone()));
+    state.set("cursor",j::obj());
     let options = j::field(&session,"configOptions");
     let mut i: usize = 0;
     while i < options.len() {
@@ -305,7 +433,7 @@ fn acp_session(h: i64, cfg: &Json, msgs: &Json, bridge: &Json, state: &Json) -> 
             j::put(&change,"sessionId",sid.clone());
             j::put(&change,"configId",key);
             j::put(&change,"value",value);
-            acp(h,4 + (i as i64),"session/set_config_option",change,state);
+            acp(cfg,h,4 + (i as i64),"session/set_config_option",change,state);
             if j::truth(state,"failed") { return false; }
         }
         i = i + 1;
@@ -319,7 +447,8 @@ fn acp_session(h: i64, cfg: &Json, msgs: &Json, bridge: &Json, state: &Json) -> 
         text = j::plain(&blocks);
     }
     prompt.set("prompt",j::single(j::block(text)));
-    let response = acp(h,3,"session/prompt",prompt,state);
+    let response = acp(cfg,h,3,"session/prompt",prompt,state);
+    final_usage(state,&response);
     if j::text(state,"text") == "" { j::put(state,"text",j::text(&response,"text")); }
     !j::truth(state,"failed") && j::text(state,"text") != ""
 }
@@ -340,7 +469,7 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     args.push("--add-dir");
     args.push(j::text(cfg,"cwd"));
     let h = usap::spawn_pipe(cfg,agy_bin(),args,dir.clone());
-    if h < 1 { agent::fail("could not launch agy acp"); }
+    if h < 1 { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"could not launch agy acp"); }
     let bridge = bridge_start(cfg,root);
     let state = j::parse_json("{\"order\":[]}");
     let ok = acp_session(h,cfg,msgs,&bridge,&state);
@@ -348,10 +477,10 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     usap::finish_pipe(cfg,h,true);
     bridge_end(&bridge,root);
     std::fs::remove_dir_all(dir);
-    if !ok { agent::fail("agy ACP failed; check GAUSS_AGY_BIN, login, and HTTP MCP support"); }
+    if !ok { if tui_chrome::steer_cancelled(cfg) { return j::arr(); } return stream::provider_error(cfg,"agy ACP failed; check GAUSS_AGY_BIN, login, and HTTP MCP support"); }
     let text = j::text(&state,"text");
     if !j::truth(cfg,"json") { agent::display(cfg,text.clone()); }
-    stream::finish(state,text,total,turn)
+    stream::finish(cfg,state,text,total,turn)
 }
 
 #[test]

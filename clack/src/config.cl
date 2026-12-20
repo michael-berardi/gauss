@@ -35,6 +35,7 @@ pub fn load_file() -> Json {
 
 pub fn apply_file_defaults(cfg: &Json) {
     let f = load_file();
+    cfg.set("rates", j::field(&f, "rates"));
     if j::text(cfg, "provider") == "" {
         let p = j::text(&f, "provider");
         if p != "" { j::put(cfg, "provider", p); }

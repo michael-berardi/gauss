@@ -28,7 +28,7 @@ fn read_events(cfg: &Json, h: i64, state: &Json) -> String {
     let mut index: i64 = 0;
     let mut started = std::time::unix_ms();
     while true {
-        match std::process::pipe_read_line(h,180000) {
+        match stream::provider_line(cfg,h) {
             Some(line) => {
                 started = std::time::unix_ms();
                 let parsed = std::json::parse(line);
@@ -36,6 +36,7 @@ fn read_events(cfg: &Json, h: i64, state: &Json) -> String {
                     let event: Json = parsed.unwrap();
                     let kind = j::text(&event,"type");
                     if kind == "assistant" {
+                        tui_chrome::set_phase(cfg,"responding");
                         let msg = j::field(&event,"message");
                         stream::anthropic_usage(state,&msg);
                         let parts = j::blocks(&msg);
@@ -62,7 +63,7 @@ fn read_events(cfg: &Json, h: i64, state: &Json) -> String {
             None => { break; }
         }
     }
-    let timeout = std::time::unix_ms() - started >= 179000;
+    let timeout = std::time::unix_ms() - started >= 179000 || tui_chrome::steer_cancelled(cfg);
     let code = usap::finish_pipe(cfg,h,timeout);
     if code != 0 { state.set("failed",j::flag(true)); }
     if index == 0 { text = fallback; }
@@ -87,11 +88,11 @@ pub fn claude_complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json
             if !j::truth(&state,"failed") {
                 cfg.set("account-index",j::num(idx as i64));
                 if !j::truth(cfg,"json") && text != "" { agent::display(cfg,text.clone()); }
-                return stream::finish(state,text,total,turn);
+                return stream::finish(cfg,state,text,total,turn);
             }
         }
+        if tui_chrome::steer_cancelled(cfg) { return j::arr(); }
         n = n + 1;
     }
-    agent::fail("claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");
-    j::arr()
+    stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory")
 }

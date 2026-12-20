@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real PTY & tmux interactive TUI, resize, steering, and UI transcript tests for Gauss v2.1.1."""
+"""Real PTY & tmux interactive TUI, resize, steering, and UI transcript tests for Gauss v2.1.2."""
 import fcntl
 import http.server
 import json
@@ -76,7 +76,7 @@ class MockAnthropic(http.server.BaseHTTPRequestHandler):
                 "op": "replace",
                 "todos": [
                     {"task": "Verify truecolor TUI", "status": "done"},
-                    {"task": "Ship Gauss 2.1.1", "status": "in_progress"},
+                    {"task": "Ship Gauss 2.1.2", "status": "in_progress"},
                 ]
             })}})
             emit({"type": "message_delta", "usage": {"output_tokens": 180}})
@@ -87,7 +87,7 @@ class MockAnthropic(http.server.BaseHTTPRequestHandler):
                 "message": {"usage": {"input_tokens": 900, "cache_read_input_tokens": 28000, "cache_creation_input_tokens": 400}}
             })
             emit({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
-            reply = "# Summary\n\nAll **checks** passed using `gauss 2.1.1`:\n- Raised user band\n- Status band & TODO box\n"
+            reply = "# Summary\n\nAll **checks** passed using `gauss 2.1.2`:\n- Raised user band\n- Status band & TODO box\n"
             emit({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply}})
             emit({"type": "message_delta", "usage": {"output_tokens": 120}})
             emit({"type": "message_stop"})
@@ -177,7 +177,7 @@ def run_suite():
         s4 = read_for(master, 1.5)
         p4 = strip_ansi(s4)
         assert "\x1b[48;2;30;33;39;" in s4
-        assert "╭─ TODO (1/2)" in p4 and "▶ Ship Gauss 2.1.1" in p4
+        assert "╭─ TODO (1/2)" in p4 and "▶ Ship Gauss 2.1.2" in p4
         assert "cache" in p4 and "tok" in p4
         print("PASS 3/7: raised user band, tool burst, Markdown reply, rounded TODO box & cache meter")
 

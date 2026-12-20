@@ -1,17 +1,14 @@
-pub fn version() -> String { "2.1.1" }
-// Bind the constructors in Clack 0.3's own runtime (not yet namespaced in std::json).
-extern "C" {
-    #[axiom] fn clack_json_str(s: String) -> Json;
-    #[axiom] fn clack_json_int(i: i64) -> Json;
-    #[axiom] fn clack_json_bool(b: bool) -> Json;
-    #[axiom] fn clack_json_object() -> Json;
-    #[axiom] fn clack_json_array() -> Json;
+pub fn version() -> String { "2.1.2" }
+pub fn strval(s: String) -> Json { std::Json::str(s) }
+pub fn num(i: i64) -> Json { parse_json(format!("{}",i)) }
+pub fn flag(b: bool) -> Json { std::Json::bool(b) }
+pub fn obj() -> Json { std::Json::object() }
+pub fn arr() -> Json { std::Json::array() }
+pub fn decimal(o: &Json, key: String) -> f64 {
+    let v = o.get(key);
+    if v.is_int() || v.is_float() { return v.as_f64(); }
+    0.0
 }
-pub fn strval(s: String) -> Json { unsafe { clack_json_str(s) } }
-pub fn num(i: i64) -> Json { unsafe { clack_json_int(i) } }
-pub fn flag(b: bool) -> Json { unsafe { clack_json_bool(b) } }
-pub fn obj() -> Json { unsafe { clack_json_object() } }
-pub fn arr() -> Json { unsafe { clack_json_array() } }
 pub fn put(o: &Json, key: String, s: String) { o.set(key, strval(s)); }
 pub fn text(o: &Json, key: String) -> String {
     let value = o.get(key);

@@ -31,6 +31,8 @@ fn meter(state: &Json, usage: &Json, from: String, to: String) {
 
 fn openai_usage(state: &Json, msg: &Json, chat: bool) {
     let usage = j::field(msg,"usage");
+    reported_cost(state,&usage);
+    reported_cost(state,msg);
     let mut detail = "input_tokens_details";
     if chat {
         meter(state,&usage,"prompt_tokens","input");
@@ -46,6 +48,8 @@ fn openai_usage(state: &Json, msg: &Json, chat: bool) {
 
 pub fn anthropic_usage(state: &Json, msg: &Json) {
     let u = j::field(msg,"usage");
+    reported_cost(state,&u);
+    reported_cost(state,msg);
     meter(state,&u,"input_tokens","input");
     meter(state,&u,"output_tokens","output");
     meter(state,&u,"cache_read_input_tokens","cacheRead");
@@ -157,6 +161,7 @@ fn responses(state: &Json, ev: &Json) -> String {
 
 fn gemini(state: &Json, ev: &Json) -> String {
     let usage = j::field(ev,"usageMetadata");
+    reported_cost(state,&usage);
     meter(state,&usage,"promptTokenCount","input");
     meter(state,&usage,"candidatesTokenCount","output");
     meter(state,&usage,"cachedContentTokenCount","cacheRead");
@@ -186,6 +191,7 @@ fn gemini(state: &Json, ev: &Json) -> String {
 }
 
 fn decode(provider: String, state: &Json, ev: &Json) -> String {
+    reported_cost(state,ev);
     let kind = j::text(ev,"type");
     if ev.get("error").is_object() || kind == "error" || kind == "response.failed" || kind == "response.incomplete" {
         state.set("failed",j::flag(true));
@@ -197,7 +203,7 @@ fn decode(provider: String, state: &Json, ev: &Json) -> String {
     gemini(state,ev)
 }
 
-fn canonical(state: Json, text: String, turn: i64) -> Json {
+fn canonical(cfg: &Json, state: Json, text: String, turn: i64) -> Json {
     let blocks = j::arr();
     if text != "" { blocks.push(j::block(text)); }
     let order = j::field(&state,"order");
@@ -212,7 +218,7 @@ fn canonical(state: Json, text: String, turn: i64) -> Json {
         let mut input = j::field(&call,"input");
         if call.has("arguments") {
             let parsed = std::json::parse(j::text(&call,"arguments"));
-            if parsed.is_err() { agent::fail("invalid streamed tool arguments; no commands executed"); }
+            if parsed.is_err() { return provider_error(cfg,"invalid streamed tool arguments; no commands executed"); }
             input = parsed.unwrap();
         }
         if !input.is_object() { input = j::obj(); }
@@ -221,7 +227,7 @@ fn canonical(state: Json, text: String, turn: i64) -> Json {
         blocks.push(b);
         i = i + 1;
     }
-    if blocks.len() == 0 { agent::fail("provider returned an empty response"); }
+    if blocks.len() == 0 { return provider_error(cfg,"provider returned an empty response"); }
     blocks
 }
 
@@ -265,37 +271,20 @@ fn headers(cfg: &Json, stream: bool) -> String {
     format!("{}",s)
 }
 
-fn check_status(provider: String, status: i64) {
-    if status == 429 { agent::fail(format!("{} HTTP 429: rate limited; retry later",provider)); }
-    if status >= 500 { agent::fail(format!("{} HTTP {}: server error",provider,status)); }
-    if status < 200 || status >= 300 { agent::fail(format!("{} HTTP {}: request failed",provider,status)); }
+fn check_status(provider: String, status: i64) -> String {
+    if status == 429 { return format!("{} HTTP 429: rate limited; retry later",provider); }
+    if status >= 500 { return format!("{} HTTP {}: server error",provider,status); }
+    if status < 200 || status >= 300 { return format!("{} HTTP {}: request failed",provider,status); }
+    ""
 }
 
-fn post(cfg: &Json, msgs: &Json, state: &Json) -> String {
-    let body = request::payload(cfg,msgs,false);
-    let response = std::http::post_json(endpoint(cfg,false),headers(cfg,false),j::dump(&body));
-    if !response.ok { agent::fail("HTTP transport failure"); }
-    check_status(j::text(cfg,"provider"),response.status);
-    let parsed = std::json::parse(response.body);
-    if parsed.is_err() { agent::fail("invalid JSON response"); }
-    let event: Json = parsed.unwrap();
-    let mut text = String::new();
-    text.push_str(decode(j::text(cfg,"provider"),state,&event));
-    text
-}
-
-fn accumulate(total: &Json, state: &Json, key: String) {
-    total.set(key.clone(),j::num(j::int(total,key.clone()) + j::int(state,key)));
-}
-
-pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
+// TUI requests run all blocking HTTP operations (including opening the stream
+// and the non-SSE fallback) off the terminal thread. Only strings cross threads.
+fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64) -> String {
     let provider = j::text(cfg,"provider");
-    if provider == "agy" { return agy::agy_complete(cfg,root,msgs,total,turn); }
-    if provider == "claude-code" { return claude_code::claude_complete(cfg,msgs,total,turn); }
-    let state = j::parse_json("{\"order\":[]}");
     let body = request::payload(cfg,msgs,true);
     let sse = std::http::sse_open("POST",endpoint(cfg,true),headers(cfg,true),j::dump(&body),180000);
-    if sse <= 0 { agent::fail("could not open HTTP stream"); }
+    if sse <= 0 { return "could not open HTTP stream"; }
     let mut text = String::new();
     let mut seen = false;
     let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui");
@@ -311,10 +300,12 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
                     if parsed.is_err() { state.set("failed",j::flag(true)); break; }
                     let event: Json = parsed.unwrap();
                     if !event.has("type") && envelope.has("event") { j::put(&event,"type",j::text(&envelope,"event")); }
-                    if j::truth(cfg,"tui") { tui_chrome::poll_steering(cfg); }
-                    let delta = decode(provider.clone(),&state,&event);
+                    let delta = decode(provider.clone(),state,&event);
                     if emit && delta != "" { std::io::print(delta.clone()); std::io::flush(); }
-                    if delta != "" { state.set("text_seen",j::flag(true)); }
+                    if delta != "" && !state.has("text_seen") {
+                        if events >= 0 { std::sync::channel_send(events,"responding"); }
+                        state.set("text_seen",j::flag(true));
+                    }
                     text.push_str(delta);
                 }
             }
@@ -324,26 +315,174 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
     let status = std::http::sse_status(sse);
     let error = std::http::sse_error(sse);
     std::http::sse_close(sse);
-    check_status(provider.clone(),status);
-    if error != "" { agent::fail(format!("{}: stream transport failed",provider)); }
-    // Some compatible endpoints return a JSON body instead of SSE. Only
-    // fall back before receiving any event; never repeat a partial stream.
+    let failed = check_status(provider.clone(),status);
+    if failed != "" { return failed; }
+    if error != "" { return format!("{}: stream transport failed",provider); }
     if !seen {
-        text = post(cfg,msgs,&state);
+        let fallback = request::payload(cfg,msgs,false);
+        let response = std::http::post_json(endpoint(cfg,false),headers(cfg,false),j::dump(&fallback));
+        if !response.ok { return "HTTP transport failure"; }
+        let problem = check_status(provider.clone(),response.status);
+        if problem != "" { return problem; }
+        let parsed = std::json::parse(response.body);
+        if parsed.is_err() { return "invalid JSON response"; }
+        let event: Json = parsed.unwrap();
+        text = decode(provider.clone(),state,&event);
         if emit { std::io::print(text.clone()); }
     }
-    if j::truth(&state,"failed") { agent::fail(format!("{} stream error",provider)); }
-    if !j::truth(&state,"done") { agent::fail(format!("{} incomplete response",provider)); }
+    if j::truth(state,"failed") { return format!("{} stream error",provider); }
+    if !j::truth(state,"done") { return format!("{} incomplete response",provider); }
     if emit && text != "" { println!(""); }
-    if j::truth(cfg,"tui") && text != "" { agent::display(cfg,text.clone()); }
-    finish(state,text,total,turn)
+    j::put(state,"text",text);
+    ""
 }
 
-pub fn finish(state: Json, text: String, total: &Json, turn: i64) -> Json {
-    accumulate(total,&state,"input");
-    accumulate(total,&state,"output");
-    accumulate(total,&state,"cacheRead");
-    accumulate(total,&state,"cacheWrite");
-    let blocks = canonical(state,text,turn);
-    blocks
+fn http_worker(inbox: i64) -> i64 {
+    let cfg = j::parse_json(std::sync::channel_recv(inbox).unwrap());
+    let msgs = j::parse_json(std::sync::channel_recv(inbox).unwrap());
+    let events = j::int(&cfg,"events");
+    let state = j::parse_json("{\"order\":[]}");
+    let err = http_response(&cfg,&msgs,&state,events);
+    j::put(&state,"problem",err);
+    std::sync::channel_send(events,j::dump(&state));
+    0
+}
+
+pub fn wait_worker(cfg: &Json, inbox: i64, events: i64, thread: i64) -> String {
+    if thread < 1 { agent::fail("could not start worker"); }
+    let mut result = String::new();
+    while true {
+        tui_chrome::poll_steering(cfg);
+        match std::sync::channel_try_recv(events) {
+            Some(msg) => {
+                if msg == "responding" { tui_chrome::set_phase(cfg,"responding"); }
+                else { result = msg; break; }
+            }
+            None => { std::time::sleep_ms(35); }
+        }
+    }
+    std::thread::join(thread);
+    std::sync::channel_drop(inbox);
+    std::sync::channel_drop(events);
+    result
+}
+
+fn interactive_http(cfg: &Json, msgs: &Json) -> Json {
+    let inbox = std::sync::channel_new();
+    let events = std::sync::channel_new();
+    let info = j::copy(cfg);
+    info.set("display_log",j::arr());
+    info.set("events",j::num(events));
+    std::sync::channel_send(inbox,j::dump(&info));
+    std::sync::channel_send(inbox,j::dump(msgs));
+    let thread = std::thread::spawn(http_worker,inbox);
+    j::parse_json(wait_worker(cfg,inbox,events,thread))
+}
+
+pub fn provider_error(cfg: &Json, message: String) -> Json {
+    if !j::truth(cfg,"tui") { agent::fail(message); return j::arr(); }
+    j::put(cfg,"phase","error");
+    tui_chrome::render_note(cfg,message,"error");
+    j::arr()
+}
+
+pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
+    let provider = j::text(cfg,"provider");
+    if provider == "agy" { return agy::agy_complete(cfg,root,msgs,total,turn); }
+    if provider == "claude-code" { return claude_code::claude_complete(cfg,msgs,total,turn); }
+    let mut state = j::parse_json("{\"order\":[]}");
+    if j::truth(cfg,"tui") { state = interactive_http(cfg,msgs); }
+    else {
+        let problem = http_response(cfg,msgs,&state,-1);
+        j::put(&state,"problem",problem);
+    }
+    let error = j::text(&state,"problem");
+    if error != "" { return provider_error(cfg,error); }
+    let text = j::text(&state,"text");
+    if j::truth(cfg,"tui") && text != "" { agent::display(cfg,text.clone()); }
+    finish(cfg,state,text,total,turn)
+}
+
+fn accumulate(total: &Json, state: &Json, key: String) {
+    total.set(key.clone(),j::num(j::int(total,key.clone()) + j::int(state,key)));
+}
+
+fn read_cost(state: &Json, record: &Json, key: String) {
+    let value = j::field(record,key.clone());
+    if value.is_int() || value.is_float() {
+        if value.as_f64() >= 0.0 { state.set("costUsd",value); }
+    } else if value.is_object() && j::text(&value,"currency") == "USD" { read_cost(state,&value,"amount"); }
+}
+
+pub fn reported_cost(state: &Json, msg: &Json) {
+    read_cost(state,msg,"cost");
+    read_cost(state,msg,"costUsd");
+    read_cost(state,msg,"total_cost_usd");
+}
+
+fn charge(state: &Json, rates: &Json, field: String, short: String) -> f64 {
+    let rate = if rates.has(short.clone()) { j::decimal(rates,short) } else { j::decimal(rates,field.clone()) };
+    (j::int(state,field) as f64) * rate
+}
+
+fn priced(state: &Json, rates: &Json) -> f64 {
+    if state.has("costUsd") { return j::decimal(state,"costUsd"); }
+    charge(state,rates,"input","i") + charge(state,rates,"cacheRead","cr") + charge(state,rates,"cacheWrite","cw") + charge(state,rates,"output","o")
+}
+
+fn add_usage(total: &Json, state: &Json) {
+    accumulate(total,state,"input");
+    accumulate(total,state,"output");
+    accumulate(total,state,"cacheRead");
+    accumulate(total,state,"cacheWrite");
+    let usd = j::decimal(total,"costUsd") + j::decimal(state,"costUsd");
+    if usd > 0.0 { total.set("costUsd",std::Json::float(usd)); }
+    meter(total,state,"contextTokens","contextTokens");
+    meter(total,state,"contextWindow","contextWindow");
+}
+
+pub fn finish(cfg: &Json, state: Json, text: String, total: &Json, turn: i64) -> Json {
+    // OpenAI and Gemini include cached tokens in their prompt counts.
+    let provider = j::text(cfg,"provider");
+    if provider == "openai" || provider == "openai-chat" || provider == "openai-codex" || provider == "gemini" {
+        let prompt = j::int(&state,"input");
+        let cached = j::int(&state,"cacheRead");
+        if cached > 0 && cached <= prompt { state.set("input",j::num(prompt - cached)); }
+    }
+    let rates = j::field(cfg,"rates");
+    let cost = priced(&state,&rates);
+    state.set("costUsd",std::Json::float(cost));
+    add_usage(total,&state);
+    if j::truth(cfg,"tui") {
+        // Update session totals once per provider response, not once per delta
+        // or once per prompt. Context occupancy is the latest step, not a sum.
+        let ui = j::field(cfg,"ui");
+        add_usage(&ui,&state);
+        let prompt = j::int(&state,"input") + j::int(&state,"cacheRead") + j::int(&state,"cacheWrite");
+        let ctx = j::int(&state,"contextTokens");
+        if ctx <= 0 && prompt > 0 { ui.set("contextTokens",j::num(prompt)); }
+        if prompt == 0 && ctx > j::int(&ui,"occupancyFallback") { ui.set("occupancyFallback",j::num(ctx)); }
+        cfg.set("ui",ui);
+    }
+    canonical(cfg,state,text,turn)
+}
+
+// Clack returns None both on timeout and EOF. A timeout consumes the
+// requested interval; repeated immediate empty reads indicate a closed pipe.
+pub fn provider_line(cfg: &Json, h: i64) -> Option<String> {
+    let start = std::time::monotonic_ns();
+    let mut empty: i64 = 0;
+    while std::time::monotonic_ns() - start < 180000000000 {
+        tui_chrome::poll_steering(cfg);
+        if tui_chrome::steer_cancelled(cfg) { return None; }
+        let began = std::time::monotonic_ns();
+        match std::process::pipe_read_line(h,100) {
+            Some(line) => { return Some(line); }
+            None => {
+                if std::time::monotonic_ns() - began < 50000000 { empty = empty + 1; } else { empty = 0; }
+                if empty >= 3 { break; }
+            }
+        }
+    }
+    None
 }

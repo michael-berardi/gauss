@@ -127,6 +127,25 @@ fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize)
 
 // Map only valid Bash calls into the batch; consume its results in source
 // order, interleaving serialized todo operations and validation errors.
+fn batch_worker(inbox: i64) -> i64 {
+    let events = std::sync::channel_recv(inbox).unwrap().parse_i64().unwrap_or(-1);
+    let limit = std::sync::channel_recv(inbox).unwrap().parse_i64().unwrap_or(1);
+    let jobs = std::sync::channel_recv(inbox).unwrap();
+    std::sync::channel_send(events,std::process::run_batch(jobs,limit));
+    0
+}
+
+fn run_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
+    if !j::truth(cfg,"tui") { return std::process::run_batch(j::dump(jobs),limit); }
+    let inbox = std::sync::channel_new();
+    let events = std::sync::channel_new();
+    std::sync::channel_send(inbox,format!("{}",events));
+    std::sync::channel_send(inbox,format!("{}",limit));
+    std::sync::channel_send(inbox,j::dump(jobs));
+    let thread = std::thread::spawn(batch_worker,inbox);
+    stream::wait_worker(cfg,inbox,events,thread)
+}
+
 pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
     let start = std::time::unix_ms();
     let jobs = j::arr();
@@ -152,7 +171,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
     let mut results = j::arr();
     if count >= 1 {
         let limit = core::parallel(j::int(cfg,"max-parallel"),count);
-        let batch = std::process::run_batch(j::dump(&jobs),limit);
+        let batch = run_jobs(cfg,&jobs,limit);
         let parsed = std::json::parse(batch);
         if parsed.is_err() { agent::fail("invalid batch response (non-UTF8 tool output?)"); }
         results = parsed.unwrap();
@@ -180,12 +199,11 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             result.set("is_error",j::flag(true));
         }
         if j::truth(cfg,"tui") {
-            tui_chrome::clear_working_banner(cfg);
             let mut summary = j::text(&args,"action");
             if name == "bash" { summary = tui::summarize_shell_cmd(j::text(&args,"command"),80); }
             if name == "todo" { summary = j::text(&args,"op"); }
             if name == "usap_subagents" { summary = j::text(&args,"goal"); }
-            tui_chrome::render_tool_burst(name,summary,!j::truth(&result,"is_error"),std::time::unix_ms() - start);
+            tui_chrome::render_tool_burst(cfg,name,summary,!j::truth(&result,"is_error"),std::time::unix_ms() - start);
         }
         ui_transcript::emit_tool_result(cfg,j::text(&call,"id"),j::text(&call,"name"),j::text(&result,"content"),j::truth(&result,"is_error"));
         msgs.push(result);

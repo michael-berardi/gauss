@@ -125,24 +125,26 @@ fn clean_single(s: String) -> String {
 
 // ---- compact token & elapsed formatters matching src/tui/term.js ----
 
-#[total]
+// Round before formatting and retain at most three significant digits.
 pub fn fmt_tokens(n: i64) -> String {
     if n <= 0 { return "0"; }
-    if n >= 1000000000 {
-        return format!("{}B", n / 1000000000);
-    }
-    if n >= 1000000 {
-        let tenths = (n + 50000) / 100000;
-        if tenths % 10 == 0 || tenths >= 100 { return format!("{}M", tenths / 10); }
-        return format!("{}.{}M", tenths / 10, tenths % 10);
-    }
-    if n >= 1000 {
-        let tenths = (n + 50) / 100;
-        if tenths >= 1000 { return format!("{}k", (n + 500) / 1000); }
-        if tenths % 10 == 0 { return format!("{}k", tenths / 10); }
-        return format!("{}.{}k", tenths / 10, tenths % 10);
-    }
-    format!("{}", n)
+    if n < 1000 { return format!("{}", n); }
+    let unit = if n >= 1000000000 { 1000000000 } else if n >= 1000000 { 1000000 } else { 1000 };
+    let suffix = if unit == 1000000000 { "B" } else if unit == 1000000 { "M" } else { "k" };
+    let mut step = unit / 100;
+    while n / step >= 1000 { step = step * 10; }
+    let rounded = n / step + if n % step >= step / 2 { 1 } else { 0 };
+    if step >= unit { return format!("{}{}", rounded * (step / unit), suffix); }
+    let hundredths = rounded * (step / (unit / 100));
+    if hundredths % 100 == 0 { return format!("{}{}", hundredths / 100, suffix); }
+    if hundredths % 10 == 0 { return format!("{}.{}{}", hundredths / 100, hundredths / 10 % 10, suffix); }
+    format!("{}.{}{}{}", hundredths / 100, hundredths / 10 % 10, hundredths % 10, suffix)
+}
+
+fn fmt_cost(usd: f64) -> String {
+    if usd <= 0.0 || usd > 1000000000000.0 { return ""; }
+    let mills = (usd * 1000.0 + 0.5) as i64;
+    format!("${}.{}{}{}", mills / 1000, mills / 100 % 10, mills / 10 % 10, mills % 10)
 }
 
 #[total]
@@ -191,11 +193,6 @@ pub fn header_row(width: i64, color: bool) -> String {
     left_styled
 }
 
-pub fn render_header() {
-    std::io::flush();
-    std::io::eprintln(header_row(tui::term_width(), tui::use_color()));
-}
-
 // ---- 2. Raised user message band (exact match to src/tui/app.js userRows) ----
 
 pub fn user_band_text(text: String, width: i64, color: bool) -> String {
@@ -224,11 +221,11 @@ pub fn user_band_text(text: String, width: i64, color: bool) -> String {
     out
 }
 
-pub fn render_user_band(text: String) {
-    std::io::flush();
-    std::io::eprintln("");
-    std::io::eprintln(user_band_text(text, tui::term_width(), tui::use_color()));
-    std::io::eprintln("");
+pub fn render_user_band(cfg: &Json, text: String) {
+    let entry = j::obj();
+    j::put(&entry,"kind","user");
+    j::put(&entry,"text",text);
+    commit(cfg,entry);
 }
 
 // ---- 3. Muted note rows (exact match to src/tui/app.js note()) ----
@@ -253,19 +250,17 @@ pub fn note_text(text: String, tone: String, width: i64, color: bool) -> String 
     out
 }
 
-pub fn render_note(text: String, tone: String) {
-    let rendered = note_text(text, tone, tui::term_width(), tui::use_color());
-    if rendered != "" {
-        std::io::flush();
-        std::io::eprintln("");
-        std::io::eprintln(rendered);
-    }
+pub fn render_note(cfg: &Json, text: String, tone: String) {
+    let entry = j::obj();
+    j::put(&entry,"kind","note");
+    j::put(&entry,"text",text);
+    j::put(&entry,"tone",tone);
+    commit(cfg,entry);
 }
 
 // ---- 4. Muted neutral Markdown line renderer ----
 
 fn style_inline_md(text: String, base_role: String, base_bold: bool, color: bool) -> String {
-    if !color { return text; }
     let b = text.as_bytes();
     let n = text.len();
     let mut out = String::new();
@@ -369,9 +364,14 @@ pub fn tool_burst_row(name: String, summary: String, ok: bool, elapsed_ms: i64, 
     format!("   {} {}{}", mark, p_style(shown, if ok { "muted" } else { "error" }, false, color), p_style(time_part, "dim", false, color))
 }
 
-pub fn render_tool_burst(name: String, summary: String, ok: bool, elapsed_ms: i64) {
-    std::io::flush();
-    std::io::eprintln(tool_burst_row(name, summary, ok, elapsed_ms, tui::term_width(), tui::use_color()));
+pub fn render_tool_burst(cfg: &Json, name: String, summary: String, ok: bool, elapsed_ms: i64) {
+    let entry = j::obj();
+    j::put(&entry,"kind","tool");
+    j::put(&entry,"name",name);
+    j::put(&entry,"text",summary);
+    entry.set("ok",j::flag(ok));
+    entry.set("ms",j::num(elapsed_ms));
+    commit(cfg,entry);
 }
 
 // ---- 6. Rounded TODO panel box (exact match to src/tui/todo-panel.js) ----
@@ -396,7 +396,7 @@ fn todo_title_of(task: &Json) -> String {
 }
 
 pub fn todo_box_text(tasks: &Json, width: i64, color: bool) -> String {
-    if !tasks.is_array() || tasks.len() == 0 { return String::new(); }
+    if width < 24 || !tasks.is_array() || tasks.len() == 0 { return String::new(); }
     let w = if width < 24 { 24 } else { width };
     let n = tasks.len() as i64;
     let mut done: i64 = 0;
@@ -509,7 +509,7 @@ fn meter_used_cells(mw: i64, pct: i64) -> i64
 
 fn meter_fill_text(spare: i64, pct: i64, has_window: bool, color: bool) -> String {
     if spare <= 0 || spare > 1000 { return String::new(); }
-    if spare >= 8 && has_window {
+    if spare >= 4 && has_window {
         let mw = spare - 2;
         let used = meter_used_cells(mw, pct);
         let rem = if mw > used { mw - used } else { 0 };
@@ -521,7 +521,6 @@ fn meter_fill_text(spare: i64, pct: i64, has_window: bool, color: bool) -> Strin
         mid.push_str(" ");
         return mid;
     }
-    if spare == 3 { return p_style(" · ", "dim", false, color); }
     rep(" ", spare)
 }
 
@@ -529,90 +528,85 @@ fn clamp_cols(n: i64) -> i64 {
     if n < 0 { 0 } else if n > 1000 { 1000 } else { n }
 }
 
-fn band_left(mname: String, eff: String, st: String, tone: String, el: String, color: bool) -> Json {
-    let mut plain = format!("◆ {}", mname);
+fn band_left(mname: String, eff: String, st: String, tone: String, el: String, color: bool) -> String {
     let mut styled = format!("{}{}", p_style("◆ ", "accent", true, color), p_style(mname, "text", true, color));
     if eff != "" {
-        plain.push_str(format!(" · {}", eff));
         styled.push_str(format!("{}{}", p_style(" · ", "dim", true, color), p_style(eff, "text", true, color)));
     }
     if st != "" {
-        plain.push_str(format!(" · {}", st));
         styled.push_str(format!("{}{}", p_style(" · ", "dim", true, color), p_style(st, tone, true, color)));
-        if el != "" {
-            plain.push_str(format!(" {}", el));
-            styled.push_str(p_style(format!(" {}", el), "dim", false, color));
-        }
+        if el != "" { styled.push_str(p_style(format!(" {}", el), "dim", false, color)); }
     }
-    let out = j::obj();
-    j::put(&out, "plain", plain.clone());
-    j::put(&out, "styled", styled);
-    out.set("w", j::num(clamp_cols(tui::width_of(plain))));
+    styled
+}
+
+fn identity(model: String, effort: String, phase: String, ms: i64, w: i64, color: bool) -> String {
+    let mut st: String = "● ready";
+    let mut tone: String = "success";
+    let mut el = String::new();
+    if phase == "thinking" || phase == "responding" || phase == "running" {
+        st = format!("◆ {}", phase);
+        tone = "accent";
+        el = fmt_elapsed_short(ms);
+    } else if phase == "complete" {
+        st = "✓ complete";
+        if ms >= 1000 { el = fmt_elapsed_short(ms); }
+    } else if phase == "error" { st = "! error"; tone = "error"; }
+    else if phase == "stopped" { st = "! stopped"; tone = "warning"; }
+    let mut name = clean_single(model);
+    let mut eff = tui::truncate(clean_single(effort), w / 5);
+    let body = band_left(name.clone(), eff.clone(), st.clone(), tone.clone(), el.clone(), color);
+    if tui::width_of(body.clone()) <= w { return body; }
+    let mut status = st;
+    if el != "" { status.push_str(format!(" {}",el)); }
+    let budget = w - tui::width_of(status.clone()) - 5;
+    if budget < 3 { return p_style(tui::truncate(status,w),tone,true,color); }
+    if budget < tui::width_of(eff.clone()) + 5 { eff = ""; }
+    let extra = if eff == "" { 0 } else { 1 + tui::width_of(eff.clone()) };
+    name = tui::truncate(name,budget - extra);
+    if eff != "" { name.push_str(format!(" {}",eff)); }
+    band_left(name,"",status,tone,"",color)
+}
+
+// The second row is preferable to dropping cost/cache or cutting through numbers.
+fn metric_row(m: &Json, pct: i64, density: i64, width: i64, color: bool) -> String {
+    let tight = density == 2;
+    let win = j::int(m,"ctx_window");
+    let total = j::int(m,"total_tokens");
+    let cached = j::int(m,"cache_pct");
+    let role = if pct >= 90 { "error" } else if pct >= 70 { "warning" } else { "muted" };
+    let label = if win > 0 { format!("{}%/{}",pct,fmt_tokens(win)) } else { "—" };
+    let icon = if density == 0 { "◫ " } else { "◫" };
+    let mut out = p_style(format!("{}{}",icon,label),role,false,color);
+    let sep = p_style(if density == 0 { " · " } else { " " },"dim",false,color);
+    let mut atoms: Vec<String> = Vec::new();
+    if total > 0 { atoms.push(format!("{}{}",fmt_tokens(total),if tight { "t" } else { " tok" })); }
+    if cached >= 0 { atoms.push(if tight { format!("c{}%",cached) } else { format!("{}% cache",cached) }); }
+    let cost = fmt_cost(j::decimal(m,"costUsd"));
+    if cost != "" { atoms.push(cost); }
+    let mut i: usize = 0;
+    while i < atoms.len() {
+        let atom = format!("{}{}",sep,p_style(atoms[i].clone(),"muted",false,color));
+        if tight && tui::width_of(out.clone()) + tui::width_of(atom.clone()) > width { break; }
+        out.push_str(atom);
+        i = i + 1;
+    }
     out
 }
 
-pub fn status_band_text(
-    model: String,
-    effort: String,
-    status: String,
-    tone: String,
-    elapsed_ms: i64,
-    ctx_tokens: i64,
-    ctx_window: i64,
-    total_tokens: i64,
-    cache_pct: i64,
-    width: i64,
-    color: bool
-) -> String {
-    let w = if width < 24 { 24 } else if width > 1000 { 1000 } else { width };
-    let mname = clean_single(model);
-    let eff = clean_single(effort);
-    let st = clean_single(status);
-    let el = if st != "" && elapsed_ms >= 0 { fmt_elapsed_short(elapsed_ms) } else { String::new() };
-
-    let left = band_left(mname.clone(), eff, st, tone, el, color);
-    let mut left_plain = j::text(&left, "plain");
-    let mut left_styled = j::text(&left, "styled");
-    let mut lw = clamp_cols(j::int(&left, "w"));
-
-    let pct = if ctx_window > 0 { clamp_pct(ctx_tokens, ctx_window) } else { 0 };
-    let ctx_role = if pct >= 90 { "error" } else if pct >= 70 { "warning" } else { "muted" };
-    let ctx_str = if ctx_window > 0 { format!("◫ {}%/{}", pct, fmt_tokens(ctx_window)) } else { "◫ —" };
-    let mut right_styled = p_style(ctx_str.clone(), ctx_role, false, color);
-    let mut rw = clamp_cols(tui::width_of(ctx_str));
-
-    if total_tokens > 0 {
-        let tok_txt = format!("{} tok", fmt_tokens(total_tokens));
-        let tok_w = clamp_cols(tui::width_of(format!(" · {}", tok_txt)));
-        if lw + rw + tok_w + 4 <= w {
-            right_styled.push_str(format!("{}{}", p_style(" · ", "dim", false, color), p_style(tok_txt, "muted", false, color)));
-            rw = clamp_cols(rw + tok_w);
-        }
-    }
-    if cache_pct >= 0 && total_tokens > 0 {
-        let c_txt = format!("{}% cache", cache_pct);
-        let cache_w = clamp_cols(tui::width_of(format!(" · {}", c_txt)));
-        if lw + rw + cache_w + 4 <= w {
-            let c_role = if cache_pct >= 60 { "success" } else { "muted" };
-            right_styled.push_str(format!("{}{}", p_style(" · ", "dim", false, color), p_style(c_txt, c_role, false, color)));
-            rw = clamp_cols(rw + cache_w);
-        }
-    }
-
-    if lw + rw + 1 > w {
-        let avail_left = w - rw - 2;
-        if avail_left < 8 {
-            return p_style(tui::truncate(left_plain, w), "text", true, color);
-        }
-        let short_m = tui::truncate(mname, avail_left - 2);
-        left_plain = format!("◆ {}", short_m);
-        left_styled = format!("{}{}", p_style("◆ ", "accent", true, color), p_style(short_m, "text", true, color));
-        lw = clamp_cols(tui::width_of(left_plain));
-    }
-
-    let spare = w - lw - rw;
-    let mid = meter_fill_text(spare, pct, ctx_window > 0, color);
-    format!("{}{}{}", left_styled, mid, right_styled)
+pub fn status_band_text(model: String, effort: String, phase: String, elapsed_ms: i64, metrics: &Json, width: i64, color: bool) -> String {
+    let w = clamp_cols(width);
+    let left = identity(model,effort,phase,elapsed_ms,w,color);
+    let pct = clamp_pct(j::int(metrics,"ctx_tokens"),j::int(metrics,"ctx_window"));
+    let mut right = metric_row(metrics,pct,0,w,color);
+    let spare = w - tui::width_of(left.clone()) - tui::width_of(right.clone());
+    if spare > 0 { return format!("{}{}{}",left,meter_fill_text(spare,pct,true,color),right); }
+    if tui::width_of(right.clone()) > w { right = metric_row(metrics,pct,1,w,color); }
+    if tui::width_of(right.clone()) > w { right = metric_row(metrics,pct,2,w,color); }
+    let room = w - tui::width_of(right.clone());
+    if room < 0 { return left; }
+    let lead = if room >= 4 { meter_fill_text(room,pct,true,color) } else { "" };
+    format!("{}\n{}{}",left,lead,right)
 }
 
 // ---- 8. Slash command catalog, live menu & Tab completion ----
@@ -734,218 +728,217 @@ pub fn slash_menu_rows(buf: String, current_effort: String, hint: String, width:
 
 // ---- 9. Synchronized live bottom composer ----
 
-pub fn usage_metrics(cfg: &Json, root: &Json, ui: &Json) -> Json {
+// The transcript log contains semantic entries, never physical terminal rows.
+// Resize reflows it at the new width. The header and live UI are not entries.
+fn entry_rows(entry: &Json, cols: i64, color: bool) -> String {
+    let kind = j::text(entry,"kind");
+    let text = j::text(entry,"text");
+    if kind == "user" { return format!("{}\n",user_band_text(text,cols,color)); }
+    if kind == "note" { return format!("{}\n",note_text(text,j::text(entry,"tone"),cols,color)); }
+    if kind == "tool" {
+        return tool_burst_row(j::text(entry,"name"),text,j::truth(entry,"ok"),j::int(entry,"ms"),cols,color);
+    }
+    let mut out = String::new();
+    let mut fence = false;
+    let lines = text.lines();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let line = lines[i].clone();
+        let row = if tui::width_of(line.clone()) + 4 > cols {
+            tui::markdown_line(line.clone(),cols,fence,color)
+        } else { markdown_themed_line(line.clone(),cols,fence,color) };
+        out.push_str(row);
+        out.push_str("\n");
+        if tui::is_fence_line(line) { fence = !fence; }
+        i = i + 1;
+    }
+    out
+}
+
+fn terminal_height() -> i64 {
+    let h = std::term::rows();
+    if h < 1 || h > 4096 { 24 } else { h }
+}
+
+fn resized(cfg: &Json) -> bool {
+    j::int(cfg,"draw_cols") != tui::term_width() || j::int(cfg,"draw_rows") != terminal_height()
+}
+
+fn replay(cfg: &Json, cols: i64, height: i64) -> String {
+    // ED2 and even ED0 from home can push stale rows into tmux history.
+    let mut out = String::from("\x1b[3J");
+    let mut r: i64 = 1;
+    while r <= height {
+        out.push_str(format!("\x1b[{};1H\x1b[2K",r));
+        r = r + 1;
+    }
+    let color = tui::use_color();
+    out.push_str(format!("\x1b[1;1H{}\r\n\r\n",header_row(cols,color)));
+    let log = j::field(cfg,"display_log");
+    let mut i: usize = 0;
+    while i < log.len() {
+        let entry = j::item(&log,i);
+        out.push_str(entry_rows(&entry,cols,color).replace("\n","\r\n"));
+        out.push_str("\r\n");
+        i = i + 1;
+    }
+    out
+}
+
+// One layout for both idle and working frames. Always leave the cursor hidden
+// during erasure and while committing output, including between two frames.
+fn frame_start(cfg: &Json, cols: i64, height: i64) -> String {
+    let mut out = String::from("\x1b[?2026h\x1b[?25l");
+    let rows = j::int(cfg,"live_rows");
+    let up = j::int(cfg,"cursor_row");
+    if j::int(cfg,"draw_cols") != cols || j::int(cfg,"draw_rows") != height {
+        out.push_str(replay(cfg,cols,height));
+    } else if rows > 0 {
+        if up > 0 { out.push_str(format!("\x1b[{}A",up)); }
+        out.push_str("\r\x1b[2K");
+        let mut i: i64 = 1;
+        while i < rows { out.push_str("\x1b[B\x1b[2K"); i = i + 1; }
+        if rows > 1 { out.push_str(format!("\x1b[{}A",rows - 1)); }
+    }
+    cfg.set("draw_cols",j::num(cols));
+    cfg.set("draw_rows",j::num(height));
+    cfg.set("live_rows",j::num(0));
+    out
+}
+
+pub fn start_screen(cfg: &Json, reset: bool) {
+    cfg.set("display_log",j::arr());
+    cfg.set("ui",j::obj());
+    cfg.set("live_rows",j::num(0));
+    j::put(cfg,"phase","ready");
+    if reset { cfg.set("draw_cols",j::num(0)); return; }
+    let cols = tui::term_width();
+    cfg.set("draw_cols",j::num(cols));
+    cfg.set("draw_rows",j::num(terminal_height()));
+    std::io::eprint(format!("\x1b[?2026h\x1b[?25l{}\r\n\r\n\x1b[?2026l",header_row(cols,tui::use_color())));
+}
+
+fn commit(cfg: &Json, entry: Json) {
+    let cols = tui::term_width();
+    let mut frame = frame_start(cfg,cols,terminal_height());
+    let rows = entry_rows(&entry,cols,tui::use_color());
+    frame.push_str(rows.replace("\n","\r\n"));
+    frame.push_str("\r\n\x1b[?2026l");
+    std::io::eprint(frame);
+    let log = j::field(cfg,"display_log");
+    log.push(entry);
+    cfg.set("display_log",log);
+}
+
+pub fn render_assistant(cfg: &Json, text: String) {
+    let entry = j::obj();
+    j::put(&entry,"kind","assistant");
+    j::put(&entry,"text",text);
+    commit(cfg,entry);
+}
+
+fn usage_metrics(cfg: &Json) -> Json {
     let m = j::obj();
-    let msgs = j::field(root, "messages");
-    let st = store::stats(&msgs);
-    let mut ctx_tok = j::int(ui, "ctx_tokens");
-    let est = j::int(&st, "tokens");
-    if est > ctx_tok { ctx_tok = est; }
-    let mut win = j::int(cfg, "context");
-    if win <= 0 { win = config::default_context_window(j::text(cfg, "model")); }
-    let in_t = j::int(ui, "total_input");
-    let out_t = j::int(ui, "total_output");
-    let cr_t = j::int(ui, "total_cache_read");
-    let cw_t = j::int(ui, "total_cache_write");
-    let total_tok = in_t + out_t + cr_t + cw_t;
-    let cache_den = in_t + cr_t + cw_t;
-    let cache_pct = if cache_den > 0 { clamp_pct(cr_t, cache_den) } else { -1 };
-    m.set("ctx_tokens", j::num(ctx_tok));
-    m.set("ctx_window", j::num(win));
-    m.set("total_tokens", j::num(total_tok));
-    m.set("cache_pct", j::num(cache_pct));
+    let ui = j::field(cfg,"ui");
+    let mut win = j::int(&ui,"contextWindow");
+    if win <= 0 { win = j::int(cfg,"context"); }
+    let cr = j::int(&ui,"cacheRead");
+    let cw = j::int(&ui,"cacheWrite");
+    let prompt = j::int(&ui,"input") + cr + cw;
+    let mut total = prompt + j::int(&ui,"output");
+    if total == 0 { total = j::int(&ui,"occupancyFallback"); }
+    let cached = if cr + cw > 0 { clamp_pct(cr,prompt) } else { -1 };
+    m.set("ctx_tokens",j::num(j::int(&ui,"contextTokens")));
+    m.set("ctx_window",j::num(win));
+    m.set("total_tokens",j::num(total));
+    m.set("cache_pct",j::num(cached));
+    m.set("costUsd",j::field(&ui,"costUsd"));
     m
 }
 
-pub fn record_turn_usage(ui: &Json, usage: &Json) {
-    let in_t = j::int(usage, "input");
-    let out_t = j::int(usage, "output");
-    let cr_t = j::int(usage, "cacheRead");
-    let cw_t = j::int(usage, "cacheWrite");
-    ui.set("total_input", j::num(j::int(ui, "total_input") + in_t));
-    ui.set("total_output", j::num(j::int(ui, "total_output") + out_t));
-    ui.set("total_cache_read", j::num(j::int(ui, "total_cache_read") + cr_t));
-    ui.set("total_cache_write", j::num(j::int(ui, "total_cache_write") + cw_t));
-    let ctx = in_t + cr_t + cw_t;
-    if ctx > 0 { ui.set("ctx_tokens", j::num(ctx)); }
+pub fn set_context(cfg: &Json, tokens: i64) {
+    let ui = j::field(cfg,"ui");
+    ui.set("contextTokens",j::num(tokens));
+    cfg.set("ui",ui);
 }
 
-#[total]
-fn phys_rows_for(row_w: i64, cols: i64) -> i64
-    ensures { result >= 1 }
-{
-    if cols <= 0 || row_w <= 0 { return 1; }
-    if row_w > 100000 || cols > 100000 { return 1; }
-    let r = (row_w + cols - 1) / cols;
-    if r < 1 { 1 } else { r }
-}
-
-fn phys_rows_above(prev_widths: &Json, cursor_row: i64, cols: i64) -> i64 {
-    if !prev_widths.is_array() || cursor_row <= 0 { return 0; }
-    let mut total: i64 = 0;
-    let mut i: i64 = 0;
-    let n = prev_widths.len() as i64;
-    let lim = if cursor_row < n { cursor_row } else { n };
-    while i < lim && i < 200 {
-        let rw = j::item(prev_widths, i as usize).as_i64();
-        total = total + phys_rows_for(rw, cols);
-        i = i + 1;
-    }
-    total
-}
-
-fn render_composer_block(
-    cfg: &Json,
-    root: &Json,
-    ui: &Json,
-    buf: String,
-    cur: usize,
-    hint: String,
-    cols: i64,
-    layout: &Json,
-    full_clear: bool,
-    color: bool
-) {
-    let mut rows: Vec<String> = Vec::new();
-    let row_widths = j::arr();
-    let todos = j::field(root, "todos");
-    let tbox = todo_box_text(&todos, cols, color);
+fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
+    let color = tui::use_color();
+    let cols = tui::term_width();
+    let height = terminal_height();
+    let buf = j::text(st,"buf");
+    let cur = j::int(st,"cur") as usize;
+    let mut frame = frame_start(cfg,cols,height);
+    let metrics = usage_metrics(cfg);
+    let band = status_band_text(j::text(cfg,"model"),j::text(cfg,"effort"),j::text(cfg,"phase"),j::int(cfg,"elapsed"),&metrics,cols,color);
+    let band_count: i64 = if band.contains("\n") { 2 } else { 1 };
+    let mut above: i64 = 0;
+    let todos = j::field(cfg,"live_todos");
+    let tbox = todo_box_text(&todos,cols,color);
     if tbox != "" {
-        let tlines = tbox.split("\n");
-        let mut ti: usize = 0;
-        while ti < tlines.len() {
-            let line = tlines[ti].clone();
-            row_widths.push(j::num(tui::width_of(line.clone())));
-            rows.push(line);
-            ti = ti + 1;
+        let n = tbox.split("\n").len() as i64;
+        if n + band_count < height {
+            frame.push_str(tbox.replace("\n","\r\n"));
+            frame.push_str("\r\n");
+            above = n;
         }
     }
-
-    let metrics = usage_metrics(cfg, root, ui);
-    let band = status_band_text(
-        j::text(cfg, "model"),
-        j::text(cfg, "effort"),
-        "",
-        "accent",
-        0,
-        j::int(&metrics, "ctx_tokens"),
-        j::int(&metrics, "ctx_window"),
-        j::int(&metrics, "total_tokens"),
-        j::int(&metrics, "cache_pct"),
-        cols,
-        color
-    );
-    row_widths.push(j::num(tui::width_of(band.clone())));
-    rows.push(band);
-
-    let composer_row = rows.len() as i64;
-    let gutter_w: i64 = 4; // "╰─  "
-    let mut room = cols - gutter_w - 1;
-    if room < 4 { room = 4; }
-    let mut comp_line = p_style("╰─  ", "rule", false, color);
-    let mut cursor_col = gutter_w;
+    if band_count < height {
+        frame.push_str(band.replace("\n","\r\n"));
+        frame.push_str("\r\n");
+        above = above + band_count;
+    }
+    frame.push_str(p_style("╰─ ","accent",false,color));
+    let mut x: i64 = 3;
     if buf == "" {
-        comp_line.push_str(p_style("Message", "dim", false, color));
+        frame.push_str(p_style(" Message","dim",false,color));
     } else {
-        let before = tui::tail_fit(buf.slice(0, cur), room - 1);
-        let bw = tui::width_of(before.clone());
-        let after = tui::head_fit(buf.slice(cur, buf.len()), room - bw);
-        comp_line.push_str(p_style(format!("{}{}", before, after), "bright", false, color));
-        cursor_col = gutter_w + bw;
+        let before = tui::tail_fit(tui::sanitize(buf.slice(0,cur)),cols - 4);
+        x = x + tui::width_of(before.clone());
+        let after = tui::head_fit(tui::sanitize(buf.slice(cur,buf.len())),cols - x);
+        frame.push_str(p_style(format!("{}{}",before,after),"bright",false,color));
     }
-    row_widths.push(j::num(tui::width_of(comp_line.clone())));
-    rows.push(comp_line);
-
-    let suggs = slash_menu_rows(buf, j::text(cfg, "effort"), hint, cols, color);
-    let mut si: usize = 0;
-    while si < suggs.len() {
-        let line = suggs[si].clone();
-        row_widths.push(j::num(tui::width_of(line.clone())));
-        rows.push(line);
-        si = si + 1;
+    let suggestions = slash_menu_rows(buf,j::text(cfg,"effort"),hint,cols,color);
+    let mut below: i64 = 0;
+    while below < (suggestions.len() as i64) && above + below + 1 < height {
+        frame.push_str(format!("\r\n{}",suggestions[below as usize]));
+        below = below + 1;
     }
-
-    let mut frame = String::new();
-    frame.push_str("\x1b[?2026h");
-    if full_clear {
-        frame.push_str("\x1b[2J\x1b[H");
-        frame.push_str(header_row(cols, color));
-        frame.push_str("\r\n\r\n");
-    } else {
-        let prev_cursor_row = j::int(layout, "cursor_row");
-        let prev_widths = j::field(layout, "widths");
-        let up = if prev_widths.is_array() && prev_widths.len() > 0 {
-            phys_rows_above(&prev_widths, prev_cursor_row, cols)
-        } else {
-            prev_cursor_row
-        };
-        if up > 0 { frame.push_str(format!("\x1b[{}A", up)); }
-        frame.push_str("\r\x1b[J");
-    }
-    let mut ri: usize = 0;
-    while ri < rows.len() {
-        if ri > 0 { frame.push_str("\r\n"); }
-        frame.push_str(rows[ri].clone());
-        ri = ri + 1;
-    }
-    let below = (rows.len() as i64) - 1 - composer_row;
-    if below > 0 { frame.push_str(format!("\x1b[{}A", below)); }
-    frame.push_str("\r");
-    if cursor_col > 0 { frame.push_str(format!("\x1b[{}C", cursor_col)); }
-    frame.push_str("\x1b[?2026l");
+    if below > 0 { frame.push_str(format!("\x1b[{}A",below)); }
+    frame.push_str(format!("\r\x1b[{}C\x1b[?25h\x1b[?2026l",x));
     std::io::eprint(frame);
-
-    layout.set("cursor_row", j::num(composer_row));
-    layout.set("total_rows", j::num(rows.len() as i64));
-    layout.set("widths", row_widths);
-}
-
-fn erase_composer_block(layout: &Json, cols: i64) {
-    let prev_cursor_row = j::int(layout, "cursor_row");
-    let prev_widths = j::field(layout, "widths");
-    let up = if prev_widths.is_array() && prev_widths.len() > 0 {
-        phys_rows_above(&prev_widths, prev_cursor_row, cols)
-    } else {
-        prev_cursor_row
-    };
-    let mut seq = String::new();
-    seq.push_str("\x1b[?2026h");
-    if up > 0 { seq.push_str(format!("\x1b[{}A", up)); }
-    seq.push_str("\r\x1b[J\x1b[?2026l");
-    std::io::eprint(seq);
-}
-
-pub fn render_working_banner(cfg: &Json, root: &Json, ui: &Json, status: String, elapsed_ms: i64) {
-    if !j::truth(cfg, "tui") { return; }
-    let cols = tui::term_width();
-    let color = tui::use_color();
-    let metrics = usage_metrics(cfg, root, ui);
-    let band = status_band_text(
-        j::text(cfg, "model"),
-        j::text(cfg, "effort"),
-        status,
-        "accent",
-        elapsed_ms,
-        j::int(&metrics, "ctx_tokens"),
-        j::int(&metrics, "ctx_window"),
-        j::int(&metrics, "total_tokens"),
-        j::int(&metrics, "cache_pct"),
-        cols,
-        color
-    );
-    std::io::flush();
-    std::io::eprint(format!("\r{}\x1b[K", band));
+    cfg.set("cursor_row",j::num(above));
+    cfg.set("live_rows",j::num(above + below + 1));
 }
 
 pub fn clear_working_banner(cfg: &Json) {
-    if !j::truth(cfg, "tui") { return; }
-    std::io::eprint("\r\x1b[K");
+    if !j::truth(cfg,"tui") || j::int(cfg,"live_rows") == 0 { return; }
+    let frame = frame_start(cfg,tui::term_width(),terminal_height());
+    std::io::eprint(format!("{}\x1b[?2026l",frame));
+}
+
+fn elapsed(cfg: &Json) -> i64 { std::time::monotonic_ns() / 1000000 - j::int(cfg,"started") }
+
+pub fn set_phase(cfg: &Json, name: String) {
+    if !j::truth(cfg,"tui") || j::text(cfg,"phase") == name { return; }
+    j::put(cfg,"phase",name);
+    cfg.set("dirty",j::flag(true));
+    poll_steering(cfg);
+}
+
+pub fn working(cfg: &Json, root: &Json, status: String) {
+    if !j::truth(cfg,"tui") { return; }
+    cfg.set("live_todos",j::field(root,"todos"));
+    j::put(cfg,"phase",status);
+    cfg.set("dirty",j::flag(true));
+    poll_steering(cfg);
 }
 
 // ---- Mid-turn steering queue (never skip messages typed while Gauss is working) ----
 
 pub fn begin_turn_steering(cfg: &Json) {
     if !j::truth(cfg, "tui") || !tui::is_interactive() { return; }
+    cfg.set("started",j::num(std::time::monotonic_ns() / 1000000));
     let steer = j::obj();
     steer.set("buf", j::strval(""));
     steer.set("cur", j::num(0));
@@ -981,19 +974,45 @@ pub fn poll_steering(cfg: &Json) {
                 let q = j::field(&steer, "queue");
                 q.push(j::strval(msg.clone()));
                 steer.set("queue", q);
-                clear_working_banner(cfg);
-                std::io::eprintln(note_text(format!("Steering queued: {}", msg), "accent", tui::term_width(), tui::use_color()));
+                render_note(cfg,format!("Steering queued: {}",msg),"accent");
             }
         } else if done == 2 {
             steer.set("buf", j::strval(""));
             steer.set("cur", j::num(0));
             steer.set("done", j::num(0));
             steer.set("cancel", j::flag(true));
-            clear_working_banner(cfg);
-            std::io::eprintln(note_text("Interrupt requested — stopping after current step.", "warning", tui::term_width(), tui::use_color()));
+            render_note(cfg,"Interrupt requested — stopping after current step.","warning");
         } else if done == 3 {
             steer.set("done", j::num(0));
         }
+    }
+    if j::text(&steer, "carry") == "\x1b" {
+        let more = std::term::read_key(25);
+        if more.len() > 0 {
+            reads = reads + 1;
+            tui::editor_feed(&steer, &empty_hist, more);
+            if j::int(&steer, "done") == 2 {
+                steer.set("buf", j::strval(""));
+                steer.set("cur", j::num(0));
+                steer.set("done", j::num(0));
+                steer.set("cancel", j::flag(true));
+                render_note(cfg,"Interrupt requested — stopping after current step.","warning");
+            }
+        } else {
+            steer.set("carry", j::strval(""));
+            steer.set("buf", j::strval(""));
+            steer.set("cur", j::num(0));
+            steer.set("done", j::num(0));
+            steer.set("cancel", j::flag(true));
+            reads = reads + 1;
+            render_note(cfg,"Interrupt requested — stopping after current step.","warning");
+        }
+    }
+    let now = elapsed(cfg);
+    if reads > 0 || j::truth(cfg,"dirty") || j::int(cfg,"elapsed") / 1000 != now / 1000 || resized(cfg) {
+        cfg.set("elapsed",j::num(now));
+        cfg.set("dirty",j::flag(false));
+        render_composer_block(cfg,&steer,"");
     }
     cfg.set("steer", steer);
 }
@@ -1026,6 +1045,13 @@ pub fn steer_cancelled(cfg: &Json) -> bool {
 pub fn end_turn_steering(cfg: &Json) {
     if !cfg.has("steer") { return; }
     let steer = j::field(cfg, "steer");
+    clear_working_banner(cfg);
+    let mut final_phase = "complete";
+    if j::truth(&steer,"cancel") || j::truth(cfg,"turn_limit") { final_phase = "stopped"; }
+    if j::text(cfg,"phase") == "error" { final_phase = "error"; }
+    j::put(cfg,"phase",final_phase);
+    cfg.set("turn_limit",j::flag(false));
+    cfg.set("elapsed",j::num(elapsed(cfg)));
     let leftover = j::text(&steer, "buf");
     if leftover != "" {
         j::put(cfg, "pending_draft", leftover);
@@ -1039,7 +1065,7 @@ pub fn end_turn_steering(cfg: &Json) {
 
 /// Interactive raw-mode bottom composer matching Node Gauss.
 /// Returns Some(line) on Enter, Some("") if cancelled, None on EOF / double Ctrl-C.
-pub fn prompt_composer(cfg: &Json, root: &Json, ui: &Json, history: &Json) -> Option<String> {
+pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String> {
     if !std::io::is_tty() { return std::io::read_line(); }
     if !tui::is_interactive() { return std::io::read_line(); }
     if !j::truth(cfg, "session_raw") && !std::term::raw_enter() {
@@ -1052,36 +1078,20 @@ pub fn prompt_composer(cfg: &Json, root: &Json, ui: &Json, history: &Json) -> Op
         st.set("cur", j::num(carried_draft.len() as i64));
         j::put(cfg, "pending_draft", "");
     }
-    let color = tui::use_color();
-    let mut cols = tui::term_width();
     let mut hint = String::new();
     let mut ctrlc_empty: i64 = 0;
-    let layout = j::obj();
-
-    std::io::flush();
-    render_composer_block(
-        cfg, root, ui,
-        j::text(&st, "buf"), j::int(&st, "cur") as usize,
-        hint.clone(), cols, &layout, false, color
-    );
+    cfg.set("live_todos",j::field(root,"todos"));
+    render_composer_block(cfg,&st,hint.clone());
     let mut idle: i64 = 0;
 
     while j::int(&st, "done") == 0 {
         let began = std::time::monotonic_ns();
         let key = std::term::read_key(100);
         if key.len() == 0 {
+            if j::text(&st, "carry") == "\x1b" { st.set("carry", j::strval("")); }
             if std::time::monotonic_ns() - began < 20000000 { idle = idle + 1; } else { idle = 0; }
             if idle >= 25 { st.set("done", j::num(3)); }
-            let now = tui::term_width();
-            if now != cols {
-                cols = now;
-                let idle_empty = j::field(root, "messages").len() == 0;
-                render_composer_block(
-                    cfg, root, ui,
-                    j::text(&st, "buf"), j::int(&st, "cur") as usize,
-                    hint.clone(), cols, &layout, idle_empty, color
-                );
-            }
+            if resized(cfg) { render_composer_block(cfg,&st,hint.clone()); }
         } else {
             idle = 0;
             let kb = key.as_bytes();
@@ -1092,10 +1102,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, ui: &Json, history: &Json) -> Op
                     break;
                 }
                 hint = "press Ctrl+C again or /quit to exit";
-                render_composer_block(
-                    cfg, root, ui,
-                    "", 0, hint.clone(), cols, &layout, false, color
-                );
+                render_composer_block(cfg,&st,hint.clone());
                 continue;
             }
             ctrlc_empty = 0;
@@ -1124,20 +1131,18 @@ pub fn prompt_composer(cfg: &Json, root: &Json, ui: &Json, history: &Json) -> Op
                 st.set("cur", j::num(0));
             }
             if j::int(&st, "done") == 0 {
-                render_composer_block(
-                    cfg, root, ui,
-                    j::text(&st, "buf"), j::int(&st, "cur") as usize,
-                    hint.clone(), cols, &layout, false, color
-                );
+                render_composer_block(cfg,&st,hint.clone());
             }
         }
     }
 
-    erase_composer_block(&layout, cols);
+    clear_working_banner(cfg);
     if !j::truth(cfg, "session_raw") { std::term::raw_exit(); }
     let done = j::int(&st, "done");
     if done == 3 { return None; }
-    Some(j::text(&st, "buf"))
+    let line = j::text(&st,"buf");
+    if line.trim() != "" { history.push(j::strval(line.clone())); }
+    Some(line)
 }
 
 // ---- 10. Interactive slash command handlers ----
@@ -1177,7 +1182,7 @@ fn copy_to_clipboard(text: String) -> bool {
 }
 
 /// Returns: 0 = normal prompt (not slash), 1 = handled slash command, 2 = quit.
-pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64 {
+pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
     let line = raw_line.trim();
     if !line.starts_with("/") { return 0; }
     let mut cmd = line.clone();
@@ -1206,7 +1211,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
             i = i + 1;
         }
         msg.push_str("\nKeys: Tab complete · ↑/↓ history · Ctrl-C clear/exit · Ctrl-D exit");
-        render_note(msg, "muted");
+        render_note(cfg, msg, "muted");
         return 1;
     }
 
@@ -1214,9 +1219,11 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
         root.set("messages", j::arr());
         root.set("todos", j::arr());
         root.set("turn", j::num(0));
-        ui.set("ctx_tokens", j::num(0));
+        root.set("sessionUsage",j::obj());
+        root.set("usage",j::obj());
+        start_screen(cfg,true);
         store::save(j::text(cfg, "session"), root);
-        render_note("Conversation cleared.", "muted");
+        render_note(cfg, "Conversation cleared.", "muted");
         return 1;
     }
 
@@ -1229,14 +1236,10 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
         root.set("messages", j::arr());
         root.set("todos", j::arr());
         root.set("turn", j::num(0));
-        ui.set("ctx_tokens", j::num(0));
-        ui.set("total_input", j::num(0));
-        ui.set("total_output", j::num(0));
-        ui.set("total_cache_read", j::num(0));
-        ui.set("total_cache_write", j::num(0));
-        std::io::eprintln("");
-        render_header();
-        render_note("Started a new session.", "muted");
+        root.set("sessionUsage",j::obj());
+        root.set("usage",j::obj());
+        start_screen(cfg,true);
+        render_note(cfg, "Started a new session.", "muted");
         return 1;
     }
 
@@ -1244,7 +1247,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
         if arg == "" {
             let ids = config::list_session_ids(10);
             if ids.len() == 0 {
-                render_note("No saved sessions found.", "muted");
+                render_note(cfg, "No saved sessions found.", "muted");
                 return 1;
             }
             let mut list = String::new();
@@ -1254,12 +1257,12 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
                 list.push_str(format!("\n  {}", ids[i]));
                 i = i + 1;
             }
-            render_note(list, "muted");
+            render_note(cfg, list, "muted");
             return 1;
         }
         let target = config::resolve_session_path(arg.clone());
         if target == "" {
-            render_note(format!("Session not found: {}", arg), "warning");
+            render_note(cfg, format!("Session not found: {}", arg), "warning");
             return 1;
         }
         let loaded = store::load(target.clone());
@@ -1269,8 +1272,12 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
         root.set("todos", j::field(&loaded, "todos"));
         root.set("turn", j::num(j::int(&loaded, "turn")));
         let st = store::stats(&j::field(root, "messages"));
-        ui.set("ctx_tokens", j::num(j::int(&st, "tokens")));
-        render_note(format!("Resumed {} ({} messages, ~{} tok).", arg, j::int(&st, "messages"), fmt_tokens(j::int(&st, "tokens"))), "accent");
+        start_screen(cfg,true);
+        root.set("usage",j::field(&loaded,"usage"));
+        root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
+        if root.get("sessionUsage").is_object() { cfg.set("ui",j::field(root,"sessionUsage")); }
+        else { set_context(cfg,j::int(&st,"tokens")); }
+        render_note(cfg, format!("Resumed {} ({} messages, ~{} tok).", arg, j::int(&st, "messages"), fmt_tokens(j::int(&st, "tokens"))), "accent");
         return 1;
     }
 
@@ -1282,7 +1289,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
             } else {
                 format!("{} / {}", j::text(cfg, "provider"), j::text(cfg, "model"))
             };
-            render_note(format!("Current route: {}\nSwitch with: /model [<provider>] <model> [effort]", route), "muted");
+            render_note(cfg, format!("Current route: {}\nSwitch with: /model [<provider>] <model> [effort]", route), "muted");
             return 1;
         }
         let parts = arg.split(" ");
@@ -1310,28 +1317,31 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
         if j::env("GAUSS_CONTEXT_WINDOW") == "" {
             cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
         }
-        render_note(format!("Switched to {} / {}{}", j::text(cfg, "provider"), j::text(cfg, "model"), if j::text(cfg, "effort") != "" { format!(" · {}", j::text(cfg, "effort")) } else { String::new() }), "accent");
+        let ui = j::field(cfg,"ui");
+        ui.set("contextWindow",j::num(0));
+        cfg.set("ui",ui);
+        render_note(cfg, format!("Switched to {} / {}{}", j::text(cfg, "provider"), j::text(cfg, "model"), if j::text(cfg, "effort") != "" { format!(" · {}", j::text(cfg, "effort")) } else { String::new() }), "accent");
         return 1;
     }
 
     if low == "/thinking" || low == "/effort" {
         if arg == "" {
             let cur = j::text(cfg, "effort");
-            render_note(format!("Thinking effort: {} (options: off, minimal, low, medium, high, xhigh, max)", if cur == "" { "default" } else { cur }), "muted");
+            render_note(cfg, format!("Thinking effort: {} (options: off, minimal, low, medium, high, xhigh, max)", if cur == "" { "default" } else { cur }), "muted");
             return 1;
         }
         let lvl = arg.to_lower();
         if lvl == "off" || lvl == "minimal" || lvl == "low" || lvl == "medium" || lvl == "high" || lvl == "xhigh" || lvl == "max" {
             j::put(cfg, "effort", if lvl == "off" { "" } else { lvl.clone() });
-            render_note(format!("Thinking effort set to {}.", lvl), "accent");
+            render_note(cfg, format!("Thinking effort set to {}.", lvl), "accent");
         } else {
-            render_note(format!("Unknown effort '{}' (use off|minimal|low|medium|high|xhigh|max).", arg), "warning");
+            render_note(cfg, format!("Unknown effort '{}' (use off|minimal|low|medium|high|xhigh|max).", arg), "warning");
         }
         return 1;
     }
 
     if low == "/session" || low == "/context" {
-        let m = usage_metrics(cfg, root, ui);
+        let m = usage_metrics(cfg);
         let msgs = j::field(root, "messages");
         let st = store::stats(&msgs);
         let ctx_p = clamp_pct(j::int(&m, "ctx_tokens"), j::int(&m, "ctx_window"));
@@ -1352,7 +1362,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
             j::text(cfg, "cwd"),
             if j::text(cfg, "session") != "" { j::text(cfg, "session") } else { "(ephemeral)" }
         );
-        render_note(info, "muted");
+        render_note(cfg, info, "muted");
         return 1;
     }
 
@@ -1363,8 +1373,8 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
         root.set("messages", pruned.clone());
         store::save(j::text(cfg, "session"), root);
         let after = store::stats(&pruned);
-        ui.set("ctx_tokens", j::num(j::int(&after, "tokens")));
-        render_note(format!(
+        set_context(cfg,j::int(&after,"tokens"));
+        render_note(cfg, format!(
             "Compacted context: ~{} → ~{} tok ({} messages).",
             fmt_tokens(j::int(&before, "tokens")),
             fmt_tokens(j::int(&after, "tokens")),
@@ -1376,11 +1386,11 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
     if low == "/copy" {
         let reply = last_assistant_text(root);
         if reply == "" {
-            render_note("No assistant reply to copy yet.", "muted");
+            render_note(cfg, "No assistant reply to copy yet.", "muted");
         } else if copy_to_clipboard(reply) {
-            render_note("Copied last assistant reply to clipboard.", "success");
+            render_note(cfg, "Copied last assistant reply to clipboard.", "success");
         } else {
-            render_note("Clipboard copy failed (pbcopy/wl-copy/xclip not available).", "warning");
+            render_note(cfg, "Clipboard copy failed (pbcopy/wl-copy/xclip not available).", "warning");
         }
         return 1;
     }
@@ -1403,9 +1413,9 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
             i = i + 1;
         }
         if std::fs::write_atomic(dest.clone(), md).is_ok() {
-            render_note(format!("Exported conversation to {}", dest), "success");
+            render_note(cfg, format!("Exported conversation to {}", dest), "success");
         } else {
-            render_note(format!("Could not write {}", dest), "error");
+            render_note(cfg, format!("Could not write {}", dest), "error");
         }
         return 1;
     }
@@ -1415,7 +1425,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, ui: &Json, raw_line: String) -> i64
         return 1;
     }
 
-    render_note(format!("Unknown command '{}' — type /help for commands.", cmd), "warning");
+    render_note(cfg, format!("Unknown command '{}' — type /help for commands.", cmd), "warning");
     1
 }
 
@@ -1439,7 +1449,10 @@ fn chrome_header_and_user_band() {
 
 #[test]
 fn chrome_status_band_and_meter() {
-    let b = status_band_text("claude-sonnet-5-5", "high", "", "accent", 0, 30000, 1000000, 12300, 95, 100, false);
+    let m = j::parse_json("{\"ctx_tokens\":30000,\"ctx_window\":1000000,\"total_tokens\":12300,\"cache_pct\":95,\"costUsd\":2.712}");
+    let b = status_band_text("claude-sonnet-5-5", "high", "complete", 2000, &m, 100, false);
+    assert!(b.contains("✓ complete 2s"));
+    assert!(b.contains("$2.712"));
     assert!(b.starts_with("◆ claude-sonnet-5-5 · high"));
     assert!(b.contains("━"));
     assert!(b.contains("─"));
@@ -1448,8 +1461,11 @@ fn chrome_status_band_and_meter() {
     assert!(b.contains("95% cache"));
     assert_eq!(tui::width_of(b), 100);
 
-    let narrow = status_band_text("very-long-model-identifier-v9", "high", "Thinking", "accent", 4000, 50000, 200000, 0, -1, 36, false);
-    assert!(tui::width_of(narrow) <= 36);
+    let narrow = status_band_text("very-long-model-identifier-v9", "high", "thinking", 4000, &m, 36, false);
+    let rows = narrow.split("\n");
+    assert!(rows[0].contains("◆ thinking 4s"));
+    assert!(tui::width_of(rows[0].clone()) <= 36);
+    assert!(tui::width_of(rows[1].clone()) <= 36);
 }
 
 #[test]
@@ -1480,7 +1496,13 @@ fn chrome_token_and_elapsed_formatters() {
     assert_eq!(fmt_tokens(12345), "12.3k");
     assert_eq!(fmt_tokens(200000), "200k");
     assert_eq!(fmt_tokens(1000000), "1M");
-    assert_eq!(fmt_tokens(1250000), "1.3M");
+    assert_eq!(fmt_tokens(1250000), "1.25M");
+    assert_eq!(fmt_tokens(1048576), "1.05M");
+    assert_eq!(fmt_tokens(16200000), "16.2M");
+    assert_eq!(fmt_tokens(42700), "42.7k");
+    assert_eq!(fmt_tokens(7892), "7.89k");
+    assert_eq!(fmt_cost(2.7122), "$2.712");
+    assert_eq!(fmt_cost(0.0099), "$0.010");
     assert_eq!(fmt_elapsed_short(5000), "5s");
     assert_eq!(fmt_elapsed_short(65000), "1m 5s");
     assert_eq!(clamp_pct(30000, 1000000), 3);
