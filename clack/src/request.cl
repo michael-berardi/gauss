@@ -1,0 +1,207 @@
+fn ephemeral() -> Json { j::parse_json("{\"type\":\"ephemeral\"}") }
+
+fn schema(name: String, provider: String) -> Json {
+    let tool = j::obj();
+    j::put(&tool,"name",name.clone());
+    let mut params = j::obj();
+    if name == "bash" {
+        j::put(&tool,"description","Execute a Bash command in the workspace. Independent calls run in parallel. Timeout defaults to 120000 ms, capped at 170000 ms.");
+        params = j::parse_json("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}");
+    } else {
+        j::put(&tool,"description","Maintain the task list. Add with task; start or done with numeric id. List or clear all tasks.");
+        params = j::parse_json("{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"add\",\"start\",\"done\",\"list\",\"clear\"]},\"task\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"}},\"required\":[\"op\"]}");
+    }
+    if provider == "anthropic" {
+        tool.set("input_schema",params);
+        if name == "todo" { tool.set("cache_control",ephemeral()); }
+    } else {
+        tool.set("parameters",params);
+        if provider == "openai" { j::put(&tool,"type","function"); tool.set("strict",j::flag(false)); }
+        if provider == "openai-chat" {
+            let wrapper = j::parse_json("{\"type\":\"function\"}");
+            wrapper.set("function",tool);
+            return wrapper;
+        }
+    }
+    tool
+}
+
+fn tool_part(m: &Json, gem: bool) -> Json {
+    let p = j::obj();
+    let output = j::text(m,"content");
+    if gem {
+        let response = j::obj();
+        j::put(&response,"output",output);
+        let f = j::obj();
+        j::put(&f,"name",j::text(m,"name"));
+        f.set("response",response);
+        p.set("functionResponse",f);
+    } else {
+        j::put(&p,"type","tool_result");
+        j::put(&p,"tool_use_id",j::text(m,"tool_use_id"));
+        j::put(&p,"content",output);
+        p.set("is_error",j::flag(j::truth(m,"is_error")));
+    }
+    p
+}
+
+fn gem_part(b: &Json) -> Json {
+    let p = j::obj();
+    if j::text(b,"type") == "tool_use" {
+        let f = j::obj();
+        j::put(&f,"name",j::text(b,"name"));
+        f.set("args",j::field(b,"input"));
+        p.set("functionCall",f);
+    } else { j::put(&p,"text",j::text(b,"text")); }
+    if b.has("thoughtSignature") { p.set("thoughtSignature",j::field(b,"thoughtSignature")); }
+    p
+}
+
+// Anthropic and Gemini both require one user turn for parallel results.
+fn grouped(msgs: &Json, gem: bool) -> Json {
+    let out = j::arr();
+    let mut i: usize = 0;
+    while i < msgs.len() {
+        let m = j::item(msgs,i);
+        let mut role = j::text(&m,"role");
+        i = i + 1;
+        let parts = j::arr();
+        if role == "tool" {
+            role = "user";
+            parts.push(tool_part(&m,gem));
+            while i < msgs.len() {
+                let more = j::item(msgs,i);
+                if j::text(&more,"role") != "tool" { break; }
+                parts.push(tool_part(&more,gem));
+                i = i + 1;
+            }
+        } else if role != "system" {
+            let blocks = j::blocks(&m);
+            let mut n: usize = 0;
+            while n < blocks.len() {
+                let b = j::item(&blocks,n);
+                if gem { parts.push(gem_part(&b)); }
+                else { parts.push(b); }
+                n = n + 1;
+            }
+        }
+        if parts.len() > 0 {
+            if gem {
+                if role == "assistant" { role = "model"; }
+                let row = j::obj();
+                j::put(&row,"role",role);
+                row.set("parts",parts);
+                out.push(row);
+            } else { out.push(j::message(role,parts)); }
+        }
+    }
+    out
+}
+
+fn openai_call(b: &Json, chat: bool) -> Json {
+    let fun = j::obj();
+    j::put(&fun,"name",j::text(b,"name"));
+    let args = j::field(b,"input");
+    j::put(&fun,"arguments",j::dump(&args));
+    if chat {
+        let call = j::parse_json("{\"type\":\"function\"}");
+        j::put(&call,"id",j::text(b,"id"));
+        call.set("function",fun);
+        return call;
+    }
+    j::put(&fun,"type","function_call");
+    j::put(&fun,"call_id",j::text(b,"id"));
+    fun
+}
+
+fn openai_messages(msgs: &Json, chat: bool, system: String) -> Json {
+    let out = j::arr();
+    if chat { out.push(j::message("system",j::strval(system))); }
+    let mut i: usize = 0;
+    while i < msgs.len() {
+        let m = j::item(msgs,i);
+        i = i + 1;
+        let role = j::text(&m,"role");
+        if role == "tool" {
+            let row = j::obj();
+            if chat {
+                j::put(&row,"role","tool");
+                j::put(&row,"tool_call_id",j::text(&m,"tool_use_id"));
+                j::put(&row,"content",j::text(&m,"content"));
+            } else {
+                j::put(&row,"type","function_call_output");
+                j::put(&row,"call_id",j::text(&m,"tool_use_id"));
+                j::put(&row,"output",j::text(&m,"content"));
+            }
+            out.push(row);
+        } else if role != "system" {
+            let blocks = j::blocks(&m);
+            let text = j::plain(&blocks);
+            let row = j::message(role,j::strval(text.clone()));
+            if !chat && text != "" { out.push(row.clone()); }
+            let calls = j::arr();
+            let mut n: usize = 0;
+            while n < blocks.len() {
+                let b = j::item(&blocks,n);
+                if j::text(&b,"type") == "tool_use" {
+                    if chat { calls.push(openai_call(&b,true)); }
+                    else { out.push(openai_call(&b,false)); }
+                }
+                n = n + 1;
+            }
+            if chat {
+                if calls.len() > 0 { row.set("tool_calls",calls); }
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
+pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
+    let provider = j::text(cfg,"provider");
+    let mut system = format!("You are Gauss, a coding agent. Use bash to inspect, edit and verify in {}. Complete open todos before finishing.",j::text(cfg,"cwd"));
+    let mut i: usize = 0;
+    while i < msgs.len() {
+        let m = j::item(msgs,i);
+        if j::text(&m,"role") == "system" {
+            let blocks = j::blocks(&m);
+            system.push_str(format!("\n{}",j::plain(&blocks)));
+        }
+        i = i + 1;
+    }
+    let body = j::obj();
+    let tools = j::arr();
+    tools.push(schema("bash",provider.clone()));
+    tools.push(schema("todo",provider.clone()));
+    if provider == "gemini" {
+        let instr = j::obj();
+        let part = j::obj();
+        j::put(&part,"text",system);
+        instr.set("parts",j::single(part));
+        body.set("systemInstruction",instr);
+        body.set("contents",grouped(msgs,true));
+        let decl = j::obj();
+        decl.set("functionDeclarations",tools);
+        body.set("tools",j::single(decl));
+        return body;
+    }
+    body.set("tools",tools);
+    j::put(&body,"model",j::text(cfg,"model"));
+    body.set("stream",j::flag(stream));
+    if provider == "anthropic" {
+        let header = j::block(system);
+        header.set("cache_control",ephemeral());
+        body.set("system",j::single(header));
+        body.set("max_tokens",j::num(4096));
+        body.set("messages",grouped(msgs,false));
+    } else if provider == "openai-chat" {
+        if stream { body.set("stream_options",j::parse_json("{\"include_usage\":true}")); }
+        body.set("messages",openai_messages(msgs,true,system));
+    } else {
+        j::put(&body,"instructions",system);
+        body.set("input",openai_messages(msgs,false,""));
+        body.set("store",j::flag(false));
+    }
+    body
+}

@@ -1,0 +1,212 @@
+"""Real native requests against local SSE fixtures; never contact provider APIs."""
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+
+BIN = Path('clack/build/gauss-clack').resolve()
+
+
+def anthropic(*blocks):
+    events = [dict(type='message_start', message=dict(usage=dict(
+        input_tokens=9, cache_read_input_tokens=3, cache_creation_input_tokens=2)))]
+    for i, b in enumerate(blocks):
+        if isinstance(b, str):
+            start = dict(type='text', text='')
+            kind, key, value = 'text_delta', 'text', b
+        else:
+            name, args = b
+            start = dict(type='tool_use', name=name, id=f'tool-{i}', input={})
+            kind, key, value = 'input_json_delta', 'partial_json', json.dumps(args)
+        events.append(dict(type='content_block_start', index=i, content_block=start))
+        for piece in (value[:4], value[4:]):
+            events.append(dict(type='content_block_delta', index=i, delta={'type': kind, key: piece}))
+        events.append(dict(type='content_block_stop', index=i))
+    return events + [dict(type='message_delta', usage=dict(output_tokens=4)), dict(type='message_stop')]
+
+
+class Server(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.requests.append((self.path, self.headers, body))
+        if not self.server.fixtures:
+            self.send_error(500, 'unexpected request')
+            return
+        chunks = self.server.fixtures.pop(0)
+        if isinstance(chunks, int):
+            self.send_error(chunks)
+            return
+        self.send_response(200)
+        if isinstance(chunks, dict):
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(chunks).encode())
+            return
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        for item in chunks:
+            if isinstance(item, dict):
+                if 'type' in item:
+                    self.wfile.write(('event: ' + item['type'] + '\n').encode())
+                item = json.dumps(item)
+            self.wfile.write(('data: ' + item + '\n\n').encode())
+            self.wfile.flush()
+
+
+def invoke(*args, stdin='', ok=True):
+    p = subprocess.run([str(BIN), *args], input=stdin, capture_output=True, text=True, timeout=10)
+    assert (p.returncode == 0) == ok, (args, p.returncode, p.stdout, p.stderr)
+    return p.stdout if ok else p.stderr
+
+
+def run(provider, *fixtures, flags=(), stdin='', ok=True):
+    server.requests = []
+    server.fixtures = list(fixtures)
+    url = f'http://127.0.0.1:{server.server_port}'
+    start = time.perf_counter()
+    out = invoke('--provider', provider, '--base-url', url, '--model', 'mock', '--api-key', 'local',
+                 '--cwd', str(work), *([] if stdin else ['-p', 'hello']), *flags, stdin=stdin, ok=ok)
+    elapsed = time.perf_counter() - start
+    assert not server.fixtures, (server.fixtures, out)
+    return out, [r[2] for r in server.requests], elapsed
+
+
+def test_parallel():
+    calls = [('bash', {'command': f'sleep 0.15 && echo {i}'}) for i in (1, 2, 3)]
+    out, bodies, elapsed = run('anthropic', anthropic(*calls), anthropic('Finished!'),
+                               flags=['--max-parallel', '3', '--session', str(work/'parallel.json')])
+    assert elapsed < .450, elapsed
+    assert out == 'Finished!\n', out
+    assert server.requests[0][0] == '/v1/messages'
+    assert server.requests[0][1]['x-api-key'] == 'local'
+    assert bodies[0]['system'][0]['cache_control']['type'] == 'ephemeral'
+    assert [t['name'] for t in bodies[0]['tools']] == ['bash', 'todo']
+    results = bodies[1]['messages'][-1]['content']
+    assert [r['tool_use_id'] for r in results] == ['tool-0', 'tool-1', 'tool-2']
+    assert [r['content'].splitlines()[0] for r in results] == ['1','2','3'], results
+    usage = json.loads((work/'parallel.json').read_text())['usage']
+    assert usage == dict(input=18,output=8,cacheRead=6,cacheWrite=4), usage
+    print(f'PASS Anthropic SSE + 3 parallel Bash calls, {elapsed*1000:.1f} ms (<450 ms)')
+
+
+def test_todos_and_store():
+    path = work/'session'/'transcript.json'
+    out, bodies, _ = run('anthropic',
+        anthropic(('todo',dict(op='add',task='verify')),('todo',dict(op='start',id=1))),
+        anthropic('premature'),
+        anthropic(('bash',dict(command="printf '%020000d' 9; echo $BASH_VERSION; pwd")),('todo',dict(op='done',id=1))),
+        anthropic('done!'), flags=['--session',str(path),'--json'])
+    assert json.loads(out)['text'] == 'done!', out
+    assert 'open todos' in bodies[2]['messages'][-1]['content'][0]['text']
+    root = json.loads(path.read_text())
+    assert root['todos'][0]['status'] == 'done'
+    assert root['messages'][3]['content'].find('in_progress') >= 0
+    tool = root['messages'][-3]
+    assert tool['out_path'] in tool['content'] and len(tool['content']) < 16384
+    raw = Path(tool['out_path']).read_text()
+    assert len(raw) > 20000 and str(work.resolve()) in raw and raw[20000] != '\n'
+    before = json.loads(invoke('ctx','stat',str(path)))
+    after = json.loads(invoke('ctx','prune',str(path)))
+    assert before['tool_output_bytes'] > 16000 and after['tool_output_bytes'] < 1024
+    compact = json.loads(invoke('ctx','compact',str(path)))
+    assert compact['messages'] < after['messages'] and compact['tokens'] < after['tokens']
+    roles = [m['role'] for m in json.loads(path.read_text())['messages']]
+    assert roles == ['user','assistant','tool','tool','assistant'], roles
+    print('PASS todo + finish guard + saved output + ctx stat/prune/compact')
+
+
+def test_openai():
+    delta = lambda **kv: dict(choices=[dict(delta=kv)])
+    out, bodies, _ = run('openai-chat', [
+        delta(tool_calls=[dict(index=0,id='c1',function=dict(name='bash',arguments='{"comm'))]),
+        delta(tool_calls=[dict(index=0,function=dict(arguments='and":"echo chat"}'))]), '[DONE]'],
+        [delta(content='Hello'),delta(content=' world'),dict(choices=[],usage=dict(prompt_tokens=17,completion_tokens=8)),'[DONE]'],
+        flags=['--no-persist','--json'])
+    assert server.requests[0][0] == '/chat/completions'
+    assert server.requests[0][1]['Authorization'] == 'Bearer local'
+    assert json.loads(out)['text'] == 'Hello world' and json.loads(out)['usage']['input'] == 17
+    msg = bodies[1]['messages'][-1]
+    assert msg['tool_call_id'] == 'c1' and msg['content'].startswith('chat\n'), msg
+    item = dict(type='function_call',call_id='callme',name='bash',arguments='')
+    done = dict(type='response.completed',response=dict(usage=dict(input_tokens=6,output_tokens=3)))
+    out, bodies, _ = run('openai', [dict(type='response.output_item.added',output_index=0,item=item),
+        dict(type='response.function_call_arguments.delta',output_index=0,delta='{"command":"echo response"}'),done],
+        [dict(type='response.output_text.delta',delta='responded'),done],flags=['--no-persist','--json'])
+    assert server.requests[0][0] == '/responses'
+    assert json.loads(out)['text'] == 'responded' and json.loads(out)['usage']['output'] == 6
+    result = bodies[1]['input'][-1]
+    assert result['call_id'] == 'callme' and result['output'].startswith('response\n'),result
+    print('PASS OpenAI Chat Completions + Responses SSE tool round trips')
+
+
+def test_gemini():
+    chunk = lambda part: dict(candidates=[dict(content=dict(parts=[part]))],usageMetadata=dict(promptTokenCount=5,candidatesTokenCount=3))
+    out, bodies, _ = run('gemini', [chunk(dict(functionCall=dict(name='bash',args=dict(command='echo gem')),thoughtSignature='sig'))],
+                          [chunk(dict(text='gemini!'))], flags=['--json','--no-persist'])
+    assert server.requests[0][0] == '/models/mock:streamGenerateContent?alt=sse'
+    assert server.requests[0][1]['x-goog-api-key'] == 'local'
+    assert json.loads(out)['text'] == 'gemini!' and json.loads(out)['usage']['input'] == 10
+    assert bodies[1]['contents'][-2]['parts'][0]['thoughtSignature'] == 'sig'
+    assert bodies[1]['contents'][-1]['parts'][0]['functionResponse']['response']['output'].startswith('gem\n')
+    print('PASS Gemini SSE functionCall round trip')
+
+
+def test_misc():
+    for status in (429,503):
+        err, _, _ = run('anthropic',status,flags=['--no-persist'],ok=False)
+        assert f'HTTP {status}' in err,err
+    out, bodies, _ = run('anthropic',anthropic('first'),anthropic('second'),flags=['--no-persist'],stdin='one\ntwo\n/exit\n')
+    assert out == 'first\nsecond\n' and len(bodies[1]['messages']) == 3, (out,bodies)
+    out, bodies, _ = run('anthropic',anthropic(('bash',dict(command='sleep 1',timeout_ms=30))),anthropic('timeout'),flags=['--no-persist'])
+    result = bodies[1]['messages'][-1]['content'][0]
+    assert result['is_error'] and 'timeout' in result['content'],result
+    body = dict(content=[dict(type='text',text='non-streaming')])
+    out, bodies, _ = run('anthropic',body,body,flags=['--no-persist'])
+    assert out == 'non-streaming\n' and not bodies[-1]['stream']
+    print('PASS HTTP errors, interactive stdin, timeout, JSON fallback')
+
+
+def test_limits_and_resume():
+    path = work/'resume.json'
+    flags = ['--json','--session',str(path),'--max-turns','1']
+    out, _, _ = run('anthropic', anthropic(('todo',dict(op='add',task='pending'))), flags=flags)
+    assert json.loads(out)['stopReason'] == 'max_turns'
+    out, bodies, _ = run('anthropic', anthropic('last turn'), flags=flags)
+    assert len(bodies[0]['messages']) == 4 and json.loads(out)['text'] == 'last turn'
+    assert json.loads(path.read_text())['todos'][0]['status'] == 'pending'
+    os.environ['GAUSS_TRANSCRIPT'] = str(path)
+    try:
+        assert json.loads(invoke('ctx','stat'))['messages'] == 5
+        before = path.read_bytes()
+        run('anthropic',anthropic('isolated'),flags=['--no-persist'])
+        assert path.read_bytes() == before
+    finally:
+        del os.environ['GAUSS_TRANSCRIPT']
+    marker = work/'must-not-run'
+    partial = anthropic(('bash',dict(command='touch must-not-run')))[:-1]
+    err, _, _ = run('anthropic',partial,flags=['--no-persist'],ok=False)
+    assert 'incomplete' in err and not marker.exists(), err
+    print('PASS turn limit, resume, no-persist isolation, incomplete stream rejection')
+
+
+if __name__ == '__main__':
+    os.environ.pop('GAUSS_TRANSCRIPT',None)
+    with tempfile.TemporaryDirectory(dir='clack/build') as tmp, ThreadingHTTPServer(('127.0.0.1',0), Server) as server:
+        work = Path(tmp).resolve()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            test_parallel()
+            test_todos_and_store()
+            test_openai()
+            test_gemini()
+            test_misc()
+            test_limits_and_resume()
+        finally:
+            server.shutdown()
