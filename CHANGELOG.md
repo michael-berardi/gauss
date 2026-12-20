@@ -2,6 +2,14 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.1] - 2026-12-20
+
+### Fixed
+- **Fresh sessions never hijack inherited `GAUSS_TRANSCRIPT` (`clack/src/main.cl`)**: `defaults()` no longer auto-resumes an inherited `$GAUSS_TRANSCRIPT` from parent shells/tmux sessions; `GAUSS_TRANSCRIPT` is now used only by `gauss ctx` when no path argument is supplied.
+- **Zero-duplication terminal resize & collapsed completed TODOs (`clack/src/tui_chrome.cl`)**: tracks exact rendered physical row widths across live terminal resizes (`100 -> 66 -> 52` cols) so shrinking panes never leave orphaned TODO box fragments, cleanly reflows idle turn-0 screens on resize, and collapses all-done TODO plans (`done == total`) to a compact 1-line summary.
+- **Mid-turn steering queue (`clack/src/tui_chrome.cl`, `clack/src/agent.cl`, `clack/src/stream.cl`, `clack/src/main.cl`)**: keeps raw mode across the interactive session (eliminating `TCSAFLUSH` input drops between turns), non-blockingly captures steering messages typed while Gauss is streaming or running tools, displays `◇ Steering queued: …`, injects them into the active turn before the next model step or `end_turn`, and preserves half-typed drafts.
+- **UltraTerm UI Mode JSONL transcript (`clack/src/ui_transcript.cl`)**: publishes chained `ultraterm.transcript/1` JSONL rows when `ULTRATERM_UI_TRANSCRIPT_FILE` + `ULTRATERM_UI_SESSION_ID` are set, and scrubs UI env vars so child `bash` tools never inherit them. `196 proved / 0 unproved` contracts.
+
 ## [2.1.0] - 2026-12-20
 
 Full visual TUI & CLI parity for the native Clack Gauss binary.

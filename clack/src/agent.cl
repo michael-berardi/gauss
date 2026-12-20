@@ -1,4 +1,5 @@
 pub fn fail(msg: String) {
+    tui_chrome::end_turn_steering(&j::obj());
     std::io::eprintln(format!("gauss: {}",msg));
     std::process::exit(1);
 }
@@ -23,10 +24,29 @@ fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
     }
 }
 
+fn inject_steering(cfg: &Json, fitted: &Json) -> bool {
+    let queued = tui_chrome::pop_steering(cfg);
+    if queued.len() == 0 { return false; }
+    let mut i: usize = 0;
+    while i < queued.len() {
+        let text = queued[i].clone();
+        if j::truth(cfg,"tui") {
+            tui_chrome::clear_working_banner(cfg);
+            tui_chrome::render_user_band(text.clone());
+        }
+        ui_transcript::emit_user(cfg,text.clone());
+        fitted.push(j::message("user",j::single(j::block(text))));
+        i = i + 1;
+    }
+    true
+}
+
 pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     let path = j::text(cfg,"session");
     let mut msgs = j::field(root,"messages");
-    msgs.push(j::message("user",j::single(j::block(prompt))));
+    msgs.push(j::message("user",j::single(j::block(prompt.clone()))));
+    ui_transcript::emit_user(cfg,prompt);
+    tui_chrome::begin_turn_steering(cfg);
     let usage = j::obj();
     let max = core::turns(j::int(cfg,"max-turns"));
     let mut turn: i64 = 0;
@@ -45,6 +65,8 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             n = n + 1;
         }
         let text = j::plain(&blocks);
+        let stop_reason = if calls.len() > 0 { "tool_use" } else { "end_turn" };
+        ui_transcript::emit_assistant(cfg,&blocks,stop_reason);
         let msg = j::message("assistant",blocks);
         j::put(&msg,"model",j::text(cfg,"model"));
         j::put(&msg,"provider",j::text(cfg,"provider"));
@@ -55,7 +77,21 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         root.set("usage",j::copy(&usage));
         if calls.len() > 0 {
             tools::execute(root,&calls,&fitted,cfg,serial);
+            let _ = inject_steering(cfg,&fitted);
+            if tui_chrome::steer_cancelled(cfg) {
+                root.set("messages",fitted);
+                store::save(path.clone(),root);
+                tui_chrome::end_turn_steering(cfg);
+                answer(cfg,text,&usage,turn,"cancelled");
+                return;
+            }
         } else {
+            if inject_steering(cfg,&fitted) {
+                root.set("messages",fitted.clone());
+                store::save(path.clone(),root);
+                msgs = fitted;
+                continue;
+            }
             let tasks = j::field(root,"todos");
             if guard(tools::open_count(&tasks),max - turn) {
                 let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",j::dump(&tasks));
@@ -63,6 +99,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             } else {
                 root.set("messages",fitted);
                 store::save(path.clone(),root);
+                tui_chrome::end_turn_steering(cfg);
                 answer(cfg,text,&usage,turn,"end_turn");
                 return;
             }
@@ -71,6 +108,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     }
     root.set("messages",msgs);
     store::save(path,root);
+    tui_chrome::end_turn_steering(cfg);
     answer(cfg,"",&usage,turn,"max_turns");
     if !j::truth(cfg,"json") { std::io::eprintln("gauss: turn limit reached"); }
 }

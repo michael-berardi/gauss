@@ -1,4 +1,5 @@
 mod config;
+mod ui_transcript;
 mod update;
 mod compress;
 mod tui;
@@ -46,7 +47,7 @@ fn usage() {
 fn defaults() -> Json {
     let cfg = j::parse_json("{\"max-turns\":48,\"max-parallel\":4}");
     j::put(&cfg, "cwd", std::env::current_dir());
-    j::put(&cfg, "session", j::env("GAUSS_TRANSCRIPT"));
+    j::put(&cfg, "session", "");
     j::put(&cfg, "provider", j::env("GAUSS_PROVIDER"));
     j::put(&cfg, "model", j::env("GAUSS_MODEL"));
     let mut eff = j::env("GAUSS_EFFORT");
@@ -101,6 +102,7 @@ fn option(cfg: &Json, flag: String, value: String) {
 fn setup(cfg: &Json) {
     let provider = j::text(cfg, "provider");
     workspace(cfg);
+    ui_transcript::open_log(cfg);
     if j::int(cfg, "context") <= 0 {
         cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
     }
@@ -186,6 +188,7 @@ fn main() {
             let op = args[i].clone();
             i = i + 1;
             let mut path = j::text(&cfg, "session");
+            if path == "" { path = j::env("GAUSS_TRANSCRIPT"); }
             if i < args.len() { path = args[i].clone(); i = i + 1; }
             if i != args.len() { agent::fail("too many ctx arguments"); }
             store::inspect(op, path);
@@ -235,6 +238,7 @@ fn interactive(cfg: &Json, root: &Json) {
     let tty_tui = tui::is_interactive() && !j::truth(cfg, "json");
     if tty_tui {
         cfg.set("tui", j::flag(true));
+        if std::term::raw_enter() { cfg.set("session_raw", j::flag(true)); }
         tui_chrome::render_header();
         if init_msgs.len() > 0 {
             let st = store::stats(&init_msgs);
@@ -278,4 +282,5 @@ fn interactive(cfg: &Json, root: &Json) {
             None => { break; }
         }
     }
+    if j::truth(cfg, "session_raw") { std::term::raw_exit(); }
 }

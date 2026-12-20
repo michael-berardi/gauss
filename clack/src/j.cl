@@ -1,4 +1,4 @@
-pub fn version() -> String { "2.1.0" }
+pub fn version() -> String { "2.1.1" }
 // Bind the constructors in Clack 0.3's own runtime (not yet namespaced in std::json).
 extern "C" {
     #[axiom] fn clack_json_str(s: String) -> Json;

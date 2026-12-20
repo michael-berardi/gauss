@@ -311,6 +311,7 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
                     if parsed.is_err() { state.set("failed",j::flag(true)); break; }
                     let event: Json = parsed.unwrap();
                     if !event.has("type") && envelope.has("event") { j::put(&event,"type",j::text(&envelope,"event")); }
+                    if j::truth(cfg,"tui") { tui_chrome::poll_steering(cfg); }
                     let delta = decode(provider.clone(),&state,&event);
                     if emit && delta != "" { std::io::print(delta.clone()); std::io::flush(); }
                     if delta != "" { state.set("text_seen",j::flag(true)); }

@@ -187,6 +187,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             if name == "usap_subagents" { summary = j::text(&args,"goal"); }
             tui_chrome::render_tool_burst(name,summary,!j::truth(&result,"is_error"),std::time::unix_ms() - start);
         }
+        ui_transcript::emit_tool_result(cfg,j::text(&call,"id"),j::text(&call,"name"),j::text(&result,"content"),j::truth(&result,"is_error"));
         msgs.push(result);
         i = i + 1;
     }

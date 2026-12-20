@@ -309,7 +309,7 @@ print(json.dumps(dict(text=prompt.split('Task: ')[-1])))
 
 if __name__ == '__main__':
     os.environ.pop('GAUSS_TRANSCRIPT',None)
-    assert invoke('--version') == 'gauss 2.1.0\n'
+    assert invoke('--version') == 'gauss 2.1.1\n'
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1',0), Server) as server:
         work = Path(tmp).resolve()
         threading.Thread(target=server.serve_forever, daemon=True).start()

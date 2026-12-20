@@ -64,7 +64,7 @@ fn mcp(cfg: &Json, root: &Json, msg: &Json) -> String {
     let reply = rpc_reply(msg);
     let mut result = j::obj();
     if method == "initialize" {
-        result = j::parse_json("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"gauss-tools\",\"version\":\"2.0.0\"}}");
+        result = j::parse_json("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"gauss-tools\",\"version\":\"2.1.1\"}}");
         if params.has("protocolVersion") { result.set("protocolVersion",j::field(&params,"protocolVersion")); }
     } else if method == "tools/list" { result.set("tools",request::declarations("mcp")); }
     else if method == "tools/call" {
@@ -276,7 +276,7 @@ fn acp(h: i64, id: i64, method: String, params: Json, state: &Json) -> Json {
 }
 
 fn acp_session(h: i64, cfg: &Json, msgs: &Json, bridge: &Json, state: &Json) -> bool {
-    let init = j::parse_json("{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"gauss\",\"version\":\"2.0.0\"}}");
+    let init = j::parse_json("{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"gauss\",\"version\":\"2.1.1\"}}");
     let hello = acp(h,1,"initialize",init,state);
     if j::int(&hello,"protocolVersion") != 1 { return false; }
     let create = j::obj();

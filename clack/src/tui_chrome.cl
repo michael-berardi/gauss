@@ -413,6 +413,20 @@ pub fn todo_box_text(tasks: &Json, width: i64, color: bool) -> String {
     }
     if total == 0 { return String::new(); }
 
+    if done == total {
+        let head_plain = format!(" TODO ({}/{} done) ", done, total);
+        let head_w = tui::width_of(head_plain.clone());
+        let right_dashes = if w - 3 - head_w > 0 { w - 3 - head_w } else { 0 };
+        return format!(
+            "{}{}{}{}{}",
+            p_style("╭─", "rule", false, color),
+            p_style(" TODO", "success", true, color),
+            p_style(format!(" ({}/{} done) ", done, total), "dim", false, color),
+            p_style(rep("─", right_dashes), "rule", false, color),
+            p_style("╮", "rule", false, color)
+        );
+    }
+
     let inner = w - 4;
     let head_plain = format!(" TODO ({}/{}) ", done, total);
     let head_w = tui::width_of(head_plain.clone());
@@ -756,6 +770,30 @@ pub fn record_turn_usage(ui: &Json, usage: &Json) {
     if ctx > 0 { ui.set("ctx_tokens", j::num(ctx)); }
 }
 
+#[total]
+fn phys_rows_for(row_w: i64, cols: i64) -> i64
+    ensures { result >= 1 }
+{
+    if cols <= 0 || row_w <= 0 { return 1; }
+    if row_w > 100000 || cols > 100000 { return 1; }
+    let r = (row_w + cols - 1) / cols;
+    if r < 1 { 1 } else { r }
+}
+
+fn phys_rows_above(prev_widths: &Json, cursor_row: i64, cols: i64) -> i64 {
+    if !prev_widths.is_array() || cursor_row <= 0 { return 0; }
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    let n = prev_widths.len() as i64;
+    let lim = if cursor_row < n { cursor_row } else { n };
+    while i < lim && i < 200 {
+        let rw = j::item(prev_widths, i as usize).as_i64();
+        total = total + phys_rows_for(rw, cols);
+        i = i + 1;
+    }
+    total
+}
+
 fn render_composer_block(
     cfg: &Json,
     root: &Json,
@@ -764,17 +802,21 @@ fn render_composer_block(
     cur: usize,
     hint: String,
     cols: i64,
-    prev_cursor_row: i64,
+    layout: &Json,
+    full_clear: bool,
     color: bool
-) -> Json {
+) {
     let mut rows: Vec<String> = Vec::new();
+    let row_widths = j::arr();
     let todos = j::field(root, "todos");
     let tbox = todo_box_text(&todos, cols, color);
     if tbox != "" {
         let tlines = tbox.split("\n");
         let mut ti: usize = 0;
         while ti < tlines.len() {
-            rows.push(tlines[ti].clone());
+            let line = tlines[ti].clone();
+            row_widths.push(j::num(tui::width_of(line.clone())));
+            rows.push(line);
             ti = ti + 1;
         }
     }
@@ -793,6 +835,7 @@ fn render_composer_block(
         cols,
         color
     );
+    row_widths.push(j::num(tui::width_of(band.clone())));
     rows.push(band);
 
     let composer_row = rows.len() as i64;
@@ -810,19 +853,35 @@ fn render_composer_block(
         comp_line.push_str(p_style(format!("{}{}", before, after), "bright", false, color));
         cursor_col = gutter_w + bw;
     }
+    row_widths.push(j::num(tui::width_of(comp_line.clone())));
     rows.push(comp_line);
 
     let suggs = slash_menu_rows(buf, j::text(cfg, "effort"), hint, cols, color);
     let mut si: usize = 0;
     while si < suggs.len() {
-        rows.push(suggs[si].clone());
+        let line = suggs[si].clone();
+        row_widths.push(j::num(tui::width_of(line.clone())));
+        rows.push(line);
         si = si + 1;
     }
 
     let mut frame = String::new();
     frame.push_str("\x1b[?2026h");
-    if prev_cursor_row > 0 { frame.push_str(format!("\x1b[{}A", prev_cursor_row)); }
-    frame.push_str("\r\x1b[J");
+    if full_clear {
+        frame.push_str("\x1b[2J\x1b[H");
+        frame.push_str(header_row(cols, color));
+        frame.push_str("\r\n\r\n");
+    } else {
+        let prev_cursor_row = j::int(layout, "cursor_row");
+        let prev_widths = j::field(layout, "widths");
+        let up = if prev_widths.is_array() && prev_widths.len() > 0 {
+            phys_rows_above(&prev_widths, prev_cursor_row, cols)
+        } else {
+            prev_cursor_row
+        };
+        if up > 0 { frame.push_str(format!("\x1b[{}A", up)); }
+        frame.push_str("\r\x1b[J");
+    }
     let mut ri: usize = 0;
     while ri < rows.len() {
         if ri > 0 { frame.push_str("\r\n"); }
@@ -836,16 +895,22 @@ fn render_composer_block(
     frame.push_str("\x1b[?2026l");
     std::io::eprint(frame);
 
-    let out = j::obj();
-    out.set("cursor_row", j::num(composer_row));
-    out.set("total_rows", j::num(rows.len() as i64));
-    out
+    layout.set("cursor_row", j::num(composer_row));
+    layout.set("total_rows", j::num(rows.len() as i64));
+    layout.set("widths", row_widths);
 }
 
-fn erase_composer_block(prev_cursor_row: i64) {
+fn erase_composer_block(layout: &Json, cols: i64) {
+    let prev_cursor_row = j::int(layout, "cursor_row");
+    let prev_widths = j::field(layout, "widths");
+    let up = if prev_widths.is_array() && prev_widths.len() > 0 {
+        phys_rows_above(&prev_widths, prev_cursor_row, cols)
+    } else {
+        prev_cursor_row
+    };
     let mut seq = String::new();
     seq.push_str("\x1b[?2026h");
-    if prev_cursor_row > 0 { seq.push_str(format!("\x1b[{}A", prev_cursor_row)); }
+    if up > 0 { seq.push_str(format!("\x1b[{}A", up)); }
     seq.push_str("\r\x1b[J\x1b[?2026l");
     std::io::eprint(seq);
 }
@@ -877,21 +942,128 @@ pub fn clear_working_banner(cfg: &Json) {
     std::io::eprint("\r\x1b[K");
 }
 
+// ---- Mid-turn steering queue (never skip messages typed while Gauss is working) ----
+
+pub fn begin_turn_steering(cfg: &Json) {
+    if !j::truth(cfg, "tui") || !tui::is_interactive() { return; }
+    let steer = j::obj();
+    steer.set("buf", j::strval(""));
+    steer.set("cur", j::num(0));
+    steer.set("hist", j::num(0));
+    steer.set("draft", j::strval(""));
+    steer.set("carry", j::strval(""));
+    steer.set("done", j::num(0));
+    steer.set("queue", j::arr());
+    steer.set("cancel", j::flag(false));
+    let raw_ok = if j::truth(cfg, "session_raw") { true } else { std::term::raw_enter() };
+    steer.set("raw", j::flag(raw_ok));
+    cfg.set("steer", steer);
+}
+
+pub fn poll_steering(cfg: &Json) {
+    if !j::truth(cfg, "tui") || !cfg.has("steer") { return; }
+    let steer = j::field(cfg, "steer");
+    if !j::truth(&steer, "raw") { return; }
+    let empty_hist = j::arr();
+    let mut reads: i64 = 0;
+    while reads < 32 {
+        let key = std::term::read_key(0);
+        if key.len() == 0 { break; }
+        reads = reads + 1;
+        tui::editor_feed(&steer, &empty_hist, key);
+        let done = j::int(&steer, "done");
+        if done == 1 {
+            let msg = j::text(&steer, "buf").trim();
+            steer.set("buf", j::strval(""));
+            steer.set("cur", j::num(0));
+            steer.set("done", j::num(0));
+            if msg != "" {
+                let q = j::field(&steer, "queue");
+                q.push(j::strval(msg.clone()));
+                steer.set("queue", q);
+                clear_working_banner(cfg);
+                std::io::eprintln(note_text(format!("Steering queued: {}", msg), "accent", tui::term_width(), tui::use_color()));
+            }
+        } else if done == 2 {
+            steer.set("buf", j::strval(""));
+            steer.set("cur", j::num(0));
+            steer.set("done", j::num(0));
+            steer.set("cancel", j::flag(true));
+            clear_working_banner(cfg);
+            std::io::eprintln(note_text("Interrupt requested — stopping after current step.", "warning", tui::term_width(), tui::use_color()));
+        } else if done == 3 {
+            steer.set("done", j::num(0));
+        }
+    }
+    cfg.set("steer", steer);
+}
+
+pub fn pop_steering(cfg: &Json) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if !cfg.has("steer") { return out; }
+    poll_steering(cfg);
+    let steer = j::field(cfg, "steer");
+    let q = j::field(&steer, "queue");
+    if q.is_array() && q.len() > 0 {
+        let mut i: usize = 0;
+        while i < q.len() {
+            let s = j::item(&q, i).as_str();
+            if s.trim() != "" { out.push(s); }
+            i = i + 1;
+        }
+        steer.set("queue", j::arr());
+        cfg.set("steer", steer);
+    }
+    out
+}
+
+pub fn steer_cancelled(cfg: &Json) -> bool {
+    if !cfg.has("steer") { return false; }
+    let steer = j::field(cfg, "steer");
+    j::truth(&steer, "cancel")
+}
+
+pub fn end_turn_steering(cfg: &Json) {
+    if !cfg.has("steer") { return; }
+    let steer = j::field(cfg, "steer");
+    let leftover = j::text(&steer, "buf");
+    if leftover != "" {
+        j::put(cfg, "pending_draft", leftover);
+    }
+    if j::truth(&steer, "raw") {
+        if !j::truth(cfg, "session_raw") { std::term::raw_exit(); }
+        steer.set("raw", j::flag(false));
+    }
+    cfg.set("steer", steer);
+}
+
 /// Interactive raw-mode bottom composer matching Node Gauss.
 /// Returns Some(line) on Enter, Some("") if cancelled, None on EOF / double Ctrl-C.
 pub fn prompt_composer(cfg: &Json, root: &Json, ui: &Json, history: &Json) -> Option<String> {
     if !std::io::is_tty() { return std::io::read_line(); }
-    if !tui::is_interactive() || !std::term::raw_enter() {
+    if !tui::is_interactive() { return std::io::read_line(); }
+    if !j::truth(cfg, "session_raw") && !std::term::raw_enter() {
         return std::io::read_line();
     }
     let st = tui::editor_state(history);
+    let carried_draft = j::text(cfg, "pending_draft");
+    if carried_draft != "" {
+        st.set("buf", j::strval(carried_draft.clone()));
+        st.set("cur", j::num(carried_draft.len() as i64));
+        j::put(cfg, "pending_draft", "");
+    }
     let color = tui::use_color();
     let mut cols = tui::term_width();
     let mut hint = String::new();
     let mut ctrlc_empty: i64 = 0;
+    let layout = j::obj();
 
     std::io::flush();
-    let mut layout = render_composer_block(cfg, root, ui, "", 0, hint.clone(), cols, 0, color);
+    render_composer_block(
+        cfg, root, ui,
+        j::text(&st, "buf"), j::int(&st, "cur") as usize,
+        hint.clone(), cols, &layout, false, color
+    );
     let mut idle: i64 = 0;
 
     while j::int(&st, "done") == 0 {
@@ -903,15 +1075,15 @@ pub fn prompt_composer(cfg: &Json, root: &Json, ui: &Json, history: &Json) -> Op
             let now = tui::term_width();
             if now != cols {
                 cols = now;
-                layout = render_composer_block(
+                let idle_empty = j::field(root, "messages").len() == 0;
+                render_composer_block(
                     cfg, root, ui,
                     j::text(&st, "buf"), j::int(&st, "cur") as usize,
-                    hint.clone(), cols, j::int(&layout, "cursor_row"), color
+                    hint.clone(), cols, &layout, idle_empty, color
                 );
             }
         } else {
             idle = 0;
-            // Intercept Ctrl-C on empty buffer -> hint first, exit on second Ctrl-C
             let kb = key.as_bytes();
             if kb.len() == 1 && (kb[0] as i64) == 3 && j::text(&st, "buf") == "" {
                 ctrlc_empty = ctrlc_empty + 1;
@@ -920,15 +1092,14 @@ pub fn prompt_composer(cfg: &Json, root: &Json, ui: &Json, history: &Json) -> Op
                     break;
                 }
                 hint = "press Ctrl+C again or /quit to exit";
-                layout = render_composer_block(
+                render_composer_block(
                     cfg, root, ui,
-                    "", 0, hint.clone(), cols, j::int(&layout, "cursor_row"), color
+                    "", 0, hint.clone(), cols, &layout, false, color
                 );
                 continue;
             }
             ctrlc_empty = 0;
             hint = String::new();
-            // Handle Tab completion both as a lone key and inside fast multi-byte bursts
             if key.contains("\t") {
                 let parts = key.split("\t");
                 let mut pi: usize = 0;
@@ -948,23 +1119,22 @@ pub fn prompt_composer(cfg: &Json, root: &Json, ui: &Json, history: &Json) -> Op
                 tui::editor_feed(&st, history, key);
             }
             if j::int(&st, "done") == 2 {
-                // Ctrl-C cleared a non-empty buffer; stay in composer cleanly!
                 st.set("done", j::num(0));
                 st.set("buf", j::strval(""));
                 st.set("cur", j::num(0));
             }
             if j::int(&st, "done") == 0 {
-                layout = render_composer_block(
+                render_composer_block(
                     cfg, root, ui,
                     j::text(&st, "buf"), j::int(&st, "cur") as usize,
-                    hint.clone(), cols, j::int(&layout, "cursor_row"), color
+                    hint.clone(), cols, &layout, false, color
                 );
             }
         }
     }
 
-    erase_composer_block(j::int(&layout, "cursor_row"));
-    std::term::raw_exit();
+    erase_composer_block(&layout, cols);
+    if !j::truth(cfg, "session_raw") { std::term::raw_exit(); }
     let done = j::int(&st, "done");
     if done == 3 { return None; }
     Some(j::text(&st, "buf"))
