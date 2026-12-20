@@ -1,0 +1,191 @@
+// Provider-neutral Gauss configuration loader, session discovery, and context-window helpers.
+// Zero built-in default models or providers: routes come only from CLI flags, env, or user config.json.
+
+pub fn config_dir() -> String {
+    let explicit = j::env("GAUSS_CONFIG_DIR");
+    if explicit != "" { return explicit; }
+    let xdg = j::env("XDG_CONFIG_HOME");
+    if xdg != "" { return std::path::join(xdg, "gauss"); }
+    std::path::join(std::path::join(std::env::home_dir(), ".config"), "gauss")
+}
+
+pub fn config_path() -> String {
+    std::path::join(config_dir(), "config.json")
+}
+
+pub fn sessions_root() -> String {
+    let explicit = j::env("GAUSS_SESSIONS_DIR");
+    if explicit != "" { return explicit; }
+    let xdg = j::env("XDG_DATA_HOME");
+    if xdg != "" { return std::path::join(std::path::join(xdg, "gauss"), "sessions"); }
+    std::path::join(std::path::join(std::path::join(std::env::home_dir(), ".local"), "share"), "gauss/sessions")
+}
+
+pub fn load_file() -> Json {
+    let p = config_path();
+    if !std::fs::is_file(p.clone()) { return j::obj(); }
+    let r = std::fs::read_to_string(p);
+    if r.is_err() { return j::obj(); }
+    let parsed = std::json::parse(r.unwrap());
+    if parsed.is_err() { return j::obj(); }
+    let v: Json = parsed.unwrap();
+    if !v.is_object() { return j::obj(); }
+    v
+}
+
+pub fn apply_file_defaults(cfg: &Json) {
+    let f = load_file();
+    if j::text(cfg, "provider") == "" {
+        let p = j::text(&f, "provider");
+        if p != "" { j::put(cfg, "provider", p); }
+    }
+    if j::text(cfg, "model") == "" {
+        let m = j::text(&f, "model");
+        if m != "" { j::put(cfg, "model", m); }
+    }
+    if j::text(cfg, "effort") == "" {
+        let mut e = j::text(&f, "effort");
+        if e == "" { e = j::text(&f, "thinking"); }
+        if e != "" { j::put(cfg, "effort", e); }
+    }
+    if j::text(cfg, "base-url") == "" {
+        let b = j::text(&f, "baseUrl");
+        if b != "" { j::put(cfg, "base-url", b); }
+    }
+    if j::text(cfg, "api-key-env") == "" {
+        let k = j::text(&f, "apiKeyEnv");
+        if k != "" { j::put(cfg, "api-key-env", k); }
+    }
+    let cw = j::int(&f, "contextWindow");
+    if cw > 0 && j::env("GAUSS_CONTEXT_WINDOW") == "" {
+        cfg.set("context", j::num(cw));
+    }
+    let mt = j::int(&f, "maxTurns");
+    if mt > 0 { cfg.set("max-turns", j::num(mt)); }
+}
+
+#[total]
+pub fn default_context_window(model: String) -> i64
+    ensures { result >= 128000 && result <= 2000000 }
+{
+    let low = model.to_lower();
+    if low.contains("gemini") || low.contains("neon") { return 1048576; }
+    if low.contains("opus-4") || low.contains("sonnet-4") || low.contains("sonnet-5") || low.contains("opus-5") { return 1000000; }
+    if low.contains("claude") { return 200000; }
+    if low.contains("gpt-5") || low.contains("gpt-6") || low.contains("codex") { return 400000; }
+    200000
+}
+
+pub fn is_valid_session_id(id: String) -> bool {
+    let n = id.len() as i64;
+    if n < 1 || n > 128 { return false; }
+    if id.contains("..") || id.contains("/") || id.contains("\\") { return false; }
+    let allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-";
+    let mut i: i64 = 0;
+    while i < n {
+        if !allowed.contains(id.slice(i as usize, (i + 1) as usize)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn resolve_session_path(id: String) -> String {
+    if id == "" { return ""; }
+    if id.starts_with("/") && std::fs::is_file(id.clone()) { return id; }
+    if !is_valid_session_id(id.clone()) { return ""; }
+    let candidate = std::path::join(std::path::join(sessions_root(), id), "transcript.json");
+    if std::fs::is_file(candidate.clone()) { return candidate; }
+    ""
+}
+
+pub fn list_session_ids(limit: i64) -> Vec<String> {
+    let root = sessions_root();
+    let mut ids: Vec<String> = Vec::new();
+    let rd = std::fs::read_dir(root.clone());
+    if rd.is_err() { return ids; }
+    let entries = rd.unwrap();
+    let mut i: usize = 0;
+    while i < entries.len() {
+        let name = entries[i].clone();
+        if !name.starts_with(".") {
+            let tr = std::path::join(std::path::join(root.clone(), name.clone()), "transcript.json");
+            if std::fs::is_file(tr) {
+                ids.push(name);
+            }
+        }
+        i = i + 1;
+    }
+    // Sort lexicographically descending (session dirs are timestamp-prefixed YYYYMMDDHHMMSS-*)
+    let n = ids.len();
+    let mut a: usize = 0;
+    while a < n {
+        let mut best = a;
+        let mut b = a + 1;
+        while b < n {
+            if ids[b] > ids[best] { best = b; }
+            b = b + 1;
+        }
+        if best != a {
+            let tmp = ids[a].clone();
+            ids[a] = ids[best].clone();
+            ids[best] = tmp;
+        }
+        a = a + 1;
+    }
+    let cap = if limit < 1 { 20 } else if limit > 200 { 200 } else { limit };
+    let mut out: Vec<String> = Vec::new();
+    let mut k: usize = 0;
+    while k < ids.len() && (k as i64) < cap {
+        out.push(ids[k].clone());
+        k = k + 1;
+    }
+    out
+}
+
+pub fn latest_session_path() -> String {
+    let ids = list_session_ids(1);
+    if ids.len() == 0 { return ""; }
+    std::path::join(std::path::join(sessions_root(), ids[0].clone()), "transcript.json")
+}
+
+pub fn print_sessions() {
+    let ids = list_session_ids(20);
+    if ids.len() == 0 {
+        println!("No saved sessions in {}", sessions_root());
+        return;
+    }
+    let mut i: usize = 0;
+    while i < ids.len() {
+        println!("  {}", ids[i]);
+        i = i + 1;
+    }
+}
+
+pub fn split_provider_model(raw: String) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let slash = raw.find("/");
+    if slash > 0 {
+        let p = raw.slice(0, slash as usize);
+        if p == "anthropic" || p == "openai" || p == "openai-chat" || p == "gemini" || p == "openai-codex" || p == "claude-code" || p == "agy" || p == "antigravity" {
+            out.push(if p == "antigravity" { "agy" } else { p });
+            out.push(raw.slice((slash + 1) as usize, raw.len()));
+            return out;
+        }
+    }
+    out.push("");
+    out.push(raw);
+    out
+}
+
+#[test]
+fn test_config_helpers() {
+    assert!(is_valid_session_id("20261220-abc123"));
+    assert!(!is_valid_session_id("../etc/passwd"));
+    assert!(!is_valid_session_id("a/b"));
+    let sp = split_provider_model("agy/gemini-4-neon");
+    assert_eq!(sp[0], "agy");
+    assert_eq!(sp[1], "gemini-4-neon");
+    let sp2 = split_provider_model("claude-sonnet-5-5");
+    assert_eq!(sp2[0], "");
+    assert_eq!(sp2[1], "claude-sonnet-5-5");
+}

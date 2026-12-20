@@ -1,6 +1,8 @@
+mod config;
 mod update;
 mod compress;
 mod tui;
+mod tui_chrome;
 mod j;
 mod usap;
 mod agy;
@@ -14,88 +16,145 @@ mod stream;
 mod agent;
 
 fn usage() {
-    println!("gauss {} — native coding agent (runs model-provided Bash commands)",j::version());
+    println!("gauss {} — native coding agent (runs model-provided Bash commands)", j::version());
     println!("Usage: gauss --provider <anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy> --model <id> [options]");
     println!("       gauss ctx stat|prune|compact [path]");
-    println!("  -p, --prompt <text>    Run once (otherwise read stdin line by line)");
-    println!("  --base-url <url>       API base (include /v1 for OpenAI, /v1beta for Gemini)");
-    println!("  --api-key <key>        Otherwise use the provider API key environment variable");
-    println!("  --max-turns <n>        1–1000 (default 48)");
-    println!("  --max-parallel <n>     Concurrent Bash commands (default 4, cap 32)");
-    println!("  --session <path>       Transcript JSON file (defaults to GAUSS_TRANSCRIPT or a new session)");
-    println!("  --no-persist           In-memory only; no saved outputs");
-    println!("  --cwd <dir>            Working directory for commands");
-    println!("  --json                 Emit one JSON result per prompt instead of streaming text");
-    println!("  --effort <level>       Model reasoning effort");
-    println!("  --config-dir <dirs>    Claude config directory (comma-separated for failover)");
-    println!("  --rpc                  Newline-delimited JSON-RPC on stdin and stdout");
-    println!("  doctor [--json]        Inspect runtime and provider readiness");
-    println!("  update [--check]       Check for or install the latest native release");
-    println!("  --version, --help");
+    println!("       gauss sessions | config | doctor [--json] | update [--check]");
+    println!("  -p, --prompt <text>         Run once (alias: --print; reads stdin if omitted)");
+    println!("  -m, --model <id>            Model id (or <provider>/<model> shorthand)");
+    println!("  --provider <name>           Provider: anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy");
+    println!("  --effort, --thinking <lvl>  Reasoning effort (off|minimal|low|medium|high|xhigh|max)");
+    println!("  --base-url, --api-base <u>  API base (include /v1 for OpenAI, /v1beta for Gemini)");
+    println!("  --api-key <key>             Explicit API key (or --api-key-env <VAR>)");
+    println!("  -c, --continue              Resume the most recent saved session");
+    println!("  -r, --resume <id>           Resume a saved session by id or transcript path");
+    println!("  --session <path>            Transcript JSON file (defaults to GAUSS_TRANSCRIPT or a new session)");
+    println!("  --no-persist, --no-session  In-memory only; no saved outputs");
+    println!("  -C, --cwd <dir>             Working directory for commands");
+    println!("  --max-turns <n>             1–1000 (default 48)");
+    println!("  --max-parallel <n>          Concurrent Bash commands (default 4, cap 32)");
+    println!("  --context-window <n>        Override context window size in tokens");
+    println!("  --json                      Emit one JSON result per prompt instead of streaming text");
+    println!("  --config-dir <dirs>         Claude config directory (comma-separated for failover)");
+    println!("  --rpc                       Newline-delimited JSON-RPC on stdin and stdout");
+    println!("  doctor [--json]             Inspect runtime and provider readiness");
+    println!("  update [--check]            Check for or install the latest native release");
+    println!("  sessions                    List saved sessions");
+    println!("  -v, --version, -h, --help");
 }
 
 fn defaults() -> Json {
     let cfg = j::parse_json("{\"max-turns\":48,\"max-parallel\":4}");
-    j::put(&cfg,"cwd",std::env::current_dir());
-    j::put(&cfg,"session",j::env("GAUSS_TRANSCRIPT"));
-    j::put(&cfg,"provider",j::env("GAUSS_PROVIDER"));
-    j::put(&cfg,"model",j::env("GAUSS_MODEL"));
-    j::put(&cfg,"effort",j::env("GAUSS_EFFORT"));
-    j::put(&cfg,"config-dir",j::env("CLAUDE_CONFIG_DIR"));
-    j::put(&cfg,"base-url",j::env("GAUSS_BASE_URL"));
-    cfg.set("context",j::num(j::env("GAUSS_CONTEXT_WINDOW").parse_i64().unwrap_or(128000)));
+    j::put(&cfg, "cwd", std::env::current_dir());
+    j::put(&cfg, "session", j::env("GAUSS_TRANSCRIPT"));
+    j::put(&cfg, "provider", j::env("GAUSS_PROVIDER"));
+    j::put(&cfg, "model", j::env("GAUSS_MODEL"));
+    let mut eff = j::env("GAUSS_EFFORT");
+    if eff == "" { eff = j::env("GAUSS_THINKING"); }
+    j::put(&cfg, "effort", eff);
+    j::put(&cfg, "config-dir", j::env("CLAUDE_CONFIG_DIR"));
+    j::put(&cfg, "base-url", j::env("GAUSS_BASE_URL"));
+    j::put(&cfg, "api-key-env", j::env("GAUSS_API_KEY_ENV"));
+    let cw = j::env("GAUSS_CONTEXT_WINDOW").parse_i64().unwrap_or(0);
+    if cw > 0 { cfg.set("context", j::num(cw)); }
+    config::apply_file_defaults(&cfg);
     cfg
 }
 
 fn option(cfg: &Json, flag: String, value: String) {
-    if flag == "--prompt" || flag == "-p" { j::put(cfg,"prompt",value); }
-    else if flag == "--max-turns" || flag == "--max-parallel" {
+    if flag == "--prompt" || flag == "-p" || flag == "--print" {
+        j::put(cfg, "prompt", value);
+    } else if flag == "-m" || flag == "--model" {
+        let pm = config::split_provider_model(value);
+        if pm[0] != "" && j::text(cfg, "provider") == "" {
+            j::put(cfg, "provider", pm[0].clone());
+        }
+        j::put(cfg, "model", pm[1].clone());
+    } else if flag == "--thinking" || flag == "--effort" {
+        j::put(cfg, "effort", value);
+    } else if flag == "--api-base" || flag == "--base-url" {
+        j::put(cfg, "base-url", value);
+    } else if flag == "-C" || flag == "--cwd" {
+        j::put(cfg, "cwd", value);
+    } else if flag == "-r" || flag == "--resume" || flag == "--conversation" {
+        j::put(cfg, "resume", value);
+    } else if flag == "--session-id" {
+        if !config::is_valid_session_id(value.clone()) { agent::fail(format!("invalid session id: {}", value)); }
+        j::put(cfg, "session", std::path::join(std::path::join(config::sessions_root(), value), "transcript.json"));
+    } else if flag == "--output-format" {
+        if value == "json" { cfg.set("json", j::flag(true)); }
+    } else if flag == "--context-window" {
         let integer = value.parse_i64();
-        if integer.is_err() { agent::fail(format!("{} requires an integer",flag)); }
-        cfg.set(flag.slice(2,flag.len()),j::num(integer.unwrap()));
-    } else if flag == "--provider" || flag == "--model" || flag == "--base-url" || flag == "--api-key" || flag == "--session" || flag == "--cwd" || flag == "--config-dir" || flag == "--effort" {
-        j::put(cfg,flag.slice(2,flag.len()),value);
-    } else { agent::fail(format!("unknown option {}",flag)); }
+        if integer.is_err() || integer.unwrap() <= 0 { agent::fail("--context-window requires a positive integer"); }
+        cfg.set("context", j::num(integer.unwrap()));
+    } else if flag == "--max-turns" || flag == "--max-parallel" {
+        let integer = value.parse_i64();
+        if integer.is_err() { agent::fail(format!("{} requires an integer", flag)); }
+        cfg.set(flag.slice(2, flag.len()), j::num(integer.unwrap()));
+    } else if flag == "--provider" || flag == "--api-key" || flag == "--api-key-env" || flag == "--session" || flag == "--config-dir" {
+        j::put(cfg, flag.slice(2, flag.len()), value);
+    } else {
+        agent::fail(format!("unknown option {}", flag));
+    }
 }
 
 fn setup(cfg: &Json) {
-    let provider = j::text(cfg,"provider");
+    let provider = j::text(cfg, "provider");
     workspace(cfg);
-    if provider == "antigravity" { j::put(cfg,"provider","agy"); return; }
+    if j::int(cfg, "context") <= 0 {
+        cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
+    }
+    if provider == "antigravity" { j::put(cfg, "provider", "agy"); return; }
     if provider == "agy" || provider == "claude-code" { return; }
-    if provider == "" && j::truth(cfg,"rpc") { return; }
+    if provider == "" && j::truth(cfg, "rpc") { return; }
     if provider == "openai-codex" {
         let auth = codex_auth::read_auth();
-        let token = j::text(&auth,"api-key");
+        let token = j::text(&auth, "api-key");
         if token == "" { agent::fail("openai-codex: sign in with codex or set GAUSS_CODEX_AUTH_PATH"); }
-        j::put(cfg,"api-key",token);
-        j::put(cfg,"account",j::text(&auth,"account"));
-        if j::text(cfg,"model") == "" { j::put(cfg,"model","gpt-5-codex"); }
+        j::put(cfg, "api-key", token);
+        j::put(cfg, "account", j::text(&auth, "account"));
+        if j::text(cfg, "model") == "" { j::put(cfg, "model", "gpt-5-codex"); }
         return;
     }
-    let mut var: String = "OPENAI_API_KEY";
-    if provider == "anthropic" { var = "ANTHROPIC_API_KEY"; }
-    else if provider == "gemini" { var = "GEMINI_API_KEY"; }
-    else if provider != "openai" && provider != "openai-chat" { agent::fail("specify --provider anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy"); }
-    if j::text(cfg,"model") == "" { agent::fail("specify --model <id>"); }
-    if !cfg.has("api-key") { j::put(cfg,"api-key",j::env(var.clone())); }
-    let key = j::text(cfg,"api-key");
+    let mut var: String = j::text(cfg, "api-key-env");
+    if var == "" {
+        if provider == "anthropic" { var = "ANTHROPIC_API_KEY"; }
+        else if provider == "gemini" { var = "GEMINI_API_KEY"; }
+        else if provider == "openai" || provider == "openai-chat" { var = "OPENAI_API_KEY"; }
+        else { agent::fail("specify --provider anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy"); }
+    } else if provider != "anthropic" && provider != "gemini" && provider != "openai" && provider != "openai-chat" {
+        agent::fail("specify --provider anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy");
+    }
+    if j::text(cfg, "model") == "" { agent::fail("specify --model <id>"); }
+    if !cfg.has("api-key") { j::put(cfg, "api-key", j::env(var.clone())); }
+    let key = j::text(cfg, "api-key");
     if key.contains("\n") || key.contains("\r") { agent::fail("invalid API key"); }
-    if key == "" && j::text(cfg,"base-url") == "" { agent::fail(format!("set {} or pass --api-key",var)); }
+    if key == "" && j::text(cfg, "base-url") == "" { agent::fail(format!("set {} or pass --api-key", var)); }
 }
 
 fn workspace(cfg: &Json) {
-    let cwd = j::text(cfg,"cwd");
-    if !std::fs::is_dir(cwd.clone()) { agent::fail(format!("not a directory: {}",cwd)); }
-    j::put(cfg,"cwd",std::fs::canonicalize(cwd));
-    let mut path = j::text(cfg,"session");
+    let cwd = j::text(cfg, "cwd");
+    if !std::fs::is_dir(cwd.clone()) { agent::fail(format!("not a directory: {}", cwd)); }
+    j::put(cfg, "cwd", std::fs::canonicalize(cwd));
+    let mut path = j::text(cfg, "session");
+    let resume = j::text(cfg, "resume");
+    if resume != "" {
+        let resolved = config::resolve_session_path(resume.clone());
+        if resolved == "" { agent::fail(format!("session not found: {}", resume)); }
+        path = resolved;
+    } else if j::truth(cfg, "continue") {
+        let latest = config::latest_session_path();
+        if latest != "" { path = latest; }
+    }
     if path == "" {
-        path = format!("{}/.local/share/gauss/sessions/{}-{}/transcript.json",std::env::home_dir(),std::time::unix_ms(),std::time::monotonic_ns());
-    } else if std::fs::is_dir(path.clone()) { path = std::path::join(path,"transcript.json"); }
-    if !path.starts_with("/") { path = std::path::join(std::env::current_dir(),path); }
-    if j::truth(cfg,"no-persist") { path = ""; }
-    j::put(cfg,"session",path.clone());
-    std::env::set_var("GAUSS_TRANSCRIPT",path);
+        path = format!("{}/{}-{}/transcript.json", config::sessions_root(), std::time::unix_ms(), std::time::monotonic_ns());
+    } else if std::fs::is_dir(path.clone()) {
+        path = std::path::join(path, "transcript.json");
+    }
+    if !path.starts_with("/") { path = std::path::join(std::env::current_dir(), path); }
+    if j::truth(cfg, "no-persist") { path = ""; }
+    j::put(cfg, "session", path.clone());
+    std::env::set_var("GAUSS_TRANSCRIPT", path);
 }
 
 fn main() {
@@ -103,65 +162,117 @@ fn main() {
     let mut i: usize = 1;
     let cfg = defaults();
     let bin = std::path::file_name(args[0].clone());
-    if bin == "gauss-agy" { j::put(&cfg,"provider","agy"); }
-    if bin == "gauss-claude" { j::put(&cfg,"provider","claude-code"); }
+    if bin == "gauss-agy" { j::put(&cfg, "provider", "agy"); }
+    if bin == "gauss-claude" { j::put(&cfg, "provider", "claude-code"); }
     while i < args.len() {
         let flag = args[i].clone();
         i = i + 1;
-        if flag == "--version" || flag == "-V" { println!("gauss {}",j::version()); return; }
+        if flag == "--version" || flag == "-V" || flag == "-v" { println!("gauss {}", j::version()); return; }
         if flag == "--help" || flag == "-h" { usage(); return; }
-        if flag == "doctor" { cfg.set("doctor",j::flag(true)); continue; }
-        if flag == "update" { cfg.set("update",j::flag(true)); continue; }
-        if flag == "--check" { cfg.set("check",j::flag(true)); continue; }
-        if flag == "--rpc" { cfg.set("json",j::flag(true)); cfg.set("rpc",j::flag(true)); continue; }
+        if flag == "doctor" { cfg.set("doctor", j::flag(true)); continue; }
+        if flag == "update" { cfg.set("update", j::flag(true)); continue; }
+        if flag == "sessions" { config::print_sessions(); return; }
+        if flag == "config" { println!("{}", config::config_path()); return; }
+        if flag == "--check" { cfg.set("check", j::flag(true)); continue; }
+        if flag == "--rpc" { cfg.set("json", j::flag(true)); cfg.set("rpc", j::flag(true)); continue; }
+        if flag == "-c" || flag == "--continue" { cfg.set("continue", j::flag(true)); continue; }
+        if flag == "--no-persist" || flag == "--no-session" || flag == "--no-session-persistence" {
+            cfg.set("no-persist", j::flag(true));
+            continue;
+        }
+        if flag == "--json" { cfg.set("json", j::flag(true)); continue; }
         if flag == "ctx" {
             if i >= args.len() { agent::fail("expected ctx stat|prune|compact [path]"); }
             let op = args[i].clone();
             i = i + 1;
-            let mut path = j::text(&cfg,"session");
+            let mut path = j::text(&cfg, "session");
             if i < args.len() { path = args[i].clone(); i = i + 1; }
             if i != args.len() { agent::fail("too many ctx arguments"); }
-            store::inspect(op,path);
+            store::inspect(op, path);
             return;
         }
-        if flag == "--json" || flag == "--no-persist" { cfg.set(flag.slice(2,flag.len()),j::flag(true)); }
-        else {
-            if i >= args.len() { agent::fail(format!("missing value for {}",flag)); }
-            option(&cfg,flag,args[i].clone());
-            i = i + 1;
+        if flag == "--print" && (i >= args.len() || args[i].starts_with("-")) {
+            cfg.set("print-stdin", j::flag(true));
+            continue;
         }
+        if i >= args.len() { agent::fail(format!("missing value for {}", flag)); }
+        option(&cfg, flag, args[i].clone());
+        i = i + 1;
     }
-    j::put(&cfg,"ultracompress",compress::discover());
-    if j::truth(&cfg,"update") { update::run(&cfg,j::truth(&cfg,"check")); return; }
-    if j::truth(&cfg,"doctor") { compress::doctor(&cfg); return; }
+    j::put(&cfg, "ultracompress", compress::discover());
+    if j::truth(&cfg, "update") { update::run(&cfg, j::truth(&cfg, "check")); return; }
+    if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }
     setup(&cfg);
-    let root = store::load(j::text(&cfg,"session"));
-    usap::init(&cfg,args[0].clone());
-    if j::truth(&cfg,"rpc") { compress::rpc_loop(&cfg,&root); }
-    else if cfg.has("prompt") { agent::run_prompt(&cfg,&root,j::text(&cfg,"prompt")); }
-    else { interactive(&cfg,&root); }
+    let root = store::load(j::text(&cfg, "session"));
+    usap::init(&cfg, args[0].clone());
+    if j::truth(&cfg, "rpc") {
+        compress::rpc_loop(&cfg, &root);
+    } else if cfg.has("prompt") {
+        agent::run_prompt(&cfg, &root, j::text(&cfg, "prompt"));
+    } else if j::truth(&cfg, "print-stdin") {
+        let mut all = String::new();
+        while true {
+            match std::io::read_line() {
+                Some(ln) => { if all.len() > 0 { all.push_str("\n"); } all.push_str(ln); }
+                None => { break; }
+            }
+        }
+        if all.trim() != "" { agent::run_prompt(&cfg, &root, all); }
+    } else {
+        interactive(&cfg, &root);
+    }
     usap::shutdown(&cfg);
 }
 
 fn interactive(cfg: &Json, root: &Json) {
     let history = j::arr();
-    if tui::is_interactive() && !j::truth(cfg,"json") {
-        cfg.set("tui",j::flag(true));
-        tui::banner(j::version(),j::text(cfg,"provider"),j::text(cfg,"model"),j::text(cfg,"cwd"));
+    let ui = j::obj();
+    let init_msgs = j::field(root, "messages");
+    if init_msgs.len() > 0 {
+        let st = store::stats(&init_msgs);
+        ui.set("ctx_tokens", j::num(j::int(&st, "tokens")));
+    }
+    let tty_tui = tui::is_interactive() && !j::truth(cfg, "json");
+    if tty_tui {
+        cfg.set("tui", j::flag(true));
+        tui_chrome::render_header();
+        if init_msgs.len() > 0 {
+            let st = store::stats(&init_msgs);
+            tui_chrome::render_note(
+                format!("Resumed session ({} messages, ~{} tok).", j::int(&st, "messages"), tui_chrome::fmt_tokens(j::int(&st, "tokens"))),
+                "muted"
+            );
+        }
+        std::io::eprintln("");
     }
     while true {
-        match tui::prompt_line("gauss> ",&history) {
+        let line_opt = if tty_tui {
+            tui_chrome::prompt_composer(cfg, root, &ui, &history)
+        } else {
+            tui::prompt_line("gauss> ", &history)
+        };
+        match line_opt {
             Some(line) => {
-                if line.trim() == "/exit" || line.trim() == "/quit" { break; }
-                if line.trim() != "" {
-                    let start = std::time::unix_ms();
-                    agent::run_prompt(cfg,root,line);
-                    if j::truth(cfg,"tui") {
-                        let usage = j::field(root,"usage");
-                        let todos = j::field(root,"todos");
-                        tui::render_todo_bar(&todos);
-                        std::io::eprintln(tui::format_meter(j::int(root,"turn"),j::int(&usage,"input"),j::int(&usage,"output"),tools::open_count(&todos),std::time::unix_ms() - start));
+                let trimmed = line.trim();
+                if trimmed == "" { continue; }
+                if tty_tui {
+                    let action = tui_chrome::handle_slash(cfg, root, &ui, trimmed.clone());
+                    if action == 2 { break; }
+                    if action == 1 {
+                        std::io::eprintln("");
+                        continue;
                     }
+                    tui_chrome::render_user_band(trimmed.clone());
+                    tui_chrome::render_working_banner(cfg, root, &ui, "Thinking", 0);
+                } else if trimmed == "/exit" || trimmed == "/quit" {
+                    break;
+                }
+                agent::run_prompt(cfg, root, line);
+                if tty_tui {
+                    tui_chrome::clear_working_banner(cfg);
+                    let usage = j::field(root, "usage");
+                    tui_chrome::record_turn_usage(&ui, &usage);
+                    std::io::eprintln("");
                 }
             }
             None => { break; }

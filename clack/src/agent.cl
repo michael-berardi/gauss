@@ -77,6 +77,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
 
 pub fn display(cfg: &Json, text: String) {
     if !j::truth(cfg,"tui") { println!("{}",text); return; }
+    tui_chrome::clear_working_banner(cfg);
     let width = tui::term_width();
     let color = tui::use_color();
     let mut fence = false;
@@ -84,7 +85,7 @@ pub fn display(cfg: &Json, text: String) {
     let mut i: usize = 0;
     while i < lines.len() {
         let line = lines[i].clone();
-        println!("{}",tui::markdown_line(line.clone(),width,fence,color));
+        println!("{}",tui_chrome::markdown_themed_line(line.clone(),width,fence,color));
         if tui::is_fence_line(line) { fence = !fence; }
         i = i + 1;
     }

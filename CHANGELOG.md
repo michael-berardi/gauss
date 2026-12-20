@@ -2,6 +2,24 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.0] - 2026-12-20
+
+Full visual TUI & CLI parity for the native Clack Gauss binary.
+
+### Added
+- **Node-identical native Clack TUI (`clack/src/tui_chrome.cl`)**: exact muted neutral truecolor & 256-color DARK/LIGHT palette (`GAUSS_THEME`, `COLORFGBG`, `COLORTERM`, `NO_COLOR`), `◆ GAUSS` top header with right-aligned hints, full-width raised user message band (`#1e2127` / `#e9ebef`), `◆ model · effort ━━━━──── ◫ pct%/ctx · tok · cache` status band, rounded `╭─ TODO (done/total) ───╮` panel box, compact muted tool burst rows, themed Markdown rendering, synchronized-output (`\x1b[?2026h`) `╰─  Message` composer with live slash-command suggestions and Tab completion, and full interactive slash commands (`/help`, `/new`, `/resume`, `/model`, `/thinking`, `/session`, `/context`, `/compact`, `/copy`, `/export`, `/update`, `/clear`, `/quit`).
+- **Full CLI flag & config parity (`clack/src/config.cl`, `clack/src/main.cl`)**: automatic `~/.config/gauss/config.json` loading (`GAUSS_CONFIG_DIR` / `XDG_CONFIG_HOME`), `-m/--model <provider/model>` shorthand, `--thinking`/`--effort`, `--api-base`, `--api-key-env`, `-C/--cwd`, `-c/--continue`, `-r/--resume`, `--session-id`, `--no-session`, `--context-window`, `sessions` & `config` subcommands, and `todo(op="replace", todos=[...])` support.
+- **Verification**: `182 proved / 0 unproved` compile-time contracts (`clack verify --strict`), 23 Clack unit tests, 5 real-PTY interactive TUI parity tests (`clack/tests/test_tui_pty.py`), 16 E2E tests, 10 integration tests, and 571 Node SDK tests; 556 KB signed native binary with `3.4 ms` median startup (`15.5×` faster than Node.js).
+
+## [2.0.1] - 2026-12-20
+
+- Native `gauss update [--check]` self-updater with SHA-256 verification and atomic install.
+- Zero-Node native `install.sh` preferring prebuilt Apple Silicon Clack binaries with Node fallback.
+
+## [2.0.0] - 2026-12-20
+
+- Definitive native Clack Gauss binary covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`.
+
 ## [1.0.0] - 2026-12-19
 
 Audited across 48 hours of live Gauss sessions and active UltraTerm slots (independently by Gemini 4 Neon and GPT-6.3 Astra), patched, and hardened through repeated adversarial GPT-6.3 Astra reviews.

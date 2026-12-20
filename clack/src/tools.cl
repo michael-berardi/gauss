@@ -31,10 +31,43 @@ fn update_task(entry: &Json, op: String, id: i64, label: String) -> bool {
     false
 }
 
+fn todo_replace(root: &Json, args: &Json, result: &Json) {
+    let incoming = j::field(args,"todos");
+    let replaced = j::arr();
+    let mut r: usize = 0;
+    let cap: usize = 200;
+    while r < incoming.len() && r < cap {
+        let item = j::item(&incoming,r);
+        let mut t = j::text(&item,"task");
+        if t == "" { t = j::text(&item,"content"); }
+        if t == "" { t = j::text(&item,"title"); }
+        let raw_s = j::text(&item,"status");
+        let mut st = "pending";
+        if raw_s == "done" || raw_s == "completed" { st = "done"; }
+        else if raw_s == "in_progress" || raw_s == "active" { st = "in_progress"; }
+        else if raw_s == "blocked" { st = "blocked"; }
+        else if raw_s == "dropped" || raw_s == "cancelled" { st = "dropped"; }
+        if t.trim() != "" {
+            let entry = j::obj();
+            entry.set("id",j::num((r as i64) + 1));
+            j::put(&entry,"task",t);
+            j::put(&entry,"status",st);
+            replaced.push(entry);
+        }
+        r = r + 1;
+    }
+    j::put(result,"content",j::dump(&replaced));
+    root.set("todos",replaced);
+}
+
 fn todo(root: &Json, args: &Json, result: &Json) {
-    let tasks = j::field(root,"todos");
     let mut op = j::text(args,"op");
     if op == "" { op = j::text(args,"action"); }
+    if op == "replace" && args.get("todos").is_array() {
+        todo_replace(root,args,result);
+        return;
+    }
+    let tasks = j::field(root,"todos");
     let mut label = j::text(args,"task");
     if label == "" { label = j::text(args,"text"); }
     if label == "" { label = j::text(args,"title"); }
@@ -147,11 +180,12 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             result.set("is_error",j::flag(true));
         }
         if j::truth(cfg,"tui") {
+            tui_chrome::clear_working_banner(cfg);
             let mut summary = j::text(&args,"action");
             if name == "bash" { summary = tui::summarize_shell_cmd(j::text(&args,"command"),80); }
             if name == "todo" { summary = j::text(&args,"op"); }
             if name == "usap_subagents" { summary = j::text(&args,"goal"); }
-            tui::render_tool_result(name,summary,!j::truth(&result,"is_error"),std::time::unix_ms() - start);
+            tui_chrome::render_tool_burst(name,summary,!j::truth(&result,"is_error"),std::time::unix_ms() - start);
         }
         msgs.push(result);
         i = i + 1;
