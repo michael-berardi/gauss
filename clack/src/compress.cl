@@ -93,7 +93,7 @@ pub fn fit_context(cfg: &Json, msgs: &Json, force: bool) -> Json {
 
 pub fn doctor(cfg: &Json) {
     let info = j::obj();
-    j::put(&info,"version","gauss 2.0.0");
+    j::put(&info,"version",format!("gauss {}",j::version()));
     j::put(&info,"runtime","clack 0.4.1");
     j::put(&info,"ultracompress",j::text(cfg,"ultracompress"));
     let auth = codex_auth::read_auth();
@@ -107,7 +107,7 @@ pub fn doctor(cfg: &Json) {
     providers.set("agy",j::flag(resolve(agy::agy_bin()) != ""));
     info.set("providers",j::copy(&providers));
     if j::truth(cfg,"json") { println!("{}",j::dump(&info)); return; }
-    println!("gauss 2.0.0 · clack 0.4.1");
+    println!("gauss {} · clack 0.4.1",j::version());
     println!("Provider credentials / CLI availability:");
     let names = "anthropic openai openai-chat gemini openai-codex claude-code agy".split(" ");
     let mut i: usize = 0;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gauss v2.0.0 end-to-end suite for the native Clack binary.
+"""Gauss v2.0.1 end-to-end suite for the native Clack binary.
 
 Every provider is exercised against local fixtures only: a loopback HTTP/SSE server for
 the API providers, and mock `claude` / `agy` executables (GAUSS_CLAUDE_BIN / GAUSS_AGY_BIN)
@@ -384,19 +384,19 @@ def claude_events(*blocks):
 
 
 def test_version_and_help(c):
-    assert c.invoke('--version').stdout.strip() == 'gauss 2.0.0'
-    assert c.invoke('-V').stdout.strip() == 'gauss 2.0.0'
+    assert c.invoke('--version').stdout.strip() == 'gauss 2.0.1'
+    assert c.invoke('-V').stdout.strip() == 'gauss 2.0.1'
     text = c.invoke('--help').stdout
     for word in PROVIDERS + ['doctor', '--rpc', 'ctx']:
         assert re.search(r'(?<![\w-])' + re.escape(word) + r'(?![\w-])', text), f'--help does not mention {word!r}'
-    assert 'gauss 2.0.0' in text
-    return '--version is "gauss 2.0.0"; --help lists 7 providers, doctor, --rpc'
+    assert 'gauss 2.0.1' in text
+    return '--version is "gauss 2.0.1"; --help lists 7 providers, doctor, --rpc'
 
 
 def test_doctor(c):
     info = json.loads(c.invoke('doctor', '--json').stdout)
     assert isinstance(info, dict) and info, info
-    assert '2.0.0' in json.dumps(info)
+    assert '2.0.1' in json.dumps(info)
     providers = info.get('providers')
     assert isinstance(providers, dict) and set(PROVIDERS) <= set(providers), providers
     # The harness supplies mock CLIs and a Codex auth file, and no API keys.
@@ -405,7 +405,7 @@ def test_doctor(c):
     keyed = json.loads(c.invoke('--json', 'doctor', env=c.env(ANTHROPIC_API_KEY='x', CODEX_HOME=c.root / 'none')).stdout)
     assert keyed['providers']['anthropic'] is True and keyed['providers']['openai-codex'] is False, keyed
     human = c.invoke('doctor').stdout
-    assert '2.0.0' in human and all(p in human for p in PROVIDERS), human
+    assert '2.0.1' in human and all(p in human for p in PROVIDERS), human
     assert not c.server.requests or True
     return 'doctor --json exits 0 with provider readiness for all 7 providers'
 
@@ -789,7 +789,7 @@ def test_symlink_dispatch(c):
         link = links / name
         if not link.is_symlink():
             link.symlink_to(c.bin)
-        assert c.invoke('--version', exe=link).stdout.strip() == 'gauss 2.0.0'
+        assert c.invoke('--version', exe=link).stdout.strip() == 'gauss 2.0.1'
     c.serve()
     c.set_claude(claude_events('via gauss-claude'))
     p = c.invoke('--model', 'm', '--cwd', work, '--no-persist', '-p', 'hi', exe=links / 'gauss-claude')
@@ -807,9 +807,103 @@ def test_symlink_dispatch(c):
     return 'argv[0] dispatch: gauss-claude -> claude-code, gauss-agy -> agy, explicit --provider wins'
 
 
+def test_update_check_and_install(c):
+    import hashlib, platform, tarfile
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    os_tag = 'macos' if platform.system().lower() == 'darwin' else 'linux'
+    m = platform.machine().lower()
+    arch_tag = 'arm64' if m in ('arm64', 'aarch64') else 'x86_64'
+    asset = f'gauss-9.9.9-{os_tag}-{arch_tag}.tar.gz'
+
+    work = c.root / 'update'
+    bin_dir = work / 'bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stage = work / 'stage'
+    stage.mkdir(parents=True, exist_ok=True)
+    fake_bin = stage / 'gauss'
+    fake_bin.write_text('#!/bin/sh\necho "gauss 9.9.9"\n')
+    fake_bin.chmod(0o755)
+    archive = work / asset
+    with tarfile.open(archive, 'w:gz') as tf:
+        tf.add(fake_bin, arcname='gauss')
+    archive_bytes = archive.read_bytes()
+    good_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+    state = {'tag': 'v2.0.1', 'sha': good_sha}
+
+    class UpdateHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            if self.path == '/latest':
+                body = json.dumps({'tag_name': state['tag']}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == '/download/v9.9.9/SHA256SUMS':
+                body = f"{state['sha']}  {asset}\n".encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == f'/download/v9.9.9/{asset}':
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(archive_bytes)))
+                self.end_headers()
+                self.wfile.write(archive_bytes)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = HTTPServer(('127.0.0.1', 0), UpdateHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        env = {
+            'GAUSS_UPDATE_URL': f'http://127.0.0.1:{port}/latest',
+            'GAUSS_RELEASE_BASE_URL': f'http://127.0.0.1:{port}/download',
+            'GAUSS_BIN_DIR': str(bin_dir),
+        }
+        # 1. Up-to-date check -> exit 0
+        r0 = c.invoke('update', '--check', '--json', env=env, ok=True)
+        assert json.loads(r0.stdout)['up_to_date'] is True
+
+        # 2. Newer version check -> exit 10
+        state['tag'] = 'v9.9.9'
+        r1 = c.invoke('update', '--check', '--json', env=env, ok=False)
+        assert r1.returncode == 10, f'expected 10 got {r1.returncode}: {r1.stderr}'
+        assert json.loads(r1.stdout)['latest'] == '9.9.9'
+
+        # 3. Tampered checksum -> fail closed (exit 1), nothing installed
+        state['sha'] = '0' * 64
+        r2 = c.invoke('update', env=env, ok=False)
+        assert r2.returncode == 1 and 'checksum mismatch' in r2.stderr
+        assert not (bin_dir / 'gauss').exists()
+
+        # 4. Valid checksum -> installs atomically + creates symlinks
+        state['sha'] = good_sha
+        r3 = c.invoke('update', '--json', env=env, ok=True)
+        assert r3.returncode == 0, r3.stderr
+        info = json.loads(r3.stdout)
+        assert info['updated'] is True and info['latest'] == '9.9.9'
+        assert (bin_dir / 'gauss').is_file()
+        assert (bin_dir / 'gauss-agy').is_symlink()
+        assert (bin_dir / 'gauss-claude').is_symlink()
+        out = subprocess.check_output([str(bin_dir / 'gauss')], text=True).strip()
+        assert out == 'gauss 9.9.9'
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    return 'update --check (0/10), checksum fail-closed, and atomic install + symlinks verified'
+
+
 TESTS = [test_version_and_help, test_doctor, test_ctx, test_anthropic, test_openai_responses, test_openai_chat,
          test_gemini, test_openai_codex, test_claude_code, test_agy, test_parallel_bash, test_todo_finish_guard,
-         test_usap, test_rpc, test_symlink_dispatch]
+         test_usap, test_rpc, test_symlink_dispatch, test_update_check_and_install]
 
 
 def main():

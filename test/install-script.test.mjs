@@ -233,3 +233,46 @@ test('POSIX installer refuses downgrade, keeps same-version idempotent without d
   assert.match(rUnrec.stderr, /unrecognized rollback/);
   assert.equal(readFileSync(join(previous, 'unrelated.txt'), 'utf8'), 'keep me');
 });
+
+test('POSIX installer native zero-Node binary fast path installs atomically without node on PATH and refuses bad SHA-256', { skip: process.platform === 'win32' }, t => {
+  const root = mkdtempSync(join(tmpdir(), 'gauss-native-install-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  const tools = join(root, 'tools');
+  const download = join(root, 'download');
+  const stage = join(root, 'stage');
+  for (const d of [bin, tools, download, stage]) mkdirSync(d, { recursive: true });
+
+  const osTag = process.platform === 'darwin' ? 'macos' : process.platform === 'linux' ? 'linux' : null;
+  const archTag = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'x86_64' : null;
+  if (!osTag || !archTag) return;
+
+  const asset = `gauss-2.0.1-${osTag}-${archTag}.tar.gz`;
+  executable(join(stage, 'gauss'), '#!/bin/sh\necho "gauss 2.0.1"\n');
+  const archive = join(download, asset);
+  execFileSync('tar', ['-czf', archive, '-C', stage, 'gauss']);
+  const digest = createHash('sha256').update(readFileSync(archive)).digest('hex');
+  writeFileSync(join(download, 'SHA256SUMS'), `${digest}  ${asset}\n`);
+
+  // Restricted PATH with NO node binary at all (only POSIX system tools + fake curl)
+  executable(join(tools, 'curl'), '#!/bin/sh\nset -eu\ncp "$FIXTURE_DOWNLOADS/${2##*/}" "$4"\n');
+  const noNodePath = `${tools}${delimiter}/usr/bin${delimiter}/bin`;
+  const env = {
+    HOME: root, PATH: noNodePath, GAUSS_VERSION: 'v2.0.1',
+    GAUSS_BIN_DIR: bin, FIXTURE_DOWNLOADS: download,
+  };
+
+  const ok = spawnSync('/bin/sh', [installer], { env, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /Installed gauss v2\.0\.1 \(native\)/);
+  assert.equal(execFileSync(join(bin, 'gauss'), { encoding: 'utf8' }).trim(), 'gauss 2.0.1');
+  assert.equal(lstatSync(join(bin, 'gauss-agy')).isSymbolicLink(), true);
+  assert.equal(lstatSync(join(bin, 'gauss-claude')).isSymbolicLink(), true);
+
+  // Tampered checksum must fail closed and leave the installed binary untouched
+  writeFileSync(join(download, 'SHA256SUMS'), `${'0'.repeat(64)}  ${asset}\n`);
+  const bad = spawnSync('/bin/sh', [installer], { env, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /SHA-256 mismatch/);
+  assert.equal(execFileSync(join(bin, 'gauss'), { encoding: 'utf8' }).trim(), 'gauss 2.0.1');
+});

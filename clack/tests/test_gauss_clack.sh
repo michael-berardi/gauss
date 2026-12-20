@@ -7,6 +7,6 @@ mkdir -p clack/build
 "$CLACK" verify --strict .
 "$CLACK" test .
 "$CLACK" build --release -o clack/build/gauss .
-test "$(clack/build/gauss --version)" = 'gauss 2.0.0'
+test "$(clack/build/gauss --version)" = 'gauss 2.0.1'
 clack/build/gauss doctor --json
 python3 clack/tests/integration.py clack/build/gauss

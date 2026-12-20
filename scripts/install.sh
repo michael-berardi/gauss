@@ -12,19 +12,13 @@ need() {
   fi
 }
 
-need node
 need curl
 need tar
 
-NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
-if [ "$NODE_MAJOR" -lt 22 ]; then
-  echo "gauss install: Node.js >= 22 required (found $(node -v))" >&2
-  exit 1
-fi
-
-# Read-only preflight before downloading. Running Gauss sessions never block an
-# install: each release lives in its own versions/<version> directory and only
-# the launcher symlinks move. Only a concurrent update or cleanup blocks.
+# Read-only preflight before downloading (runs when Node is present and a legacy
+# versioned install directory exists). Running Gauss sessions never block an
+# install; only a concurrent update or cleanup blocks.
+if command -v node >/dev/null 2>&1 && [ -d "$(dirname "$INSTALL_ROOT")" ]; then
 node - "$INSTALL_ROOT" <<'NODE'
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -149,6 +143,7 @@ if (scan(lock, ['updating', 'pruning']) || scan(app, ['updating', 'pruning'])) {
   process.exit(1);
 }
 NODE
+fi
 
 TMPDIR_WORK=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
@@ -156,18 +151,82 @@ trap 'rm -rf "$TMPDIR_WORK"' EXIT
 TAG="${GAUSS_VERSION:-}"
 if [ -z "$TAG" ]; then
   TAG=$(curl -fsSL -H "User-Agent: gauss-installer" "https://api.github.com/repos/$REPO/releases/latest" \
-    | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.tag_name || "");')
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
 fi
 if [ -z "$TAG" ]; then
   echo "gauss install: could not resolve latest release tag" >&2
   exit 1
 fi
 
-ARCHIVE="gauss-${TAG}.tar.gz"
-BASE_URL="https://github.com/$REPO/releases/download/$TAG"
-
-curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMPDIR_WORK/$ARCHIVE"
+BASE_URL="${GAUSS_BASE_URL:-https://github.com/$REPO/releases/download/$TAG}"
 curl -fsSL "$BASE_URL/SHA256SUMS" -o "$TMPDIR_WORK/SHA256SUMS"
+
+# Native zero-Node Clack binary fast path when the release publishes an asset for this platform.
+VER="${TAG#v}"
+OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH_RAW=$(uname -m)
+OS_TAG=""
+ARCH_TAG=""
+case "$OS_RAW" in
+  darwin) OS_TAG="macos" ;;
+  linux) OS_TAG="linux" ;;
+esac
+case "$ARCH_RAW" in
+  arm64|aarch64) ARCH_TAG="arm64" ;;
+  x86_64|amd64) ARCH_TAG="x86_64" ;;
+esac
+NATIVE_ARCHIVE=""
+if [ -n "$OS_TAG" ] && [ -n "$ARCH_TAG" ]; then
+  NATIVE_ARCHIVE="gauss-${VER}-${OS_TAG}-${ARCH_TAG}.tar.gz"
+fi
+EXPECTED_NATIVE=""
+if [ "${GAUSS_INSTALL_MODE:-auto}" != "node" ] && [ -n "$NATIVE_ARCHIVE" ]; then
+  EXPECTED_NATIVE=$(awk -v f="$NATIVE_ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "$TMPDIR_WORK/SHA256SUMS")
+fi
+
+if [ -n "$EXPECTED_NATIVE" ]; then
+  curl -fsSL "$BASE_URL/$NATIVE_ARCHIVE" -o "$TMPDIR_WORK/$NATIVE_ARCHIVE"
+  if command -v shasum >/dev/null 2>&1; then
+    ACTUAL_NATIVE=$(shasum -a 256 "$TMPDIR_WORK/$NATIVE_ARCHIVE" | awk '{print $1}')
+  else
+    ACTUAL_NATIVE=$(sha256sum "$TMPDIR_WORK/$NATIVE_ARCHIVE" | awk '{print $1}')
+  fi
+  if [ "$ACTUAL_NATIVE" != "$EXPECTED_NATIVE" ]; then
+    echo "gauss install: SHA-256 mismatch (expected $EXPECTED_NATIVE, got $ACTUAL_NATIVE)" >&2
+    exit 1
+  fi
+  mkdir -p "$TMPDIR_WORK/native" "$BIN_DIR"
+  tar -xzf "$TMPDIR_WORK/$NATIVE_ARCHIVE" -C "$TMPDIR_WORK/native"
+  SRC_BIN=""
+  if [ -f "$TMPDIR_WORK/native/gauss" ]; then
+    SRC_BIN="$TMPDIR_WORK/native/gauss"
+  elif [ -f "$TMPDIR_WORK/native/bin/gauss" ]; then
+    SRC_BIN="$TMPDIR_WORK/native/bin/gauss"
+  fi
+  if [ -z "$SRC_BIN" ]; then
+    echo "gauss install: native archive missing gauss binary" >&2
+    exit 1
+  fi
+  TMP_BIN="$BIN_DIR/.gauss.new.$$"
+  cp "$SRC_BIN" "$TMP_BIN"
+  chmod 755 "$TMP_BIN"
+  mv -f "$TMP_BIN" "$BIN_DIR/gauss"
+  ln -sfn "$BIN_DIR/gauss" "$BIN_DIR/gauss-claude"
+  ln -sfn "$BIN_DIR/gauss" "$BIN_DIR/gauss-agy"
+  echo "Installed gauss $TAG (native) to $BIN_DIR/gauss."
+  exit 0
+fi
+
+# Fallback: Node.js SDK archive (for platforms without a prebuilt native binary or GAUSS_INSTALL_MODE=node).
+need node
+NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
+if [ "$NODE_MAJOR" -lt 22 ]; then
+  echo "gauss install: Node.js >= 22 required for SDK fallback (found $(node -v))" >&2
+  exit 1
+fi
+
+ARCHIVE="gauss-${TAG}.tar.gz"
+curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMPDIR_WORK/$ARCHIVE"
 
 EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1 }' "$TMPDIR_WORK/SHA256SUMS")
 if [ -z "$EXPECTED" ]; then

@@ -34,15 +34,15 @@ If Gauss cut your token bill or simplified your agent loop, a star is the simple
 
 ## Install
 
-Requires Node.js >= 22. Zero runtime dependencies.
+Zero runtime dependencies — ships as a native [Clack](https://github.com/michael-berardi/clack) binary on Apple Silicon (no Node.js required; falls back to the Node.js >= 22 SDK archive on platforms without a prebuilt native binary).
 
 macOS and Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/michael-berardi/gauss/main/scripts/install.sh | sh
+curl -fsSL https://github.com/michael-berardi/gauss/releases/latest/download/install.sh | sh
 ```
 
-The macOS and Linux installer verifies the download, unpacks each release into its own directory (`~/.local/share/gauss/versions/<version>`), and then atomically repoints the `gauss`, `gauss-claude` and `gauss-agy` launchers in `~/.local/bin` (`~/.local/share/gauss/app` is a compatibility link to the current version). Open Gauss sessions keep running their own version; new launches use the new one. If activation fails, the launchers are restored.
+The installer verifies the release `SHA256SUMS`, atomically replaces `~/.local/bin/gauss`, and links `gauss-claude` and `gauss-agy` to it without interrupting running sessions. Update in place anytime with `gauss update` (`gauss update --check` exits `10` when a newer release is available).
 
 Windows (PowerShell):
 
@@ -117,9 +117,9 @@ Gauss is also an embeddable Node.js ESM engine (`gauss-harness`) with custom mul
 
 From **v2.0.0**, `gauss` is a single native [Clack](https://github.com/michael-berardi/clack) executable (`clack.toml` at the repository root) — no Node.js runtime to install, no separate `gauss-clack` name. Symlinks named `gauss-agy` and `gauss-claude` dispatch directly into `agy` and `claude-code` modes.
 
-It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy` ACP + loopback MCP bridge), parallel `bash`, `todo` + contract-verified finish guard, `usap_subagents` / `usap_hub`, interactive raw-mode TUI (`std::term`), `ultracompress` hook, `gauss ctx stat|prune|compact`, `gauss doctor`, and `--rpc` JSON-RPC host mode.
+It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy` ACP + loopback MCP bridge), parallel `bash`, `todo` + contract-verified finish guard, `usap_subagents` / `usap_hub`, interactive raw-mode TUI (`std::term`), `ultracompress` hook, `gauss ctx stat|prune|compact`, `gauss doctor`, `gauss update [--check]`, and `--rpc` JSON-RPC host mode.
 
-| Metric | Node.js `gauss` 1.0.0 | Native Clack `gauss` 2.0.0 | Native advantage |
+| Metric | Node.js `gauss` 1.0.0 | Native Clack `gauss` 2.0.1 | Native advantage |
 |---|---:|---:|---:|
 | Binary size | 989.1 KB JS + 39.8 MB Node | **425.1 KB** | **2.3× smaller than JS alone** |
 | `--version` startup (median of 15) | 59.0 ms | **4.5 ms** | **13.2× faster** |
@@ -127,7 +127,7 @@ It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `op
 | Mock-SSE tool turn (median of 10) | 107.2 ms | **20.5 ms** | **5.2× faster** |
 | Peak RSS (tool turn) | 54.5 MB | **8.4 MB** | **6.5× smaller** |
 
-Measured on macOS arm64 (Developer ID signed `435,312`-byte binary). `clack verify .` reports `contract-verified: 88 proved, 293 runtime checked, 0 unproved`, with `17/17` Clack unit tests, `10/10` integration suites, and `15/15` E2E tests passing.
+Measured on macOS arm64 (Developer ID signed `435,312`-byte binary). `clack verify .` reports `contract-verified: 91 proved, 296 runtime checked, 0 unproved`, with `18/18` Clack unit tests, `10/10` integration suites, and `16/16` E2E tests passing.
 
 Build from a checkout with [Clack 0.4.1+](https://github.com/michael-berardi/clack):
 

@@ -1,3 +1,4 @@
+pub fn version() -> String { "2.0.1" }
 // Bind the constructors in Clack 0.3's own runtime (not yet namespaced in std::json).
 extern "C" {
     #[axiom] fn clack_json_str(s: String) -> Json;
@@ -41,7 +42,7 @@ pub fn message(role: String, content: Json) -> Json {
     m
 }
 pub fn fatal(msg: String) {
-    std::io::eprintln(format!("gauss-clack: {}",msg));
+    std::io::eprintln(format!("gauss: {}",msg));
     std::process::exit(1);
 }
 pub fn env(key: String) -> String { std::env::var(key).unwrap_or("") }

@@ -1,3 +1,4 @@
+mod update;
 mod compress;
 mod tui;
 mod j;
@@ -13,7 +14,7 @@ mod stream;
 mod agent;
 
 fn usage() {
-    println!("gauss 2.0.0 — native coding agent (runs model-provided Bash commands)");
+    println!("gauss {} — native coding agent (runs model-provided Bash commands)",j::version());
     println!("Usage: gauss --provider <anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy> --model <id> [options]");
     println!("       gauss ctx stat|prune|compact [path]");
     println!("  -p, --prompt <text>    Run once (otherwise read stdin line by line)");
@@ -29,6 +30,7 @@ fn usage() {
     println!("  --config-dir <dirs>    Claude config directory (comma-separated for failover)");
     println!("  --rpc                  Newline-delimited JSON-RPC on stdin and stdout");
     println!("  doctor [--json]        Inspect runtime and provider readiness");
+    println!("  update [--check]       Check for or install the latest native release");
     println!("  --version, --help");
 }
 
@@ -106,9 +108,11 @@ fn main() {
     while i < args.len() {
         let flag = args[i].clone();
         i = i + 1;
-        if flag == "--version" || flag == "-V" { println!("gauss 2.0.0"); return; }
+        if flag == "--version" || flag == "-V" { println!("gauss {}",j::version()); return; }
         if flag == "--help" || flag == "-h" { usage(); return; }
         if flag == "doctor" { cfg.set("doctor",j::flag(true)); continue; }
+        if flag == "update" { cfg.set("update",j::flag(true)); continue; }
+        if flag == "--check" { cfg.set("check",j::flag(true)); continue; }
         if flag == "--rpc" { cfg.set("json",j::flag(true)); cfg.set("rpc",j::flag(true)); continue; }
         if flag == "ctx" {
             if i >= args.len() { agent::fail("expected ctx stat|prune|compact [path]"); }
@@ -128,6 +132,7 @@ fn main() {
         }
     }
     j::put(&cfg,"ultracompress",compress::discover());
+    if j::truth(&cfg,"update") { update::run(&cfg,j::truth(&cfg,"check")); return; }
     if j::truth(&cfg,"doctor") { compress::doctor(&cfg); return; }
     setup(&cfg);
     let root = store::load(j::text(&cfg,"session"));
@@ -142,7 +147,7 @@ fn interactive(cfg: &Json, root: &Json) {
     let history = j::arr();
     if tui::is_interactive() && !j::truth(cfg,"json") {
         cfg.set("tui",j::flag(true));
-        tui::banner("2.0.0",j::text(cfg,"provider"),j::text(cfg,"model"),j::text(cfg,"cwd"));
+        tui::banner(j::version(),j::text(cfg,"provider"),j::text(cfg,"model"),j::text(cfg,"cwd"));
     }
     while true {
         match tui::prompt_line("gauss> ",&history) {
