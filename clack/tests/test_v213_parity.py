@@ -139,11 +139,11 @@ for line in sys.stdin:
             "usage": {"inputTokens": 20000, "cachedTokens": 98000, "outputTokens": 2000}
         }})
         send(method="session/update", params={"sessionId": sid, "update": {
-            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Saw your image and "}
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Saw your image and completed all steps:\n\n1. **First item** (`exit 0`): very long wrapped line with `inline_code_token_one` and `inline_code_token_two` across columns.\n2. **Second item** (`ok`): short line.\n"}
         }})
-        time.sleep(0.1)
+        time.sleep(0.08)
         send(method="session/update", params={"sessionId": sid, "update": {
-            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "completed all steps."}
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "   - Nested bullet with `nested_code` verified."}
         }})
         with open(capture_file, "w") as f:
             json.dump({
@@ -151,7 +151,7 @@ for line in sys.stdin:
                 "r_exp": r_exp,
                 "r_fail": r_fail,
             }, f)
-        send(id=req["id"], result={"text": "Saw your image and completed all steps."})
+        send(id=req["id"], result={"text": "Saw your image and completed all steps:\n\n1. **First item** (`exit 0`): very long wrapped line with `inline_code_token_one` and `inline_code_token_two` across columns.\n2. **Second item** (`ok`): short line.\n   - Nested bullet with `nested_code` verified."})
 '''
     with tempfile.TemporaryDirectory() as tmp:
         mock_path = Path(tmp) / "mock_agy.py"
@@ -195,6 +195,10 @@ for line in sys.stdin:
             os.write(master, b"also check logs\r")
             out = pre + read_pty(master, 2.5)
             plain = strip_ansi(out)
+            os.write(master, b"\x0f")
+            ctrl_o_out = read_pty(master, 0.6)
+            plain_ctrl_o = strip_ansi(ctrl_o_out)
+            raw_all = out + ctrl_o_out
             os.write(master, b"/quit\r")
             _ = read_pty(master, 0.4)
             proc.wait(timeout=5)
@@ -219,11 +223,20 @@ for line in sys.stdin:
             f"Mid-turn steering not delivered to AGY MCP tool result!\nexp={exp_text!r}\nfail={fail_text!r}"
         )
 
-        # 3. Verify TUI rendered image badge, live tool burst, failed error snippet, TODO box, and reply!
+        # 3. Verify TUI rendered image badge, live & collapsed tool bursts, Ctrl+O expand, unified truecolor Markdown (ZERO 36m cyan), and reply!
         assert "[image: Screenshot 2026-12-20 at 10.36.43" in plain, f"Missing image badge:\n{plain}"
-        assert "✓ todo add" in plain, f"Missing live AGY todo add burst:\n{plain}"
+        assert "Running todo add" in plain, f"Missing live AGY todo add indicator:\n{plain}"
+        assert "2 steps · 1 failed · 1 command" in plain, f"Missing collapsed burst summary:\n{plain}"
         assert "boom_err" in plain, f"Missing failed command error snippet:\n{plain}"
-        assert "Saw your image and completed all steps." in plain, f"Missing final reply:\n{plain}"
+        assert "Saw your image and completed all steps:" in plain, f"Missing final reply:\n{plain}"
+        assert "Nested bullet with nested_code verified." in plain, f"Missing streamed nested bullet:\n{plain}"
+        assert "\x1b[36m" not in raw_all, f"BUG: garish ANSI 36m cyan leaked into truecolor Markdown!\n{raw_all!r}"
+        assert plain_ctrl_o.count("Saw your image and completed all steps:") == 1, (
+            f"BUG: Duplicate AGY reply in Ctrl+O replay! count={plain_ctrl_o.count('Saw your image and completed all steps:')}\n{plain_ctrl_o}"
+        )
+        assert "▾" in plain_ctrl_o and "Ctrl+O to collapse" in plain_ctrl_o and "todo done" in plain_ctrl_o, (
+            f"Ctrl+O did not expand collapsed burst!\n{plain_ctrl_o}"
+        )
 
         # 4. Verify UltraTerm UI Mode JSONL has PAIRED assistant toolCall + toolResult rows for EVERY AGY MCP tool!
         rows = [json.loads(line) for line in ui_file.read_text().splitlines() if line.strip()]

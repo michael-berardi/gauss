@@ -258,95 +258,24 @@ pub fn render_note(cfg: &Json, text: String, tone: String) {
     commit(cfg,entry);
 }
 
-// ---- 4. Muted neutral Markdown line renderer ----
+// ---- 4. Unified themed Markdown renderer (Node Gauss src/tui/markdown.js parity) ----
 
-fn style_inline_md(text: String, base_role: String, base_bold: bool, color: bool) -> String {
-    let b = text.as_bytes();
-    let n = text.len();
-    let mut out = String::new();
-    let mut plain: usize = 0;
-    let mut i: usize = 0;
-    while i < n {
-        let v = b[i] as i64;
-        if v == 96 && i + 1 < n {
-            let k: i64 = text.slice(i + 1, n).find("`");
-            if k > 0 {
-                if i > plain { out.push_str(p_style(text.slice(plain, i), base_role.clone(), base_bold, color)); }
-                out.push_str(p_style(text.slice(i + 1, i + 1 + (k as usize)), "code", false, color));
-                i = i + 2 + (k as usize);
-                plain = i;
-                continue;
-            }
-        } else if v == 42 && i + 2 < n && (b[i + 1] as i64) == 42 {
-            let k: i64 = text.slice(i + 2, n).find("**");
-            if k > 0 {
-                if i > plain { out.push_str(p_style(text.slice(plain, i), base_role.clone(), base_bold, color)); }
-                out.push_str(p_style(text.slice(i + 2, i + 2 + (k as usize)), "bright", true, color));
-                i = i + 4 + (k as usize);
-                plain = i;
-                continue;
-            }
-        }
-        i = i + 1;
-    }
-    if n > plain { out.push_str(p_style(text.slice(plain, n), base_role, base_bold, color)); }
-    out
-}
-
-fn md_is_rule(t: String) -> bool {
-    let b = t.as_bytes();
-    if b.len() < 3 { return false; }
-    let mark = b[0] as i64;
-    if mark != 45 && mark != 42 && mark != 95 { return false; }
-    let mut count: i64 = 0;
-    let mut i: usize = 0;
-    while i < b.len() {
-        let v = b[i] as i64;
-        if v == mark { count = count + 1; }
-        else if v != 32 { return false; }
-        i = i + 1;
-    }
-    count >= 3
-}
-
-fn md_hashes(t: String) -> usize {
-    let b = t.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() && (b[i] as i64) == 35 { i = i + 1; }
-    i
+fn theme_palette() -> Json {
+    let light = is_light_theme();
+    let tc = use_truecolor();
+    let pal = j::obj();
+    j::put(&pal, "text", fg_code("text", light, tc));
+    j::put(&pal, "bright", fg_code("bright", light, tc));
+    j::put(&pal, "muted", fg_code("muted", light, tc));
+    j::put(&pal, "dim", fg_code("dim", light, tc));
+    j::put(&pal, "code", fg_code("code", light, tc));
+    j::put(&pal, "rule", fg_code("rule", light, tc));
+    pal
 }
 
 pub fn markdown_themed_line(line: String, width: i64, in_fence: bool, color: bool) -> String {
-    let w = if width < 16 { 16 } else { width };
-    let text = tui::sanitize(line);
-    let trimmed = text.trim();
-    if trimmed.starts_with("```") {
-        let lang = trimmed.slice(3, trimmed.len()).trim();
-        let label = if lang != "" { format!("─── {} ───", lang) } else { "──────────" };
-        return format!(" {}", p_style(tui::truncate(label, w - 2), "rule", false, color));
-    }
-    if in_fence {
-        return format!("   {}", p_style(tui::truncate(text, w - 4), "code", false, color));
-    }
-    if trimmed == "" { return String::new(); }
-    let h = md_hashes(text.clone());
-    if h >= 1 && h <= 6 && text.len() > h && text.slice(h, h + 1) == " " {
-        let heading = text.slice(h + 1, text.len()).trim();
-        return format!(" {}", style_inline_md(tui::truncate(heading, w - 2), "bright", true, color));
-    }
-    if md_is_rule(trimmed.clone()) {
-        let rw = if w - 2 > 48 { 48 } else { w - 2 };
-        return format!(" {}", p_style(rep("─", rw), "rule", false, color));
-    }
-    if trimmed.starts_with("> ") {
-        let q = trimmed.slice(2, trimmed.len());
-        return format!(" {} {}", p_style("│", "rule", false, color), style_inline_md(tui::truncate(q, w - 4), "muted", false, color));
-    }
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-        let item = trimmed.slice(2, trimmed.len());
-        return format!(" {} {}", p_style("•", "dim", false, color), style_inline_md(item, "text", false, color));
-    }
-    format!(" {}", style_inline_md(text, "text", false, color))
+    let pal = theme_palette();
+    tui::markdown_line_styled(line, width, in_fence, color, &pal)
 }
 
 // ---- 5. Tool burst row & live step tree (Node Gauss / Steak Pi parity) ----
@@ -414,6 +343,137 @@ pub fn render_tool_burst_detail(cfg: &Json, name: String, summary: String, ok: b
 
 pub fn render_tool_burst(cfg: &Json, name: String, summary: String, ok: bool, elapsed_ms: i64) {
     render_tool_burst_detail(cfg,name,summary,ok,elapsed_ms,"");
+}
+
+fn burst_counts(calls: &Json) -> Json {
+    let mut total: i64 = 0;
+    let mut failed: i64 = 0;
+    let mut cmds: i64 = 0;
+    let mut explored: i64 = 0;
+    let mut running: i64 = 0;
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let c = j::item(calls, i);
+        total = total + 1;
+        let done = j::truth(&c, "done");
+        let ok = j::truth(&c, "ok");
+        let nm = clean_single(j::text(&c, "name"));
+        let sm = clean_single(j::text(&c, "summary"));
+        if !done { running = running + 1; }
+        else if !ok { failed = failed + 1; }
+        if nm == "bash" && is_explore_summary(sm) { explored = explored + 1; }
+        else if nm == "bash" { cmds = cmds + 1; }
+        i = i + 1;
+    }
+    let out = j::obj();
+    out.set("total", j::num(total));
+    out.set("failed", j::num(failed));
+    out.set("cmds", j::num(cmds));
+    out.set("explored", j::num(explored));
+    out.set("running", j::num(running));
+    out
+}
+
+fn burst_summary_parts(c: &Json) -> String {
+    let total = j::int(c, "total");
+    let failed = j::int(c, "failed");
+    let cmds = j::int(c, "cmds");
+    let explored = j::int(c, "explored");
+    let mut s = if total == 1 { String::from("1 step") } else { format!("{} steps", total) };
+    if failed > 0 { s.push_str(format!(" · {} failed", failed)); }
+    if cmds > 0 { s.push_str(format!(" · {} {}", cmds, if cmds == 1 { "command" } else { "commands" })); }
+    if explored > 0 { s.push_str(format!(" · {} explored", explored)); }
+    s
+}
+
+fn burst_call_label(c: &Json) -> String {
+    let nm = clean_single(j::text(c, "name"));
+    let sm = clean_single(j::text(c, "summary"));
+    if nm == "bash" && sm != "" { return sm; }
+    if sm != "" { return format!("{} {}", nm, sm); }
+    nm
+}
+
+fn burst_fail_tree_row(c: &Json, w: i64, color: bool) -> String {
+    let lbl = burst_call_label(c);
+    let err = clean_single(j::text(c, "err"));
+    let detail = if err != "" { format!("{}: {}", lbl, err) } else { format!("{} failed", lbl) };
+    let fit = tui::truncate(detail, if w > 10 { w - 8 } else { 6 });
+    format!("   {} {} {}", p_style("└", "dim", false, color), p_style("!", "error", true, color), p_style(fit, "muted", false, color))
+}
+
+fn burst_expanded_call_row(c: &Json, w: i64, color: bool) -> String {
+    let nm = clean_single(j::text(c, "name"));
+    let sm = clean_single(j::text(c, "summary"));
+    let ok = j::truth(c, "ok");
+    let ms = j::int(c, "ms");
+    let explore = ok && nm == "bash" && is_explore_summary(sm.clone());
+    let mark = if !ok { p_style("!", "error", true, color) }
+        else if explore { p_style("•", "dim", false, color) }
+        else { p_style("✓", "success", false, color) };
+    let verb = if !ok { "" } else if explore { "Explored " } else if nm == "bash" { "Ran " } else { "" };
+    let mut body = if nm == "bash" && sm != "" { format!("{}{}", verb, sm) }
+        else if sm != "" { format!("{} {}", nm, sm) }
+        else { nm };
+    let err = clean_single(j::text(c, "err"));
+    if !ok && err != "" { body = format!("{}: {}", body, err); }
+    let time_part = if ms >= 50 { format!(" · {}", fmt_elapsed_short(ms)) } else { String::new() };
+    let room = w - 8 - tui::width_of(time_part.clone());
+    let shown = tui::truncate(body, if room < 4 { 4 } else { room });
+    format!(
+        "   {} {} {}{}",
+        p_style("└", "dim", false, color),
+        mark,
+        p_style(shown, if ok { "muted" } else { "error" }, false, color),
+        p_style(time_part, "dim", false, color)
+    )
+}
+
+pub fn burst_entry_rows(calls: &Json, expanded: bool, width: i64, color: bool) -> String {
+    let w = if width < 16 { 16 } else { width };
+    if !calls.is_array() || calls.len() == 0 { return String::new(); }
+    if calls.len() == 1 && !expanded {
+        let c = j::item(calls, 0);
+        let mut row = tool_burst_row(j::text(&c, "name"), j::text(&c, "summary"), j::truth(&c, "ok"), j::int(&c, "ms"), w, color);
+        let err = clean_single(j::text(&c, "err"));
+        if !j::truth(&c, "ok") && err != "" {
+            let sub = tui::truncate(err, if w > 10 { w - 7 } else { 6 });
+            row.push_str(format!("\n   {} {}", p_style("└", "dim", false, color), p_style(sub, "muted", false, color)));
+        }
+        return format!("{}\n", row);
+    }
+    let cnt = burst_counts(calls);
+    let failed = j::int(&cnt, "failed");
+    let sum = burst_summary_parts(&cnt);
+    let icon = if failed > 0 { p_style("!", "error", true, color) } else { p_style("✓", "success", false, color) };
+    let mut out = if expanded {
+        let hint = " · Ctrl+O to collapse";
+        let fit = tui::truncate(sum, if w > 28 { w - 28 } else { 8 });
+        format!(" {} {} {}{}", p_style("▾", "accent", false, color), icon, p_style(fit, "text", false, color), p_style(hint, "dim", false, color))
+    } else {
+        let fit = tui::truncate(sum, if w > 8 { w - 6 } else { 6 });
+        format!(" {} {}", icon, p_style(fit, if failed > 0 { "text" } else { "muted" }, false, color))
+    };
+    if expanded {
+        let mut i: usize = 0;
+        while i < calls.len() {
+            let c = j::item(calls, i);
+            out.push_str(format!("\n{}", burst_expanded_call_row(&c, w, color)));
+            i = i + 1;
+        }
+    } else if failed > 0 {
+        let mut shown: i64 = 0;
+        let mut i: usize = 0;
+        while i < calls.len() && shown < 3 {
+            let c = j::item(calls, i);
+            if !j::truth(&c, "ok") {
+                out.push_str(format!("\n{}", burst_fail_tree_row(&c, w, color)));
+                shown = shown + 1;
+            }
+            i = i + 1;
+        }
+    }
+    format!("{}\n", out)
 }
 
 // ---- 5b. Rounded USAP Subagents panel (exact match to src/tui/usap-panel.js) ----
@@ -559,6 +619,10 @@ fn todo_title_of(task: &Json) -> String {
 }
 
 pub fn todo_box_text(tasks: &Json, width: i64, color: bool) -> String {
+    todo_box_text_opt(tasks, width, color, false)
+}
+
+pub fn todo_box_text_opt(tasks: &Json, width: i64, color: bool, collapsed: bool) -> String {
     if width < 24 || !tasks.is_array() || tasks.len() == 0 { return String::new(); }
     let w = if width < 24 { 24 } else { width };
     let n = tasks.len() as i64;
@@ -575,6 +639,20 @@ pub fn todo_box_text(tasks: &Json, width: i64, color: bool) -> String {
         i = i + 1;
     }
     if total == 0 { return String::new(); }
+
+    if collapsed && done < total {
+        let head_plain = format!(" TODO ({}/{}) · Ctrl+T to expand ", done, total);
+        let head_fit = tui::truncate(head_plain, if w > 6 { w - 4 } else { 8 });
+        let head_w = tui::width_of(head_fit.clone());
+        let right_dashes = if w - 3 - head_w > 0 { w - 3 - head_w } else { 0 };
+        return format!(
+            "{}{}{}{}",
+            p_style("╭─", "rule", false, color),
+            p_style(head_fit, "accent", true, color),
+            p_style(rep("─", right_dashes), "rule", false, color),
+            p_style("╮", "rule", false, color)
+        );
+    }
 
     if done == total {
         let head_plain = format!(" TODO ({}/{} done) ", done, total);
@@ -900,13 +978,16 @@ fn entry_rows(entry: &Json, cols: i64, color: bool) -> String {
     let text = j::text(entry,"text");
     if kind == "user" { return format!("{}\n",user_band_text(text,cols,color)); }
     if kind == "note" { return format!("{}\n",note_text(text,j::text(entry,"tone"),cols,color)); }
+    if kind == "burst" {
+        let calls = j::field(entry, "calls");
+        return burst_entry_rows(&calls, j::truth(entry, "expanded"), cols, color);
+    }
     if kind == "tool" {
         let mut row = tool_burst_row(j::text(entry,"name"),text,j::truth(entry,"ok"),j::int(entry,"ms"),cols,color);
         let err = j::text(entry,"err");
         if !j::truth(entry,"ok") && err != "" {
-            let sub = tui::truncate(clean_single(err), if cols > 8 { cols - 6 } else { 6 });
-            row.push_str(format!("
-    {}", p_style(sub, "dim", false, color)));
+            let sub = tui::truncate(clean_single(err), if cols > 10 { cols - 7 } else { 6 });
+            row.push_str(format!("\n   {} {}", p_style("└", "dim", false, color), p_style(sub, "muted", false, color)));
         }
         return row;
     }
@@ -916,9 +997,7 @@ fn entry_rows(entry: &Json, cols: i64, color: bool) -> String {
     let mut i: usize = 0;
     while i < lines.len() {
         let line = lines[i].clone();
-        let row = if tui::width_of(line.clone()) + 4 > cols {
-            tui::markdown_line(line.clone(),cols,fence,color)
-        } else { markdown_themed_line(line.clone(),cols,fence,color) };
+        let row = markdown_themed_line(line.clone(),cols,fence,color);
         out.push_str(row);
         out.push_str("\n");
         if tui::is_fence_line(line) { fence = !fence; }
@@ -983,7 +1062,12 @@ pub fn start_screen(cfg: &Json, reset: bool) {
     cfg.set("ui",j::obj());
     cfg.set("live_rows",j::num(0));
     cfg.set("active_tools",j::arr());
+    cfg.set("burst_calls",j::arr());
     j::put(cfg,"live_stream","");
+    cfg.set("stream_fence",j::flag(false));
+    cfg.set("stream_log_idx",j::num(-1));
+    cfg.set("streamed_any",j::flag(false));
+    cfg.set("todo_collapsed",j::flag(false));
     j::put(cfg,"phase","ready");
     if reset { cfg.set("draw_cols",j::num(0)); return; }
     let cols = tui::term_width();
@@ -994,34 +1078,123 @@ pub fn start_screen(cfg: &Json, reset: bool) {
 
 pub fn end_screen(cfg: &Json) {
     if !j::truth(cfg,"tui") { return; }
+    finish_burst(cfg);
+    if j::int(cfg,"stream_log_idx") >= 0 || j::text(cfg,"live_stream") != "" {
+        flush_stream_partial(cfg, true);
+    }
     clear_working_banner(cfg);
     std::io::eprint("\x1b[?2004l\x1b[?25h");
 }
 
 pub fn render_user_blocks(cfg: &Json, text: String, blocks: &Json) {
+    finish_burst(cfg);
     let badges = images::badges_for_blocks(blocks);
     let shown = if badges != "" { format!("{}  {}", text, badges) } else { text };
     render_user_band(cfg, shown);
 }
 
-fn utf8_tail(s: String, limit: usize) -> String {
-    if s.len() <= limit { return s; }
-    let bytes = s.as_bytes();
-    let mut start = s.len() - limit;
-    while start < s.len() {
-        let b = bytes[start] as i64;
-        if b < 128 || b >= 192 { break; }
-        start = start + 1;
+fn commit_raw_row(cfg: &Json, rendered: String) {
+    let cols = tui::term_width();
+    let mut frame = frame_start(cfg,cols,terminal_height());
+    frame.push_str(rendered.replace("\n","\r\n"));
+    frame.push_str("\r\n\x1b[?2026l");
+    std::io::eprint(frame);
+}
+
+fn append_stream_log_line(cfg: &Json, line: String) {
+    let log = j::field(cfg,"display_log");
+    let idx = j::int(cfg,"stream_log_idx");
+    if idx >= 0 && (idx as usize) < log.len() {
+        let entry = j::item(&log, idx as usize);
+        let mut t = j::text(&entry, "text");
+        if t != "" { t.push_str("\n"); }
+        t.push_str(line);
+        j::put(&entry, "text", t);
+        let next = j::arr();
+        let mut i: usize = 0;
+        while i < log.len() {
+            if (i as i64) == idx { next.push(entry.clone()); } else { next.push(j::item(&log, i)); }
+            i = i + 1;
+        }
+        cfg.set("display_log", next);
+    } else {
+        let entry = j::obj();
+        j::put(&entry, "kind", "assistant");
+        j::put(&entry, "text", line);
+        let new_idx = log.len() as i64;
+        log.push(entry);
+        cfg.set("display_log", log);
+        cfg.set("stream_log_idx", j::num(new_idx));
     }
-    s.slice(start, s.len())
+}
+
+fn has_running_burst_call(calls: &Json) -> bool {
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let c = j::item(calls, i);
+        if !j::truth(&c, "done") { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn finish_burst(cfg: &Json) {
+    if !j::truth(cfg,"tui") { return; }
+    if !cfg.get("burst_calls").is_array() { return; }
+    let calls = j::field(cfg,"burst_calls");
+    if calls.len() == 0 { return; }
+    let done_calls = j::arr();
+    let running_calls = j::arr();
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let c = j::item(&calls, i);
+        if j::truth(&c, "done") { done_calls.push(c); } else { running_calls.push(c); }
+        i = i + 1;
+    }
+    cfg.set("burst_calls", running_calls);
+    if done_calls.len() == 0 { return; }
+    let entry = j::obj();
+    j::put(&entry, "kind", "burst");
+    entry.set("calls", done_calls);
+    entry.set("expanded", j::flag(false));
+    commit(cfg, entry);
+}
+
+fn finish_burst_if_idle(cfg: &Json) {
+    if !j::truth(cfg,"tui") || !cfg.get("burst_calls").is_array() { return; }
+    let calls = j::field(cfg,"burst_calls");
+    if calls.len() == 0 || has_running_burst_call(&calls) { return; }
+    finish_burst(cfg);
+}
+
+fn drain_stream_lines(cfg: &Json, raw: String) -> String {
+    let mut pending = raw;
+    let cols = tui::term_width();
+    let color = tui::use_color();
+    let mut fence = j::truth(cfg,"stream_fence");
+    while pending.contains("\n") {
+        let nl = pending.find("\n");
+        if nl < 0 { break; }
+        let idx = nl as usize;
+        let line = pending.slice(0, idx);
+        pending = pending.slice(idx + 1, pending.len());
+        let rendered = markdown_themed_line(line.clone(), cols, fence, color);
+        if tui::is_fence_line(line.clone()) { fence = !fence; }
+        commit_raw_row(cfg, rendered);
+        append_stream_log_line(cfg, line);
+    }
+    cfg.set("stream_fence", j::flag(fence));
+    pending
 }
 
 pub fn stream_chunk(cfg: &Json, chunk: String) {
     if !j::truth(cfg,"tui") || chunk == "" { return; }
-    let mut cur = j::text(cfg,"live_stream");
-    cur.push_str(chunk);
-    if cur.len() > 2400 { cur = utf8_tail(cur, 2400); }
-    j::put(cfg,"live_stream",cur);
+    finish_burst_if_idle(cfg);
+    let mut pending = j::text(cfg,"live_stream");
+    pending.push_str(chunk.replace("\r\n","\n").replace("\r","\n"));
+    let rem = drain_stream_lines(cfg, pending);
+    j::put(cfg,"live_stream",rem);
+    cfg.set("streamed_any",j::flag(true));
     j::put(cfg,"phase","responding");
     cfg.set("dirty",j::flag(true));
     poll_steering(cfg);
@@ -1029,18 +1202,27 @@ pub fn stream_chunk(cfg: &Json, chunk: String) {
 
 pub fn clear_live_stream(cfg: &Json) {
     j::put(cfg,"live_stream","");
+    cfg.set("stream_fence",j::flag(false));
+    cfg.set("stream_log_idx",j::num(-1));
 }
 
 pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
     if !j::truth(cfg,"tui") { return; }
-    let list = if cfg.get("active_tools").is_array() { j::field(cfg,"active_tools") } else { j::arr() };
+    if j::int(cfg,"stream_log_idx") >= 0 || j::text(cfg,"live_stream") != "" {
+        flush_stream_partial(cfg, false);
+    }
+    let calls = if cfg.get("burst_calls").is_array() { j::field(cfg,"burst_calls") } else { j::arr() };
     let item = j::obj();
     j::put(&item,"id",id);
     j::put(&item,"name",name);
     j::put(&item,"summary",clean_single(summary));
     item.set("started",j::num(std::time::unix_ms()));
-    list.push(item);
-    cfg.set("active_tools",list);
+    item.set("done",j::flag(false));
+    item.set("ok",j::flag(true));
+    item.set("ms",j::num(0));
+    j::put(&item,"err","");
+    calls.push(item);
+    cfg.set("burst_calls",calls);
     j::put(cfg,"phase","running");
     cfg.set("dirty",j::flag(true));
     poll_steering(cfg);
@@ -1048,24 +1230,47 @@ pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
 
 pub fn tool_end(cfg: &Json, id: String, name: String, summary: String, ok: bool, elapsed_ms: i64, err_line: String) {
     if !j::truth(cfg,"tui") { return; }
-    let list = if cfg.get("active_tools").is_array() { j::field(cfg,"active_tools") } else { j::arr() };
+    let calls = if cfg.get("burst_calls").is_array() { j::field(cfg,"burst_calls") } else { j::arr() };
     let next = j::arr();
+    let mut found = false;
+    let mut running: i64 = 0;
     let mut i: usize = 0;
-    while i < list.len() {
-        let item = j::item(&list,i);
-        if j::text(&item,"id") != id { next.push(item); }
+    while i < calls.len() {
+        let item = j::item(&calls,i);
+        if !found && !j::truth(&item,"done") && (j::text(&item,"id") == id || id == "") {
+            item.set("done",j::flag(true));
+            item.set("ok",j::flag(ok));
+            item.set("ms",j::num(elapsed_ms));
+            j::put(&item,"err",clean_single(err_line.clone()));
+            if summary != "" { j::put(&item,"summary",clean_single(summary.clone())); }
+            found = true;
+        }
+        if !j::truth(&item,"done") { running = running + 1; }
+        next.push(item);
         i = i + 1;
     }
-    cfg.set("active_tools",next.clone());
-    render_tool_burst_detail(cfg,name,summary,ok,elapsed_ms,err_line);
-    if next.len() == 0 { j::put(cfg,"phase","thinking"); }
+    if !found {
+        let item = j::obj();
+        j::put(&item,"id",id);
+        j::put(&item,"name",name);
+        j::put(&item,"summary",clean_single(summary));
+        item.set("started",j::num(std::time::unix_ms()));
+        item.set("done",j::flag(true));
+        item.set("ok",j::flag(ok));
+        item.set("ms",j::num(elapsed_ms));
+        j::put(&item,"err",clean_single(err_line));
+        next.push(item);
+    }
+    cfg.set("burst_calls",next);
+    if running == 0 { j::put(cfg,"phase","thinking"); }
     cfg.set("dirty",j::flag(true));
     poll_steering(cfg);
 }
 
 pub fn clear_active_tools(cfg: &Json) {
+    finish_burst(cfg);
     cfg.set("active_tools",j::arr());
-    j::put(cfg,"live_stream","");
+    cfg.set("burst_calls",j::arr());
 }
 
 pub fn sync_live_usage(cfg: &Json, base_ui: &Json, step: &Json) {
@@ -1103,7 +1308,33 @@ fn commit(cfg: &Json, entry: Json) {
     cfg.set("display_log",log);
 }
 
+fn flush_stream_partial(cfg: &Json, add_gap: bool) {
+    let raw = j::text(cfg,"live_stream").replace("\r\n","\n").replace("\r","\n");
+    let pending = drain_stream_lines(cfg, raw);
+    let cols = tui::term_width();
+    let color = tui::use_color();
+    let fence = j::truth(cfg,"stream_fence");
+    if pending != "" {
+        let rendered = markdown_themed_line(pending.clone(), cols, fence, color);
+        commit_raw_row(cfg, rendered);
+        append_stream_log_line(cfg, pending);
+        j::put(cfg,"live_stream","");
+    }
+    if add_gap && j::int(cfg,"stream_log_idx") >= 0 {
+        commit_raw_row(cfg, String::new());
+    }
+    cfg.set("stream_fence",j::flag(false));
+    cfg.set("stream_log_idx",j::num(-1));
+}
+
 pub fn render_assistant(cfg: &Json, text: String) {
+    finish_burst(cfg);
+    let idx = j::int(cfg,"stream_log_idx");
+    if j::truth(cfg,"streamed_any") || idx >= 0 || j::text(cfg,"live_stream") != "" {
+        flush_stream_partial(cfg, true);
+        cfg.set("streamed_any",j::flag(false));
+        return;
+    }
     j::put(cfg,"live_stream","");
     let entry = j::obj();
     j::put(&entry,"kind","assistant");
@@ -1140,16 +1371,11 @@ fn live_stream_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let raw = j::text(cfg,"live_stream");
     if raw == "" { return out; }
-    let lines = raw.lines();
-    let max_lines: usize = 5;
-    let start = if lines.len() > max_lines { lines.len() - max_lines } else { 0 };
-    let mut i = start;
-    while i < lines.len() {
-        let line = clean_single(lines[i].clone());
-        if line != "" {
-            let fit = tui::truncate(line, if cols > 4 { cols - 2 } else { 4 });
-            out.push(format!(" {}", p_style(fit, "text", false, color)));
-        }
+    let rendered = markdown_themed_line(raw, cols, j::truth(cfg,"stream_fence"), color);
+    let lines = rendered.split("\n");
+    let mut i: usize = 0;
+    while i < lines.len() && i < 3 {
+        out.push(lines[i].clone());
         i = i + 1;
     }
     out
@@ -1157,40 +1383,95 @@ fn live_stream_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
 
 fn active_tool_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if !cfg.get("active_tools").is_array() { return out; }
-    let list = j::field(cfg,"active_tools");
-    if list.len() == 0 { return out; }
+    if !cfg.get("burst_calls").is_array() { return out; }
+    let calls = j::field(cfg,"burst_calls");
+    if calls.len() == 0 { return out; }
     let now_ms = std::time::unix_ms();
-    let cap: usize = 3;
-    let shown = if list.len() > cap { cap } else { list.len() };
-    let mut i: usize = 0;
-    while i < shown {
-        let item = j::item(&list,i);
-        let name = clean_single(j::text(&item,"name"));
-        let sum = clean_single(j::text(&item,"summary"));
-        let started = j::int(&item,"started");
-        let dur = if started > 0 && now_ms >= started {
-            format!(" · {}", fmt_elapsed_short(now_ms - started))
-        } else { String::new() };
-        let detail = if name == "bash" && sum != "" {
-            format!("Running {}", sum)
-        } else if sum != "" {
-            format!("Running {} {}", name, sum)
+    let w = if cols < 16 { 16 } else { cols };
+    if calls.len() == 1 {
+        let item = j::item(&calls, 0);
+        let lbl = burst_call_label(&item);
+        if !j::truth(&item, "done") {
+            let started = j::int(&item, "started");
+            let dur = if started > 0 && now_ms >= started {
+                format!(" {}", fmt_elapsed_short(now_ms - started))
+            } else { String::new() };
+            let room = w - 12 - tui::width_of(dur.clone());
+            let fit = tui::truncate(lbl, if room > 4 { room } else { 4 });
+            out.push(format!(
+                " {} {}{}{}",
+                p_style("◆", "accent", true, color),
+                p_style("Running ", "text", false, color),
+                p_style(fit, "muted", false, color),
+                p_style(dur, "dim", false, color)
+            ));
+        } else if !j::truth(&item, "ok") {
+            let room = w - 18;
+            let fit = tui::truncate(lbl, if room > 4 { room } else { 4 });
+            out.push(format!(
+                " {} {}{} {} {}",
+                p_style("◆", "accent", true, color),
+                p_style("Thinking", "text", true, color),
+                p_style(" ·", "dim", false, color),
+                p_style("!", "error", true, color),
+                p_style(format!("{} failed", fit), "muted", false, color)
+            ));
+            let err = clean_single(j::text(&item, "err"));
+            if err != "" {
+                out.push(format!("   {} {}", p_style("└", "dim", false, color), p_style(tui::truncate(err, if w > 10 { w - 7 } else { 6 }), "muted", false, color)));
+            }
         } else {
-            format!("Running {}", name)
-        };
-        let room = cols - 5 - tui::width_of(dur.clone());
-        let fit = tui::truncate(detail, if room > 4 { room } else { 4 });
-        out.push(format!(
-            "  {} {}{}",
-            p_style("◆", "accent", true, color),
-            p_style(fit, "muted", false, color),
-            p_style(dur, "dim", false, color)
-        ));
-        i = i + 1;
+            let room = w - 18;
+            let fit = tui::truncate(lbl, if room > 4 { room } else { 4 });
+            out.push(format!(
+                " {} {}{} {}",
+                p_style("◆", "accent", true, color),
+                p_style("Thinking", "text", true, color),
+                p_style(" ·", "dim", false, color),
+                p_style(format!("Ran {}", fit), "muted", false, color)
+            ));
+        }
+        return out;
     }
-    if list.len() > shown {
-        out.push(format!("  {}", p_style(format!("… +{} more running", list.len() - shown), "dim", false, color)));
+    let cnt = burst_counts(&calls);
+    let running = j::int(&cnt, "running");
+    let head_lbl = if running > 0 { "Working" } else { "Thinking" };
+    let sum = burst_summary_parts(&cnt);
+    let room = w - 16;
+    let sum_fit = tui::truncate(sum, if room > 4 { room } else { 4 });
+    out.push(format!(
+        " {} {}{} {}",
+        p_style("◆", "accent", true, color),
+        p_style(head_lbl, "text", true, color),
+        p_style(" ·", "dim", false, color),
+        p_style(sum_fit, "muted", false, color)
+    ));
+    let mut r_shown: i64 = 0;
+    let mut f_shown: i64 = 0;
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let item = j::item(&calls, i);
+        if !j::truth(&item, "done") && r_shown < 2 {
+            let started = j::int(&item, "started");
+            let dur = if started > 0 && now_ms >= started {
+                format!(" {}", fmt_elapsed_short(now_ms - started))
+            } else { String::new() };
+            let r_room = w - 16 - tui::width_of(dur.clone());
+            let fit = tui::truncate(burst_call_label(&item), if r_room > 4 { r_room } else { 4 });
+            out.push(format!(
+                "   {} {} {}{}{}",
+                p_style("└", "dim", false, color),
+                p_style("◆", "accent", true, color),
+                p_style("Running ", "text", false, color),
+                p_style(fit, "muted", false, color),
+                p_style(dur, "dim", false, color)
+            ));
+            r_shown = r_shown + 1;
+        } else if j::truth(&item, "done") && !j::truth(&item, "ok") && f_shown < 2 {
+            out.push(burst_fail_tree_row(&item, w, color));
+            f_shown = f_shown + 1;
+        }
+        i = i + 1;
     }
     out
 }
@@ -1252,7 +1533,7 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
     append_panel_box(&out,ubox,band_count,height);
     let todos = j::field(cfg,"live_todos");
-    append_panel_box(&out,todo_box_text(&todos,cols,color),band_count,height);
+    append_panel_box(&out,todo_box_text_opt(&todos,cols,color,j::truth(cfg,"todo_collapsed")),band_count,height);
     let above = j::int(&out,"rows");
     if above + band_count < height {
         let mut body = j::text(&out,"body");
@@ -1329,7 +1610,11 @@ pub fn begin_turn_steering(cfg: &Json) {
     if !j::truth(cfg, "tui") || !tui::is_interactive() { return; }
     cfg.set("started",j::num(std::time::monotonic_ns() / 1000000));
     cfg.set("active_tools",j::arr());
+    cfg.set("burst_calls",j::arr());
     j::put(cfg,"live_stream","");
+    cfg.set("stream_fence",j::flag(false));
+    cfg.set("stream_log_idx",j::num(-1));
+    cfg.set("streamed_any",j::flag(false));
     let prev_queue = j::arr();
     if cfg.has("steer") {
         let old = j::field(cfg,"steer");
@@ -1366,6 +1651,22 @@ pub fn begin_turn_steering(cfg: &Json) {
     if j::int(&j::field(cfg, "steer"), "has_unread") != 0 { poll_steering(cfg); }
 }
 
+fn handle_midturn_shortcut(cfg: &Json, key: String) -> bool {
+    let kb = key.as_bytes();
+    if kb.len() != 1 { return false; }
+    let code = kb[0] as i64;
+    if code == 15 {
+        if toggle_last_burst(cfg) { cfg.set("draw_cols", j::num(0)); cfg.set("dirty", j::flag(true)); }
+        return true;
+    }
+    if code == 20 {
+        cfg.set("todo_collapsed", j::flag(!j::truth(cfg, "todo_collapsed")));
+        cfg.set("dirty", j::flag(true));
+        return true;
+    }
+    false
+}
+
 pub fn poll_steering(cfg: &Json) {
     if !j::truth(cfg, "tui") || !cfg.has("steer") { return; }
     let steer = j::field(cfg, "steer");
@@ -1382,6 +1683,7 @@ pub fn poll_steering(cfg: &Json) {
             if key.len() == 0 { break; }
             reads = reads + 1;
         }
+        if handle_midturn_shortcut(cfg, key.clone()) { continue; }
         tui::editor_feed(&steer, &empty_hist, key);
         let done = j::int(&steer, "done");
         if done == 1 {
@@ -1463,6 +1765,9 @@ pub fn steer_cancelled(cfg: &Json) -> bool {
 
 pub fn end_turn_steering(cfg: &Json) {
     clear_active_tools(cfg);
+    if j::int(cfg,"stream_log_idx") >= 0 || j::text(cfg,"live_stream") != "" {
+        flush_stream_partial(cfg, true);
+    }
     if !cfg.has("steer") { return; }
     let steer = j::field(cfg, "steer");
     clear_working_banner(cfg);
@@ -1522,6 +1827,55 @@ fn feed_composer_key(st: &Json, history: &Json, key: String) {
     }
 }
 
+fn toggle_last_burst(cfg: &Json) -> bool {
+    let log = j::field(cfg, "display_log");
+    let mut target: i64 = -1;
+    let mut i: usize = log.len();
+    while i > 0 {
+        i = i - 1;
+        let e = j::item(&log, i);
+        if j::text(&e, "kind") == "burst" {
+            let calls = j::field(&e, "calls");
+            if calls.is_array() && calls.len() >= 2 {
+                target = i as i64;
+                break;
+            }
+        }
+    }
+    if target < 0 { return false; }
+    let next = j::arr();
+    let mut k: usize = 0;
+    while k < log.len() {
+        let e = j::item(&log, k);
+        if (k as i64) == target {
+            e.set("expanded", j::flag(!j::truth(&e, "expanded")));
+        }
+        next.push(e);
+        k = k + 1;
+    }
+    cfg.set("display_log", next);
+    true
+}
+
+fn handle_composer_shortcut(cfg: &Json, st: &Json, key: String, hint: String) -> bool {
+    let kb = key.as_bytes();
+    if kb.len() != 1 { return false; }
+    let code = kb[0] as i64;
+    if code == 15 {
+        if toggle_last_burst(cfg) {
+            cfg.set("draw_cols", j::num(0));
+            render_composer_block(cfg, st, hint);
+        }
+        return true;
+    }
+    if code == 20 {
+        cfg.set("todo_collapsed", j::flag(!j::truth(cfg, "todo_collapsed")));
+        render_composer_block(cfg, st, hint);
+        return true;
+    }
+    false
+}
+
 pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String> {
     let queued = take_queued_steer(cfg, history);
     if queued != "" { return Some(queued); }
@@ -1559,6 +1913,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
             if resized(cfg) || usap_panel_sig(&usap_runs_idle) != j::text(cfg, "usap_sig") { render_composer_block(cfg,&st,hint.clone()); }
         } else {
             idle = 0;
+            if handle_composer_shortcut(cfg, &st, key.clone(), hint.clone()) { continue; }
             let kb = key.as_bytes();
             if kb.len() == 1 && (kb[0] as i64) == 3 && j::text(&st, "buf") == "" {
                 ctrlc_empty = ctrlc_empty + 1;

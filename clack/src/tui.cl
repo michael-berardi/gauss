@@ -245,7 +245,17 @@ fn seg(text: String, style: i64) -> Json {
 }
 
 // Segment styles: 0 base, 1 inline code, 2 bold, 3 dim.
-fn style_code(style: i64, base: String) -> String {
+fn style_code_pal(style: i64, base: String, pal: &Json) -> String {
+    if pal.is_object() {
+        if style == 1 { return jtext(pal,"code"); }
+        if style == 2 {
+            let br = jtext(pal,"bright");
+            if br != "" { return format!("1;{}", br); }
+            return "1";
+        }
+        if style == 3 { return jtext(pal,"dim"); }
+        return base;
+    }
     if style == 1 { return "36"; }
     if style == 2 { return "1"; }
     if style == 3 { return "2"; }
@@ -326,7 +336,7 @@ fn w_emit(st: &Json, piece: String, code: String) {
 
 /// Word-wrap styled segments to `width` columns. `first` is the already-rendered row prefix
 /// (`first_w` columns); continuation rows get `indent_w` spaces. Rows never exceed `width`.
-fn wrap(segs: &Json, width: i64, first: String, first_w: i64, indent_w: i64, base: String, color: bool) -> String {
+fn wrap_pal(segs: &Json, width: i64, first: String, first_w: i64, indent_w: i64, base: String, color: bool, pal: &Json) -> String {
     let ind = if indent_w + 4 > width { 0 } else { indent_w };
     let st = jobj();
     st.set("out",jstr(first));
@@ -338,7 +348,7 @@ fn wrap(segs: &Json, width: i64, first: String, first_w: i64, indent_w: i64, bas
     let mut si: usize = 0;
     while si < segs.len() {
         let sg = jitem(segs,si);
-        let code = if color { style_code(jint(&sg,"s"),base.clone()) } else { String::new() };
+        let code = if color { style_code_pal(jint(&sg,"s"),base.clone(),pal) } else { String::new() };
         let text = jtext(&sg,"t");
         let b = text.as_bytes();
         let n = text.len();
@@ -387,6 +397,11 @@ fn wrap(segs: &Json, width: i64, first: String, first_w: i64, indent_w: i64, bas
     let mut out = jtext(&st,"out");
     if jtext(&st,"open") != "" { out.push_str("\x1b[0m"); }
     out
+}
+
+fn wrap(segs: &Json, width: i64, first: String, first_w: i64, indent_w: i64, base: String, color: bool) -> String {
+    let none = jstr("");
+    wrap_pal(segs, width, first, first_w, indent_w, base, color, &none)
 }
 
 fn lead_count(s: String, byte: i64) -> usize {
@@ -471,6 +486,57 @@ pub fn markdown_line(line: String, width: i64, in_fence: bool, color: bool) -> S
         return wrap(&inline_tokens(text.slice(1,text.len()).trim()),w,quote,3,3,"2",color);
     }
     wrap(&inline_tokens(trimmed),w," ",1,1,"",color)
+}
+
+/// Palette-themed Markdown line renderer: matches Node Gauss `src/tui/markdown.js` exactly,
+/// wrapping every line cleanly to `width` columns with zero fallback to garish ANSI 36m cyan.
+pub fn markdown_line_styled(line: String, width: i64, in_fence: bool, color: bool, pal: &Json) -> String {
+    let w = if width < 16 { 16 } else { width };
+    let text = sanitize(line);
+    let trimmed = text.trim();
+    let c_text = jtext(pal, "text");
+    let c_bright = jtext(pal, "bright");
+    let c_muted = jtext(pal, "muted");
+    let c_dim = jtext(pal, "dim");
+    let c_rule = jtext(pal, "rule");
+    if trimmed.starts_with("```") {
+        let lang = trimmed.slice(3, trimmed.len()).trim();
+        let label = if lang != "" { format!("─── {} ───", lang) } else { "──────────" };
+        return format!(" {}", paint(truncate(label, w - 2), c_rule, color));
+    }
+    if in_fence {
+        let code = jarr();
+        code.push(seg(text, 1));
+        return wrap_pal(&code, w, "   ", 3, 3, c_text, color, pal);
+    }
+    if trimmed == "" { return String::new(); }
+    let hashes = lead_count(text.clone(), 35);
+    if hashes >= 1 && hashes <= 6 && text.len() > hashes && text.slice(hashes, hashes + 1) == " " {
+        let h_base = if c_bright != "" { format!("1;{}", c_bright) } else { "1" };
+        return wrap_pal(&inline_tokens(text.slice(hashes, text.len()).trim()), w, " ", 1, 1, h_base, color, pal);
+    }
+    if is_rule(trimmed.clone()) {
+        let rule_w = if w - 2 > 48 { 48 } else { w - 2 };
+        return format!(" {}", paint(repeat("─", rule_w), c_rule, color));
+    }
+    let indent = lead_count(text.clone(), 32);
+    let rest = text.slice(indent, text.len());
+    let marker = list_marker(rest.clone());
+    if marker > 0 {
+        let numbered = marker > 1;
+        let bullet: String = if numbered { rest.slice(0, marker) } else { "•" };
+        let mut ind = if indent > 8 { 8 } else { indent as i64 };
+        let bw = width_of(bullet.clone());
+        if 1 + ind + bw + 1 > w / 2 { ind = 0; }
+        let prefix = format!("{}{} ", pad(1 + ind), paint(bullet, c_dim, color));
+        let pw = 1 + ind + bw + 1;
+        return wrap_pal(&inline_tokens(rest.slice(marker, rest.len()).trim()), w, prefix, pw, pw, c_text, color, pal);
+    }
+    if text.starts_with(">") {
+        let quote = format!(" {} ", paint("│", c_rule, color));
+        return wrap_pal(&inline_tokens(text.slice(1, text.len()).trim()), w, quote, 3, 3, c_muted, color, pal);
+    }
+    wrap_pal(&inline_tokens(trimmed), w, " ", 1, 1, c_text, color, pal)
 }
 
 /// Stateless form for text outside code fences (see markdown_line for fenced blocks).
