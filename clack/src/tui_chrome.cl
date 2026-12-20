@@ -88,6 +88,13 @@ fn p_style(text: String, role: String, bold: bool, color: bool) -> String {
     format!("\x1b[{}m{}\x1b[0m", code, text)
 }
 
+fn p_strike(text: String, role: String, color: bool) -> String {
+    if !color || text == "" { return text; }
+    let code = fg_code(role, is_light_theme(), use_truecolor());
+    if code != "" { return format!("\x1b[9;{}m{}\x1b[0m", code, text); }
+    format!("\x1b[9m{}\x1b[0m", text)
+}
+
 fn p_raised(text: String, role: String, color: bool) -> String {
     if !color || text == "" { return text; }
     let light = is_light_theme();
@@ -478,43 +485,56 @@ pub fn burst_entry_rows(calls: &Json, expanded: bool, width: i64, color: bool) -
 
 // ---- 5b. Rounded USAP Subagents panel (exact match to src/tui/usap-panel.js) ----
 
-fn usap_worker_line(wk: &Json, inner: i64, now_ms: i64, color: bool) -> String {
+fn box_frame_row(content: String, inner: i64, color: bool) -> String {
+    let cw = tui::width_of(content.clone());
+    let pad = if inner > cw { inner - cw } else { 0 };
+    format!(
+        "{} {}{}{}",
+        p_style("│", "dim", false, color),
+        content,
+        rep(" ", pad),
+        p_style(" │", "dim", false, color)
+    )
+}
+
+fn usap_icon(st: String, color: bool) -> String {
+    if st == "completed" || st == "done" { return p_style("✓", "success", false, color); }
+    if st == "failed" || st == "cancelled" { return p_style("!", "error", true, color); }
+    if st == "queued" { return p_style("○", "dim", false, color); }
+    p_style("◆", "accent", false, color)
+}
+
+fn usap_worker_content(wk: &Json, inner: i64, now_ms: i64, color: bool) -> String {
     let st = j::text(wk, "status");
     let lbl = clean_single(j::text(wk, "label"));
     let model = clean_single(j::text(wk, "model"));
-    let icon = if st == "completed" || st == "done" { "✓" }
-        else if st == "failed" || st == "cancelled" { "!" }
-        else if st == "queued" { "○" }
-        else { "·" };
-    let icon_role = if st == "completed" || st == "done" { "success" }
-        else if st == "failed" || st == "cancelled" { "error" }
-        else if st == "queued" { "muted" }
-        else { "accent" };
+    let icon = usap_icon(st.clone(), color);
     let started = j::int(wk, "startedAt");
     let dur = if st == "running" && started > 0 && now_ms >= started {
         format!("running · {}", fmt_elapsed_short(now_ms - started))
     } else { st.clone() };
-    let right_w = tui::width_of(dur.clone());
+    let dur_fit = tui::truncate(dur, if inner > 10 { inner / 2 } else { 4 });
+    let right_w = tui::width_of(dur_fit.clone());
     let left_budget = inner - 3 - right_w;
+    if left_budget < 2 {
+        return format!("{} {}", icon, p_style(tui::truncate(lbl, if inner > 2 { inner - 2 } else { 1 }), "bright", false, color));
+    }
     let mut left_txt = lbl.clone();
     if model != "" && left_budget > tui::width_of(lbl.clone()) + 6 {
         left_txt = format!("{}  {}", lbl, model);
     }
-    let left_fit = tui::truncate(left_txt, if left_budget > 4 { left_budget } else { 4 });
+    let left_fit = tui::truncate(left_txt, left_budget);
     let gap = inner - 2 - tui::width_of(left_fit.clone()) - right_w;
-    let pad = if gap > 1 { rep(" ", gap) } else { " " };
+    let pad = if gap > 0 { rep(" ", gap) } else { String::new() };
     format!(
-        "{} {} {}{}{}{}",
-        p_style("│", "rule", false, color),
-        p_style(icon, icon_role, st == "failed", color),
+        "{} {}{}{}",
+        icon,
         p_style(left_fit, if st == "running" { "bright" } else { "muted" }, false, color),
         pad,
-        p_style(dur, "dim", false, color),
-        p_style(" │", "rule", false, color)
+        p_style(dur_fit, "dim", false, color)
     )
 }
-
-fn usap_counts(runs: &Json, rows_data: &Json) -> Json {
+fn usap_counts(runs: &Json, active_rows: &Json, all_rows: &Json) -> Json {
     let mut working: i64 = 0;
     let mut queued: i64 = 0;
     let mut done: i64 = 0;
@@ -529,11 +549,11 @@ fn usap_counts(runs: &Json, rows_data: &Json) -> Json {
             let wk = j::item(&workers, i);
             let st = j::text(&wk, "status");
             total = total + 1;
-            if st == "running" { working = working + 1; }
-            else if st == "queued" { queued = queued + 1; }
+            if st == "running" { working = working + 1; active_rows.push(wk.clone()); }
+            else if st == "queued" { queued = queued + 1; active_rows.push(wk.clone()); }
             else if st == "completed" || st == "done" { done = done + 1; }
             else if st == "failed" || st == "cancelled" { failed = failed + 1; }
-            rows_data.push(wk);
+            all_rows.push(wk);
             i = i + 1;
         }
         r = r + 1;
@@ -548,63 +568,85 @@ fn usap_counts(runs: &Json, rows_data: &Json) -> Json {
 }
 
 pub fn usap_box_text(runs: &Json, width: i64, color: bool) -> String {
+    usap_box_text_opt(runs, width, color, false)
+}
+
+fn usap_box_header(c: &Json, inner: i64, expanded: bool, color: bool) -> String {
+    let working = j::int(c, "working");
+    let queued = j::int(c, "queued");
+    let done = j::int(c, "done");
+    let failed = j::int(c, "failed");
+    let total = j::int(c, "total");
+    let mut counts = format!(" · {} working", working);
+    if queued > 0 { counts.push_str(format!(" · {} queued", queued)); }
+    counts.push_str(format!(" · {}/{} done", done, total));
+    if failed > 0 { counts.push_str(format!(" · {} failed", failed)); }
+    let hint = if expanded { " · Ctrl+U to collapse" } else { " · Ctrl+U to expand" };
+    let head_role = if failed > 0 { "warning" } else { "accent" };
+    let mut head = format!(
+        "{}{}",
+        p_style("Subagents", head_role, true, color),
+        p_style(counts.clone(), if failed > 0 { "warning" } else { "muted" }, false, color)
+    );
+    if tui::width_of(format!("Subagents{}{}", counts, hint)) <= inner {
+        head.push_str(p_style(hint, "dim", false, color));
+    } else if tui::width_of(format!("Subagents{}", counts)) > inner {
+        head = p_style(tui::truncate(format!("Subagents{}", counts), inner), head_role, true, color);
+    }
+    head
+}
+
+fn append_usap_rows(out: &mut String, rows: &Json, cap: usize, inner: i64, now_ms: i64, more_fmt: String, color: bool) {
+    let shown = if rows.len() > cap { cap } else { rows.len() };
+    let mut k: usize = 0;
+    while k < shown {
+        let wk = j::item(rows, k);
+        out.push_str(format!("\n{}", box_frame_row(usap_worker_content(&wk, inner, now_ms, color), inner, color)));
+        k = k + 1;
+    }
+    if rows.len() > shown {
+        let more = format!("+{} {}", rows.len() - shown, more_fmt);
+        out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(more, inner), "dim", false, color), inner, color)));
+    }
+}
+
+pub fn usap_box_text_opt(runs: &Json, width: i64, color: bool, expanded: bool) -> String {
     if width < 24 || !runs.is_array() || runs.len() == 0 { return String::new(); }
     let w = clamp_cols(width);
     if w < 24 { return String::new(); }
     let inner = w - 4;
-    let rows_data = j::arr();
-    let c = usap_counts(runs, &rows_data);
-    let working = j::int(&c, "working");
-    let queued = j::int(&c, "queued");
-    let total = j::int(&c, "total");
-    if total == 0 || (working == 0 && queued == 0) { return String::new(); }
+    let active_rows = j::arr();
+    let all_rows = j::arr();
+    let c = usap_counts(runs, &active_rows, &all_rows);
+    if j::int(&c, "total") == 0 || (j::int(&c, "working") == 0 && j::int(&c, "queued") == 0) { return String::new(); }
 
-    let mut head_plain = format!(" Subagents · {} working", working);
-    if queued > 0 { head_plain.push_str(format!(" · {} queued", queued)); }
-    head_plain.push_str(format!(" · {}/{} done ", j::int(&c, "done"), total));
-    if j::int(&c, "failed") > 0 { head_plain.push_str(format!("· {} failed ", j::int(&c, "failed"))); }
-    let head_fit = tui::truncate(head_plain, inner);
-    let head_w = tui::width_of(head_fit.clone());
-    let right_dashes = if w - 3 - head_w > 0 { w - 3 - head_w } else { 0 };
-    let mut out = format!(
-        "{}{}{}",
-        p_style("╭─", "rule", false, color),
-        p_style(head_fit, "accent", true, color),
-        p_style(format!("{}╮", rep("─", right_dashes)), "rule", false, color)
-    );
+    let horiz = rep("─", w - 2);
+    let head = usap_box_header(&c, inner, expanded, color);
+    let mut out = format!("{}\n{}", p_style(format!("╭{}╮", horiz), "dim", false, color), box_frame_row(head, inner, color));
     let now_ms = std::time::unix_ms();
-    let max_rows: usize = 5;
-    let shown = if rows_data.len() > max_rows { max_rows } else { rows_data.len() };
-    let mut k: usize = 0;
-    while k < shown {
-        let wk = j::item(&rows_data, k);
-        out.push_str(format!("\n{}", usap_worker_line(&wk, inner, now_ms, color)));
-        k = k + 1;
+    if expanded {
+        let r0 = j::item(runs, 0);
+        let goal = clean_single(j::text(&r0, "goal"));
+        let rid = clean_single(j::text(&r0, "runId"));
+        if goal != "" { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(goal, inner), "muted", false, color), inner, color))); }
+        if rid != "" { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(rid, inner), "dim", false, color), inner, color))); }
+        append_usap_rows(&mut out, &all_rows, 10, inner, now_ms, "more workers", color);
+    } else {
+        let cap: usize = if w < 70 { 3 } else { 6 };
+        append_usap_rows(&mut out, &active_rows, cap, inner, now_ms, "more · Ctrl+U to expand", color);
     }
-    if rows_data.len() > shown {
-        let more = format!("+{} more subagents", rows_data.len() - shown);
-        let more_fit = tui::truncate(more, inner);
-        let gap = inner - tui::width_of(more_fit.clone());
-        out.push_str(format!(
-            "\n{} {}{}{}",
-            p_style("│", "rule", false, color),
-            p_style(more_fit, "dim", false, color),
-            rep(" ", if gap > 0 { gap } else { 0 }),
-            p_style(" │", "rule", false, color)
-        ));
-    }
-    out.push_str(format!("\n{}", p_style(format!("╰{}╯", rep("─", w - 2)), "rule", false, color)));
+    out.push_str(format!("\n{}", p_style(format!("╰{}╯", horiz), "dim", false, color)));
     out
 }
 
-// ---- 6. Rounded TODO panel box (exact match to src/tui/todo-panel.js) ----
+// ---- 6. Rounded TODO panel box (exact match to Steak Pi / Node Gauss src/tui/todo-panel.js) ----
 
 fn todo_phase_of(task: &Json) -> i64 {
-    let s = j::text(task, "status");
+    let s = j::text(task, "status").to_lower();
     if s == "done" || s == "completed" { return 2; }
     if s == "in_progress" || s == "active" { return 1; }
     if s == "blocked" { return 3; }
-    if s == "dropped" || s == "cancelled" { return 4; }
+    if s == "dropped" || s == "cancelled" || s == "canceled" { return 4; }
     0
 }
 
@@ -618,121 +660,159 @@ fn todo_title_of(task: &Json) -> String {
     c
 }
 
-pub fn todo_box_text(tasks: &Json, width: i64, color: bool) -> String {
-    todo_box_text_opt(tasks, width, color, false)
+fn todo_split_first_line(title: String, text_w: i64) -> Json {
+    let first_fit = tui::head_fit(title.clone(), text_w);
+    let mut first_txt = first_fit.clone();
+    let mut rest = if first_fit.len() < title.len() { title.slice(first_fit.len(), title.len()).trim() } else { String::new() };
+    if rest != "" && first_fit.contains(" ") {
+        let mut cut = first_fit.len();
+        let fb = first_fit.as_bytes();
+        while cut > 0 && (fb[cut - 1] as i64) != 32 { cut = cut - 1; }
+        if cut > 4 {
+            first_txt = first_fit.slice(0, cut).trim();
+            rest = title.slice(cut, title.len()).trim();
+        }
+    }
+    let out = j::obj();
+    j::put(&out, "first", first_txt);
+    j::put(&out, "rest", rest);
+    out
 }
 
-pub fn todo_box_text_opt(tasks: &Json, width: i64, color: bool, collapsed: bool) -> String {
-    if width < 24 || !tasks.is_array() || tasks.len() == 0 { return String::new(); }
-    let w = if width < 24 { 24 } else { width };
-    let n = tasks.len() as i64;
+fn todo_item_rows(task: &Json, inner: i64, indent: String, color: bool) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let p = todo_phase_of(task);
+    let title = todo_title_of(task);
+    let ind_w = tui::width_of(indent.clone());
+    let mut glyph: String = "[ ]";
+    let mut g_role: String = "dim";
+    let mut g_bold = false;
+    let mut t_role: String = "muted";
+    let mut t_bold = false;
+    let mut strike = false;
+    if p == 2 { glyph = "[x]"; g_role = "success"; t_role = "success"; strike = true; }
+    else if p == 1 { glyph = "[>]"; g_role = "accent"; g_bold = true; t_role = "bright"; t_bold = true; }
+    else if p == 3 { glyph = "[!]"; g_role = "warning"; t_role = "warning"; }
+    else if p == 4 { glyph = "[-]"; g_role = "dim"; t_role = "dim"; strike = true; }
+
+    let text_w = if inner > ind_w + 4 { inner - ind_w - 4 } else { 4 };
+    let sp = todo_split_first_line(title, text_w);
+    let first_txt = j::text(&sp, "first");
+    let rest = j::text(&sp, "rest");
+    let styled_1 = if strike { p_strike(first_txt, t_role.clone(), color) } else { p_style(first_txt, t_role.clone(), t_bold, color) };
+    rows.push(box_frame_row(format!("{}{} {}", indent, p_style(glyph, g_role, g_bold, color), styled_1), inner, color));
+    if rest != "" {
+        let second_txt = tui::truncate(rest, text_w);
+        let styled_2 = if strike { p_strike(second_txt, t_role, color) } else { p_style(second_txt, t_role, t_bold, color) };
+        rows.push(box_frame_row(format!("{}    {}", indent, styled_2), inner, color));
+    }
+    rows
+}
+
+fn todo_stats(tasks: &Json) -> Json {
     let mut done: i64 = 0;
     let mut total: i64 = 0;
-    let mut anchor: i64 = n;
+    let mut blocked: i64 = 0;
+    let n = tasks.len() as i64;
+    let mut active_anchor: i64 = -1;
+    let mut open_anchor: i64 = -1;
     let mut i: usize = 0;
     while i < tasks.len() {
         let t = j::item(tasks, i);
         let p = todo_phase_of(&t);
         if p != 4 { total = total + 1; }
         if p == 2 { done = done + 1; }
-        if p != 2 && p != 4 && anchor == n { anchor = i as i64; }
+        if p == 3 { blocked = blocked + 1; }
+        if p == 1 && active_anchor < 0 { active_anchor = i as i64; }
+        if p != 2 && p != 4 && open_anchor < 0 { open_anchor = i as i64; }
         i = i + 1;
     }
+    let anchor = if active_anchor >= 0 { active_anchor } else if open_anchor >= 0 { open_anchor } else { n };
+    let s = j::obj();
+    s.set("done", j::num(done));
+    s.set("total", j::num(total));
+    s.set("blocked", j::num(blocked));
+    s.set("anchor", j::num(anchor));
+    s
+}
+
+pub fn todo_box_text(tasks: &Json, width: i64, color: bool) -> String {
+    todo_box_text_opt(tasks, width, color, false)
+}
+
+fn todo_box_header(done: i64, total: i64, blocked: i64, show_body: bool, inner: i64, color: bool) -> String {
+    let all_done = done == total;
+    let counts = format!(" {}/{} done", done, total);
+    let blk = if blocked > 0 { format!(" · {} blocked", blocked) } else { String::new() };
+    let hint = if show_body { " · Ctrl+T to collapse" } else { " · Ctrl+T to expand" };
+    let mut head = format!(
+        "{}{}{}",
+        p_style("TODO", if all_done { "success" } else { "accent" }, true, color),
+        p_style(counts.clone(), "dim", false, color),
+        p_style(blk.clone(), "warning", false, color)
+    );
+    if tui::width_of(format!("TODO{}{}{}", counts, blk, hint)) <= inner {
+        head.push_str(p_style(hint, "dim", false, color));
+    }
+    head
+}
+
+pub fn todo_box_text_opt(tasks: &Json, width: i64, color: bool, toggled: bool) -> String {
+    if width < 24 || !tasks.is_array() || tasks.len() == 0 { return String::new(); }
+    let w = clamp_cols(width);
+    if w < 24 { return String::new(); }
+    let inner = w - 4;
+    let st = todo_stats(tasks);
+    let done = j::int(&st, "done");
+    let total = j::int(&st, "total");
+    let blocked = j::int(&st, "blocked");
+    let anchor = j::int(&st, "anchor");
     if total == 0 { return String::new(); }
 
-    if collapsed && done < total {
-        let head_plain = format!(" TODO ({}/{}) · Ctrl+T to expand ", done, total);
-        let head_fit = tui::truncate(head_plain, if w > 6 { w - 4 } else { 8 });
-        let head_w = tui::width_of(head_fit.clone());
-        let right_dashes = if w - 3 - head_w > 0 { w - 3 - head_w } else { 0 };
-        return format!(
-            "{}{}{}{}",
-            p_style("╭─", "rule", false, color),
-            p_style(head_fit, "accent", true, color),
-            p_style(rep("─", right_dashes), "rule", false, color),
-            p_style("╮", "rule", false, color)
-        );
+    let show_body = if done == total { toggled } else { !toggled };
+    let horiz = rep("─", w - 2);
+    let head = todo_box_header(done, total, blocked, show_body, inner, color);
+    let mut out = format!("{}\n{}", p_style(format!("╭{}╮", horiz), "dim", false, color), box_frame_row(head, inner, color));
+    if !show_body {
+        out.push_str(format!("\n{}", p_style(format!("╰{}╯", horiz), "dim", false, color)));
+        return out;
     }
 
-    if done == total {
-        let head_plain = format!(" TODO ({}/{} done) ", done, total);
-        let head_w = tui::width_of(head_plain.clone());
-        let right_dashes = if w - 3 - head_w > 0 { w - 3 - head_w } else { 0 };
-        return format!(
-            "{}{}{}{}{}",
-            p_style("╭─", "rule", false, color),
-            p_style(" TODO", "success", true, color),
-            p_style(format!(" ({}/{} done) ", done, total), "dim", false, color),
-            p_style(rep("─", right_dashes), "rule", false, color),
-            p_style("╮", "rule", false, color)
-        );
-    }
-
-    let inner = w - 4;
-    let head_plain = format!(" TODO ({}/{}) ", done, total);
-    let head_w = tui::width_of(head_plain.clone());
-    let right_dashes = if w - 3 - head_w > 0 { w - 3 - head_w } else { 0 };
-    let mut out = format!(
-        "{}{}{}{}{}",
-        p_style("╭─", "rule", false, color),
-        p_style(" TODO", "accent", true, color),
-        p_style(format!(" ({}/{}) ", done, total), "muted", false, color),
-        p_style(rep("─", right_dashes), "rule", false, color),
-        p_style("╮", "rule", false, color)
-    );
-
+    let n = tasks.len() as i64;
     let cap: i64 = 6;
     let mut from: i64 = 0;
-    if n > cap && anchor > 1 {
-        from = anchor - 1;
+    if n > cap && anchor > 2 {
+        from = anchor - 2;
         if from > n - cap { from = n - cap; }
     }
     let to = if n - from > cap { from + cap } else { n };
-
+    if from > 0 {
+        let earlier = format!("… {} earlier tasks", from);
+        out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(earlier, inner), "dim", false, color), inner, color)));
+    }
+    let mut cur_phase = String::new();
     let mut row_i = from;
     while row_i < to {
         let task = j::item(tasks, row_i as usize);
-        let p = todo_phase_of(&task);
-        let title = tui::truncate(todo_title_of(&task), inner - 2);
-        let mut glyph = "○";
-        let mut g_role = "muted";
-        let mut t_role = "text";
-        let mut t_bold = false;
-        if p == 2 { glyph = "✓"; g_role = "success"; t_role = "dim"; }
-        else if p == 1 { glyph = "▶"; g_role = "accent"; t_role = "bright"; t_bold = true; }
-        else if p == 3 { glyph = "✕"; g_role = "error"; t_role = "warning"; }
-        else if p == 4 { glyph = "–"; g_role = "dim"; t_role = "dim"; }
-        let content_w = 2 + tui::width_of(title.clone());
-        let pad_w = if inner > content_w { inner - content_w } else { 0 };
-        out.push_str(format!(
-            "\n{} {} {}{} {}",
-            p_style("│", "rule", false, color),
-            p_style(glyph, g_role, false, color),
-            p_style(title, t_role, t_bold, color),
-            rep(" ", pad_w),
-            p_style("│", "rule", false, color)
-        ));
+        let ph = clean_single(j::text(&task, "phase"));
+        if ph != "" && ph != cur_phase {
+            cur_phase = ph.clone();
+            out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(ph, inner), "bright", true, color), inner, color)));
+        }
+        let indent = if cur_phase != "" { String::from("  ") } else { String::new() };
+        let item_rows = todo_item_rows(&task, inner, indent, color);
+        let mut ri: usize = 0;
+        while ri < item_rows.len() {
+            out.push_str(format!("\n{}", item_rows[ri]));
+            ri = ri + 1;
+        }
         row_i = row_i + 1;
     }
-
     if to < n {
-        let more_txt = tui::truncate(format!("… {} more", n - to), inner);
-        let pad_w = if inner > tui::width_of(more_txt.clone()) { inner - tui::width_of(more_txt.clone()) } else { 0 };
-        out.push_str(format!(
-            "\n{} {}{} {}",
-            p_style("│", "rule", false, color),
-            p_style(more_txt, "dim", false, color),
-            rep(" ", pad_w),
-            p_style("│", "rule", false, color)
-        ));
+        let more = format!("… {} more tasks", n - to);
+        out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(more, inner), "dim", false, color), inner, color)));
     }
-
-    out.push_str(format!(
-        "\n{}{}{}",
-        p_style("╰", "rule", false, color),
-        p_style(rep("─", w - 2), "rule", false, color),
-        p_style("╯", "rule", false, color)
-    ));
+    out.push_str(format!("\n{}", p_style(format!("╰{}╯", horiz), "dim", false, color)));
     out
 }
 
@@ -1049,6 +1129,7 @@ fn frame_start(cfg: &Json, cols: i64, height: i64) -> String {
         out.push_str("\r\x1b[2K");
         let mut i: i64 = 1;
         while i < rows { out.push_str("\x1b[B\x1b[2K"); i = i + 1; }
+        out.push_str("\x1b[0J");
         if rows > 1 { out.push_str(format!("\x1b[{}A",rows - 1)); }
     }
     cfg.set("draw_cols",j::num(cols));
@@ -1511,8 +1592,9 @@ fn append_live_lines(out: &Json, lines: Vec<String>, band_count: i64, height: i6
 
 fn usap_panel_sig(runs: &Json) -> String {
     if !runs.is_array() || runs.len() == 0 { return ""; }
-    let rows_data = j::arr();
-    let c = usap_counts(runs, &rows_data);
+    let active_rows = j::arr();
+    let all_rows = j::arr();
+    let c = usap_counts(runs, &active_rows, &all_rows);
     let working = j::int(&c, "working");
     let queued = j::int(&c, "queued");
     if working == 0 && queued == 0 { return ""; }
@@ -1546,11 +1628,14 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     }
     let before_panels = j::int(&out,"rows");
     let usap_runs = usap::active_runs_snapshot(cfg);
-    let ubox = usap_box_text(&usap_runs,cols,color);
+    let ubox = usap_box_text_opt(&usap_runs,cols,color,j::truth(cfg,"usap_expanded"));
     j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
+    let has_u = ubox != "";
     append_panel_box(&out,ubox,band_count,height);
     let todos = j::field(cfg,"live_todos");
-    append_panel_box(&out,todo_box_text_opt(&todos,cols,color,j::truth(cfg,"todo_collapsed")),band_count,height);
+    let tbox = todo_box_text_opt(&todos,cols,color,j::truth(cfg,"todo_collapsed"));
+    if has_u && tbox != "" { append_blank_row(&out,band_count,height); }
+    append_panel_box(&out,tbox,band_count,height);
     if j::int(&out,"rows") > before_panels { append_blank_row(&out,band_count,height); }
     let above = j::int(&out,"rows");
     if above + band_count < height {
@@ -1679,6 +1764,11 @@ fn handle_midturn_shortcut(cfg: &Json, key: String) -> bool {
     }
     if code == 20 {
         cfg.set("todo_collapsed", j::flag(!j::truth(cfg, "todo_collapsed")));
+        cfg.set("dirty", j::flag(true));
+        return true;
+    }
+    if code == 21 {
+        cfg.set("usap_expanded", j::flag(!j::truth(cfg, "usap_expanded")));
         cfg.set("dirty", j::flag(true));
         return true;
     }
@@ -1888,6 +1978,11 @@ fn handle_composer_shortcut(cfg: &Json, st: &Json, key: String, hint: String) ->
     }
     if code == 20 {
         cfg.set("todo_collapsed", j::flag(!j::truth(cfg, "todo_collapsed")));
+        render_composer_block(cfg, st, hint);
+        return true;
+    }
+    if code == 21 {
+        cfg.set("usap_expanded", j::flag(!j::truth(cfg, "usap_expanded")));
         render_composer_block(cfg, st, hint);
         return true;
     }
@@ -2307,14 +2402,13 @@ fn chrome_todo_box_and_slash_menu() {
     let tasks = j::parse_json("[{\"task\":\"build binary\",\"status\":\"done\"},{\"task\":\"test PTY\",\"status\":\"in_progress\"},{\"task\":\"ship release\",\"status\":\"pending\"}]");
     let box_txt = todo_box_text(&tasks, 60, false);
     let rows = box_txt.split("\n");
-    assert_eq!(rows.len(), 5);
-    assert!(rows[0].starts_with("╭─ TODO (1/3) "));
-    assert!(rows[0].ends_with("╮"));
-    assert!(rows[1].contains("✓ build binary"));
-    assert!(rows[2].contains("▶ test PTY"));
-    assert!(rows[3].contains("○ ship release"));
-    assert!(rows[4].starts_with("╰"));
-    assert!(rows[4].ends_with("╯"));
+    assert_eq!(rows.len(), 6);
+    assert!(rows[0].starts_with("╭─") && rows[0].ends_with("╮"));
+    assert!(rows[1].contains("TODO 1/3 done"));
+    assert!(rows[2].contains("[x] build binary"));
+    assert!(rows[3].contains("[>] test PTY"));
+    assert!(rows[4].contains("[ ] ship release"));
+    assert!(rows[5].starts_with("╰") && rows[5].ends_with("╯"));
 
     assert_eq!(slash_complete("/mo"), "/model");
     assert_eq!(slash_complete("/thinking h"), "/thinking high");

@@ -177,7 +177,7 @@ def run_suite():
         s4 = read_for(master, 1.5)
         p4 = strip_ansi(s4)
         assert "\x1b[48;2;30;33;39;" in s4
-        assert "╭─ TODO (1/2)" in p4 and "▶ Ship Gauss 2.1.2" in p4
+        assert "TODO 1/2 done" in p4 and "[>] Ship Gauss 2.1.2" in p4
         assert "cache" in p4 and "tok" in p4
         print("PASS 3/7: raised user band, tool burst, Markdown reply, rounded TODO box & cache meter")
 
@@ -212,7 +212,7 @@ def run_suite():
         subprocess.run(["tmux", "resize-window", "-t", sess, "-x", "52", "-y", "30"], check=True)
         time.sleep(0.5)
         screen = subprocess.check_output(["tmux", "capture-pane", "-p", "-t", sess]).decode("utf-8")
-        todo_headers = screen.count("TODO (1/2)")
+        todo_headers = screen.count("TODO 1/2 done")
         assert todo_headers == 1, f"BUG: duplicated TODO box after resize (found {todo_headers}):\n{screen}"
         assert "╰─  Message" in screen, f"Missing composer after resize:\n{screen}"
         print("PASS 5/7: live tmux resize 100 -> 66 -> 52 cols leaves ZERO duplicated TODO box fragments")

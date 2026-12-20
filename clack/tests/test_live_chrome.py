@@ -189,16 +189,16 @@ def tmux_check(env, size, model):
             assert expected in done, (expected,done)
         print('tmux complete:',done.rstrip(),sep='\n')
         tm('send-keys','second test','Enter')
-        snap('TODO (0/1)')
+        snap('TODO 0/1 done')
         for width in (40,50,60,80,120):
-            pane = resize(width,'TODO (0/1)')
-            for expected in ('first test','Clean answer','second test','TODO (0/1)','○ Read'):
+            pane = resize(width,'TODO 0/1 done')
+            for expected in ('first test','Clean answer','second test','TODO 0/1 done','[ ] Read'):
                 assert pane.count(expected)==1, pane
             assert '│' in pane and '╯' in pane
         snap('Plan complete',6)
         for width in (40,50,100,60,120):
             pane = resize(width,'✓ complete')
-            assert '○ Read' not in pane and pane.count('TODO (1/1 done)')==1, pane
+            assert '[ ] Read' not in pane and pane.count('TODO 1/1 done')==1, pane
             for expected in ('first test','Clean answer','second test','Plan complete','652k','0.652'):
                 assert pane.count(expected)==1, pane
         print('tmux replay:',pane.rstrip(),sep='\n')
