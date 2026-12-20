@@ -1519,21 +1519,39 @@ fn usap_panel_sig(runs: &Json) -> String {
     format!("{}:{}:{}:{}:{}", working, queued, j::int(&c, "done"), j::int(&c, "failed"), std::time::unix_ms() / 1000)
 }
 
+fn append_blank_row(out: &Json, band_count: i64, height: i64) {
+    let above = j::int(out,"rows");
+    if above + band_count + 2 < height {
+        let mut body = j::text(out,"body");
+        body.push_str("\r\n");
+        j::put(out,"body",body);
+        out.set("rows",j::num(above + 1));
+    }
+}
+
 fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: i64, color: bool) -> Json {
     let out = j::obj();
     j::put(&out,"body","");
     out.set("rows",j::num(0));
     let phase = j::text(cfg,"phase");
     if phase == "thinking" || phase == "running" || phase == "responding" {
-        append_live_lines(&out,live_stream_rows(cfg,cols,color),band_count,height);
-        append_live_lines(&out,active_tool_rows(cfg,cols,color),band_count,height);
+        let srows = live_stream_rows(cfg,cols,color);
+        let trows = active_tool_rows(cfg,cols,color);
+        let has_s = srows.len() > 0;
+        let has_t = trows.len() > 0;
+        if has_s { append_live_lines(&out,srows,band_count,height); }
+        if has_s && has_t { append_blank_row(&out,band_count,height); }
+        if has_t { append_live_lines(&out,trows,band_count,height); }
+        if j::int(&out,"rows") > 0 { append_blank_row(&out,band_count,height); }
     }
+    let before_panels = j::int(&out,"rows");
     let usap_runs = usap::active_runs_snapshot(cfg);
     let ubox = usap_box_text(&usap_runs,cols,color);
     j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
     append_panel_box(&out,ubox,band_count,height);
     let todos = j::field(cfg,"live_todos");
     append_panel_box(&out,todo_box_text_opt(&todos,cols,color,j::truth(cfg,"todo_collapsed")),band_count,height);
+    if j::int(&out,"rows") > before_panels { append_blank_row(&out,band_count,height); }
     let above = j::int(&out,"rows");
     if above + band_count < height {
         let mut body = j::text(&out,"body");
