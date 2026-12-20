@@ -500,7 +500,7 @@ fn box_frame_row(content: String, inner: i64, color: bool) -> String {
 fn usap_icon(st: String, color: bool) -> String {
     if st == "completed" || st == "done" { return p_style("✓", "success", false, color); }
     if st == "failed" || st == "cancelled" { return p_style("!", "error", true, color); }
-    if st == "queued" { return p_style("○", "dim", false, color); }
+    if st == "queued" || st == "waiting" { return p_style("○", "dim", false, color); }
     p_style("◆", "accent", false, color)
 }
 
@@ -550,7 +550,7 @@ fn usap_counts(runs: &Json, active_rows: &Json, all_rows: &Json) -> Json {
             let st = j::text(&wk, "status");
             total = total + 1;
             if st == "running" { working = working + 1; active_rows.push(wk.clone()); }
-            else if st == "queued" { queued = queued + 1; active_rows.push(wk.clone()); }
+            else if st == "queued" || st == "waiting" { queued = queued + 1; active_rows.push(wk.clone()); }
             else if st == "completed" || st == "done" { done = done + 1; }
             else if st == "failed" || st == "cancelled" { failed = failed + 1; }
             all_rows.push(wk);
@@ -655,8 +655,12 @@ fn todo_title_of(task: &Json) -> String {
     if t == "" { t = j::text(task, "content"); }
     if t == "" { t = j::text(task, "title"); }
     if t == "" { t = j::text(task, "text"); }
-    let c = clean_single(t);
+    let mut c = clean_single(t);
     if c == "" { return "Untitled task"; }
+    if todo_phase_of(task) == 3 {
+        let r = clean_single(j::text(task, "reason"));
+        if r != "" { c = format!("{} — {}", c, r); }
+    }
     c
 }
 

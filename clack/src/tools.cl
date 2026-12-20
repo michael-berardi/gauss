@@ -1,5 +1,8 @@
-// The todo array is ordered and its 1-based IDs are stable until clear/replace.
-// Supports both flat items and multi-phase Steak Pi / Node Gauss plans (`phases: [{title, items}]`).
+// The todo array is ordered and its 1-based IDs are stable until clear/replace/init.
+// Full UltraPlan / Steak Pi parity: multi-phase plans (phases/list), init, view,
+// add, append, start, done, block (+reason), unblock, drop, update, remove/rm,
+// bulk items array, and unique prefix task matching.
+
 fn norm_status(raw: String) -> String {
     let s = raw.trim().to_lower();
     if s == "done" || s == "completed" { return "done"; }
@@ -9,10 +12,19 @@ fn norm_status(raw: String) -> String {
     "pending"
 }
 
+fn status_code(status: String) -> i64 {
+    let s = norm_status(status);
+    if s == "in_progress" { return core::todo_status_bound(1); }
+    if s == "done" { return core::todo_status_bound(2); }
+    if s == "blocked" { return core::todo_status_bound(3); }
+    if s == "dropped" { return core::todo_status_bound(4); }
+    core::todo_status_bound(0)
+}
+
 fn phase(task: &Json) -> i64 {
-    let status = norm_status(j::text(task,"status"));
-    if status == "done" || status == "dropped" { return 2; }
-    if status == "in_progress" { return 1; }
+    let c = status_code(j::text(task,"status"));
+    if c == 2 || c == 4 { return 2; }
+    if c == 1 { return 1; }
     0
 }
 
@@ -38,21 +50,61 @@ fn push_todo_item(out: &Json, raw: &Json, phase_title: String, cap: usize) {
     let entry = j::obj();
     entry.set("id",j::num((out.len() as i64) + 1));
     j::put(&entry,"task",t);
-    j::put(&entry,"status",norm_status(j::text(raw,"status")));
+    let st = norm_status(j::text(raw,"status"));
+    j::put(&entry,"status",st.clone());
+    let reason = j::text(raw,"reason").trim();
+    if st == "blocked" && reason != "" { j::put(&entry,"reason",reason); }
     let mut ph = phase_title;
     if ph == "" { ph = j::text(raw,"phase"); }
     if ph != "" { j::put(&entry,"phase",ph); }
     out.push(entry);
 }
 
-fn todo_replace_phases(root: &Json, phases: &Json, result: &Json) {
-    let replaced = j::arr();
+fn ensure_one_active(tasks: Json) -> Json {
+    let mut has_active = false;
+    let mut i: usize = 0;
+    while i < tasks.len() {
+        let entry = j::item(&tasks,i);
+        if norm_status(j::text(&entry,"status")) == "in_progress" { has_active = true; }
+        i = i + 1;
+    }
+    if has_active { return tasks; }
+    let out = j::arr();
+    let mut promoted = false;
+    i = 0;
+    while i < tasks.len() {
+        let entry = j::item(&tasks,i);
+        if !promoted && norm_status(j::text(&entry,"status")) == "pending" {
+            j::put(&entry,"status","in_progress");
+            promoted = true;
+        }
+        out.push(entry);
+        i = i + 1;
+    }
+    out
+}
+
+fn same_plan_items(cur: &Json, cand: &Json) -> bool {
+    if !cur.is_array() || cur.len() != cand.len() || cur.len() == 0 { return false; }
+    let mut i: usize = 0;
+    while i < cur.len() {
+        let a = j::item(cur,i);
+        let b = j::item(cand,i);
+        if j::text(&a,"task") != j::text(&b,"task") || j::text(&a,"phase") != j::text(&b,"phase") { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn todo_replace_phases(root: &Json, phases: &Json, auto_activate: bool, result: &Json) {
+    let mut replaced = j::arr();
     let cap: usize = 200;
     let mut pi: usize = 0;
     while pi < phases.len() && replaced.len() < cap {
         let ph = j::item(phases,pi);
         let mut ptitle = j::text(&ph,"title");
         if ptitle == "" { ptitle = j::text(&ph,"name"); }
+        if ptitle == "" { ptitle = j::text(&ph,"phase"); }
         let items = j::field(&ph,"items");
         if items.is_array() {
             let mut ii: usize = 0;
@@ -64,18 +116,36 @@ fn todo_replace_phases(root: &Json, phases: &Json, result: &Json) {
         }
         pi = pi + 1;
     }
+    if auto_activate {
+        if replaced.len() == 0 {
+            j::put(result,"content","todo: init requires at least one valid task");
+            result.set("is_error",j::flag(true));
+            return;
+        }
+        let existing = j::field(root,"todos");
+        if same_plan_items(&existing,&replaced) {
+            j::put(result,"content",j::dump(&existing));
+            return;
+        }
+        replaced = ensure_one_active(replaced);
+    }
     j::put(result,"content",j::dump(&replaced));
     root.set("todos",replaced);
 }
 
-fn todo_replace(root: &Json, args: &Json, result: &Json) {
+fn todo_replace(root: &Json, args: &Json, auto_activate: bool, result: &Json) {
     if args.get("phases").is_array() {
         let ph = j::field(args,"phases");
-        todo_replace_phases(root,&ph,result);
+        todo_replace_phases(root,&ph,auto_activate,result);
+        return;
+    }
+    if args.get("list").is_array() {
+        let ph = j::field(args,"list");
+        todo_replace_phases(root,&ph,auto_activate,result);
         return;
     }
     let incoming = j::field(args,"todos");
-    let replaced = j::arr();
+    let mut replaced = j::arr();
     let cap: usize = 200;
     let mut r: usize = 0;
     while r < incoming.len() && replaced.len() < cap {
@@ -83,17 +153,62 @@ fn todo_replace(root: &Json, args: &Json, result: &Json) {
         push_todo_item(&replaced,&item,"",cap);
         r = r + 1;
     }
+    if auto_activate {
+        if replaced.len() == 0 {
+            j::put(result,"content","todo: init requires at least one valid task");
+            result.set("is_error",j::flag(true));
+            return;
+        }
+        let existing = j::field(root,"todos");
+        if same_plan_items(&existing,&replaced) {
+            j::put(result,"content",j::dump(&existing));
+            return;
+        }
+        replaced = ensure_one_active(replaced);
+    }
     j::put(result,"content",j::dump(&replaced));
     root.set("todos",replaced);
 }
 
-fn update_task(entry: &Json, op: String, id: i64, label: String, new_status: String) -> bool {
-    let matched = id == j::int(entry,"id") || (id == 0 && label != "" && label == j::text(entry,"task"));
-    if !matched { return false; }
+// Resolve task by id, exact task name, or unique case-sensitive prefix (UltraPlan semantics).
+// Returns matched 0-based index, -1 if not found, -2 if ambiguous prefix.
+fn resolve_task_idx(tasks: &Json, id: i64, label: String) -> i64 {
+    if id > 0 {
+        let mut i: usize = 0;
+        while i < tasks.len() {
+            if j::int(&j::item(tasks,i),"id") == id { return i as i64; }
+            i = i + 1;
+        }
+        return -1;
+    }
+    let q = label.trim();
+    if q == "" { return -1; }
+    let mut i: usize = 0;
+    while i < tasks.len() {
+        if j::text(&j::item(tasks,i),"task") == q { return i as i64; }
+        i = i + 1;
+    }
+    let mut hit: i64 = -1;
+    let mut count: i64 = 0;
+    i = 0;
+    while i < tasks.len() {
+        if j::text(&j::item(tasks,i),"task").starts_with(q.clone()) {
+            hit = i as i64;
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    if count == 1 { return hit; }
+    if count > 1 { return -2; }
+    -1
+}
+
+fn update_task_entry(entry: &Json, op: String, id: i64, label: String, new_status: String, reason: String) -> bool {
     if op == "start" || op == "done" {
         let cur_st = norm_status(j::text(entry,"status"));
         if op == "start" && (cur_st == "dropped" || cur_st == "blocked") {
             j::put(entry,"status","in_progress");
+            j::put(entry,"reason","");
             return true;
         }
         let current = phase(entry);
@@ -105,42 +220,82 @@ fn update_task(entry: &Json, op: String, id: i64, label: String, new_status: Str
             return true;
         }
     }
+    if op == "block" {
+        j::put(entry,"status","blocked");
+        if reason.trim() != "" { j::put(entry,"reason",reason.trim()); }
+        return true;
+    }
+    if op == "unblock" {
+        j::put(entry,"status","pending");
+        j::put(entry,"reason","");
+        return true;
+    }
+    if op == "drop" {
+        j::put(entry,"status","dropped");
+        j::put(entry,"reason","");
+        return true;
+    }
     if op == "update" {
         if new_status != "" { j::put(entry,"status",norm_status(new_status)); }
         if label.trim() != "" && id > 0 { j::put(entry,"task",label); }
+        if reason.trim() != "" { j::put(entry,"reason",reason.trim()); }
         return true;
     }
     false
 }
 
-fn todo_apply_op(tasks: &Json, op: String, id: i64, label: String, new_status: String, ph: String) -> Json {
-    let next = j::arr();
-    let mut ok = op == "list" || op == "clear";
+fn is_mut_op(op: String) -> bool {
+    op == "remove" || op == "rm" || op == "start" || op == "done" || op == "block" || op == "unblock" || op == "drop" || op == "update"
+}
+
+fn todo_push_new(next: &Json, max_id: i64, label: String, new_status: String, ph: String) {
+    let entry = j::obj();
+    let count = next.len() as i64;
+    let next_id = if max_id >= count { max_id + 1 } else { count + 1 };
+    entry.set("id",j::num(next_id));
+    j::put(&entry,"task",label);
+    j::put(&entry,"status",if new_status != "" { norm_status(new_status) } else { "pending" });
+    if ph != "" { j::put(&entry,"phase",ph); }
+    next.push(entry);
+}
+
+fn todo_apply_op(tasks: &Json, op: String, id: i64, label: String, new_status: String, ph: String, reason: String, demote_other_active: bool) -> Json {
+    let mut next = j::arr();
+    let mut ok = op == "list" || op == "view" || op == "clear";
     let mut max_id: i64 = 0;
+    let is_rm = op == "remove" || op == "rm";
+    let target_idx = if is_mut_op(op.clone()) { resolve_task_idx(tasks,id,label.clone()) } else { -1 };
+    let target_is_done = target_idx >= 0 && norm_status(j::text(&j::item(tasks,target_idx as usize),"status")) == "done";
+    let mut promote = false;
+
     let mut i: usize = 0;
     while i < tasks.len() {
         let entry = j::item(tasks,i);
         let eid = j::int(&entry,"id");
         if eid > max_id { max_id = eid; }
-        let is_match = id == eid || (id == 0 && label != "" && label == j::text(&entry,"task"));
-        if op == "remove" && is_match {
+        let is_hit = target_idx >= 0 && (i as i64) == target_idx;
+        let was_active = norm_status(j::text(&entry,"status")) == "in_progress";
+        if is_rm && is_hit {
+            if was_active { promote = true; }
             ok = true;
         } else {
-            if update_task(&entry,op.clone(),id,label.clone(),new_status.clone()) { ok = true; }
+            if is_hit {
+                if update_task_entry(&entry,op.clone(),id,label.clone(),new_status.clone(),reason.clone()) {
+                    ok = true;
+                    if (was_active && (op == "done" || op == "block" || op == "drop")) || op == "unblock" { promote = true; }
+                }
+            } else if op == "start" && demote_other_active && target_idx >= 0 && !target_is_done && was_active {
+                j::put(&entry,"status","pending");
+            }
             if op != "clear" { next.push(entry); }
         }
         i = i + 1;
     }
-    if op == "add" && label.trim() != "" {
-        let entry = j::obj();
-        let next_id = if max_id >= (next.len() as i64) { max_id + 1 } else { (next.len() as i64) + 1 };
-        entry.set("id",j::num(next_id));
-        j::put(&entry,"task",label);
-        j::put(&entry,"status",if new_status != "" { norm_status(new_status) } else { "pending" });
-        if ph != "" { j::put(&entry,"phase",ph); }
-        next.push(entry);
+    if (op == "add" || op == "append") && label.trim() != "" {
+        todo_push_new(&next,max_id,label,new_status,ph);
         ok = true;
     }
+    if promote { next = ensure_one_active(next); }
     let out = j::obj();
     out.set("ok",j::flag(ok));
     out.set("next",next);
@@ -150,24 +305,58 @@ fn todo_apply_op(tasks: &Json, op: String, id: i64, label: String, new_status: S
 fn todo(root: &Json, args: &Json, result: &Json) {
     let mut op = j::text(args,"op");
     if op == "" { op = j::text(args,"action"); }
-    if op == "" && (args.get("phases").is_array() || args.get("todos").is_array()) { op = "replace"; }
-    if op == "replace" && (args.get("phases").is_array() || args.get("todos").is_array()) {
-        todo_replace(root,args,result);
+    if op == "" && (args.get("phases").is_array() || args.get("todos").is_array() || args.get("list").is_array()) { op = "replace"; }
+    if (op == "replace" || op == "init") && (args.get("phases").is_array() || args.get("todos").is_array() || args.get("list").is_array()) {
+        todo_replace(root,args,op == "init",result);
         return;
     }
-    let tasks = j::field(root,"todos");
+    let mut cur = j::field(root,"todos");
+    let reason = j::text(args,"reason");
+    let ph = j::text(args,"phase");
+    let new_status = j::text(args,"status");
+
+    // Bulk items array support (UltraPlan parity: append/done/start/block/unblock/drop/rm with items:[...])
+    if args.get("items").is_array() {
+        let items = j::field(args,"items");
+        if items.len() == 0 {
+            j::put(result,"content","todo: items array must be non-empty");
+            result.set("is_error",j::flag(true));
+            return;
+        }
+        let mut bi: usize = 0;
+        let mut all_ok = true;
+        while bi < items.len() {
+            let it = j::item(&items,bi);
+            let lbl = if it.is_str() { it.as_str() } else { j::text(&it,"task") };
+            let cur_snap = j::copy(&cur);
+            let step = todo_apply_op(&cur_snap,op.clone(),0,lbl,new_status.clone(),ph.clone(),reason.clone(),bi == 0);
+            if !j::truth(&step,"ok") { all_ok = false; break; }
+            let step_next = j::field(&step,"next");
+            cur = j::parse_json(j::dump(&step_next));
+            bi = bi + 1;
+        }
+        if all_ok {
+            j::put(result,"content",j::dump(&cur));
+            root.set("todos",cur);
+            return;
+        }
+        j::put(result,"content","todo: unknown or ambiguous task in items batch");
+        result.set("is_error",j::flag(true));
+        return;
+    }
+
     let mut label = j::text(args,"task");
     if label == "" { label = j::text(args,"text"); }
     if label == "" { label = j::text(args,"title"); }
     let mut id = j::int(args,"id");
     if id == 0 { id = j::text(args,"id").parse_i64().unwrap_or(0); }
-    let res = todo_apply_op(&tasks,op,id,label,j::text(args,"status"),j::text(args,"phase"));
+    let res = todo_apply_op(&cur,op,id,label,new_status,ph,reason,true);
     if j::truth(&res,"ok") {
         let next = j::field(&res,"next");
         j::put(result,"content",j::dump(&next));
         root.set("todos",next);
     } else {
-        j::put(result,"content","todo: use replace (phases/todos), add, start, done, update, remove, list or clear");
+        j::put(result,"content","todo: use init/replace (phases/list/todos), add, append, start, done, block, unblock, drop, update, remove/rm, list/view or clear");
         result.set("is_error",j::flag(true));
     }
 }
@@ -320,4 +509,49 @@ fn lifecycle() {
     let clear = j::parse_json("{\"op\":\"clear\"}");
     todo(&root,&clear,&result);
     assert_eq!(j::text(&result,"content"),"[]");
+
+    // UltraPlan parity: init with list, prefix match, block+reason, auto-promote, unblock, bulk done, append
+    let init_op = j::parse_json("{\"op\":\"init\",\"list\":[{\"phase\":\"Inspect\",\"items\":[\"read code\",\"review tests\"]},{\"phase\":\"Build\",\"items\":[\"ship\"]}]}");
+    todo(&root,&init_op,&result);
+    let t0 = j::field(&root,"todos");
+    assert_eq!(t0.len(),3);
+    assert_eq!(j::text(&j::item(&t0,0),"status"),"in_progress");
+
+    let blk = j::parse_json("{\"op\":\"block\",\"task\":\"read\",\"reason\":\"waiting on spec\"}");
+    todo(&root,&blk,&result);
+    let t1 = j::field(&root,"todos");
+    assert_eq!(j::text(&j::item(&t1,0),"status"),"blocked");
+    assert_eq!(j::text(&j::item(&t1,0),"reason"),"waiting on spec");
+    assert_eq!(j::text(&j::item(&t1,1),"status"),"in_progress");
+
+    let unblk = j::parse_json("{\"op\":\"unblock\",\"task\":\"read code\"}");
+    todo(&root,&unblk,&result);
+    let t2 = j::field(&root,"todos");
+    assert_eq!(j::text(&j::item(&t2,0),"status"),"pending");
+
+    // Idempotent init preserves recorded progress
+    todo(&root,&init_op,&result);
+    let t_idem = j::field(&root,"todos");
+    assert_eq!(j::text(&j::item(&t_idem,1),"status"),"in_progress");
+
+    // Empty init fails closed without erasing existing todos
+    let bad_init = j::parse_json("{\"op\":\"init\",\"list\":[]}");
+    let err_res = j::obj();
+    todo(&root,&bad_init,&err_res);
+    assert!(j::truth(&err_res,"is_error"));
+    assert_eq!(j::field(&root,"todos").len(),3);
+
+    // Starting an already-done task must not demote the current active task
+    let d0 = j::parse_json("{\"op\":\"done\",\"task\":\"read code\"}");
+    todo(&root,&d0,&result);
+    let s0 = j::parse_json("{\"op\":\"start\",\"task\":\"read code\"}");
+    todo(&root,&s0,&result);
+    let t_after = j::field(&root,"todos");
+    assert_eq!(j::text(&j::item(&t_after,0),"status"),"done");
+    assert_eq!(j::text(&j::item(&t_after,1),"status"),"in_progress");
+
+    let bulk_done = j::parse_json("{\"op\":\"done\",\"items\":[\"read code\",\"review tests\",\"ship\"]}");
+    todo(&root,&bulk_done,&result);
+    let t3 = j::field(&root,"todos");
+    assert_eq!(open_count(&t3),0);
 }

@@ -1,5 +1,8 @@
 // Clack 0.4.1 has one process-wide pipe table. Allocate and retire handles
 // under one lock; each live pipe has exactly one reader/writer.
+// USAP v2 runtime: contract-verified DAG (dependsOn) wave scheduling +
+// canonicalized disjoint ownedPaths enforcement + atomic run snapshots.
+
 pub fn spawn_pipe(cfg: &Json, program: String, args: Vec<String>, cwd: String) -> i64 {
     let lock = j::int(cfg,"pipe-lock");
     std::sync::mutex_lock(lock);
@@ -22,6 +25,10 @@ fn state_file(cfg: &Json, id: String) -> String {
     format!("{}/{}.json",j::text(cfg,"run-dir"),id)
 }
 
+fn jobs_file_for(state_path: String) -> String {
+    format!("{}.jobs.json",state_path)
+}
+
 fn read_state(file: String) -> Json {
     let bytes = std::fs::read_to_string(file);
     if bytes.is_err() { return j::obj(); }
@@ -34,17 +41,411 @@ fn save_state(file: String, run: &Json) -> bool {
     std::fs::write_atomic(file,j::dump(run)).is_ok()
 }
 
+// ---- Contract-verified lexical+canonical path normalization & disjointness ----
+
+/// Collapse `.` and `..` path segments lexically (preserving absolute `/` root).
+pub fn collapse_path(raw: String) -> String {
+    let mut s = raw.trim().replace("\\","/");
+    while s.contains("//") { s = s.replace("//","/"); }
+    let is_abs = s.starts_with("/");
+    let parts = s.split("/");
+    let mut stack: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let seg = parts[i].clone();
+        if seg == "" || seg == "." {
+            // skip
+        } else if seg == ".." {
+            if stack.len() > 0 && stack[stack.len() - 1] != ".." {
+                stack.pop();
+            } else if !is_abs {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+        i = i + 1;
+    }
+    if stack.len() == 0 {
+        if is_abs { return "/"; }
+        return ".";
+    }
+    let mut out = if is_abs { String::from("/") } else { String::new() };
+    i = 0;
+    while i < stack.len() {
+        if i > 0 { out.push_str("/"); }
+        out.push_str(stack[i].clone());
+        i = i + 1;
+    }
+    out
+}
+
+fn canonicalize_prefix(p: String) -> String {
+    let collapsed = collapse_path(p);
+    if !collapsed.starts_with("/") { return collapsed; }
+    if std::fs::exists(collapsed.clone()) {
+        return collapse_path(std::fs::canonicalize(collapsed));
+    }
+    // Walk up to nearest existing ancestor directory and canonicalize it (handles /tmp -> /private/tmp for new files)
+    let mut cur = collapsed.clone();
+    let mut tail: Vec<String> = Vec::new();
+    while cur != "/" && cur != "" && !std::fs::exists(cur.clone()) {
+        let name = std::path::file_name(cur.clone());
+        let parent = std::path::parent(cur.clone());
+        if parent == cur || name == "" { break; }
+        tail.push(name);
+        cur = parent;
+    }
+    if std::fs::exists(cur.clone()) {
+        let mut base = collapse_path(std::fs::canonicalize(cur));
+        let mut k = tail.len();
+        while k > 0 {
+            k = k - 1;
+            if base == "/" { base = format!("/{}",tail[k]); }
+            else { base = format!("{}/{}",base,tail[k]); }
+        }
+        return collapse_path(base);
+    }
+    collapsed
+}
+
+pub fn norm_owned_path(raw: String, base_cwd: String) -> String {
+    let trimmed = raw.trim().replace("\\","/");
+    if trimmed == "" { return ""; }
+    if trimmed.starts_with("/") { return canonicalize_prefix(trimmed); }
+    if base_cwd.trim() != "" {
+        let b = canonicalize_prefix(base_cwd);
+        if b == "/" { return canonicalize_prefix(format!("/{}",trimmed)); }
+        return canonicalize_prefix(format!("{}/{}",b,trimmed));
+    }
+    collapse_path(trimmed)
+}
+
+pub fn paths_overlap(raw_a: String, raw_b: String) -> bool {
+    let a = collapse_path(raw_a);
+    let b = collapse_path(raw_b);
+    if a == b || a == "." || b == "." || a == "/" || b == "/" { return true; }
+    if b.starts_with(format!("{}/",a)) { return true; }
+    if a.starts_with(format!("{}/",b)) { return true; }
+    false
+}
+
+fn find_label_index(labels: &Vec<String>, target: String) -> i64 {
+    let mut i: usize = 0;
+    while i < labels.len() {
+        if labels[i] == target { return i as i64; }
+        i = i + 1;
+    }
+    -1
+}
+
+/// Strictly parse optional string array field (`dependsOn` or `ownedPaths`).
+/// Returns { ok: bool, error: String, values: [string] }.
+fn parse_string_list(task: &Json, key: String, lbl: String) -> Json {
+    let out = j::obj();
+    let vals = j::arr();
+    if !task.is_object() || !task.has(key.clone()) {
+        out.set("ok",j::flag(true));
+        out.set("values",vals);
+        return out;
+    }
+    let raw = j::field(task,key.clone());
+    if !raw.is_array() {
+        out.set("ok",j::flag(false));
+        j::put(&out,"error",format!("usap_subagents: worker '{}' {} must be an array of non-empty strings",lbl,key));
+        return out;
+    }
+    let mut i: usize = 0;
+    while i < raw.len() {
+        let el = j::item(&raw,i);
+        if !el.is_str() || el.as_str().trim() == "" {
+            out.set("ok",j::flag(false));
+            j::put(&out,"error",format!("usap_subagents: worker '{}' {} entries must be non-empty strings",lbl,key));
+            return out;
+        }
+        vals.push(j::strval(el.as_str().trim()));
+        i = i + 1;
+    }
+    out.set("ok",j::flag(true));
+    out.set("values",vals);
+    out
+}
+
+fn depends_transitively(dep_matrix: &Json, n: usize, src: usize, dst: usize) -> bool {
+    let mut visited: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < n { visited.push(0); i = i + 1; }
+    let mut frontier: Vec<usize> = Vec::new();
+    frontier.push(src);
+    let mut head: usize = 0;
+    while head < frontier.len() {
+        let cur = frontier[head];
+        head = head + 1;
+        let row = j::item(dep_matrix,cur);
+        let mut k: usize = 0;
+        while k < row.len() {
+            let nxt = j::item(&row,k).as_i64() as usize;
+            if nxt == dst { return true; }
+            if nxt < n && visited[nxt] == 0 {
+                visited[nxt] = 1;
+                frontier.push(nxt);
+            }
+            k = k + 1;
+        }
+    }
+    false
+}
+
+fn resolve_worker_cwd(task: &Json, default_cwd: String) -> String {
+    let mut c = j::text(task,"cwd").trim();
+    if c == "" { c = default_cwd.trim(); }
+    if c == "" { return ""; }
+    if !c.starts_with("/") && default_cwd.trim() != "" {
+        c = std::path::join(default_cwd,c);
+    }
+    canonicalize_prefix(c)
+}
+
+/// Validate USAP batch: unique trimmed labels, strict string-array dependsOn/ownedPaths,
+/// valid acyclic dependsOn DAG, and canonicalized disjoint ownedPaths across all
+/// potentially concurrent workers (not ordered by transitive dependsOn).
+/// Returns { ok: bool, error: String, waves: [int], normPaths: [[string]] }.
+pub fn validate_plan(tasks: &Json, default_cwd: String) -> Json {
+    let out = j::obj();
+    if !tasks.is_array() || tasks.len() == 0 || tasks.len() > 32 || core::usap_batch_valid(tasks.len() as i64) == 0 {
+        out.set("ok",j::flag(false));
+        j::put(&out,"error","expected 1..32 tasks");
+        return out;
+    }
+    let n = tasks.len();
+    let mut labels: Vec<String> = Vec::new();
+    let norm_paths = j::arr();
+    let raw_deps = j::arr();
+    let mut i: usize = 0;
+    while i < n {
+        let task = j::item(tasks,i);
+        let lbl = task_label(&task,i);
+        if find_label_index(&labels,lbl.clone()) >= 0 {
+            out.set("ok",j::flag(false));
+            j::put(&out,"error",format!("usap_subagents: duplicate worker label '{}'",lbl));
+            return out;
+        }
+        labels.push(lbl.clone());
+
+        let d_res = parse_string_list(&task,"dependsOn",lbl.clone());
+        if !j::truth(&d_res,"ok") { out.set("ok",j::flag(false)); j::put(&out,"error",j::text(&d_res,"error")); return out; }
+        raw_deps.push(j::field(&d_res,"values"));
+
+        let p_res = parse_string_list(&task,"ownedPaths",lbl.clone());
+        if !j::truth(&p_res,"ok") { out.set("ok",j::flag(false)); j::put(&out,"error",j::text(&p_res,"error")); return out; }
+        let p_vals = j::field(&p_res,"values");
+        let wcwd = resolve_worker_cwd(&task,default_cwd.clone());
+        let np_row = j::arr();
+        let mut pi: usize = 0;
+        while pi < p_vals.len() {
+            let np = norm_owned_path(j::item(&p_vals,pi).as_str(),wcwd.clone());
+            np_row.push(j::strval(np));
+            pi = pi + 1;
+        }
+        norm_paths.push(np_row);
+        i = i + 1;
+    }
+
+    // Build index adjacency list for dependsOn
+    let dep_matrix = j::arr();
+    i = 0;
+    while i < n {
+        let deps = j::item(&raw_deps,i);
+        let row = j::arr();
+        let mut k: usize = 0;
+        while k < deps.len() {
+            let dep_lbl = j::item(&deps,k).as_str();
+            let di = find_label_index(&labels,dep_lbl.clone());
+            if di < 0 {
+                out.set("ok",j::flag(false));
+                j::put(&out,"error",format!("usap_subagents: worker '{}' dependsOn unknown label '{}'",labels[i],dep_lbl));
+                return out;
+            }
+            if (di as usize) == i {
+                out.set("ok",j::flag(false));
+                j::put(&out,"error",format!("usap_subagents: worker '{}' cannot depend on itself",labels[i]));
+                return out;
+            }
+            row.push(j::num(di));
+            k = k + 1;
+        }
+        dep_matrix.push(row);
+        i = i + 1;
+    }
+
+    // Compute topological waves in at most n relaxation passes (detects cycles)
+    let mut waves: Vec<i64> = Vec::new();
+    i = 0;
+    while i < n {
+        let row = j::item(&dep_matrix,i);
+        if row.len() == 0 { waves.push(0); } else { waves.push(-1); }
+        i = i + 1;
+    }
+    let mut pass: usize = 0;
+    while pass < n {
+        let mut changed = false;
+        i = 0;
+        while i < n {
+            if waves[i] < 0 {
+                let row = j::item(&dep_matrix,i);
+                let mut all_ready = true;
+                let mut max_w: i64 = 0;
+                let mut k: usize = 0;
+                while k < row.len() {
+                    let di = j::item(&row,k).as_i64() as usize;
+                    if waves[di] < 0 { all_ready = false; }
+                    else if waves[di] > max_w { max_w = waves[di]; }
+                    k = k + 1;
+                }
+                let cand_w = max_w + 1;
+                let n_i64 = n as i64;
+                if all_ready && cand_w >= 0 && n_i64 >= 1 && n_i64 <= 32 {
+                    waves[i] = core::usap_wave_bound(cand_w, n_i64);
+                    changed = true;
+                }
+            }
+            i = i + 1;
+        }
+        if !changed { break; }
+        pass = pass + 1;
+    }
+    i = 0;
+    while i < n {
+        if waves[i] < 0 {
+            out.set("ok",j::flag(false));
+            j::put(&out,"error",format!("usap_subagents: dependency cycle detected involving worker '{}'",labels[i]));
+            return out;
+        }
+        i = i + 1;
+    }
+
+    // Enforce disjoint canonicalized ownedPaths across concurrent workers
+    i = 0;
+    while i < n {
+        let pi = j::item(&norm_paths,i);
+        let mut k: usize = i + 1;
+        while k < n {
+            let ordered = depends_transitively(&dep_matrix,n,i,k) || depends_transitively(&dep_matrix,n,k,i);
+            if !ordered && pi.len() > 0 {
+                let pk = j::item(&norm_paths,k);
+                let mut a: usize = 0;
+                while a < pi.len() {
+                    let pa = j::item(&pi,a).as_str();
+                    let mut b: usize = 0;
+                    while b < pk.len() {
+                        let pb = j::item(&pk,b).as_str();
+                        if paths_overlap(pa.clone(),pb.clone()) {
+                            out.set("ok",j::flag(false));
+                            j::put(&out,"error",format!(
+                                "usap_subagents: overlapping ownedPaths between concurrent workers '{}' ({}) and '{}' ({}); assign disjoint paths or order with dependsOn",
+                                labels[i], pa, labels[k], pb
+                            ));
+                            return out;
+                        }
+                        b = b + 1;
+                    }
+                    a = a + 1;
+                }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let waves_json = j::arr();
+    i = 0;
+    while i < n { waves_json.push(j::num(waves[i])); i = i + 1; }
+    out.set("ok",j::flag(true));
+    out.set("waves",waves_json);
+    out.set("normPaths",norm_paths);
+    out.set("deps",raw_deps);
+    out
+}
+
+fn check_active_runs_overlap(cfg: &Json, norm_paths: &Json, tasks: &Json) -> String {
+    let active = active_runs_snapshot(cfg);
+    let mut r: usize = 0;
+    while r < active.len() {
+        let run = j::item(&active,r);
+        let run_id = j::text(&run,"runId");
+        let workers = j::field(&run,"workers");
+        let mut wi: usize = 0;
+        while wi < workers.len() {
+            let w = j::item(&workers,wi);
+            let st = j::text(&w,"status");
+            if st == "running" || st == "queued" || st == "waiting" {
+                let wpaths = j::field(&w,"ownedPaths");
+                if wpaths.is_array() && wpaths.len() > 0 {
+                    let mut ti: usize = 0;
+                    while ti < norm_paths.len() {
+                        let tp = j::item(norm_paths,ti);
+                        let mut a: usize = 0;
+                        while a < tp.len() {
+                            let pa = j::item(&tp,a).as_str();
+                            let mut b: usize = 0;
+                            while b < wpaths.len() {
+                                let pb = j::item(&wpaths,b).as_str();
+                                if paths_overlap(pa.clone(),pb.clone()) {
+                                    let t_obj = j::item(tasks,ti);
+                                    return format!(
+                                        "usap_subagents: worker '{}' ({}) overlaps with active background run {} worker '{}' ({})",
+                                        task_label(&t_obj,ti), pa, run_id, j::text(&w,"label"), pb
+                                    );
+                                }
+                                b = b + 1;
+                            }
+                            a = a + 1;
+                        }
+                        ti = ti + 1;
+                    }
+                }
+            }
+            wi = wi + 1;
+        }
+        r = r + 1;
+    }
+    ""
+}
+
+fn find_worker_status(workers: &Json, lbl: String) -> String {
+    let mut i: usize = 0;
+    while i < workers.len() {
+        let row = j::item(workers,i);
+        if j::text(&row,"label") == lbl { return j::text(&row,"status"); }
+        i = i + 1;
+    }
+    ""
+}
+
+fn find_worker_output(workers: &Json, lbl: String) -> String {
+    let mut i: usize = 0;
+    while i < workers.len() {
+        let row = j::item(workers,i);
+        if j::text(&row,"label") == lbl { return j::text(&row,"output"); }
+        i = i + 1;
+    }
+    ""
+}
+
 // Serialize read/modify/write. Readers see complete snapshots via atomic rename.
+// Advances DAG waves: unblocks waiting workers once all dependsOn complete, fails closed
+// if deferred job payload is missing, or cascades cancellation on upstream failure.
 fn update_worker(job: &Json, status: String, output: String) {
     let lock = j::int(job,"state-lock");
-    std::sync::mutex_lock(lock);
+    let queue = j::int(job,"queue");
     let path = j::text(job,"file");
+    let mut to_enqueue: Vec<String> = Vec::new();
+    let mut finished = false;
+
+    std::sync::mutex_lock(lock);
     let run = read_state(path.clone());
     if j::text(&run,"state") == "running" {
         let workers = j::field(&run,"workers");
-        let next = j::arr();
-        let mut pending = false;
-        let mut failed = false;
+        let mut next = j::arr();
         let mut i: usize = 0;
         while i < workers.len() {
             let row = j::item(&workers,i);
@@ -53,20 +454,104 @@ fn update_worker(job: &Json, status: String, output: String) {
                 j::put(&row,"status",status.clone());
                 j::put(&row,"output",store::preview(output.clone(),16384));
             }
-            let s = j::text(&row,"status");
-            if s == "running" || s == "queued" { pending = true; }
-            if s == "failed" { failed = true; }
             next.push(row);
+            i = i + 1;
+        }
+
+        // Advance DAG wave transitions until fixed point (rebuilding array so updates persist)
+        let jobs_path = jobs_file_for(path.clone());
+        let jobs_store = read_state(jobs_path.clone());
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            let rebuilt = j::arr();
+            let mut wi: usize = 0;
+            while wi < next.len() {
+                let row = j::item(&next,wi);
+                if j::text(&row,"status") == "waiting" {
+                    let deps = j::field(&row,"dependsOn");
+                    let mut all_done = true;
+                    let mut failed_dep = String::new();
+                    let mut di: usize = 0;
+                    while di < deps.len() {
+                        let dep_lbl = j::item(&deps,di).as_str();
+                        let dst = find_worker_status(&next,dep_lbl.clone());
+                        if dst == "failed" || dst == "cancelled" {
+                            failed_dep = dep_lbl;
+                            all_done = false;
+                            break;
+                        }
+                        if dst != "completed" { all_done = false; }
+                        di = di + 1;
+                    }
+                    if failed_dep != "" {
+                        j::put(&row,"status","cancelled");
+                        j::put(&row,"output",format!("skipped: upstream dependency '{}' did not succeed",failed_dep));
+                        progressed = true;
+                    } else if all_done {
+                        let key = format!("{}",wi);
+                        if jobs_store.is_object() && jobs_store.has(key.clone()) {
+                            j::put(&row,"status","queued");
+                            row.set("startedAt",j::num(std::time::unix_ms()));
+                            let pending_job = j::field(&jobs_store,key);
+                            let mut upstream = String::new();
+                            let mut ui: usize = 0;
+                            while ui < deps.len() {
+                                let dl = j::item(&deps,ui).as_str();
+                                let dout = store::preview(find_worker_output(&next,dl.clone()),2048);
+                                if dout != "" {
+                                    upstream.push_str(format!("\nUpstream result [{}]:\n{}\n",dl,dout));
+                                }
+                                ui = ui + 1;
+                            }
+                            if upstream != "" {
+                                j::put(&pending_job,"prompt",format!("{}\n{}",j::text(&pending_job,"prompt"),upstream));
+                            }
+                            to_enqueue.push(j::dump(&pending_job));
+                        } else {
+                            // Fail closed: never transition to queued without an enqueueable job
+                            j::put(&row,"status","failed");
+                            j::put(&row,"output","missing deferred DAG job payload");
+                        }
+                        progressed = true;
+                    }
+                }
+                rebuilt.push(row);
+                wi = wi + 1;
+            }
+            next = rebuilt;
+        }
+
+        let mut pending = false;
+        let mut failed = false;
+        i = 0;
+        while i < next.len() {
+            let row = j::item(&next,i);
+            let s = j::text(&row,"status");
+            if s == "running" || s == "queued" || s == "waiting" { pending = true; }
+            if s == "failed" { failed = true; }
             i = i + 1;
         }
         run.set("workers",next);
         if !pending {
+            finished = true;
             if failed { j::put(&run,"state","failed"); }
             else { j::put(&run,"state","completed"); }
         }
-        save_state(path,&run);
+        let _ = save_state(path.clone(),&run);
     }
     std::sync::mutex_unlock(lock);
+
+    if finished {
+        let _ = std::fs::remove_file(jobs_file_for(path));
+    }
+    if queue > 0 {
+        let mut qi: usize = 0;
+        while qi < to_enqueue.len() {
+            std::sync::channel_send(queue,to_enqueue[qi].clone());
+            qi = qi + 1;
+        }
+    }
 }
 
 fn active(job: &Json) -> bool {
@@ -77,9 +562,7 @@ fn active(job: &Json) -> bool {
 fn run_worker(job: &Json) {
     if !active(job) { return; }
     update_worker(job,"running","");
-    // pipe_read_line conflates timeout and EOF. A fixed wrapper emits an exit
-    // record even if the child failed before producing any JSON. All values
-    // pass as distinct argv entries, never as shell syntax.
+    if !active(job) { return; }
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
     argv.push("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION_ID GAUSS_WORKER=1 \"$@\"; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"");
@@ -176,6 +659,28 @@ pub fn shutdown(cfg: &Json) {
         std::thread::join(threads.at(i).as_i64());
         i = i + 1;
     }
+    // Finalize any still-running background runs and retire surviving .jobs.json sidecars
+    if dir != "" && std::fs::is_dir(dir.clone()) {
+        let entries = std::fs::read_dir(dir.clone());
+        if entries.is_ok() {
+            let names: Vec<String> = entries.unwrap();
+            let mut ni: usize = 0;
+            while ni < names.len() {
+                let name = names[ni].clone();
+                let full = std::path::join(dir.clone(),name.clone());
+                if name.starts_with("usap-") && name.ends_with(".jobs.json") {
+                    let _ = std::fs::remove_file(full);
+                } else if name.starts_with("usap-") && name.ends_with(".json") {
+                    let st = read_state(full.clone());
+                    if j::text(&st,"state") == "running" {
+                        cancel_run_workers(&st);
+                        let _ = save_state(full,&st);
+                    }
+                }
+                ni = ni + 1;
+            }
+        }
+    }
     std::sync::channel_drop(queue);
     std::sync::mutex_drop(j::int(cfg,"pipe-lock"));
     std::sync::mutex_drop(j::int(cfg,"state-lock"));
@@ -218,9 +723,9 @@ fn task_brief(task: &Json) -> String {
 }
 
 fn task_label(task: &Json, idx: usize) -> String {
-    let mut lbl = j::text(task,"label");
-    if lbl == "" { lbl = j::text(task,"name"); }
-    if lbl == "" { lbl = j::text(task,"id"); }
+    let mut lbl = j::text(task,"label").trim();
+    if lbl == "" { lbl = j::text(task,"name").trim(); }
+    if lbl == "" { lbl = j::text(task,"id").trim(); }
     if lbl == "" { lbl = format!("worker-{}",idx + 1); }
     lbl
 }
@@ -233,14 +738,25 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         if parsed.is_err() { error(result,"invalid tasksJson"); return; }
         tasks = parsed.unwrap();
     }
-    if !tasks.is_array() || tasks.len() == 0 || tasks.len() > 32 { error(result,"expected 1..32 tasks"); return; }
+    let default_cwd = j::text(cfg,"cwd");
+    let plan = validate_plan(&tasks,default_cwd.clone());
+    if !j::truth(&plan,"ok") { error(result,j::text(&plan,"error")); return; }
+    let waves = j::field(&plan,"waves");
+    let norm_paths = j::field(&plan,"normPaths");
+    let plan_deps = j::field(&plan,"deps");
+
+    let active_conflict = check_active_runs_overlap(cfg,&norm_paths,&tasks);
+    if active_conflict != "" { error(result,active_conflict); return; }
+
     let id = format!("usap-{}-{}",std::time::unix_ms(),std::time::monotonic_ns());
     let file = state_file(cfg,id.clone());
     let run = j::obj();
     j::put(&run,"runId",id);
     j::put(&run,"goal",j::text(args,"goal"));
     j::put(&run,"state","running");
-    let jobs = j::arr();
+    let ready_jobs = j::arr();
+    let deferred_jobs = j::obj();
+    let mut has_deferred = false;
     let workers = j::arr();
     let mut i: usize = 0;
     while i < tasks.len() {
@@ -248,9 +764,13 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         let brief = task_brief(&task);
         if brief.trim() == "" { error(result,"each worker needs a task"); return; }
         let mut cwd = inherit(&task,cfg,"cwd");
-        if !cwd.starts_with("/") { cwd = std::path::join(j::text(cfg,"cwd"),cwd); }
+        if !cwd.starts_with("/") { cwd = std::path::join(default_cwd.clone(),cwd); }
         if !std::fs::is_dir(cwd.clone()) { error(result,"invalid worker cwd"); return; }
         let label = task_label(&task,i);
+        let wave = j::item(&waves,i).as_i64();
+        let deps_json = j::item(&plan_deps,i);
+        let np_json = j::item(&norm_paths,i);
+
         let job = j::obj();
         let provider = inherit(&task,cfg,"provider");
         if provider == j::text(cfg,"provider") {
@@ -275,25 +795,42 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         job.set("index",j::num(i as i64));
         job.set("pipe-lock",j::field(cfg,"pipe-lock"));
         job.set("state-lock",j::field(cfg,"state-lock"));
+        job.set("queue",j::field(cfg,"queue"));
         let wmodel = j::text(&job,"model");
         let weffort = j::text(&job,"effort");
-        jobs.push(job);
+
         let row = j::obj();
         j::put(&row,"label",label);
-        j::put(&row,"status","queued");
+        j::put(&row,"status",if deps_json.len() == 0 { "queued" } else { "waiting" });
         j::put(&row,"model",wmodel);
         j::put(&row,"effort",weffort);
+        row.set("wave",j::num(wave));
+        if deps_json.len() > 0 { row.set("dependsOn",deps_json.clone()); }
+        if np_json.len() > 0 { row.set("ownedPaths",np_json); }
         row.set("startedAt",j::num(std::time::unix_ms()));
         workers.push(row);
+
+        if deps_json.len() == 0 { ready_jobs.push(job); }
+        else { deferred_jobs.set(format!("{}",i),job); has_deferred = true; }
         i = i + 1;
     }
     run.set("workers",workers);
-    if std::fs::create_dir_all(j::text(cfg,"run-dir")).is_err() || !save_state(file.clone(),&run) {
+    if std::fs::create_dir_all(j::text(cfg,"run-dir")).is_err() {
+        error(result,"cannot initialize worker state"); return;
+    }
+    // Write deferred jobs sidecar BEFORE publishing the run snapshot so failure leaves no orphan running run.
+    if has_deferred {
+        if !save_state(jobs_file_for(file.clone()),&deferred_jobs) {
+            error(result,"cannot initialize deferred DAG worker jobs"); return;
+        }
+    }
+    if !save_state(file.clone(),&run) {
+        if has_deferred { let _ = std::fs::remove_file(jobs_file_for(file.clone())); }
         error(result,"cannot initialize worker state"); return;
     }
     i = 0;
-    while i < jobs.len() {
-        let job = j::item(&jobs,i);
+    while i < ready_jobs.len() {
+        let job = j::item(&ready_jobs,i);
         std::sync::channel_send(j::int(cfg,"queue"),j::dump(&job));
         i = i + 1;
     }
@@ -312,7 +849,7 @@ fn cancel_run_workers(state: &Json) {
     while i < workers.len() {
         let w = j::item(&workers,i);
         let st = j::text(&w,"status");
-        if st == "running" || st == "queued" { j::put(&w,"status","cancelled"); }
+        if st == "running" || st == "queued" || st == "waiting" { j::put(&w,"status","cancelled"); }
         next.push(w);
         i = i + 1;
     }
@@ -350,7 +887,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         let mut i: usize = 0;
         while i < names.len() {
             let name = names[i].clone();
-            if name.starts_with("usap-") && name.ends_with(".json") {
+            if name.starts_with("usap-") && name.ends_with(".json") && !name.ends_with(".jobs.json") {
                 let path = std::path::join(j::text(cfg,"run-dir"),name.clone());
                 if action == "list" { runs.push(read_state(path.clone())); }
                 if id != "" {
@@ -371,9 +908,10 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         let state = read_state(file.clone());
         if j::text(&state,"state") == "running" {
             cancel_run_workers(&state);
-            save_state(file.clone(),&state);
+            let _ = save_state(file.clone(),&state);
         }
         std::sync::mutex_unlock(lock);
+        let _ = std::fs::remove_file(jobs_file_for(file.clone()));
     } else if action != "status" && action != "wait" { error(result,"expected list, status, wait or cancel"); return; }
     let mut timeout: i64 = 0;
     if action == "wait" {
@@ -390,6 +928,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     }
     j::put(result,"content",j::dump(&run));
 }
+
 pub fn active_runs_snapshot(cfg: &Json) -> Json {
     let active = j::arr();
     let dir = j::text(cfg,"run-dir");
@@ -400,7 +939,7 @@ pub fn active_runs_snapshot(cfg: &Json) -> Json {
     let mut i: usize = 0;
     while i < names.len() {
         let name = names[i].clone();
-        if name.starts_with("usap-") && name.ends_with(".json") {
+        if name.starts_with("usap-") && name.ends_with(".json") && !name.ends_with(".jobs.json") {
             let run = read_state(std::path::join(dir.clone(),name));
             if j::text(&run,"state") == "running" {
                 active.push(run);
@@ -409,4 +948,54 @@ pub fn active_runs_snapshot(cfg: &Json) -> Json {
         i = i + 1;
     }
     active
+}
+
+#[test]
+fn usap_dag_and_owned_paths_invariants() {
+    // Path collapse handles .., ., duplicate slashes, and cross-cwd resolution
+    assert_eq!(collapse_path("/repo/src/../src/a.cl"),"/repo/src/a.cl");
+    assert_eq!(norm_owned_path("../a.cl","/repo/sub"),"/repo/a.cl");
+    assert!(!paths_overlap("/repo/src/a.cl","/repo/src/b.cl"));
+    assert!(!paths_overlap("/repo/src/a","/repo/src/ab"));
+    assert!(paths_overlap("/repo/src/","/repo/src/main.cl"));
+    assert!(paths_overlap("/repo/src/../src/a.cl","/repo/src/a.cl"));
+
+    // Valid 3-wave DAG where wave 1 shares ownedPaths with wave 0 (allowed because ordered!)
+    let ok_plan = j::parse_json("[{\"label\":\"a\",\"task\":\"step 1\",\"ownedPaths\":[\"src/core.cl\"]},{\"label\":\"b\",\"task\":\"step 2\",\"ownedPaths\":[\"src/ui.cl\"]},{\"label\":\"c\",\"task\":\"integrate\",\"dependsOn\":[\"a\",\"b\"],\"ownedPaths\":[\"src/core.cl\",\"src/ui.cl\"]}]");
+    let r_ok = validate_plan(&ok_plan,"/repo");
+    assert!(j::truth(&r_ok,"ok"));
+    let w = j::field(&r_ok,"waves");
+    assert_eq!(j::item(&w,0).as_i64(),0);
+    assert_eq!(j::item(&w,1).as_i64(),0);
+    assert_eq!(j::item(&w,2).as_i64(),1);
+
+    // Concurrent overlapping ownedPaths via .. traversal or cross-cwd MUST be rejected
+    let bad_traversal = j::parse_json("[{\"label\":\"a\",\"task\":\"x\",\"cwd\":\"/repo/sub\",\"ownedPaths\":[\"../src/main.cl\"]},{\"label\":\"b\",\"task\":\"y\",\"cwd\":\"/repo\",\"ownedPaths\":[\"src/main.cl\"]}]");
+    let r_tr = validate_plan(&bad_traversal,"/repo");
+    assert!(!j::truth(&r_tr,"ok"));
+    assert!(j::text(&r_tr,"error").contains("overlapping ownedPaths"));
+
+    // Malformed dependsOn or blank ownedPaths MUST be rejected (not silently ignored)
+    let bad_dep_type = j::parse_json("[{\"label\":\"a\",\"task\":\"x\",\"dependsOn\":\"not-an-array\"}]");
+    assert!(!j::truth(&validate_plan(&bad_dep_type,"/repo"),"ok"));
+    let bad_blank_path = j::parse_json("[{\"label\":\"a\",\"task\":\"x\",\"ownedPaths\":[\"   \"]}]");
+    assert!(!j::truth(&validate_plan(&bad_blank_path,"/repo"),"ok"));
+    let bad_null_dep = j::parse_json("[{\"label\":\"a\",\"task\":\"x\",\"dependsOn\":null}]");
+    assert!(!j::truth(&validate_plan(&bad_null_dep,"/repo"),"ok"));
+    if std::fs::is_dir("/tmp") && std::fs::is_dir("/private/tmp") {
+        let symlink_overlap = j::parse_json("[{\"label\":\"a\",\"task\":\"x\",\"cwd\":\"/tmp\",\"ownedPaths\":[\"gauss-symlink-probe.txt\"]},{\"label\":\"b\",\"task\":\"y\",\"cwd\":\"/private/tmp\",\"ownedPaths\":[\"gauss-symlink-probe.txt\"]}]");
+        assert!(!j::truth(&validate_plan(&symlink_overlap,"/tmp"),"ok"));
+    }
+
+    // Dependency cycle MUST be rejected
+    let bad_cycle = j::parse_json("[{\"label\":\"a\",\"task\":\"x\",\"dependsOn\":[\"b\"]},{\"label\":\"b\",\"task\":\"y\",\"dependsOn\":[\"a\"]}]");
+    let r_cyc = validate_plan(&bad_cycle,"/repo");
+    assert!(!j::truth(&r_cyc,"ok"));
+    assert!(j::text(&r_cyc,"error").contains("cycle"));
+
+    // Unknown dependsOn MUST be rejected
+    let bad_dep = j::parse_json("[{\"label\":\"a\",\"task\":\"x\",\"dependsOn\":[\"ghost\"]}]");
+    let r_dep = validate_plan(&bad_dep,"/repo");
+    assert!(!j::truth(&r_dep,"ok"));
+    assert!(j::text(&r_dep,"error").contains("unknown label"));
 }

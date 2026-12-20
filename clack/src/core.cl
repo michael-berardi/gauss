@@ -65,6 +65,31 @@ pub fn can_finish(open_todos: i64, remaining_turns: i64) -> i64
     if open_todos > 0 { if remaining_turns > 0 { 0 } else { 1 } } else { 1 }
 }
 
+// USAP DAG wave bound: any acyclic schedule over N tasks has wave depth in [0, N-1].
+#[total]
+pub fn usap_wave_bound(wave: i64, task_count: i64) -> i64
+    requires { task_count >= 1 && task_count <= 32 && wave >= 0 }
+    ensures { result >= 0 && result < task_count }
+{
+    if wave >= task_count { task_count - 1 } else { wave }
+}
+
+// USAP batch size invariant: 1..=32 workers per run.
+#[total]
+pub fn usap_batch_valid(n: i64) -> i64
+    ensures { result >= 0 && result <= 1 }
+{
+    if n >= 1 && n <= 32 { 1 } else { 0 }
+}
+
+// Bounded UltraPlan todo status code: 0=pending, 1=in_progress, 2=done, 3=blocked, 4=dropped.
+#[total]
+pub fn todo_status_bound(code: i64) -> i64
+    ensures { result >= 0 && result <= 4 }
+{
+    if code < 0 { 0 } else if code > 4 { 4 } else { code }
+}
+
 #[test]
 fn bounds() {
     assert_eq!(turns(0), 1);
