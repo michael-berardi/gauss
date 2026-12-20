@@ -95,6 +95,7 @@ fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize)
 // Map only valid Bash calls into the batch; consume its results in source
 // order, interleaving serialized todo operations and validation errors.
 pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
+    let start = std::time::unix_ms();
     let jobs = j::arr();
     let mut i: usize = 0;
     while i < calls.len() {
@@ -104,7 +105,12 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             let job = j::obj();
             j::put(&job,"cmd",command(&args));
             j::put(&job,"cwd",j::text(cfg,"cwd"));
-            job.set("timeout_ms",j::num(core::deadline(j::int(&args,"timeout_ms"))));
+            let mut timeout = j::int(&args,"timeout_ms");
+            let seconds = j::int(&args,"timeout_s");
+            if timeout == 0 && seconds > 0 {
+                if seconds > 170 { timeout = 170000; } else { timeout = seconds * 1000; }
+            }
+            job.set("timeout_ms",j::num(core::deadline(timeout)));
             jobs.push(job);
         }
         i = i + 1;
@@ -115,9 +121,9 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         let limit = core::parallel(j::int(cfg,"max-parallel"),count);
         let batch = std::process::run_batch(j::dump(&jobs),limit);
         let parsed = std::json::parse(batch);
-        if parsed.is_err() { j::fatal("invalid batch response (non-UTF8 tool output?)"); }
+        if parsed.is_err() { agent::fail("invalid batch response (non-UTF8 tool output?)"); }
         results = parsed.unwrap();
-        if results.len() != jobs.len() { j::fatal("missing process results"); }
+        if results.len() != jobs.len() { agent::fail("missing process results"); }
     }
     let mut n: usize = 0;
     i = 0;
@@ -134,9 +140,18 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             bash_result(&result,&out,j::text(cfg,"session"),turn,i);
             n = n + 1;
         } else if name == "todo" { todo(root,&args,&result); }
+        else if name == "usap_subagents" { usap::dispatch(cfg,&args,&result); }
+        else if name == "usap_hub" { usap::hub(cfg,&args,&result); }
         else {
             j::put(&result,"content","unknown tool or missing command");
             result.set("is_error",j::flag(true));
+        }
+        if j::truth(cfg,"tui") {
+            let mut summary = j::text(&args,"action");
+            if name == "bash" { summary = tui::summarize_shell_cmd(j::text(&args,"command"),80); }
+            if name == "todo" { summary = j::text(&args,"op"); }
+            if name == "usap_subagents" { summary = j::text(&args,"goal"); }
+            tui::render_tool_result(name,summary,!j::truth(&result,"is_error"),std::time::unix_ms() - start);
         }
         msgs.push(result);
         i = i + 1;

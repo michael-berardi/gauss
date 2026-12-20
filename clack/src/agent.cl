@@ -1,3 +1,8 @@
+pub fn fail(msg: String) {
+    std::io::eprintln(format!("gauss: {}",msg));
+    std::process::exit(1);
+}
+
 fn guard(open: i64, left: i64) -> bool {
     if open >= 0 && open <= 1000000000 && left >= 0 && left <= 1000 {
         return core::can_finish(open,left) == 0;
@@ -13,7 +18,8 @@ fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
         j::put(&info,"session",j::text(cfg,"session"));
         info.set("usage",j::copy(usage));
         info.set("turns",j::num(turn));
-        println!("{}",j::dump(&info));
+        if j::truth(cfg,"rpc") { cfg.set("answer",info); }
+        else { println!("{}",j::dump(&info)); }
     }
 }
 
@@ -26,11 +32,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     let mut turn: i64 = 0;
     while turn < max {
         turn = turn + 1;
-        let request_msgs = store::fit(&msgs,j::int(cfg,"context"));
+        let request_msgs = compress::fit_context(cfg,&msgs,false);
         root.set("messages",j::copy(&request_msgs));
         store::save(path.clone(),root);
         let serial = j::int(root,"turn") + 1;
-        let blocks = stream::complete(cfg,&request_msgs,&usage,serial);
+        let blocks = stream::complete(cfg,root,&request_msgs,&usage,serial);
         let calls = j::arr();
         let mut n: usize = 0;
         while n < blocks.len() {
@@ -66,5 +72,20 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     root.set("messages",msgs);
     store::save(path,root);
     answer(cfg,"",&usage,turn,"max_turns");
-    if !j::truth(cfg,"json") { std::io::eprintln("gauss-clack: turn limit reached"); }
+    if !j::truth(cfg,"json") { std::io::eprintln("gauss: turn limit reached"); }
+}
+
+pub fn display(cfg: &Json, text: String) {
+    if !j::truth(cfg,"tui") { println!("{}",text); return; }
+    let width = tui::term_width();
+    let color = tui::use_color();
+    let mut fence = false;
+    let lines = text.lines();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let line = lines[i].clone();
+        println!("{}",tui::markdown_line(line.clone(),width,fence,color));
+        if tui::is_fence_line(line) { fence = !fence; }
+        i = i + 1;
+    }
 }

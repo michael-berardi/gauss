@@ -44,7 +44,7 @@ fn openai_usage(state: &Json, msg: &Json, chat: bool) {
     meter(state,&extra,"cached_tokens","cacheRead");
 }
 
-fn anthropic_usage(state: &Json, msg: &Json) {
+pub fn anthropic_usage(state: &Json, msg: &Json) {
     let u = j::field(msg,"usage");
     meter(state,&u,"input_tokens","input");
     meter(state,&u,"output_tokens","output");
@@ -52,7 +52,7 @@ fn anthropic_usage(state: &Json, msg: &Json) {
     meter(state,&u,"cache_creation_input_tokens","cacheWrite");
 }
 
-fn block_start(state: &Json, b: &Json, idx: i64) -> String {
+pub fn block_start(state: &Json, b: &Json, idx: i64) -> String {
     if j::text(b,"type") == "tool_use" {
         let input = j::field(b,"input");
         let mut raw = String::new();
@@ -193,7 +193,7 @@ fn decode(provider: String, state: &Json, ev: &Json) -> String {
     }
     if provider == "anthropic" { return anthropic(state,ev); }
     if provider == "openai-chat" { return chat_delta(state,ev); }
-    if provider == "openai" { return responses(state,ev); }
+    if provider == "openai" || provider == "openai-codex" { return responses(state,ev); }
     gemini(state,ev)
 }
 
@@ -212,7 +212,7 @@ fn canonical(state: Json, text: String, turn: i64) -> Json {
         let mut input = j::field(&call,"input");
         if call.has("arguments") {
             let parsed = std::json::parse(j::text(&call,"arguments"));
-            if parsed.is_err() { j::fatal("invalid streamed tool arguments; no commands executed"); }
+            if parsed.is_err() { agent::fail("invalid streamed tool arguments; no commands executed"); }
             input = parsed.unwrap();
         }
         if !input.is_object() { input = j::obj(); }
@@ -221,7 +221,7 @@ fn canonical(state: Json, text: String, turn: i64) -> Json {
         blocks.push(b);
         i = i + 1;
     }
-    if blocks.len() == 0 { j::fatal("provider returned an empty response"); }
+    if blocks.len() == 0 { agent::fail("provider returned an empty response"); }
     blocks
 }
 
@@ -240,6 +240,10 @@ fn endpoint(cfg: &Json, stream: bool) -> String {
         if stream { return format!("{}/models/{}:streamGenerateContent?alt=sse",base,model); }
         return format!("{}/models/{}:generateContent",base,model);
     }
+    if provider == "openai-codex" {
+        if base == "" { base = "https://chatgpt.com/backend-api/codex"; }
+        if base.ends_with("/responses") { return base; }
+    }
     if base == "" { base = "https://api.openai.com/v1"; }
     if provider == "openai-chat" { return format!("{}/chat/completions",base); }
     format!("{}/responses",base)
@@ -256,23 +260,24 @@ fn headers(cfg: &Json, stream: bool) -> String {
         j::put(&h,"x-api-key",key);
     } else if provider == "gemini" { j::put(&h,"x-goog-api-key",key); }
     else if key != "" { j::put(&h,"Authorization",format!("Bearer {}",key)); }
+    if provider == "openai-codex" { codex_auth::add_headers(cfg,&h); }
     let s = j::dump(&h);
     format!("{}",s)
 }
 
 fn check_status(provider: String, status: i64) {
-    if status == 429 { j::fatal(format!("{} HTTP 429: rate limited; retry later",provider)); }
-    if status >= 500 { j::fatal(format!("{} HTTP {}: server error",provider,status)); }
-    if status < 200 || status >= 300 { j::fatal(format!("{} HTTP {}: request failed",provider,status)); }
+    if status == 429 { agent::fail(format!("{} HTTP 429: rate limited; retry later",provider)); }
+    if status >= 500 { agent::fail(format!("{} HTTP {}: server error",provider,status)); }
+    if status < 200 || status >= 300 { agent::fail(format!("{} HTTP {}: request failed",provider,status)); }
 }
 
 fn post(cfg: &Json, msgs: &Json, state: &Json) -> String {
     let body = request::payload(cfg,msgs,false);
     let response = std::http::post_json(endpoint(cfg,false),headers(cfg,false),j::dump(&body));
-    if !response.ok { j::fatal("HTTP transport failure"); }
+    if !response.ok { agent::fail("HTTP transport failure"); }
     check_status(j::text(cfg,"provider"),response.status);
     let parsed = std::json::parse(response.body);
-    if parsed.is_err() { j::fatal("invalid JSON response"); }
+    if parsed.is_err() { agent::fail("invalid JSON response"); }
     let event: Json = parsed.unwrap();
     let mut text = String::new();
     text.push_str(decode(j::text(cfg,"provider"),state,&event));
@@ -283,15 +288,17 @@ fn accumulate(total: &Json, state: &Json, key: String) {
     total.set(key.clone(),j::num(j::int(total,key.clone()) + j::int(state,key)));
 }
 
-pub fn complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
+pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
     let provider = j::text(cfg,"provider");
+    if provider == "agy" { return agy::agy_complete(cfg,root,msgs,total,turn); }
+    if provider == "claude-code" { return claude_code::claude_complete(cfg,msgs,total,turn); }
     let state = j::parse_json("{\"order\":[]}");
     let body = request::payload(cfg,msgs,true);
     let sse = std::http::sse_open("POST",endpoint(cfg,true),headers(cfg,true),j::dump(&body),180000);
-    if sse <= 0 { j::fatal("could not open HTTP stream"); }
+    if sse <= 0 { agent::fail("could not open HTTP stream"); }
     let mut text = String::new();
     let mut seen = false;
-    let emit = !j::truth(cfg,"json");
+    let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui");
     while true {
         match std::http::sse_next(sse) {
             Some(raw) => {
@@ -317,16 +324,21 @@ pub fn complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
     let error = std::http::sse_error(sse);
     std::http::sse_close(sse);
     check_status(provider.clone(),status);
-    if error != "" { j::fatal(format!("{}: stream transport failed",provider)); }
+    if error != "" { agent::fail(format!("{}: stream transport failed",provider)); }
     // Some compatible endpoints return a JSON body instead of SSE. Only
     // fall back before receiving any event; never repeat a partial stream.
     if !seen {
         text = post(cfg,msgs,&state);
         if emit { std::io::print(text.clone()); }
     }
-    if j::truth(&state,"failed") { j::fatal(format!("{} stream error",provider)); }
-    if !j::truth(&state,"done") { j::fatal(format!("{} incomplete response",provider)); }
+    if j::truth(&state,"failed") { agent::fail(format!("{} stream error",provider)); }
+    if !j::truth(&state,"done") { agent::fail(format!("{} incomplete response",provider)); }
     if emit && text != "" { println!(""); }
+    if j::truth(cfg,"tui") && text != "" { agent::display(cfg,text.clone()); }
+    finish(state,text,total,turn)
+}
+
+pub fn finish(state: Json, text: String, total: &Json, turn: i64) -> Json {
     accumulate(total,&state,"input");
     accumulate(total,&state,"output");
     accumulate(total,&state,"cacheRead");

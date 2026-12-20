@@ -7,16 +7,23 @@ fn schema(name: String, provider: String) -> Json {
     if name == "bash" {
         j::put(&tool,"description","Execute a Bash command in the workspace. Independent calls run in parallel. Timeout defaults to 120000 ms, capped at 170000 ms.");
         params = j::parse_json("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}");
-    } else {
+    } else if name == "todo" {
         j::put(&tool,"description","Maintain the task list. Add with task; start or done with numeric id. List or clear all tasks.");
         params = j::parse_json("{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"add\",\"start\",\"done\",\"list\",\"clear\"]},\"task\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"}},\"required\":[\"op\"]}");
+    } else if name == "usap_subagents" {
+        j::put(&tool,"description","Run bounded parallel workers. tasksJson is a JSON-encoded array of {label,task,cwd?,provider?,model?,effort?,maxTurns?,ownedPaths?:string[]}. Assign disjoint edit paths. Background returns a runId.");
+        params = j::parse_json("{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\"},\"tasksJson\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"goal\",\"tasksJson\"]}");
+    } else {
+        j::put(&tool,"description","List, inspect, wait for or cancel a worker run. Defaults to the latest run.");
+        params = j::parse_json("{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"wait\",\"cancel\"]},\"runId\":{\"type\":\"string\"},\"timeoutSeconds\":{\"type\":\"integer\"}},\"required\":[\"action\"]}");
     }
-    if provider == "anthropic" {
+    if provider == "mcp" { tool.set("inputSchema",params); }
+    else if provider == "anthropic" {
         tool.set("input_schema",params);
-        if name == "todo" { tool.set("cache_control",ephemeral()); }
+        if name == "usap_hub" { tool.set("cache_control",ephemeral()); }
     } else {
         tool.set("parameters",params);
-        if provider == "openai" { j::put(&tool,"type","function"); tool.set("strict",j::flag(false)); }
+        if provider == "openai" || provider == "openai-codex" { j::put(&tool,"type","function"); tool.set("strict",j::flag(false)); }
         if provider == "openai-chat" {
             let wrapper = j::parse_json("{\"type\":\"function\"}");
             wrapper.set("function",tool);
@@ -158,9 +165,8 @@ fn openai_messages(msgs: &Json, chat: bool, system: String) -> Json {
     out
 }
 
-pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
-    let provider = j::text(cfg,"provider");
-    let mut system = format!("You are Gauss, a coding agent. Use bash to inspect, edit and verify in {}. Complete open todos before finishing.",j::text(cfg,"cwd"));
+pub fn instructions(cfg: &Json, msgs: &Json) -> String {
+    let mut system = format!("You are Gauss, a coding agent. Use bash to inspect, edit and verify in {}. Independent bash calls run concurrently. Complete open todos before finishing. Prefer Clack (`.clack`, `clack -e`) over Python/Node/Rust where faster, smaller, or safer. When the task is complete, reply without calling a tool.",j::text(cfg,"cwd"));
     let mut i: usize = 0;
     while i < msgs.len() {
         let m = j::item(msgs,i);
@@ -170,10 +176,23 @@ pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
         }
         i = i + 1;
     }
-    let body = j::obj();
+    system
+}
+
+pub fn declarations(provider: String) -> Json {
     let tools = j::arr();
     tools.push(schema("bash",provider.clone()));
     tools.push(schema("todo",provider.clone()));
+    tools.push(schema("usap_subagents",provider.clone()));
+    tools.push(schema("usap_hub",provider));
+    tools
+}
+
+pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
+    let provider = j::text(cfg,"provider");
+    let system = instructions(cfg,msgs);
+    let tools = declarations(provider.clone());
+    let body = j::obj();
     if provider == "gemini" {
         let instr = j::obj();
         let part = j::obj();
@@ -202,6 +221,12 @@ pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
         j::put(&body,"instructions",system);
         body.set("input",openai_messages(msgs,false,""));
         body.set("store",j::flag(false));
+        let effort = j::text(cfg,"effort");
+        if effort != "" {
+            let reasoning = j::obj();
+            j::put(&reasoning,"effort",effort);
+            body.set("reasoning",reasoning);
+        }
     }
     body
 }

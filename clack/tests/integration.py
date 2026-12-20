@@ -4,11 +4,13 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
-BIN = Path('clack/build/gauss-clack').resolve()
+BIN = Path(sys.argv[1] if len(sys.argv) > 1 else 'clack/build/gauss').resolve()
 
 
 def anthropic(*blocks):
@@ -87,7 +89,7 @@ def test_parallel():
     assert server.requests[0][0] == '/v1/messages'
     assert server.requests[0][1]['x-api-key'] == 'local'
     assert bodies[0]['system'][0]['cache_control']['type'] == 'ephemeral'
-    assert [t['name'] for t in bodies[0]['tools']] == ['bash', 'todo']
+    assert [t['name'] for t in bodies[0]['tools']] == ['bash', 'todo', 'usap_subagents', 'usap_hub']
     results = bodies[1]['messages'][-1]['content']
     assert [r['tool_use_id'] for r in results] == ['tool-0', 'tool-1', 'tool-2']
     assert [r['content'].splitlines()[0] for r in results] == ['1','2','3'], results
@@ -196,9 +198,119 @@ def test_limits_and_resume():
     print('PASS turn limit, resume, no-persist isolation, incomplete stream rejection')
 
 
+
+def fixture_bin(name, source):
+    file = work / name
+    file.write_text('#!/usr/bin/env python3\n' + source)
+    file.chmod(0o700)
+    return str(file)
+
+
+def test_codex_rpc():
+    auth = work / 'auth.json'
+    auth.write_text(json.dumps(dict(tokens=dict(access_token='fake-oauth',account_id='acct'))))
+    records = [dict(jsonrpc='2.0',id=i,method=method,params=dict(text='hello'))
+               for i, method in enumerate(['ping','prompt','todos','status','compact','shutdown'])]
+    with patch.dict(os.environ, GAUSS_CODEX_AUTH_PATH=str(auth), GAUSS_ULTRACOMPRESS_BIN='/nonexistent'):
+        out, bodies, _ = run('openai-codex', [dict(type='response.output_text.delta',delta='from-codex'),
+            dict(type='response.completed',response={})], flags=['--rpc','--no-persist','--effort','high'],
+            stdin=''.join(json.dumps(r)+'\n' for r in records))
+    replies = [json.loads(line) for line in out.splitlines()]
+    assert [r['id'] for r in replies] == list(range(6)), replies
+    assert replies[1]['result']['text'] == 'from-codex'
+    assert replies[2]['result'] == [] and replies[3]['result']['messages'] == 2
+    assert server.requests[0][0] == '/responses'
+    assert server.requests[0][1]['Authorization'] == 'Bearer fake-oauth'
+    assert server.requests[0][1]['ChatGPT-Account-Id'] == 'acct'
+    assert bodies[0]['reasoning']['effort'] == 'high' and bodies[0]['store'] is False
+    assert all(t['type']=='function' for t in bodies[0]['tools'])
+    print('PASS Codex OAuth + Responses SSE and JSON-RPC lifecycle')
+
+
+def test_claude():
+    binary = fixture_bin('claude', r"""
+import sys, os, json
+assert sys.argv[1:5] == ['-p','--output-format','stream-json','--verbose']
+text = sys.stdin.read()
+if os.getenv('CLAUDE_CONFIG_DIR') == 'first': sys.exit(1)
+assert os.getenv('CLAUDE_CONFIG_DIR') == 'second'
+if 'tool_use_id' not in text:
+    b = dict(type='tool_use',name='bash',id='abc',input=dict(command='echo roundtrip'))
+else:
+    assert 'roundtrip' in text
+    b = dict(type='text',text='claude-ok')
+print(json.dumps(dict(type='assistant',message=dict(content=[b]))))
+print(json.dumps(dict(type='result',result='do not duplicate')))
+""")
+    with patch.dict(os.environ, GAUSS_CLAUDE_BIN=binary):
+        out = invoke('--provider','claude-code','-p','hello','--no-persist','--json','--config-dir','first,second')
+    assert json.loads(out)['text'] == 'claude-ok' and json.loads(out)['turns'] == 2, out
+    print('PASS Claude stream-json tool round trip + config rotation')
+
+
+def test_acp():
+    binary = fixture_bin('agy', r"""
+import sys, json, urllib.request
+assert sys.argv[1] == 'acp'
+def send(**kw): print(json.dumps(dict(jsonrpc='2.0',**kw)),flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req['method']
+    if method == 'initialize': result = dict(protocolVersion=1,agentCapabilities=dict(mcpCapabilities=dict(http=True)))
+    elif method == 'session/new':
+        server = req['params']['mcpServers'][0]
+        headers = {h['name']: h['value'] for h in server['headers']}
+        result = dict(sessionId='abc')
+    elif method == 'session/prompt':
+        def call(m,**kw):
+            data = json.dumps(dict(jsonrpc='2.0',id=1,method=m,params=kw)).encode()
+            return json.load(urllib.request.urlopen(urllib.request.Request(server['url'],data,headers),timeout=4))
+        assert call('initialize')['result']['serverInfo']['name'] == 'gauss-tools'
+        names = [t['name'] for t in call('tools/list')['result']['tools']]
+        assert names == ['bash','todo','usap_subagents','usap_hub']
+        assert 'error' in call('tools/call',name='edit',arguments={})
+        assert 'hello' in call('tools/call',name='bash',arguments=dict(command='echo hello'))['result']['content'][0]['text']
+        for name,expected in [('bash','no'),('mcp__gauss-tools__todo','yes')]:
+            send(method='session/request_permission',id=9,params=dict(toolCall=dict(name=name),options=[dict(optionId='yes',kind='allow_once'),dict(optionId='no',kind='reject_once')]))
+            assert json.loads(sys.stdin.readline())['result']['outcome']['optionId']==expected
+        send(method='session/update',params=dict(sessionId='abc',update=dict(sessionUpdate='agent_message_chunk',content=dict(type='text',text='agy-ok'))))
+        result = dict(stopReason='end_turn')
+    send(id=req['id'],result=result)
+""")
+    with patch.dict(os.environ, GAUSS_AGY_BIN=binary):
+        out = invoke('--provider','antigravity','-p','hello','--no-persist','--json')
+    assert json.loads(out)['text'] == 'agy-ok', out
+    print('PASS agy ACP + authenticated loopback MCP tools + native permission rejection')
+
+
+def test_workers():
+    binary = fixture_bin('worker', r"""
+import sys,json,time,os
+args=sys.argv
+assert args[args.index('--provider')+1]=='anthropic'
+assert args[args.index('--model')+1]=='mock'
+assert args[args.index('--effort')+1]=='high'
+assert args[args.index('--cwd')+1]==os.getcwd()
+prompt=args[args.index('--prompt')+1]
+assert 'Owned paths' in prompt
+time.sleep(.15)
+print(json.dumps(dict(text=prompt.split('Task: ')[-1])))
+""")
+    tasks = [dict(label=str(i),task='worker '+str(i),ownedPaths=['file'+str(i)]) for i in range(3)]
+    dispatch = ('usap_subagents',dict(goal='check',tasksJson=json.dumps(tasks),background=True))
+    with patch.dict(os.environ, GAUSS_SELF_BIN=binary):
+        out, bodies, _ = run('anthropic', anthropic(dispatch),
+            anthropic(('usap_hub',dict(action='wait',timeoutSeconds=5))), anthropic('done'),
+            flags=['--no-persist','--effort','high','--max-parallel','2'])
+    snapshot = json.loads(bodies[2]['messages'][-1]['content'][0]['content'])
+    assert snapshot['state']=='completed',snapshot
+    assert [w['output'] for w in snapshot['workers']]==[t['task'] for t in tasks]
+    print('PASS bounded background USAP workers + hub wait and argument forwarding')
+
 if __name__ == '__main__':
     os.environ.pop('GAUSS_TRANSCRIPT',None)
-    with tempfile.TemporaryDirectory(dir='clack/build') as tmp, ThreadingHTTPServer(('127.0.0.1',0), Server) as server:
+    assert invoke('--version') == 'gauss 2.0.0\n'
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1',0), Server) as server:
         work = Path(tmp).resolve()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -208,5 +320,9 @@ if __name__ == '__main__':
             test_gemini()
             test_misc()
             test_limits_and_resume()
+            test_codex_rpc()
+            test_claude()
+            test_acp()
+            test_workers()
         finally:
             server.shutdown()

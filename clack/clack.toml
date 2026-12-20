@@ -1,4 +1,4 @@
 [package]
-name = "gauss-clack"
-version = "1.2.0"
+name = "gauss"
+version = "2.0.0"
 edition = "2026"
