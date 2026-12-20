@@ -688,15 +688,20 @@ test("host tools receive the provider's single-call deadline in ctx", async () =
     getToolDeadline: (id) => (id === "d1" ? 1_700_000_000_000 : 0),
   };
   const tools = [{ name: "shell", parameters: {}, async execute(id, input, signal, ctx) { seen.push({ id, maxToolTimeoutS: ctx?.maxToolTimeoutS, deadlineAt: ctx?.deadlineAt }); return { output: "ok" }; } }];
-  const agent = new GaussAgent({ provider, model: "test", cwd: tmpdir(), tools, serialTools: true, sessionDir: join(tmpdir(), `gauss-ctx-${process.pid}`) });
-  agent.provider = provider;
-  agent.client = null;
-  await agent._executeCustomTool({ id: "d1", name: "shell", input: {} }, new Map(tools.map((t) => [t.name, t])), new AbortController().signal, 0, provider);
-  await agent._executeCustomTool({ id: "d2", name: "shell", input: {} }, new Map(tools.map((t) => [t.name, t])), new AbortController().signal, 0, provider);
-  assert.deepEqual(seen, [
-    { id: "d1", maxToolTimeoutS: 170, deadlineAt: 1_700_000_000_000 },
-    { id: "d2", maxToolTimeoutS: 170, deadlineAt: undefined },
-  ]);
+  const dir = mkdtempSync(join(tmpdir(), "gauss-ctx-"));
+  try {
+    const agent = new GaussAgent({ provider, model: "test", cwd: dir, env: { ...process.env, XDG_CACHE_HOME: join(dir, "cache") }, tools, serialTools: true, sessionDir: join(dir, "s") });
+    agent.provider = provider;
+    agent.client = null;
+    await agent._executeCustomTool({ id: "d1", name: "shell", input: {} }, new Map(tools.map((t) => [t.name, t])), new AbortController().signal, 0, provider);
+    await agent._executeCustomTool({ id: "d2", name: "shell", input: {} }, new Map(tools.map((t) => [t.name, t])), new AbortController().signal, 0, provider);
+    assert.deepEqual(seen, [
+      { id: "d1", maxToolTimeoutS: 170, deadlineAt: 1_700_000_000_000 },
+      { id: "d2", maxToolTimeoutS: 170, deadlineAt: undefined },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a token limit never turns missing arguments into an executable empty object", async (t) => {

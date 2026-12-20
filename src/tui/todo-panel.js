@@ -164,104 +164,189 @@ export function renderTodoPanelRows(state, columns, P = {}, options = {}) {
   const activePhase = activePhaseIndex(phases);
   const phaseCap = narrow ? PHASE_CAP_NARROW : PHASE_CAP;
   const taskCap = narrow ? TASK_CAP_NARROW : TASK_CAP;
-
-  const start = expanded ? 0 : activePhase;
-  const visiblePhases = expanded ? phases : phases.slice(start, start + phaseCap);
-  const hiddenPhases = expanded ? 0 : phases.length - start - visiblePhases.length;
-  let truncated = start > 0 || hiddenPhases > 0;
-
-  const detailEntries = [];
-  if (start > 0) {
-    detailEntries.push({
-      kind: "summary",
-      segs: fitSegs([[`… ${plural(start, "earlier phase")}`, P.dim || ""]], inner, P.dim || ""),
-    });
-  }
-
-  visiblePhases.forEach((phase, offset) => {
-    const index = start + offset;
-    const isActive = index === activePhase;
-    const progress = phaseProgress(phase);
-    const prefix = `${index + 1}. `;
-    const suffix = ` · ${progress.done}/${progress.total}`;
-    const rawTitle = stripRedundantPhaseNumber(phaseTitle(phase), index + 1);
-    const titleBudget = inner - strWidth(prefix) - strWidth(suffix);
-    const fittedTitle = titleBudget >= 6 && strWidth(rawTitle) > titleBudget
-      ? cut(rawTitle, titleBudget)
-      : rawTitle;
-    detailEntries.push({
-      kind: "phase",
-      segs: fitSegs([
-        [prefix, P.dim || ""],
-        [fittedTitle, isActive ? `${P.bold || ""}${P.accent || ""}` : (P.muted || "")],
-        [suffix, P.dim || ""],
-      ], inner, P.dim || ""),
-    });
-
-    const items = Array.isArray(phase?.items) ? phase.items : [];
-    const selection = expanded
-      ? { items, hiddenBefore: 0, hiddenAfter: 0 }
-      : selectTasks(items, taskCap);
-    if (selection.hiddenBefore > 0) {
-      truncated = true;
-      detailEntries.push({
-        kind: "summary",
-        segs: fitSegs([["  ", ""], [`… ${plural(selection.hiddenBefore, "earlier task")}`, P.dim || ""]], inner, P.dim || ""),
-      });
-    }
-    for (const item of selection.items) {
-      const taskRows = renderTaskRows(item, inner, P);
-      taskRows.forEach((row, rIdx) => {
-        detailEntries.push({ kind: rIdx === 0 ? "task-first" : "task-cont", segs: row });
-      });
-    }
-    if (selection.hiddenAfter > 0) {
-      truncated = true;
-      detailEntries.push({
-        kind: "summary",
-        segs: fitSegs([["  ", ""], [`… ${plural(selection.hiddenAfter, "more task")}`, P.dim || ""]], inner, P.dim || ""),
-      });
-    }
-  });
-
-  if (hiddenPhases > 0) {
-    detailEntries.push({
-      kind: "summary",
-      segs: fitSegs([[`… ${plural(hiddenPhases, "more phase")}`, P.dim || ""]], inner, P.dim || ""),
-    });
-  }
+  const allCompleted = stats.total > 0 && stats.done === stats.total && stats.blocked === 0;
 
   // Enforce bounded row cap (when !expanded) and hard viewport height ceiling (always, so box never slices).
   const effectiveCap = expanded ? heightLimit : Math.min(maxRows, heightLimit);
-  let detailRows = detailEntries.map((e) => e.segs);
-  if (detailEntries.length + 1 > effectiveCap) {
+
+  let truncated = false;
+  let detailRows = [];
+
+  // Compact completed plans in default collapsed view so finished tasks never pin 10+ rows above the composer.
+  if (!expanded && allCompleted) {
     truncated = true;
-    if (effectiveCap <= 1) {
-      detailRows = [];
-    } else if (effectiveCap === 2) {
-      const hidden = detailEntries.length;
-      detailRows = [fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || "")];
-    } else {
-      let keep = effectiveCap - 2;
-      // Avoid leaving a dangling phase heading with zero visible items right above "… N more rows".
-      if (keep > 1 && detailEntries[keep - 1]?.kind === "phase") keep -= 1;
-      const nextDropped = detailEntries[keep];
-      const kept = detailEntries.slice(0, keep).map((e) => e.segs);
-      // If a multi-line wrapped task was cut mid-sentence, terminate its last visible line with "…".
-      if (nextDropped?.kind === "task-cont" && kept.length > 0) {
-        const last = kept[kept.length - 1];
-        if (last.length > 0) {
-          const lastText = String(last[last.length - 1]?.[0] || "");
-          if (!lastText.trimEnd().endsWith("…")) {
-            kept[kept.length - 1] = segWidth(last) < inner
-              ? [...last, ["…", P.dim || ""]]
-              : fitSegs([...last, [" ", ""]], inner, P.dim || "");
+    detailRows = [];
+  } else {
+    const start = expanded ? 0 : activePhase;
+    const visiblePhases = expanded ? phases : phases.slice(start, start + phaseCap);
+    const hiddenPhases = expanded ? 0 : phases.length - start - visiblePhases.length;
+    truncated = start > 0 || hiddenPhases > 0;
+
+    const detailEntries = [];
+    if (start > 0) {
+      detailEntries.push({
+        kind: "summary",
+        segs: fitSegs([[`… ${plural(start, "earlier phase")}`, P.dim || ""]], inner, P.dim || ""),
+      });
+    }
+
+    visiblePhases.forEach((phase, offset) => {
+      const index = start + offset;
+      const isActive = index === activePhase;
+      const progress = phaseProgress(phase);
+      const prefix = `${index + 1}. `;
+      const suffix = ` · ${progress.done}/${progress.total}`;
+      const rawTitle = stripRedundantPhaseNumber(phaseTitle(phase), index + 1);
+      const titleBudget = inner - strWidth(prefix) - strWidth(suffix);
+      const fittedTitle = titleBudget >= 6 && strWidth(rawTitle) > titleBudget
+        ? cut(rawTitle, titleBudget)
+        : rawTitle;
+      detailEntries.push({
+        kind: "phase",
+        segs: fitSegs([
+          [prefix, P.dim || ""],
+          [fittedTitle, isActive ? `${P.bold || ""}${P.accent || ""}` : (P.muted || "")],
+          [suffix, P.dim || ""],
+        ], inner, P.dim || ""),
+      });
+
+      const items = Array.isArray(phase?.items) ? phase.items : [];
+      const selection = expanded
+        ? { items, hiddenBefore: 0, hiddenAfter: 0 }
+        : selectTasks(items, taskCap);
+      let selItems = selection.items;
+      let hiddenBefore = selection.hiddenBefore;
+      // On narrow panes, long completed tasks before the active task can wrap past effectiveCap and hide [>].
+      // Drop preceding completed/dropped tasks one by one until the active/first-open task's first row fits.
+      if (!expanded && isActive && effectiveCap >= 4) {
+        const activeIdx = selItems.findIndex((item) => item?.status === "in_progress");
+        const openIdx = selItems.findIndex((item) => item?.status !== "done" && item?.status !== "dropped");
+        let anchorIdx = activeIdx >= 0 ? activeIdx : openIdx;
+        if (anchorIdx > 0) {
+          const rendered = selItems.map((item) => renderTaskRows(item, inner, P));
+          const rowsBeforePhaseItems = detailEntries.length; // header counted separately via effectiveCap - 2
+          const keepBudget = effectiveCap - 2; // reserve 1 header + 1 trailing "… N more rows"
+          const rowsBeforeAnchor = () => {
+            let sum = rowsBeforePhaseItems + (hiddenBefore > 0 ? 1 : 0);
+            for (let i = 0; i < anchorIdx; i++) sum += rendered[i].length;
+            return sum;
+          };
+          while (anchorIdx > 0 && rowsBeforeAnchor() >= keepBudget) {
+            const firstStatus = selItems[0]?.status;
+            if (firstStatus !== "done" && firstStatus !== "dropped") break;
+            selItems = selItems.slice(1);
+            rendered.shift();
+            hiddenBefore += 1;
+            anchorIdx -= 1;
           }
         }
       }
-      const hidden = detailEntries.length - keep;
-      kept.push(fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || ""));
-      detailRows = kept;
+      if (hiddenBefore > 0) {
+        truncated = true;
+        detailEntries.push({
+          kind: "summary",
+          segs: fitSegs([["  ", ""], [`… ${plural(hiddenBefore, "earlier task")}`, P.dim || ""]], inner, P.dim || ""),
+        });
+      }
+      const activeItemIdx = isActive ? selItems.findIndex((item) => item?.status === "in_progress") : -1;
+      const openItemIdx = isActive ? selItems.findIndex((item) => item?.status !== "done" && item?.status !== "dropped") : -1;
+      const anchorItemIdx = activeItemIdx >= 0 ? activeItemIdx : openItemIdx;
+      for (let iIdx = 0; iIdx < selItems.length; iIdx++) {
+        const item = selItems[iIdx];
+        const taskRows = renderTaskRows(item, inner, P);
+        taskRows.forEach((row, rIdx) => {
+          detailEntries.push({
+            kind: rIdx === 0 ? "task-first" : "task-cont",
+            isAnchor: isActive && iIdx === anchorItemIdx && rIdx === 0,
+            segs: row,
+          });
+        });
+      }
+      if (selection.hiddenAfter > 0) {
+        truncated = true;
+        detailEntries.push({
+          kind: "summary",
+          segs: fitSegs([["  ", ""], [`… ${plural(selection.hiddenAfter, "more task")}`, P.dim || ""]], inner, P.dim || ""),
+        });
+      }
+    });
+
+    if (hiddenPhases > 0) {
+      detailEntries.push({
+        kind: "summary",
+        segs: fitSegs([[`… ${plural(hiddenPhases, "more phase")}`, P.dim || ""]], inner, P.dim || ""),
+      });
+    }
+
+    detailRows = detailEntries.map((e) => e.segs);
+    if (detailEntries.length + 1 > effectiveCap) {
+      truncated = true;
+      if (effectiveCap <= 1) {
+        detailRows = [];
+      } else if (effectiveCap === 2) {
+        const hidden = detailEntries.length;
+        detailRows = [fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || "")];
+      } else {
+        let keep = effectiveCap - 2;
+        const anchorEntryIdx = detailEntries.findIndex((e) => e.isAnchor);
+        if (anchorEntryIdx >= keep && keep >= 1) {
+          let phaseHeaderIdx = -1;
+          for (let j = anchorEntryIdx - 1; j >= 0; j--) {
+            if (detailEntries[j]?.kind === "phase") { phaseHeaderIdx = j; break; }
+          }
+          const chosen = [];
+          const chosenSet = new Set();
+          const addIdx = (idx) => {
+            if (idx >= 0 && idx < detailEntries.length && !chosenSet.has(idx)) {
+              chosenSet.add(idx);
+              chosen.push(idx);
+            }
+          };
+          if (keep >= 2 && phaseHeaderIdx >= 0) addIdx(phaseHeaderIdx);
+          addIdx(anchorEntryIdx);
+          for (let j = anchorEntryIdx + 1; j < detailEntries.length && chosen.length < keep; j++) {
+            addIdx(j);
+          }
+          chosen.sort((a, b) => a - b);
+          const lastChosen = chosen[chosen.length - 1];
+          const nextDropped = detailEntries[lastChosen + 1];
+          const kept = chosen.map((idx) => detailEntries[idx].segs);
+          if (nextDropped?.kind === "task-cont" && kept.length > 0) {
+            const last = kept[kept.length - 1];
+            if (last.length > 0) {
+              const lastText = String(last[last.length - 1]?.[0] || "");
+              if (!lastText.trimEnd().endsWith("…")) {
+                kept[kept.length - 1] = segWidth(last) < inner
+                  ? [...last, ["…", P.dim || ""]]
+                  : fitSegs([...last, [" ", ""]], inner, P.dim || "");
+              }
+            }
+          }
+          const hidden = detailEntries.length - chosen.length;
+          kept.push(fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || ""));
+          detailRows = kept;
+        } else {
+          // Avoid leaving a dangling phase heading with zero visible items right above "… N more rows".
+          if (keep > 1 && detailEntries[keep - 1]?.kind === "phase") keep -= 1;
+          const nextDropped = detailEntries[keep];
+          const kept = detailEntries.slice(0, keep).map((e) => e.segs);
+          // If a multi-line wrapped task was cut mid-sentence, terminate its last visible line with "…".
+          if (nextDropped?.kind === "task-cont" && kept.length > 0) {
+            const last = kept[kept.length - 1];
+            if (last.length > 0) {
+              const lastText = String(last[last.length - 1]?.[0] || "");
+              if (!lastText.trimEnd().endsWith("…")) {
+                kept[kept.length - 1] = segWidth(last) < inner
+                  ? [...last, ["…", P.dim || ""]]
+                  : fitSegs([...last, [" ", ""]], inner, P.dim || "");
+              }
+            }
+          }
+          const hidden = detailEntries.length - keep;
+          kept.push(fitSegs([[`… ${plural(hidden, "more row")}`, P.dim || ""]], inner, P.dim || ""));
+          detailRows = kept;
+        }
+      }
     }
   }
 

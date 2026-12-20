@@ -76,9 +76,23 @@ function cmdDisplay(cmd) {
   return { head: info.displayHead || oneLine(cmd), more: info.extraLines || 0 };
 }
 
-export function errorLine(output) {
-  const lines = String(output || "").split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean)
-    .filter((l) => !/^\[(exit \d+|timeout|cancelled)/.test(l));
+export function errorLine(output, meta = null) {
+  if (meta?.timedOut === true) {
+    const s = Number(meta.timeoutS);
+    return Number.isFinite(s) && s > 0 ? `timed out after ${s}s` : "timed out";
+  }
+  const rawLines = String(output || "").split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
+  // Only inspect trailing harness footer lines when timedOut wasn't explicitly false, so earlier stdout text never masquerades as a timeout.
+  if (meta?.timedOut !== false) {
+    for (let i = rawLines.length - 1; i >= 0; i--) {
+      const ln = rawLines[i];
+      if (/^\[(?:meter\b|timeout_s\b|a background process\b|tool deadline\b)/.test(ln)) continue;
+      const tm = /^\[timeout\s+(\d+(?:\.\d+)?)s\s+·\s+killed\b/.exec(ln);
+      if (tm) return `timed out after ${tm[1]}s`;
+      break;
+    }
+  }
+  const lines = rawLines.filter((l) => !/^\[(exit \d+|timeout|timeout_s\b|tool deadline\b|cancelled|meter\b|a background process\b)/.test(l));
   return oneLine(lines.at(-1) || "");
 }
 
@@ -255,6 +269,7 @@ export class GaussTui {
     this.liveWidths = [];
     this.cursorRow = 0;
     this.cursorPhysRow = 0;
+    this._lastLiveFrameKey = "";
 
     this.renderTimer = null;
     this.resizeTimer = null;
@@ -722,15 +737,16 @@ export class GaussTui {
     this.schedule();
   }
 
-  toolEnd({ id, exitCode, durationMs, isError, output }) {
+  toolEnd({ id, exitCode, durationMs, isError, output, timedOut, timeoutS, aborted }) {
     const call = this.burst?.calls.find((c) => c.id === id && !c.done) || this.burst?.calls.find((c) => !c.done);
     if (call) {
       call.done = true;
       call.exit = exitCode;
       call.ms = durationMs;
       call.isError = isError;
-      call.cancelled = exitCode === 130 && /\[cancelled\]/.test(String(output || ""));
-      call.err = isError ? errorLine(output) : "";
+      call.timedOut = Boolean(timedOut);
+      call.cancelled = Boolean(aborted) || (exitCode === 130 && /\[cancelled\]/.test(String(output || "")));
+      call.err = isError ? errorLine(output, { timedOut, timeoutS, aborted }) : "";
       const rawLines = String(output || "").split(/\r?\n/).map((l) => cleanRow(l)).filter((l) => l.trim() && !/^\[meter /.test(l.trim()));
       call.outputPreview = rawLines.slice(0, 6).map((l) => l.slice(0, 200));
     }
@@ -875,8 +891,23 @@ export class GaussTui {
       const morePart = more ? [[` (${more} more lines)`, P.dim]] : [];
       if (live && !c.done) {
         const el = Date.now() - c.started;
-        const elPart = el >= 1000 ? [[` ${fmtElapsed(el)}`, P.dim]] : [];
-        rows.push(fitSegs([[" ", ""], ["◆ ", P.accent], ["Running ", P.text], [head, P.muted], ...morePart, ...elPart], w, P.dim));
+        const timerStr = el >= 1000 ? ` ${fmtElapsed(el)}` : "";
+        const moreStr = more ? ` (${more} more lines)` : "";
+        // Reserve space for " ◆ Running " (11 cols) + trailing elapsed timer so even very narrow panes keep the timer.
+        const availForCmd = Math.max(0, w - 11 - strWidth(timerStr));
+        const headW = strWidth(head);
+        const moreW = strWidth(moreStr);
+        let cmdSegs;
+        if (availForCmd === 0) {
+          cmdSegs = [];
+        } else if (headW + moreW <= availForCmd) {
+          cmdSegs = [[head, P.muted], ...(moreStr ? [[moreStr, P.dim]] : [])];
+        } else if (moreStr && availForCmd > moreW + 8) {
+          cmdSegs = [[cut(head, availForCmd - moreW), P.muted], [moreStr, P.dim]];
+        } else {
+          cmdSegs = [[cut(head, availForCmd), P.muted]];
+        }
+        rows.push(fitSegs([[" ", ""], ["◆ ", P.accent], ["Running ", P.text], ...cmdSegs, ...(timerStr ? [[timerStr, P.dim]] : [])], w, P.dim));
         return rows;
       }
       const durPart = c.ms >= 2000 ? [[" · ", P.dim], [`${(c.ms / 1000).toFixed(1)}s`, P.dim]] : [];
@@ -947,10 +978,28 @@ export class GaussTui {
       for (const c of show) {
         const { head, more } = cmdDisplay(c.command);
         const el = Date.now() - c.started;
+        const timerStr = el >= 1000 ? ` ${fmtElapsed(el)}` : "";
+        const moreStr = more ? ` (${more} more lines)` : "";
+        // Reserve space for "   └ " (5 cols) + running label + trailing elapsed timer so even width 19 keeps the full timer.
+        const timerW = strWidth(timerStr);
+        const runLabel = w - 5 - timerW >= 10 ? "Running " : w - 5 - timerW >= 5 ? "Run " : "";
+        const availForCmd = Math.max(0, w - 5 - strWidth(runLabel) - timerW);
+        const headW = strWidth(head);
+        const moreW = strWidth(moreStr);
+        let cmdSegs;
+        if (availForCmd === 0) {
+          cmdSegs = [];
+        } else if (headW + moreW <= availForCmd) {
+          cmdSegs = [[head, P.muted], ...(moreStr ? [[moreStr, P.dim]] : [])];
+        } else if (moreStr && headW + moreW > availForCmd && availForCmd > moreW + 8) {
+          cmdSegs = [[cut(head, availForCmd - moreW), P.muted], [moreStr, P.dim]];
+        } else {
+          cmdSegs = [[cut(head, availForCmd), P.muted]];
+        }
         detailItems.push([
-          ["Running ", P.text], [head, P.muted],
-          ...(more ? [[` (${more} more lines)`, P.dim]] : []),
-          ...(el >= 1000 ? [[` ${fmtElapsed(el)}`, P.dim]] : []),
+          ...(runLabel ? [[runLabel, P.text]] : []),
+          ...cmdSegs,
+          ...(timerStr ? [[timerStr, P.dim]] : []),
         ]);
       }
       if (running.length > 3) {
@@ -1463,6 +1512,7 @@ export class GaussTui {
       this.liveWidths = [];
       this.cursorRow = 0;
       this.cursorPhysRow = 0;
+      this._lastLiveFrameKey = "";
       this.drawnCols = cols;
       this.lastHeight = height;
       return;
@@ -1569,17 +1619,25 @@ export class GaussTui {
     let cursorPhys = 0;
     for (let i = 0; i < cursorRow && i < rowPhys.length; i++) cursorPhys += rowPhys[i];
 
-    out.push(rows.map((r, i) => (rowWidths[i] < cols ? `${paint(r)}\x1b[K` : `\x1b[2K${paint(r)}`)).join("\r\n"));
+    const paintedLive = rows.map((r, i) => (rowWidths[i] < cols ? `${paint(r)}\x1b[K` : `\x1b[2K${paint(r)}`)).join("\r\n");
+    const curCol = Math.min(cursor.col, Math.max(0, cols - 1));
+    const frameKey = `${cols}\0${height}\0${newLivePhys}\0${cursorPhys}\0${curCol}\0${paintedLive}`;
+    // Skip no-op tick repaints when nothing committed, screen wasn't cleared, and the live frame is byte-identical.
+    if (!force && pendingCount === 0 && prevLivePhys > 0 && prevLivePhys === newLivePhys && frameKey === this._lastLiveFrameKey) {
+      return;
+    }
+
+    out.push(paintedLive);
 
     const extra = Math.max(0, remOld - newLivePhys);
     for (let i = 0; i < extra; i++) out.push("\x1b[1B\r\x1b[2K");
 
     const fromBottom = extra + (newLivePhys - 1 - cursorPhys);
     if (fromBottom > 0) out.push(`\x1b[${fromBottom}A`);
-    const curCol = Math.min(cursor.col, Math.max(0, cols - 1));
     out.push(`\r${curCol > 0 ? `\x1b[${curCol}C` : ""}\x1b[?25h\x1b[?2026l`);
 
     this.output.write(out.join(""));
+    this._lastLiveFrameKey = frameKey;
     this.drawnCols = cols;
     this.lastHeight = height;
     this.liveRows = rows.length;

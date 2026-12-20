@@ -93,9 +93,10 @@ export function describeError(err) {
 /** Connection-level failure codes: nothing was received, so asking again later is safe. */
 const NETWORK_CODES = new Set([
   "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH",
-  "ENETDOWN", "EHOSTDOWN", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
+  "ENETDOWN", "EHOSTDOWN", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT", "ERR_STREAM_PREMATURE_CLOSE", "ERR_HTTP2_STREAM_ERROR", "ERR_HTTP2_GOAWAY_SESSION",
 ]);
-const NETWORK_TEXT = /\bgetaddrinfo (?:ENOTFOUND|EAI_AGAIN)\b|\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\b|\bsocket hang up\b|\bnetwork (?:is )?(?:down|unreachable)\b/i;
+const NETWORK_TEXT = /\bgetaddrinfo (?:ENOTFOUND|EAI_AGAIN)\b|\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\b|\bsocket hang up\b|\bpremature close\b|\bnetwork (?:is )?(?:down|unreachable)\b/i;
 /** Failures that waiting does not fix: certificates, TLS setup, bad URLs, refused credentials. */
 const PERMANENT_CODE = /^(?:CERT_|ERR_TLS_|ERR_SSL_|ERR_INVALID_URL|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_(?:GET|VERIFY)_|ERR_OSSL_)/;
 const PERMANENT_TEXT = /\bcertificate\b|\bself[- ]signed\b|\b(?:401|403)\b|\bunauthori[sz]ed\b|\bforbidden\b|\binvalid[_ -]?api[_ -]?key\b|\binvalid_grant\b|\binvalid_token\b|\bauthentication\b/i;
@@ -106,8 +107,8 @@ const PERMANENT_ERROR_CODE = /^(?:invalid_api_key|invalid_grant|invalid_token|in
  * the cause chain with an HTTP status is an answer from the server, and a certificate, TLS or credential failure does
  * not go away by waiting: neither counts. A bare "fetch failed" says nothing about the cause and does not count either.
  */
-export function isTransientNetworkError(err) {
-  if (!err || typeof err !== "object") return false;
+function errorChain(err) {
+  if (!err || typeof err !== "object") return [];
   const chain = [];
   const queue = [err];
   const seen = new Set();
@@ -119,13 +120,31 @@ export function isTransientNetworkError(err) {
     if (e.cause) queue.push(e.cause);
     if (Array.isArray(e.errors)) queue.push(...e.errors.slice(0, 4));
   }
+  return chain;
+}
+
+const PERMANENT_HTTP_STATUS = new Set([400, 401, 403, 404, 405, 409, 410, 413, 415, 422]);
+const statusOf = (v) => (typeof v === "number" ? v : typeof v === "string" && /^\d{3}$/.test(v.trim()) ? Number(v) : NaN);
+
+/** True when any error in the cause chain is permanent, a provider reply, permanent 4xx status, or explicitly marked noRetry. */
+export function isPermanentOrNoRetryError(err) {
+  const chain = errorChain(err);
+  if (!chain.length) return false;
+  if (chain.some((e) => e.providerReply === true || e.noRetry === true)) return true;
+  if (chain.some((e) => [e.status, e.statusCode, e.response?.status].some((v) => PERMANENT_HTTP_STATUS.has(statusOf(v))))) return true;
+  if (chain.some((e) => typeof e.code === "string" && PERMANENT_ERROR_CODE.test(e.code))) return true;
+  if (chain.some((e) => (typeof e.code === "string" && PERMANENT_CODE.test(e.code)) || (typeof e.message === "string" && PERMANENT_TEXT.test(e.message)))) return true;
+  return false;
+}
+
+export function isTransientNetworkError(err) {
+  const chain = errorChain(err);
+  if (!chain.length) return false;
   const asStatus = (v) => (typeof v === "number" ? v : typeof v === "string" && /^\d{3}$/.test(v.trim()) ? Number(v) : NaN);
   const hasStatus = (e) => [e.status, e.statusCode, e.response?.status].some((v) => asStatus(v) > 0);
   if (chain.some(hasStatus)) return false;
   // An answer the provider sent (an error event in a 200 stream) and a failure marked not to repeat (an interrupted
   // token renewal) are never connection drops, whatever their text says.
-  if (chain.some((e) => e.providerReply === true || e.noRetry === true)) return false;
-  if (chain.some((e) => typeof e.code === "string" && PERMANENT_ERROR_CODE.test(e.code))) return false;
-  if (chain.some((e) => (typeof e.code === "string" && PERMANENT_CODE.test(e.code)) || (typeof e.message === "string" && PERMANENT_TEXT.test(e.message)))) return false;
+  if (isPermanentOrNoRetryError(err)) return false;
   return chain.some((e) => (typeof e.code === "string" && NETWORK_CODES.has(e.code)) || (typeof e.message === "string" && NETWORK_TEXT.test(e.message)));
 }

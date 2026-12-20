@@ -355,7 +355,7 @@ export class ClaudeTurnRelay {
           }
           // A connection lost mid-reply is an outage, like a stream that just ends (`connectionLost`: the agent may ask
           // again when nothing was shown yet).
-          reject(Object.assign(incompleteStreamError("Claude Code"), { cause: err, connectionLost: true }));
+          reject(Object.assign(incompleteStreamError("Claude Code"), { cause: err, connectionLost: true, incompleteStream: false }));
         });
       });
 

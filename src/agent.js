@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isTransientNetworkError, redactSecrets } from "./errors.js";
+import { isPermanentOrNoRetryError, isTransientNetworkError, redactSecrets } from "./errors.js";
 import { BASH_TOOL, buildSystemPrompt, buildWorkspaceHeader } from "./prompt.js";
 import * as bashTools from "./tool-bash.js";
 import { TranscriptStore, estimateTokens } from "./transcript.js";
@@ -94,8 +94,22 @@ function isAbortError(_err, signal) {
   return Boolean(signal?.aborted);
 }
 
+let cachedPkgVersion;
+function gaussVersion() {
+  if (cachedPkgVersion !== undefined) return cachedPkgVersion;
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    cachedPkgVersion = typeof pkg?.version === "string" ? pkg.version : "";
+  } catch {
+    cachedPkgVersion = "";
+  }
+  return cachedPkgVersion;
+}
+
 /** Retries a host may take after provider errors without spending turns; past it they count, so a turn always ends. */
 const MAX_FREE_RECOVERIES = 16;
+/** Bounded pre-output retries for premature upstream EOF (no text or tool output emitted yet). */
+const MAX_INCOMPLETE_STREAM_RETRIES = 3;
 
 /**
  * Waits before asking again after a lost connection (DNS failure, reset, unreachable network) that came before any
@@ -263,7 +277,7 @@ export class GaussAgent {
     this._tempOut = !persistSession && !sessionDir;
     this.outDir = this._tempOut ? join(tmpdir(), `gauss-out-${randomBytes(8).toString("hex")}`) : join(this.sessionDir, "out");
     this.metaFile = join(this.sessionDir, "meta.json");
-    this.systemPrompt = buildSystemPrompt({ customPrompt: systemPrompt, appendPrompt, extraContext });
+    this.systemPrompt = buildSystemPrompt({ customPrompt: systemPrompt, appendPrompt, extraContext, persistSession: this.persistSession });
     this.tools = tools;
     this.maxTurns = maxTurns;
     this.maxOutputTokens = maxOutputTokens;
@@ -412,8 +426,10 @@ export class GaussAgent {
   saveMeta() {
     if (!this.persistSession) return;
     mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
+    const version = gaussVersion();
     writeJsonAtomic(this.metaFile, {
       sessionId: this.sessionId,
+      ...(version ? { version } : {}),
       pid: process.pid,
       cwd: this.cwd,
       provider: this.provider?.name || "",
@@ -552,8 +568,9 @@ export class GaussAgent {
   _bashOptions(signal, toolUseId = "", provider = this.provider) {
     const maxTimeoutS = Number(provider?.maxToolTimeoutS || 0);
     const providerMaxOutputBytes = Number(provider?.maxToolOutputBytes || 0);
-    const maxOutputBytes = providerMaxOutputBytes > 0
-      ? Math.max(512, Math.floor(providerMaxOutputBytes) - (this.meter ? 160 : 0))
+    const providerFloor = Math.floor(providerMaxOutputBytes);
+    const maxOutputBytes = providerFloor > 0
+      ? (this.meter && providerFloor > 160 ? providerFloor - 160 : providerFloor)
       : 0;
     const deadlineAt = toolUseId && typeof provider?.getToolDeadline === "function"
       ? Number(provider.getToolDeadline(toolUseId) || 0)
@@ -567,8 +584,8 @@ export class GaussAgent {
       ...(deadlineAt > 0 ? { deadlineAt } : {}),
       maxOutputChars: this.maxOutputChars,
       ...(maxOutputBytes > 0 ? { maxOutputBytes } : {}),
-      sessionDir: this.sessionDir,
-      transcriptPath: this.transcript.file,
+      sessionDir: this.persistSession ? this.sessionDir : "",
+      transcriptPath: this.persistSession ? this.transcript.file : "",
       env: this.env,
       signal,
       processGroups: this._bashProcessGroups,
@@ -867,7 +884,7 @@ export class GaussAgent {
     // (never to system prompt, keeping system prompt 100% cache-immutable).
     const parts = [];
     if (isFirstTurn && this.workspaceHeader) {
-      const header = buildWorkspaceHeader(this.cwd, this.transcript.file, {
+      const header = buildWorkspaceHeader(this.cwd, this.persistSession ? this.transcript.file : "", {
         includeSnapshot: this.workspaceSnapshot,
       });
       parts.push({ type: "text", text: `${header}\n\n${userText}` });
@@ -909,6 +926,7 @@ export class GaussAgent {
     let answered = false;
     let recoveries = 0;
     let networkRetries = 0;
+    let incompleteStreamRetries = 0;
 
     // A push nobody answered (stopped, or its request failed) must not reach the next prompt as an order to keep working.
     const dropGuardNote = () => {
@@ -1161,22 +1179,43 @@ export class GaussAgent {
           // A reply whose connection dropped before any text arrived is asked again the same way: some error in the
           // chain says the connection was lost and its cause is a transient network failure, and none is a refusal.
           const chain = [];
-          for (let e = err, i = 0; e && typeof e === "object" && i < 6; e = e.cause, i++) chain.push(e);
-          const lostBeforeOutput = chain.some((e) => e.connectionLost === true && isTransientNetworkError(e.cause))
-            && !chain.some((e) => e.providerReply === true);
-          if (!streamed && networkRetries < netDelays.length && (isTransientNetworkError(err) || lostBeforeOutput)) {
+          for (let e = err, i = 0; e && typeof e === "object" && i < 8; e = e.cause, i++) chain.push(e);
+          const blockedRetry = isPermanentOrNoRetryError(err);
+          const isConnLost = chain.some((e) => e.connectionLost === true);
+          const lostBeforeOutput = !blockedRetry && isConnLost && chain.some((e) => e.connectionLost === true && isTransientNetworkError(e.cause));
+          const isNetworkFailure = !blockedRetry && (isTransientNetworkError(err) || lostBeforeOutput);
+          // Clean premature EOF (not a connection-loss error, never permanent/noRetry, never double-budgeted with networkRetries).
+          const incompleteBeforeOutput = !blockedRetry && !isConnLost && !isNetworkFailure
+            && chain.some((e) => e.incompleteStream === true);
+          const maxIncompleteRetries = Math.min(MAX_INCOMPLETE_STREAM_RETRIES, netDelays.length);
+          if (!streamed && isNetworkFailure) {
+            if (networkRetries < netDelays.length) {
+              const waitMs = netDelays[networkRetries];
+              networkRetries += 1;
+              const why = redactSecrets(String(err?.message || err?.code || err)).split("\n")[0].slice(0, 160);
+              this.onEvent({
+                type: "notice",
+                text: `Network error (${why}); trying again in ${Math.round(waitMs / 1000)}s (${networkRetries}/${netDelays.length}).`,
+              });
+              await sleepUnlessAborted(waitMs, activeSignal);
+              // What the operator said during the wait goes out with the repeated call; the request is then no longer
+              // only the finish guard's, so an earlier reply can no longer stand in for it.
+              if (drainSteered() > 0) guardReply = null;
+              step -= 1; // a call that never reached the model is not a turn; a stop during the wait settles at the loop head
+              continue;
+            }
+          } else if (!streamed && incompleteBeforeOutput && networkRetries < netDelays.length && incompleteStreamRetries < maxIncompleteRetries) {
             const waitMs = netDelays[networkRetries];
             networkRetries += 1;
+            incompleteStreamRetries += 1;
             const why = redactSecrets(String(err?.message || err?.code || err)).split("\n")[0].slice(0, 160);
             this.onEvent({
               type: "notice",
-              text: `Network error (${why}); trying again in ${Math.round(waitMs / 1000)}s (${networkRetries}/${netDelays.length}).`,
+              text: `Upstream stream ended before any output (${why}); trying again in ${Math.round(waitMs / 1000)}s (${incompleteStreamRetries}/${maxIncompleteRetries}).`,
             });
             await sleepUnlessAborted(waitMs, activeSignal);
-            // What the operator said during the wait goes out with the repeated call; the request is then no longer
-            // only the finish guard's, so an earlier reply can no longer stand in for it.
             if (drainSteered() > 0) guardReply = null;
-            step -= 1; // a call that never reached the model is not a turn; a stop during the wait settles at the loop head
+            step -= 1;
             continue;
           }
           // Allow host router (e.g. Carl) to handle silent provider errors by switching to a fallback model mid-turn
@@ -1228,6 +1267,7 @@ export class GaussAgent {
 
         this.transcript.markAccepted({ deferBackup: true }); // the reply is saved with the edit below
         networkRetries = 0; // each outage gets the whole wait again
+        incompleteStreamRetries = 0;
         if (typeof response.credentialKind === "string" && response.credentialKind) this.credentialKind = response.credentialKind;
         this._adoptContextWindow(response.usage?.contextWindow || stepProvider?.contextWindow, {
           providerName: lastProvider,
@@ -1419,7 +1459,12 @@ export class GaussAgent {
             if (plan) this._finishTodos = plan;
           }
           const isLast = i === toolCalls.length - 1;
-          const contentText = isLast && meterLine ? `${r.output}\n${meterLine}` : r.output;
+          const stepMaxBytes = Number(stepProvider?.maxToolOutputBytes || 0);
+          let contentText = r.output;
+          if (isLast && meterLine) {
+            const withMeter = `${r.output}\n${meterLine}`;
+            contentText = stepMaxBytes > 0 && Buffer.byteLength(withMeter, "utf8") > stepMaxBytes ? r.output : withMeter;
+          }
           const outcome = {};
           if (typeof r.exitCode === "number" && Number.isFinite(r.exitCode)) outcome.exitCode = r.exitCode;
           if (typeof r.durationMs === "number" && Number.isFinite(r.durationMs)) outcome.durationMs = r.durationMs;
@@ -1447,6 +1492,9 @@ export class GaussAgent {
             exitCode: r.exitCode ?? 0,
             durationMs: r.durationMs ?? 0,
             isError: Boolean(r.isError),
+            ...(typeof r.timedOut === "boolean" ? { timedOut: r.timedOut } : {}),
+            ...(typeof r.timeoutS === "number" && Number.isFinite(r.timeoutS) && r.timeoutS > 0 ? { timeoutS: r.timeoutS } : {}),
+            ...(r.aborted ? { aborted: true } : {}),
             outPath: r.outPath || "",
             output: r.output,
             details: r.details,
@@ -1529,7 +1577,7 @@ function badInput(tc) {
 
 function extraOutcomeFields(raw) {
   return {
-    ...(raw.timedOut ? { timedOut: true } : {}),
+    ...(typeof raw.timedOut === "boolean" ? { timedOut: raw.timedOut } : {}),
     ...(typeof raw.timeoutS === "number" && Number.isFinite(raw.timeoutS) && raw.timeoutS > 0 ? { timeoutS: raw.timeoutS } : {}),
     ...(typeof raw.signal === "string" && raw.signal ? { signal: raw.signal } : {}),
     ...(raw.aborted ? { aborted: true } : {}),

@@ -45,7 +45,7 @@ const SNAPSHOT_IGNORE = new Set([
  * the system prompt byte-for-byte immutable for prompt caching.
  */
 export function buildWorkspaceHeader(workdir, transcriptPath, { includeSnapshot = true, maxEntries = 30 } = {}) {
-  const parts = [`cwd=${workdir}`, `transcript=${transcriptPath}`];
+  const parts = [`cwd=${workdir}`, ...(transcriptPath ? [`transcript=${transcriptPath}`] : [])];
   if (includeSnapshot) {
     try {
       const entries = readdirSync(workdir, { withFileTypes: true })
@@ -65,8 +65,13 @@ export function buildWorkspaceHeader(workdir, transcriptPath, { includeSnapshot 
   return `[env ${parts.join(" | ")}]`;
 }
 
-export function buildSystemPrompt({ customPrompt, appendPrompt, extraContext } = {}) {
-  let prompt = customPrompt ? String(customPrompt) : BASE_SYSTEM_PROMPT;
+const EPHEMERAL_SYSTEM_PROMPT = BASE_SYSTEM_PROMPT.replace(
+  /\n\nContext: your conversation is stored as JSON in `\$GAUSS_TRANSCRIPT`[^\n]*/,
+  "",
+);
+
+export function buildSystemPrompt({ customPrompt, appendPrompt, extraContext, persistSession = true } = {}) {
+  let prompt = customPrompt ? String(customPrompt) : (persistSession === false ? EPHEMERAL_SYSTEM_PROMPT : BASE_SYSTEM_PROMPT);
   if (extraContext) prompt += `\n\n${extraContext}`;
   if (appendPrompt) prompt += `\n\n${appendPrompt}`;
   return prompt;

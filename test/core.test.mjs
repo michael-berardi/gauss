@@ -231,10 +231,12 @@ test("compaction never thrashes on every step (updates lastContextTokens, respec
         };
       },
     };
+    const testEnv = { ...process.env, XDG_CACHE_HOME: join(dir, "cache") };
     const agent1 = new GaussAgent({
       provider: statefulProvider,
       model: "m",
       cwd: dir,
+      env: testEnv,
       sessionDir: join(dir, "s1"),
       onEvent: (ev) => { if (ev.type === "compaction") statefulEvents.push(ev); },
     });
@@ -313,7 +315,7 @@ test("abort before reply drops cancelled user turn so follow-up never executes i
       async close() { closedCount += 1; },
     };
 
-    const agent = new GaussAgent({ provider, model: "m", cwd: dir, sessionDir: join(dir, "s"), workspaceSnapshot: false });
+    const agent = new GaussAgent({ provider, model: "m", cwd: dir, env: { ...process.env, XDG_CACHE_HOME: join(dir, "cache") }, sessionDir: join(dir, "s"), workspaceSnapshot: false });
     const ac = new AbortController();
     const p1 = agent.runTurn("CANCELLED_RUN_SLEEP_12", { signal: ac.signal });
     setTimeout(() => ac.abort(new Error("Interrupted")), 20);

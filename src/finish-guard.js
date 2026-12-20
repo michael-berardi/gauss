@@ -32,6 +32,43 @@ export const FINISH_GUARD_MAX_PUSH_CAP = MAX_PUSH_CAP;
 
 /** A blocker an agent cannot solve itself: 2FA, an approval, a missing credential, payment, legal sign-off. */
 const EXTERNAL_BLOCKER = /\b(?:2fa|two[- ]factor|otp|verification code|credential|credentials|password|api key|token expired|missing (?:credential|api key|password|token)|log ?in|sign[- ]in|payment|billing|spend|paid route|legal|sign-?off|approval card|operator approval|user (?:confirmation|approval)|confirmation (?:required|needed|from)|approval (?:required|needed|from)|awaiting (?:user |operator )?(?:confirmation|approval)|consent|physical|hardware)\b/i;
+/** Explicit external wait/pacing blocker on a blocked todo: must name both a non-negated external wait/rate-limit/detached job and validated positive time/PID/duration evidence. */
+const EXTERNAL_WAIT_SUBJECT = /\b(?:rate[- ]limit(?:ed|ing)?|cooldown|external wait|external pacing|pacing window|scheduled window|detached\b[^\n]{0,60}\b(?:running|job|capture|worker)|running detached|external job)\b/i;
+const EXTERNAL_WAIT_NEGATED = /\b(?:no|not|without|none)\s+(?:rate[- ]limit(?:ed|ing)?|cooldown|external wait|external pacing|pacing window|scheduled window|detached\b|external job)\b|\b(?:no|unknown|tbd|n\/a|without|none|unspecified)\s+(?:eta|pid|retry|time|window)\b|\b(?:eta|pid|retry[- ]?(?:at|after))\s*(?:[:=]|is)?\s*(?:unknown|tbd|n\/a|none|unspecified)\b/i;
+const WAIT_PID_RE = /\bpid\s*[:#=]?\s*(\d+)\b/gi;
+const WAIT_DURATION_RE = /(?:^|[^\w.-])(-?\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?)\b/gi;
+const WAIT_CLOCK_RE = /\b(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm|utc|gmt|z))?\b/gi;
+const WAIT_DATE_RE = /\b(\d{4})-(\d{2})-(\d{2})\b/g;
+
+function hasPositiveWaitEvidence(text) {
+  WAIT_PID_RE.lastIndex = 0;
+  let m;
+  while ((m = WAIT_PID_RE.exec(text)) !== null) {
+    if (Number(m[1]) > 0) return true;
+  }
+  WAIT_DURATION_RE.lastIndex = 0;
+  while ((m = WAIT_DURATION_RE.exec(text)) !== null) {
+    if (Number(m[1]) > 0) return true;
+  }
+  WAIT_CLOCK_RE.lastIndex = 0;
+  while ((m = WAIT_CLOCK_RE.exec(text)) !== null) {
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    const ss = m[3] !== undefined ? Number(m[3]) : 0;
+    const ampm = /^(?:am|pm)$/i.test(m[4] || "");
+    const hourOk = ampm ? (hh >= 1 && hh <= 12) : (hh >= 0 && hh <= 23);
+    if (hourOk && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59) return true;
+  }
+  WAIT_DATE_RE.lastIndex = 0;
+  while ((m = WAIT_DATE_RE.exec(text)) !== null) {
+    const yr = Number(m[1]);
+    const mo = Number(m[2]);
+    const dy = Number(m[3]);
+    const dt = new Date(Date.UTC(yr, mo - 1, dy));
+    if (dt.getUTCFullYear() === yr && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === dy) return true;
+  }
+  return false;
+}
 
 const WORK = "(?:fixed|fix|finished|finish|done|shipped|ship|verified|verify|published|publish|released|release|deployed|deploy|installed|install|built|build|tested|test|merged|merge|pushed|push)";
 /** "Remaining items: none" reports that nothing is open. */
@@ -119,7 +156,9 @@ export function isExternalBlocker(reasonOrItem) {
   const text = typeof reasonOrItem === "string"
     ? reasonOrItem
     : blockedReasonOf(reasonOrItem || {});
-  return EXTERNAL_BLOCKER.test(text || "");
+  if (!text) return false;
+  if (EXTERNAL_BLOCKER.test(text)) return true;
+  return EXTERNAL_WAIT_SUBJECT.test(text) && !EXTERNAL_WAIT_NEGATED.test(text) && hasPositiveWaitEvidence(text);
 }
 
 /** Items that still need work. `blocked` stays open unless its reason is a real external blocker. */
@@ -297,15 +336,23 @@ export function todosOfDetails(details) {
  */
 const PROVIDER_BANNER = /^(?:⚠|error:)/i;
 /** Explicit API/gRPC status-code banner (e.g. `⚠ INVALID_ARGUMENT (code 400): ...`): an error whatever the usage. */
-const EXPLICIT_PROVIDER_BANNER = /^⚠️?\s*[A-Z][A-Z0-9_]{2,}\s*\(code\s+\d+\):/;
-/** The same banner ending a reply: the model was still talking when the request failed. */
-const TRAILING_PROVIDER_BANNER = /⚠️?\s*[A-Z][A-Z0-9_]{2,}\s*\(code\s+\d+\):(?:(?!\n\s*\n)[\s\S])*$/;
+const EXPLICIT_PROVIDER_BANNER = /^⚠️?\s*([A-Z][A-Z0-9_]+)\s*\(code\s+(\d+)\)(?=:|[ \t]|\r?\n|$)/;
+const EXPLICIT_BANNER_ANYWHERE = /(?:^|\n)⚠️?\s*([A-Z][A-Z0-9_]+)\s*\(code\s+(\d+)\)(?=:|[ \t]|\r?\n|$)/g;
+const NON_ERROR_STATUS_NAME = /^(?:OK|SUCCESS|INFO|NOTE|NOTICE|WARNING)$/i;
+const isFailureStatusBanner = (name, code) =>
+  !NON_ERROR_STATUS_NAME.test(String(name || "")) && ((code >= 400 && code < 600) || (code >= 1 && code <= 16));
 export function isProviderErrorBanner(text, usageTokens) {
   const trimmed = (text ?? "").trim();
-  // Explicit status banners count even when tokens/thinking ran before the failure (usage nonzero or unknown):
-  // thinking before a 400/429/500 banner is not the model delivering an answer.
-  if (EXPLICIT_PROVIDER_BANNER.test(trimmed)) return true;
-  if (trimmed.includes("⚠") && TRAILING_PROVIDER_BANNER.test(ownWords(trimmed).trim())) return true;
+  if (trimmed.includes("⚠")) {
+    const own = ownWords(trimmed).trim();
+    EXPLICIT_BANNER_ANYWHERE.lastIndex = 0;
+    let m;
+    while ((m = EXPLICIT_BANNER_ANYWHERE.exec(own)) !== null) {
+      if (isFailureStatusBanner(m[1], Number(m[2]))) return true;
+    }
+    const startMatch = EXPLICIT_PROVIDER_BANNER.exec(trimmed);
+    if (startMatch && !isFailureStatusBanner(startMatch[1], Number(startMatch[2]))) return false;
+  }
   if (usageTokens !== 0) return false;
   return PROVIDER_BANNER.test(trimmed);
 }
@@ -370,7 +417,7 @@ export function finishVerdict(opts) {
       lines.push(`- [${item.status}] ${oneLine(item.content)}${why ? ` (blocked: ${oneLine(why)})` : ""}`);
     }
     if (open.length > MAX_LISTED) lines.push(`- ... and ${open.length - MAX_LISTED} more`);
-    lines.push("A 'blocked' item counts as open unless its reason is a real external blocker (2FA, credential, payment/spend approval, legal sign-off).");
+    lines.push("A 'blocked' item counts as open unless its reason is a real external blocker (2FA, credential, payment/spend approval, legal sign-off, or an explicit external rate-limit/cooldown/detached wait with retry-at, ETA, or PID).");
     lines.push("Update completed items with todo (op: done|start|block|drop|view).");
   }
   if (phrases.length) {

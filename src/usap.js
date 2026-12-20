@@ -1035,11 +1035,20 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         if (ev.isError) worker.toolErrors += 1;
         else worker.toolSuccesses += 1;
         const callKey = ev.id || ev.toolCallId;
+        let finishedHint = "";
         if (callKey && worker.activeTools.has(callKey)) {
+          finishedHint = worker.activeTools.get(callKey) || "";
           worker.activeTools.delete(callKey);
         } else if (worker.activeTools.size > 0) {
           const firstKey = worker.activeTools.keys().next().value;
+          finishedHint = worker.activeTools.get(firstKey) || "";
           worker.activeTools.delete(firstKey);
+        }
+        if (finishedHint || ev.name) {
+          const label = finishedHint || String(ev.name || "tool");
+          const tag = ev.timedOut ? "timeout" : ev.isError ? "error" : "ok";
+          worker.recentTools.push(`${label} [${tag}]`);
+          if (worker.recentTools.length > 8) worker.recentTools.shift();
         }
         const remaining = [...worker.activeTools.values()].at(-1) || "";
         worker.currentTool = remaining;
@@ -1127,14 +1136,18 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         }
         if (summary) worker.output = summary;
         else if (textOut) worker.output = textOut;
+        else {
+          const partial = extractWorkerProgress(childAgent, worker);
+          if (partial) worker.output = partial;
+        }
       } else if (stopReason === "max_tokens" || stopReason === "length" || stopReason === "incomplete" || stopReason === "model_context_window_exceeded") {
         worker.status = "failed";
         worker.error = `Worker output truncated (stopReason: "${stopReason}")`;
-        if (textOut) worker.output = textOut;
+        worker.output = textOut || extractWorkerProgress(childAgent, worker);
       } else if (res?.error || res?.isError || stopReason === "error" || stopReason === "failed" || stopReason === "refusal" || stopReason === "content_filter") {
         worker.status = "failed";
         worker.error = formatWorkerError(res?.error || res?.errorMessage || `Worker ended with stopReason "${stopReason || "error"}"`, worker);
-        if (textOut) worker.output = textOut;
+        worker.output = textOut || extractWorkerProgress(childAgent, worker);
       } else if (!worker.allowBash && hasInvocationMarkup(textOut)) {
         // Literal command markup is not evidence of execution. Never replay it.
         worker.status = "failed";
@@ -1150,6 +1163,8 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
       } else {
         worker.status = "failed";
         worker.error = formatWorkerError(err, worker);
+        const partial = extractWorkerProgress(childAgent, worker);
+        if (partial) worker.output = partial;
       }
     } finally {
       worker.currentTool = "";
@@ -1167,6 +1182,28 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
    * real summary instead of "[stopped after max turns (N)]". Returns "" (keep prior output) when the run
    * was aborted, the call throws, or the reply is empty / still a stop placeholder.
    */
+  function extractWorkerProgress(childAgent, worker) {
+    const sections = [];
+    const msgs = Array.isArray(childAgent?.transcript?.messages) ? childAgent.transcript.messages : [];
+    let lastAssistant = "";
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m?.role !== "assistant") continue;
+      const t = (Array.isArray(m.content)
+        ? m.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+        : typeof m.content === "string" ? m.content : "").trim();
+      if (t) { lastAssistant = t; break; }
+    }
+    if (lastAssistant) {
+      sections.push(`Last assistant note before failure:\n${headChars(lastAssistant, 1200)}`);
+    }
+    if (Array.isArray(worker.recentTools) && worker.recentTools.length > 0) {
+      sections.push(`Recent completed tool calls (${worker.toolSuccesses} ok, ${worker.toolErrors} err):\n- ${worker.recentTools.slice(-6).join("\n- ")}`);
+    }
+    if (!sections.length) return "";
+    return `[partial progress before error — worker failed after ${worker.turns} turn(s); inspect workspace before relying on partial edits]\n${sections.join("\n\n")}`;
+  }
+
   async function requestWrapUpSummary(run, childAgent) {
     if (run.abort.signal.aborted || !childAgent || typeof childAgent.runTurn !== "function") return "";
     try {
@@ -1275,6 +1312,7 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         toolErrors: 0,
         currentTool: "",
         activeTools: new Map(),
+        recentTools: [],
         output: "",
         error: "",
       };

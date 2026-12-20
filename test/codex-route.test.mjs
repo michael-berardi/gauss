@@ -1003,7 +1003,8 @@ test("this version's own unbound sessions stay unbound on resume; a shared sessi
     return new Response([{ type: "response.output_text.delta", delta: "ok" }, { type: "response.completed", response: { status: "completed", usage: {} } }].map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { status: 200 });
   };
   const env = { ...baseEnv(dir), GAUSS_HOME: home, XDG_DATA_HOME: home };
-  const noCreds = { ...baseEnv(mkdtempSync(join(tmpdir(), "gauss-nocreds-"))), GAUSS_HOME: home, XDG_DATA_HOME: home, GAUSS_CODEX_ACCOUNT_ROUTER: "off" };
+  const noCredsDir = mkdtempSync(join(tmpdir(), "gauss-nocreds-"));
+  const noCreds = { ...baseEnv(noCredsDir), GAUSS_HOME: home, XDG_DATA_HOME: home, GAUSS_CODEX_ACCOUNT_ROUTER: "off" };
   try {
     // First request fails locally (no credential at all): the session is still this version's, not legacy.
     const first = new GaussAgent({ provider: createOpenAiResponsesProvider({ env: noCreds }), model: "m", cwd: home, env: noCreds, workspaceHeader: false, finishGuard: false, sessionId: "main" });
@@ -1030,7 +1031,7 @@ test("this version's own unbound sessions stay unbound on resume; a shared sessi
     keyed.close?.();
   } finally {
     globalThis.fetch = realFetch;
-    for (const d of [dir, home]) rmSync(d, { recursive: true, force: true });
+    for (const d of [dir, home, noCredsDir]) rmSync(d, { recursive: true, force: true });
   }
 });
 

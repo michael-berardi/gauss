@@ -174,7 +174,7 @@ export async function sweepSessions({
 const AGY_DIRS = new Set([".agents", ".agents/agents", ".agents/agents/gauss-bridge"]);
 function agyEntry(key, info) {
   return info.isDirectory() ? AGY_DIRS.has(key)
-    : key === ".agents/agents/gauss-bridge/agent.md" || /^acp\.log(?:\.\d+)?$/.test(key);
+    : key === OWNER_FILE || key === ".agents/agents/gauss-bridge/agent.md" || /^acp\.log(?:\.\d+)?$/.test(key);
 }
 
 /** Removes owned `gauss-out-*` / `gauss-agy-*` folders in `dir` untouched for `ttlMs`. */
@@ -200,7 +200,15 @@ export async function sweepTempDirs({ dir = tmpdir(), now = Date.now(), ttlMs = 
           || owner.createdAt <= 0 || owner.createdAt > now - ttlMs) continue;
       } else {
         const pids = tree.filter(({ key }) => key.startsWith("acp.log.")).map(({ key }) => Number(key.slice(8)));
-        if (!pids.length || pids.some((pid) => !validPid(pid) || isAlive(pid))) continue;
+        if (pids.some((pid) => !validPid(pid) || isAlive(pid))) continue;
+        const hasOwner = tree.some(({ key }) => key === OWNER_FILE);
+        if (hasOwner) {
+          const owner = await readJson(join(p, OWNER_FILE));
+          if (!validPid(owner?.pid) || isAlive(owner.pid) || !Number.isFinite(owner.createdAt)
+            || owner.createdAt <= 0 || owner.createdAt > now - ttlMs) continue;
+        } else if (!pids.length) {
+          continue;
+        }
       }
       await removeInspected(tree);
       report.removed += 1;

@@ -144,6 +144,7 @@ You are operating inside the Gauss minimal agent harness. Use only \`call_mcp_to
     const agentsDir = join(dir, ".agents", "agents", AGENT_NAME);
     mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(agentsDir, "agent.md"), agentMd, { mode: 0o600 });
+    writeFileSync(join(dir, ".gauss-owner.json"), JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600, flag: "wx" });
     try { chmodSync(dir, 0o700); } catch { /* ignore */ }
     return { dir, agentName: AGENT_NAME, logFile: join(dir, "acp.log") };
   } catch (err) {
@@ -1101,7 +1102,7 @@ export class AgyAcpSession {
     finally { this.readingStep = false; }
   }
 
-  async _nextStep({ onDelta, signal } = {}) {
+  async _nextStep({ onDelta, signal, classifyErrorBanner } = {}) {
     let text = "";
     let thinking = "";
     const toolCalls = [];
@@ -1114,12 +1115,69 @@ export class AgyAcpSession {
       contextTokens: 0,
       contextWindow: this.contextWindow || 0,
     };
+    // Hold potential error-banner text (leading whitespace/⚠ or trailing ⚠) until classified so rejected
+    // ACP error banners never stream unredacted to hosts like Carl (which would block fallback routing).
+    let emittedTextLen = 0;
+    let heldBanner = "";
+    const flushHeld = () => {
+      if (!heldBanner) return;
+      const chunk = heldBanner;
+      heldBanner = "";
+      emittedTextLen += chunk.length;
+      onDelta?.({ kind: "text", text: chunk });
+    };
+    const pushTextChunk = (chunk) => {
+      if (!chunk) return;
+      if (!classifyErrorBanner) {
+        emittedTextLen += chunk.length;
+        onDelta?.({ kind: "text", text: chunk });
+        return;
+      }
+      if (heldBanner) {
+        heldBanner += chunk;
+        if (emittedTextLen === 0) {
+          const t = heldBanner.trimStart();
+          if (!t || t.startsWith("⚠")) return;
+          // Non-warning prose started; still hold from any embedded ⚠ onward until final classification.
+          const wIdx = heldBanner.indexOf("⚠");
+          if (wIdx >= 0) {
+            const splitAt = wIdx > 0 && heldBanner[wIdx - 1] === "\n" ? wIdx - 1 : wIdx;
+            if (splitAt > 0) {
+              const before = heldBanner.slice(0, splitAt);
+              emittedTextLen += before.length;
+              onDelta?.({ kind: "text", text: before });
+            }
+            heldBanner = heldBanner.slice(splitAt);
+            return;
+          }
+          flushHeld();
+        }
+        return;
+      }
+      if (emittedTextLen === 0 && !chunk.trimStart()) {
+        heldBanner = chunk;
+        return;
+      }
+      const warnIdx = chunk.indexOf("⚠");
+      if (warnIdx >= 0) {
+        const splitAt = warnIdx > 0 && chunk[warnIdx - 1] === "\n" ? warnIdx - 1 : warnIdx;
+        if (splitAt > 0) {
+          const before = chunk.slice(0, splitAt);
+          emittedTextLen += before.length;
+          onDelta?.({ kind: "text", text: before });
+        }
+        heldBanner = chunk.slice(splitAt);
+        return;
+      }
+      emittedTextLen += chunk.length;
+      onDelta?.({ kind: "text", text: chunk });
+    };
 
     for (;;) {
       const ev = await this.events.next(signal);
       if (ev.kind === "text") {
         text += ev.text;
-        onDelta?.({ kind: "text", text: ev.text });
+        pushTextChunk(ev.text);
       } else if (ev.kind === "thinking") {
         thinking += ev.text;
         onDelta?.({ kind: "thinking", text: ev.text });
@@ -1146,6 +1204,7 @@ export class AgyAcpSession {
           }
         }
         this.events.items.unshift(...rest);
+        flushHeld();
         const content = [];
         if (thinking) content.push({ type: "thinking", thinking });
         if (text) content.push({ type: "text", text });
@@ -1158,10 +1217,14 @@ export class AgyAcpSession {
           err.mcpTransportFailure = true;
           throw err;
         }
+        this._applyTranscriptUsage(usage, true);
+        const stepTokens = (usage.input || 0) + (usage.output || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
+        if (!classifyErrorBanner?.(text, { stepTokens, hasTools: false })) {
+          flushHeld();
+        }
         const content = [];
         if (thinking) content.push({ type: "thinking", thinking });
         if (text) content.push({ type: "text", text });
-        this._applyTranscriptUsage(usage, true);
         return { content, stopReason: ev.stopReason || "end_turn", usage };
       } else if (ev.kind === "error") {
         throw ev.error;

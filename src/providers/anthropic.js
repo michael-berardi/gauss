@@ -211,6 +211,7 @@ export function applyAnthropicEvent(state, ev, onDelta, unmapToolName = (n) => n
 export function incompleteStreamError(label) {
   const err = new Error(`${label} stream ended before the message was complete (upstream_error)`);
   err.status = 502;
+  err.incompleteStream = true;
   return err;
 }
 
@@ -220,8 +221,8 @@ export async function* readBody(body, label, signal) {
     for await (const chunk of body) yield chunk;
   } catch (err) {
     if (signal?.aborted) throw err;
-    // `connectionLost`: the connection itself dropped (the agent may ask again if nothing was shown yet).
-    throw Object.assign(incompleteStreamError(label), { cause: err, connectionLost: true });
+    // `connectionLost`: the connection itself dropped (classified as network loss, never double-counted as clean EOF).
+    throw Object.assign(incompleteStreamError(label), { cause: err, connectionLost: true, incompleteStream: false });
   }
 }
 

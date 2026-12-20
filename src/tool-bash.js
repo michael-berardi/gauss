@@ -97,28 +97,36 @@ export function utf8LocaleEnv(env = process.env, platform = process.platform) {
  * - Small output returned verbatim.
  * - Large output shows 60% head + 40% tail + exact total bytes/lines + saved path.
  */
-export function formatToolOutput(rawText, { maxChars = DEFAULT_MAX_OUTPUT_CHARS, maxBytes = 0, outPath = "", cappedAt = 0, exitCode = 0, timedOut = false, timeoutS = 0, durationMs = 0 } = {}) {
+function formatOutputFooter({ outPath = "", exitCode = 0, timedOut = false, timeoutS = 0, durationMs = 0 } = {}) {
+  const secs = (durationMs / 1000).toFixed(2);
+  if (timedOut) {
+    return `[timeout ${timeoutS}s · killed · ${secs}s${outPath ? ` · ${outPath}` : ""}]`;
+  }
+  if (exitCode !== 0) {
+    return `[exit ${exitCode} · ${secs}s]`;
+  }
+  return "";
+}
+
+export function formatToolOutput(rawText, { maxChars = DEFAULT_MAX_OUTPUT_CHARS, maxBytes = 0, outPath = "", cappedAt = 0, totalBytes: explicitTotalBytes = 0, exitCode = 0, timedOut = false, timeoutS = 0, durationMs = 0 } = {}) {
   const cleaned = String(rawText ?? "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
-  const totalBytes = Buffer.byteLength(cleaned, "utf8");
+  const textBytes = Buffer.byteLength(cleaned, "utf8");
+  const reportedBytes = Number.isFinite(explicitTotalBytes) && explicitTotalBytes > textBytes ? Math.floor(explicitTotalBytes) : textBytes;
   const totalLines = cleaned ? cleaned.split("\n").length : 0;
 
-  const secs = (durationMs / 1000).toFixed(2);
-  let footer = "";
-  if (timedOut) {
-    footer = `[timeout ${timeoutS}s · killed · ${secs}s${outPath ? ` · ${outPath}` : ""}]`;
-  } else if (exitCode !== 0) {
-    footer = `[exit ${exitCode} · ${secs}s]`;
-  }
+  const footer = formatOutputFooter({ outPath, exitCode, timedOut, timeoutS, durationMs });
 
   const byteCap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
   const footerBytes = footer ? Buffer.byteLength(footer, "utf8") + 1 : 0;
   const bodyMaxBytes = byteCap > 0 ? Math.max(0, byteCap - footerBytes) : 0;
 
   let body = cleaned;
-  if (cleaned.length > maxChars || (byteCap > 0 && totalBytes > bodyMaxBytes)) {
+  if (cleaned.length > maxChars || (byteCap > 0 && textBytes > bodyMaxBytes)) {
     const saved = !outPath ? "" : cappedAt > 0
       ? ` · saved copy capped at ${bytesLabel(cappedAt)}: ${outPath}`
-      : ` · full output (${totalLines} lines, ${totalBytes}B): ${outPath}`;
+      : reportedBytes > textBytes
+        ? ` · full output (${reportedBytes}B): ${outPath}`
+        : ` · full output (${totalLines} lines, ${reportedBytes}B): ${outPath}`;
     const headCharBudget = Math.floor(maxChars * 0.6);
     const tailCharBudget = Math.max(0, maxChars - headCharBudget - 120);
     if (byteCap > 0) {
@@ -145,17 +153,25 @@ export function formatToolOutput(rawText, { maxChars = DEFAULT_MAX_OUTPUT_CHARS,
     }
   }
 
-  if (footer) return body ? `${body}\n${footer}` : footer;
-  // Exit 0: zero-noise when output is non-empty; crisp confirmation when silent.
-  return body || "[exit 0]";
+  let finalOut = footer ? (body ? `${body}\n${footer}` : footer) : (body || "[exit 0]");
+  if (byteCap > 0 && Buffer.byteLength(finalOut, "utf8") > byteCap) {
+    finalOut = headUtf8Bytes(finalOut, byteCap);
+  }
+  return finalOut;
 }
 
 /** Output too large to load: its two ends, read straight from the file, within `maxChars` / `maxBytes`. */
 function readEnds(file, size, maxChars, maxBytes = 0, { tailText = null, cappedAt = 0 } = {}) {
-  const marker = cappedAt > 0
+  let marker = cappedAt > 0
     ? `\n... [${size} bytes total, middle omitted · saved copy capped at ${bytesLabel(cappedAt)}: ${file}] ...\n`
     : `\n... [${size} bytes total, middle omitted · full output: ${file}] ...\n`;
   const byteCap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
+  if (byteCap > 0 && Buffer.byteLength(marker, "utf8") > byteCap) {
+    marker = `... [${size}B: ${file}] ...`;
+    if (Buffer.byteLength(marker, "utf8") > byteCap) {
+      return headUtf8Bytes(marker, byteCap);
+    }
+  }
   const headBudget = Math.floor(maxChars * 0.6);
   const tailBudget = Math.max(0, maxChars - headBudget - marker.length);
   const availBytes = byteCap > 0 ? Math.max(0, byteCap - Buffer.byteLength(marker, "utf8")) : 0;
@@ -397,7 +413,9 @@ export async function runBashTool(args, opts = {}) {
     return await runBash(args, opts);
   } catch (err) {
     // A command that cannot even be started is that call's result; it must not end the turn.
-    return { output: `bash: could not run the command: ${err.message}`, exitCode: 127, timedOut: false, durationMs: 0, outPath: "", isError: true };
+    const cap = Number.isFinite(opts?.maxOutputBytes) && opts.maxOutputBytes > 0 ? Math.floor(opts.maxOutputBytes) : 0;
+    const msg = `bash: could not run the command: ${err.message}`;
+    return { output: cap > 0 ? headUtf8Bytes(msg, cap) : msg, exitCode: 127, timedOut: false, durationMs: 0, outPath: "", isError: true };
   }
 }
 
@@ -435,15 +453,17 @@ async function runBash(args, {
   maxSavedBytes,
   keepOutput = false,
 } = {}) {
+  const strictOutputCap = Number.isFinite(maxOutputBytes) && maxOutputBytes > 0 ? Math.floor(maxOutputBytes) : 0;
+  const clampCap = (text) => (strictOutputCap > 0 && Buffer.byteLength(String(text), "utf8") > strictOutputCap ? headUtf8Bytes(String(text), strictOutputCap) : String(text));
   const savedCap = resolveMaxSavedBytes(maxSavedBytes, env);
   const checked = validateBashArgs(args, defaultTimeoutS);
   if (checked.error) {
-    return { output: checked.error, exitCode: 2, timedOut: false, durationMs: 0, outPath: "", isError: true };
+    return { output: clampCap(checked.error), exitCode: 2, timedOut: false, durationMs: 0, outPath: "", isError: true };
   }
   const { command, timeoutS: requestedTimeoutS } = checked;
   // Already stopped: a command that is started and then killed may still have done its work.
   if (signal?.aborted) {
-    return { output: "[cancelled]", exitCode: 130, timedOut: false, durationMs: 0, outPath: "", isError: true, cancelled: true, aborted: true, timeoutS: requestedTimeoutS };
+    return { output: clampCap("[cancelled]"), exitCode: 130, timedOut: false, durationMs: 0, outPath: "", isError: true, cancelled: true, aborted: true, timeoutS: requestedTimeoutS };
   }
 
   const capMsFromMax = Number.isFinite(maxTimeoutS) && maxTimeoutS > 0 ? maxTimeoutS * 1000 : Infinity;
@@ -451,8 +471,9 @@ async function runBash(args, {
   const capMs = Math.min(capMsFromMax, capMsFromDeadline);
   const hasCap = capMs < Infinity;
   if (hasCap && capMs <= 0) {
+    const expiredNote = formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS: 0, requestedTimeoutS, expiredBeforeStart: true });
     return {
-      output: formatToolDeadlineNote({ maxTimeoutS, effectiveTimeoutS: 0, requestedTimeoutS, expiredBeforeStart: true }),
+      output: clampCap(expiredNote),
       exitCode: 124,
       timedOut: true,
       durationMs: 0,
@@ -492,6 +513,9 @@ async function runBash(args, {
   delete childEnv.ULTRATERM_UI_TRANSCRIPT_FILE;
   delete childEnv.ULTRATERM_UI_SESSION_ID;
   delete childEnv.ULTRATERM_MAIN_SCREEN;
+  // In-memory agents (e.g. USAP workers) must not inherit a parent session's transcript path.
+  delete childEnv.GAUSS_SESSION;
+  delete childEnv.GAUSS_TRANSCRIPT;
   if (sessionDir) childEnv.GAUSS_SESSION = sessionDir;
   if (transcriptPath) childEnv.GAUSS_TRANSCRIPT = transcriptPath;
 
@@ -670,7 +694,7 @@ async function runBash(args, {
         // The write/end callback can precede the stream's error event.
         if (writeError) discardCopy();
         if (aborted) {
-          resolve({ output: "[cancelled]", exitCode: 130, timedOut: false, durationMs, outPath: stream || held ? outPath : "", isError: true, cancelled: true, aborted: true, timeoutS });
+          resolve({ output: clampCap("[cancelled]"), exitCode: 130, timedOut: false, durationMs, outPath: stream || held ? outPath : "", isError: true, cancelled: true, aborted: true, timeoutS });
           return;
         }
         let raw = "";
@@ -684,22 +708,33 @@ async function runBash(args, {
         if (held && !timedOut) {
           extraLines.push(`[a background process is still running${stream && outPath ? `; its further output goes to ${outPath}` : ""}]`);
         }
-        const extraSuffix = extraLines.length ? `\n${extraLines.join("\n")}` : "";
-        const byteCap = Number.isFinite(maxOutputBytes) && maxOutputBytes > 0
-          ? Math.max(256, Math.floor(maxOutputBytes) - Buffer.byteLength(extraSuffix, "utf8"))
+        let extraSuffix = extraLines.length ? `\n${extraLines.join("\n")}` : "";
+        const totalCap = Number.isFinite(maxOutputBytes) && maxOutputBytes > 0 ? Math.floor(maxOutputBytes) : 0;
+        if (totalCap > 0 && extraSuffix && Buffer.byteLength(extraSuffix, "utf8") > totalCap) {
+          extraSuffix = headUtf8Bytes(extraSuffix, totalCap);
+        }
+        const byteCap = totalCap > 0
+          ? Math.max(0, totalCap - Buffer.byteLength(extraSuffix, "utf8"))
           : 0;
         let resultPath = outPath;
+        let knownTotalBytes = 0;
+        const previewFooter = formatOutputFooter({ outPath, exitCode, timedOut, timeoutS, durationMs });
+        const previewFooterBytes = previewFooter ? Buffer.byteLength(previewFooter, "utf8") + 1 : 0;
+        const previewByteCap = byteCap > 0 ? Math.max(0, byteCap - previewFooterBytes) : 0;
+        const previewCharCap = previewFooter ? Math.max(256, maxOutputChars - previewFooter.length - 1) : maxOutputChars;
         if (errMsg) {
           raw = errMsg;
           if (!stream) resultPath = "";
         } else if (stream && outPath) {
           try {
             if (capped) {
+              knownTotalBytes = totalBytes;
               const tailText = Buffer.concat(tailChunks).toString("utf8");
-              raw = readEnds(outPath, totalBytes, maxOutputChars, byteCap, { tailText, cappedAt: savedCap });
+              raw = readEnds(outPath, totalBytes, previewCharCap, previewByteCap, { tailText, cappedAt: savedCap });
             } else {
               const st = statSync(outPath);
-              raw = st.size <= MAX_DISK_READ_BYTES ? readFileSync(outPath, "utf8") : readEnds(outPath, st.size, maxOutputChars, byteCap);
+              knownTotalBytes = st.size;
+              raw = st.size <= MAX_DISK_READ_BYTES ? readFileSync(outPath, "utf8") : readEnds(outPath, st.size, previewCharCap, previewByteCap);
             }
           } catch (err) {
             raw = `[the output could not be read back: ${err.message}]`;
@@ -721,8 +756,13 @@ async function runBash(args, {
           }
         }
         chunks = []; // a background descendant may keep this closure alive
-        let output = formatToolOutput(raw, { maxChars: maxOutputChars, maxBytes: byteCap, outPath: resultPath, cappedAt: capped ? written : 0, exitCode, timedOut, timeoutS, durationMs });
-        if (extraSuffix) output += extraSuffix;
+        let output = byteCap === 0 && totalCap > 0
+          ? ""
+          : formatToolOutput(raw, { maxChars: maxOutputChars, maxBytes: byteCap, outPath: resultPath, cappedAt: capped ? written : 0, totalBytes: knownTotalBytes, exitCode, timedOut, timeoutS, durationMs });
+        if (extraSuffix) output = output ? `${output}${extraSuffix}` : extraSuffix.replace(/^\n/, "");
+        if (totalCap > 0 && Buffer.byteLength(output, "utf8") > totalCap) {
+          output = headUtf8Bytes(output, totalCap);
+        }
         resolve({
           output, exitCode, timedOut, durationMs, outPath: resultPath, isError: exitCode !== 0 || timedOut,
           ...(timedOut ? { aborted: false, timeoutS } : {}),
