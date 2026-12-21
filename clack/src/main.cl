@@ -58,7 +58,9 @@ fn defaults() -> Json {
     let mut eff = j::env("GAUSS_EFFORT");
     if eff == "" { eff = j::env("GAUSS_THINKING"); }
     j::put(&cfg, "effort", eff);
-    j::put(&cfg, "config-dir", j::env("CLAUDE_CONFIG_DIR"));
+    let mut cdir = j::env("GAUSS_CLAUDE_CODE_CONFIG_DIR");
+    if cdir == "" { cdir = j::env("CLAUDE_CONFIG_DIR"); }
+    j::put(&cfg, "config-dir", cdir);
     j::put(&cfg, "base-url", j::env("GAUSS_BASE_URL"));
     j::put(&cfg, "api-key-env", j::env("GAUSS_API_KEY_ENV"));
     let cw = j::env("GAUSS_CONTEXT_WINDOW").parse_i64().unwrap_or(0);

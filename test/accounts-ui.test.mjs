@@ -13,6 +13,7 @@ const REFUSED = 'Claude Code API 403: {"type":"error","error":{"type":"permissio
 
 test("auth refusals are recognised and shown as one readable line", () => {
   assert.equal(isAccountAuthError(new Error(REFUSED)), true);
+  assert.equal(isAccountAuthError(new Error("Failed to authenticate: OAuth session expired and could not be refreshed")), true);
   assert.equal(isAccountAuthError(new Error("Claude Code API 529: overloaded")), false);
   assert.equal(describeClaudeError(new Error(REFUSED)),
     "Claude API 403: OAuth authentication is currently not allowed for this organization. (oauth_not_allowed_for_organization)");

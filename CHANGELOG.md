@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.18] - 2026-12-21
+
+### Fixed
+- **Route `claude-code` logins through the optional local account router in native Clack Gauss (`clack/src/claude_code.cl`, `clack/src/main.cl`)**: restores parity with Node Gauss (`src/providers/claude-code/accounts.js`) by consulting `GAUSS_CLAUDE_ACCOUNT_ROUTER`, `ULTRATERM_ACCOUNT_ROUTER`, or `~/.ultraterm/bin/ut-provider-accounts` when neither `GAUSS_CLAUDE_CODE_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, nor `--config-dir` is set (disable with `GAUSS_CLAUDE_ACCOUNT_ROUTER=off`). Previously, native `gauss --provider claude-code` ignored the router and always spawned `claude` against the default login directory, failing with `Failed to authenticate: OAuth session expired and could not be refreshed` when the default login was retired or signed out. Fails closed if the router offers no account or repeats an excluded account, and fails over across eligible accounts (up to 4 attempts) on auth/plan errors.
+- **Recognize expired OAuth session errors as account-auth failures (`clack/src/claude_code.cl`, `src/providers/claude-code/accounts.js`)**: `is_auth_error()` and `isAccountAuthError()` now match `Failed to authenticate`, `OAuth session expired`, and `could not be refreshed` so both native and Node Gauss automatically fail over to the next eligible routed account.
+
 ## [2.1.17] - 2026-12-21
 
 ### Fixed

@@ -60,7 +60,7 @@ export function isAccountAuthError(err) {
   const msg = String(err?.message || err || "");
   return /API (401|403)\b/.test(msg)
     || /oauth_not_allowed|authentication_error|permission_error|OAuth authentication/i.test(msg)
-    || /can't use your Claude subscription|payment is past due|Not logged in|Please run \/login|Invalid API key/i.test(msg);
+    || /can't use your Claude subscription|payment is past due|Not logged in|Please run \/login|Invalid API key|Failed to authenticate|OAuth session expired|could not be refreshed/i.test(msg);
 }
 
 /** Turn a raw relay/CLI error into one readable line (keeps the provider's own message and code). */
