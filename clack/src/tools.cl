@@ -368,8 +368,62 @@ fn command(args: &Json) -> String {
     format!("exec /bin/bash --noprofile --norc -c '{}'",cmd.replace("'","'\\''"))
 }
 
+// Replace invalid UTF-8 byte sequences and NUL bytes with U+FFFD (�) in O(N) time
+// so binary tool output (e.g. `head -n 5 <binary>`) never breaks JSON parsing or kills Gauss.
+fn utf8_width_bytes(b0: i64, b1: i64, b2: i64, b3: i64, rem: usize) -> usize {
+    if b0 == 0 { return 0; }
+    if b0 < 128 { return 1; }
+    if b0 >= 194 && b0 <= 223 {
+        if rem >= 2 && b1 >= 128 && b1 < 192 { return 2; }
+        return 0;
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if rem < 3 || b1 < 128 || b1 >= 192 || b2 < 128 || b2 >= 192 { return 0; }
+        if b0 == 224 && b1 < 160 { return 0; }
+        if b0 == 237 && b1 >= 160 { return 0; }
+        return 3;
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if rem < 4 || b1 < 128 || b1 >= 192 || b2 < 128 || b2 >= 192 || b3 < 128 || b3 >= 192 { return 0; }
+        if b0 == 240 && b1 < 144 { return 0; }
+        if b0 == 244 && b1 >= 144 { return 0; }
+        return 4;
+    }
+    0
+}
+
+pub fn sanitize_utf8_lossy(raw: String) -> String {
+    let b = raw.as_bytes();
+    let n = b.len();
+    let mut out = String::new();
+    let mut run: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let b0 = b[i] as i64;
+        if b0 > 0 && b0 < 128 {
+            i = i + 1;
+        } else {
+            let b1 = if i + 1 < n { b[i + 1] as i64 } else { 0 };
+            let b2 = if i + 2 < n { b[i + 2] as i64 } else { 0 };
+            let b3 = if i + 3 < n { b[i + 3] as i64 } else { 0 };
+            let w = utf8_width_bytes(b0, b1, b2, b3, n - i);
+            if w > 0 {
+                i = i + w;
+            } else {
+                if i > run { out.push_str(raw.slice(run, i)); }
+                out.push_str("�");
+                i = i + 1;
+                run = i;
+            }
+        }
+    }
+    if run == 0 { return raw; }
+    if n > run { out.push_str(raw.slice(run, n)); }
+    out
+}
+
 fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize) {
-    let raw = format!("{}{}",j::text(out,"stdout"),j::text(out,"stderr"));
+    let raw = sanitize_utf8_lossy(format!("{}{}",j::text(out,"stdout"),j::text(out,"stderr")));
     let mut body = String::new();
     if raw.len() > 16384 {
         body.push_str(store::preview(raw.clone(),16000));
@@ -460,10 +514,14 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
     if count >= 1 {
         let limit = core::parallel(j::int(cfg,"max-parallel"),count);
         let batch = run_jobs(cfg,&jobs,limit);
-        let parsed = std::json::parse(batch);
-        if parsed.is_err() { agent::fail("invalid batch response (non-UTF8 tool output?)"); }
-        results = parsed.unwrap();
-        if results.len() != jobs.len() { agent::fail("missing process results"); }
+        let mut parsed = std::json::parse(batch.clone());
+        if parsed.is_err() {
+            parsed = std::json::parse(sanitize_utf8_lossy(batch));
+        }
+        if parsed.is_ok() {
+            let arr: Json = parsed.unwrap();
+            if arr.is_array() { results = arr; }
+        }
     }
     let mut n: usize = 0;
     i = 0;
@@ -476,8 +534,13 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         j::put(&result,"name",name.clone());
         result.set("is_error",j::flag(false));
         if name == "bash" && command(&args) != "" {
-            let out = j::item(&results,n);
-            bash_result(&result,&out,j::text(cfg,"session"),turn,i);
+            if n < results.len() {
+                let out = j::item(&results,n);
+                bash_result(&result,&out,j::text(cfg,"session"),turn,i);
+            } else {
+                j::put(&result,"content","bash: process batch failed to return output\n[exit 1]");
+                result.set("is_error",j::flag(true));
+            }
             n = n + 1;
         } else if name == "todo" { todo(root,&args,&result); }
         else if name == "usap_subagents" { usap::dispatch(cfg,&args,&result); }
@@ -554,4 +617,23 @@ fn lifecycle() {
     todo(&root,&bulk_done,&result);
     let t3 = j::field(&root,"todos");
     assert_eq!(open_count(&t3),0);
+}
+
+#[test]
+fn binary_non_utf8_bash_output_never_crashes() {
+    assert_eq!(sanitize_utf8_lossy("hello 🚀 日本語"), "hello 🚀 日本語");
+    let cfg = j::obj();
+    j::put(&cfg, "cwd", "/tmp");
+    cfg.set("max-parallel", j::num(1));
+    let root = j::parse_json("{\"todos\":[]}");
+    let calls = j::parse_json("[{\"id\":\"c1\",\"name\":\"bash\",\"input\":{\"command\":\"printf '\\\\317\\\\372\\\\355\\\\376\\\\000ok-after-bin\\\\n'\"}}]");
+    let msgs = j::arr();
+    execute(&root, &calls, &msgs, &cfg, 1);
+    assert_eq!(msgs.len(), 1);
+    let m = j::item(&msgs, 0);
+    let txt = j::text(&m, "content");
+    assert!(!j::truth(&m, "is_error"));
+    assert!(txt.contains("ok-after-bin"));
+    assert!(txt.contains("�"));
+    assert!(txt.contains("[exit 0]"));
 }
