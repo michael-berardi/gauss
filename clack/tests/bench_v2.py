@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_BIN = '/path/to/gauss/clack/build/gauss'
+DEFAULT_BIN = str(Path(__file__).resolve().parent.parent / '.clack-out' / 'gauss')
 DEFAULT_NODE_BIN = str(REPO / 'bin' / 'gauss')
 SECRET_ENV = ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR')
 ANSWER = 'bench-done'

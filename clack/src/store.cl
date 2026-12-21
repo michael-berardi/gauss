@@ -212,6 +212,18 @@ pub fn preview(s: String, limit: usize) -> String {
     s.slice(0,end)
 }
 
+pub fn tail_preview(s: String, limit: usize) -> String {
+    if s.len() <= limit { return s; }
+    let bytes = s.as_bytes();
+    let mut start = s.len() - limit;
+    while start < s.len() {
+        let b = bytes[start] as i64;
+        if b < 128 || b >= 192 { break; }
+        start = start + 1;
+    }
+    s.slice(start, s.len())
+}
+
 pub fn prune(msgs: &Json) -> Json {
     let kept = j::arr();
     let mut i: usize = 0;
@@ -279,6 +291,8 @@ pub fn inspect(op: String, path: String) {
 #[test]
 fn utf8_boundaries() {
     assert_eq!(preview("a😂b",3),"a");
+    assert_eq!(tail_preview("a😂b",3),"b");
+    assert_eq!(tail_preview("a😂b",5),"😂b");
     assert_eq!(char_count("a😂b"),3);
 }
 

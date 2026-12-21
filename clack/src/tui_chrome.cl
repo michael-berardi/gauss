@@ -337,6 +337,13 @@ fn is_error_like_line(s: String) -> bool {
         || low.contains("failed") || low.contains("not permitted") || low.contains("permission denied")
         || low.contains("fatal:") || low.contains("no such file") || low.contains("command not found")
         || low.contains("panic") || low.contains("cannot ") || low.contains("unable to ")
+        || low.contains("timeout") || low.contains("timed out") || low.contains("unrecognized arguments")
+        || low.contains("doesn't exist") || low.contains("not found")
+}
+
+fn is_snippet_noise_line(t: String) -> bool {
+    t == "" || t.starts_with("[exit ") || t.starts_with("[truncated") || t.starts_with("[... ")
+        || t.starts_with("cargo:rerun-if-changed=") || t.starts_with("cargo:rerun-if-env-changed=")
 }
 
 pub fn first_error_snippet(content: String, max_cols: i64) -> String {
@@ -346,7 +353,7 @@ pub fn first_error_snippet(content: String, max_cols: i64) -> String {
     let mut i: usize = 0;
     while i < lines.len() {
         let t = clean_single(lines[i].clone());
-        if t != "" && !t.starts_with("[exit ") && !t.starts_with("[truncated") {
+        if !is_snippet_noise_line(t.clone()) {
             if first == "" { first = t.clone(); }
             if is_error_like_line(t.clone()) {
                 return tui::truncate(t, lim);
@@ -399,9 +406,66 @@ pub fn render_tool_burst(cfg: &Json, name: String, summary: String, ok: bool, el
     render_tool_burst_detail(cfg,name,summary,ok,elapsed_ms,"");
 }
 
+fn is_grep_no_match_call(c: &Json) -> bool {
+    if j::truth(c, "ok") { return false; }
+    if clean_single(j::text(c, "name")) != "bash" { return false; }
+    if clean_single(j::text(c, "err")) != "" { return false; }
+    let sm = clean_single(j::text(c, "summary")).to_lower();
+    sm.starts_with("grep ") || sm.starts_with("rg ") || sm.starts_with("egrep ") || sm.starts_with("fgrep ")
+}
+
+fn strip_more_lines_suffix(s: String) -> String {
+    let at = s.find(" (+");
+    if at > 0 && (s.ends_with(" lines)") || s.ends_with(" line)")) {
+        return s.slice(0, at as usize).trim();
+    }
+    s
+}
+
+fn burst_recovery_key(c: &Json) -> String {
+    let nm = clean_single(j::text(c, "name")).to_lower();
+    let sm = strip_more_lines_suffix(clean_single(j::text(c, "summary"))).to_lower();
+    if sm == "" { return nm; }
+    format!("{}:{}", nm, sm)
+}
+
+fn burst_latest_passes(calls: &Json) -> Json {
+    let map = j::obj();
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let c = j::item(calls, i);
+        let done = j::truth(&c, "done");
+        let effective_ok = j::truth(&c, "ok") || is_grep_no_match_call(&c);
+        if done && effective_ok {
+            let key = burst_recovery_key(&c);
+            if key != "" { map.set(key, j::num(i as i64)); }
+        }
+        i = i + 1;
+    }
+    map
+}
+
+fn burst_unrecovered_fail_indices(calls: &Json) -> Json {
+    let passes = burst_latest_passes(calls);
+    let out = j::arr();
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let c = j::item(calls, i);
+        if j::truth(&c, "done") && !j::truth(&c, "ok") && !is_grep_no_match_call(&c) {
+            let key = burst_recovery_key(&c);
+            let recovered = key != "" && passes.has(key.clone()) && j::int(&passes, key) > (i as i64);
+            if !recovered { out.push(j::num(i as i64)); }
+        }
+        i = i + 1;
+    }
+    out
+}
+
 fn burst_counts(calls: &Json) -> Json {
+    let passes = burst_latest_passes(calls);
     let mut total: i64 = 0;
     let mut failed: i64 = 0;
+    let mut recovered: i64 = 0;
     let mut cmds: i64 = 0;
     let mut explored: i64 = 0;
     let mut running: i64 = 0;
@@ -414,7 +478,14 @@ fn burst_counts(calls: &Json) -> Json {
         let nm = clean_single(j::text(&c, "name"));
         let sm = clean_single(j::text(&c, "summary"));
         if !done { running = running + 1; }
-        else if !ok { failed = failed + 1; }
+        else if !ok && !is_grep_no_match_call(&c) {
+            let key = burst_recovery_key(&c);
+            if key != "" && passes.has(key.clone()) && j::int(&passes, key) > (i as i64) {
+                recovered = recovered + 1;
+            } else {
+                failed = failed + 1;
+            }
+        }
         if nm == "bash" && is_explore_summary(sm) { explored = explored + 1; }
         else if nm == "bash" { cmds = cmds + 1; }
         i = i + 1;
@@ -422,6 +493,7 @@ fn burst_counts(calls: &Json) -> Json {
     let out = j::obj();
     out.set("total", j::num(total));
     out.set("failed", j::num(failed));
+    out.set("recovered", j::num(recovered));
     out.set("cmds", j::num(cmds));
     out.set("explored", j::num(explored));
     out.set("running", j::num(running));
@@ -431,10 +503,12 @@ fn burst_counts(calls: &Json) -> Json {
 fn burst_summary_parts(c: &Json) -> String {
     let total = j::int(c, "total");
     let failed = j::int(c, "failed");
+    let recovered = j::int(c, "recovered");
     let cmds = j::int(c, "cmds");
     let explored = j::int(c, "explored");
     let mut s = if total == 1 { String::from("1 step") } else { format!("{} steps", total) };
     if failed > 0 { s.push_str(format!(" · {} failed", failed)); }
+    else if recovered > 0 { s.push_str(format!(" · {} recovered", recovered)); }
     if cmds > 0 { s.push_str(format!(" · {} {}", cmds, if cmds == 1 { "command" } else { "commands" })); }
     if explored > 0 { s.push_str(format!(" · {} explored", explored)); }
     s
@@ -451,8 +525,23 @@ fn burst_call_label(c: &Json) -> String {
 fn burst_fail_tree_row(c: &Json, w: i64, color: bool) -> String {
     let lbl = burst_call_label(c);
     let err = clean_single(j::text(c, "err"));
-    let detail = if err != "" { format!("{}: {}", lbl, err) } else { format!("{} failed", lbl) };
-    let fit = tui::truncate(detail, if w > 10 { w - 8 } else { 6 });
+    let avail = if w > 10 { w - 8 } else { 6 };
+    let detail = if err != "" {
+        let full = format!("{}: {}", lbl, err);
+        if tui::width_of(full.clone()) <= avail {
+            full
+        } else {
+            // Preserve the actual error reason on narrow panes instead of letting a long command swallow it.
+            let half = (avail * 45) / 100;
+            let cmd_budget = if half < 10 { 10 } else { half };
+            let lbl_w = tui::width_of(lbl.clone());
+            let cap = if lbl_w < cmd_budget { lbl_w } else { cmd_budget };
+            format!("{}: {}", tui::truncate(lbl, cap), err)
+        }
+    } else {
+        format!("{} failed", lbl)
+    };
+    let fit = tui::truncate(detail, avail);
     format!("   {} {} {}", p_style("└", "dim", false, color), p_style("!", "error", true, color), p_style(fit, "muted", false, color))
 }
 
@@ -517,15 +606,20 @@ pub fn burst_entry_rows(calls: &Json, expanded: bool, width: i64, color: bool) -
             i = i + 1;
         }
     } else if failed > 0 {
-        let mut shown: i64 = 0;
-        let mut i: usize = 0;
-        while i < calls.len() && shown < 3 {
-            let c = j::item(calls, i);
-            if !j::truth(&c, "ok") {
-                out.push_str(format!("\n{}", burst_fail_tree_row(&c, w, color)));
-                shown = shown + 1;
-            }
-            i = i + 1;
+        let fails = burst_unrecovered_fail_indices(calls);
+        let n_fails = fails.len();
+        let start_f = if n_fails > 3 { n_fails - 3 } else { 0 };
+        let mut fi = start_f;
+        while fi < n_fails {
+            let idx = j::item(&fails, fi).as_i64() as usize;
+            let c = j::item(calls, idx);
+            out.push_str(format!("\n{}", burst_fail_tree_row(&c, w, color)));
+            fi = fi + 1;
+        }
+        if start_f > 0 {
+            let hint = if mouse_enabled() && w >= 48 { " (click or Ctrl+O to expand)" } else { " (Ctrl+O to expand)" };
+            let more_txt = tui::truncate(format!("… +{} more failed{}", start_f, hint), if w > 8 { w - 6 } else { 6 });
+            out.push_str(format!("\n   {} {}", p_style("└", "dim", false, color), p_style(more_txt, "dim", false, color)));
         }
     }
     format!("{}\n", out)
@@ -1748,32 +1842,42 @@ fn active_tool_rows(cfg: &Json, cols: i64, height: i64, color: bool) -> Vec<Stri
         p_style(" ·", "dim", false, color),
         p_style(sum_fit, "muted", false, color)
     ));
-    let mut r_shown: i64 = 0;
-    let mut f_shown: i64 = 0;
+    let running_idxs = j::arr();
     let mut i: usize = 0;
     while i < calls.len() {
         let item = j::item(&calls, i);
-        if !j::truth(&item, "done") && r_shown < 2 {
-            let started = j::int(&item, "started");
-            let dur = if started > 0 && now_ms >= started {
-                format!(" {}", fmt_elapsed_short(now_ms - started))
-            } else { String::new() };
-            let r_room = w - 16 - tui::width_of(dur.clone());
-            let fit = tui::truncate(burst_call_label(&item), if r_room > 4 { r_room } else { 4 });
-            out.push(format!(
-                "   {} {} {}{}{}",
-                p_style("└", "dim", false, color),
-                p_style("◆", "accent", true, color),
-                p_style("Running ", "text", false, color),
-                p_style(fit, "muted", false, color),
-                p_style(dur, "dim", false, color)
-            ));
-            r_shown = r_shown + 1;
-        } else if j::truth(&item, "done") && !j::truth(&item, "ok") && f_shown < 2 {
-            out.push(burst_fail_tree_row(&item, w, color));
-            f_shown = f_shown + 1;
-        }
+        if !j::truth(&item, "done") { running_idxs.push(j::num(i as i64)); }
         i = i + 1;
+    }
+    let r_start = if running_idxs.len() > 2 { running_idxs.len() - 2 } else { 0 };
+    let mut ri = r_start;
+    while ri < running_idxs.len() {
+        let idx = j::item(&running_idxs, ri).as_i64() as usize;
+        let item = j::item(&calls, idx);
+        let started = j::int(&item, "started");
+        let dur = if started > 0 && now_ms >= started {
+            format!(" {}", fmt_elapsed_short(now_ms - started))
+        } else { String::new() };
+        let r_room = w - 16 - tui::width_of(dur.clone());
+        let fit = tui::truncate(burst_call_label(&item), if r_room > 4 { r_room } else { 4 });
+        out.push(format!(
+            "   {} {} {}{}{}",
+            p_style("└", "dim", false, color),
+            p_style("◆", "accent", true, color),
+            p_style("Running ", "text", false, color),
+            p_style(fit, "muted", false, color),
+            p_style(dur, "dim", false, color)
+        ));
+        ri = ri + 1;
+    }
+    let fails = burst_unrecovered_fail_indices(&calls);
+    let f_start = if fails.len() > 2 { fails.len() - 2 } else { 0 };
+    let mut fi = f_start;
+    while fi < fails.len() {
+        let idx = j::item(&fails, fi).as_i64() as usize;
+        let item = j::item(&calls, idx);
+        out.push(burst_fail_tree_row(&item, w, color));
+        fi = fi + 1;
     }
     out
 }
@@ -3231,4 +3335,24 @@ fn chrome_mouse_click_and_focus_controls() {
     assert_eq!(process_input_controls(&cfg, &st, "[A"), "\x1b[A");
     assert!(!j::truth(&cfg, "unfocused"));
     assert_eq!(first_error_snippet("=== HEADER ===\nline 2\nTraceback (most recent call last):\nSyntaxError: bad", 80), "Traceback (most recent call last):");
+    assert_eq!(first_error_snippet("cargo:rerun-if-changed=../src/errors.js\nwarning: unused\nprocess timeout exceeded\n[exit -1]", 80), "process timeout exceeded");
+
+    // Recovered failures show as recovered (not failed) once a later matching call passes
+    let rec_calls = j::parse_json("[{\"name\":\"bash\",\"summary\":\"python3 -c (+18 lines)\",\"done\":true,\"ok\":false,\"ms\":10,\"err\":\"SyntaxError: bad\"},{\"name\":\"bash\",\"summary\":\"python3 -c (+20 lines)\",\"done\":true,\"ok\":true,\"ms\":15,\"err\":\"\"}]");
+    let rec_rows = burst_entry_rows(&rec_calls, false, 100, false);
+    assert!(rec_rows.contains("✓ 2 steps · 1 recovered · 2 commands"));
+    assert!(!rec_rows.contains("SyntaxError"));
+
+    // >3 unrecovered failures show the LATEST 3 plus "+N more failed"
+    let many_fails = j::parse_json("[{\"name\":\"bash\",\"summary\":\"cmd1\",\"done\":true,\"ok\":false,\"ms\":5,\"err\":\"err1\"},{\"name\":\"bash\",\"summary\":\"cmd2\",\"done\":true,\"ok\":false,\"ms\":5,\"err\":\"err2\"},{\"name\":\"bash\",\"summary\":\"cmd3\",\"done\":true,\"ok\":false,\"ms\":5,\"err\":\"err3\"},{\"name\":\"bash\",\"summary\":\"cmd4\",\"done\":true,\"ok\":false,\"ms\":5,\"err\":\"err4\"},{\"name\":\"bash\",\"summary\":\"cmd5\",\"done\":true,\"ok\":false,\"ms\":5,\"err\":\"err5\"}]");
+    let mf_rows = burst_entry_rows(&many_fails, false, 100, false);
+    assert!(mf_rows.contains("5 steps · 5 failed"));
+    assert!(!mf_rows.contains("err1") && !mf_rows.contains("err2"));
+    assert!(mf_rows.contains("err3") && mf_rows.contains("err4") && mf_rows.contains("err5"));
+    assert!(mf_rows.contains("+2 more failed"));
+
+    // Narrow pane preserves the error reason instead of letting a long command swallow it
+    let long_fail = j::parse_json("{\"name\":\"bash\",\"summary\":\"very-long-command-name-with-many-arguments-and-flags-that-would-fill-the-pane\",\"done\":true,\"ok\":false,\"ms\":5,\"err\":\"SyntaxError: bad\"}");
+    let narrow_row = burst_fail_tree_row(&long_fail, 50, false);
+    assert!(narrow_row.contains("SyntaxError: bad"));
 }

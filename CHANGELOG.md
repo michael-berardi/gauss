@@ -2,6 +2,23 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.17] - 2026-12-21
+
+### Fixed
+- **Detach `bash` tool stdin from parent TTY (`clack/src/tools.cl`)**: `command()` now redirects `</dev/null` on `/bin/bash --noprofile --norc -c`, preventing child processes from inheriting Gauss's live raw-mode terminal (`isatty(0)` is now always `false`, fixing `clack test` panics in `prompt_line_without_terminal_reads_plain_lines` and preventing child commands from hanging on or stealing TUI keystrokes while preserving heredoc stdin).
+- **Smart 60/40 head+tail truncation & actionable timeout diagnostics (`clack/src/store.cl`, `clack/src/tools.cl`, `clack/src/request.cl`)**: outputs over 16 KiB now preserve both head (9.6 KiB) and UTF-8-safe tail (6.4 KiB) around an omission marker with the saved `out/` path so compiler errors and tracebacks at the end are immediately visible; timed-out commands report their timeout ceiling and detach hint; `timeout_s` is exposed in the `bash` tool schema alongside `timeout_ms`.
+- **TUI failure burst parity & cleaner command summaries (`clack/src/tui_chrome.cl`, `clack/src/tui.cl`)**: retried commands whose later call succeeds are counted as `recovered` instead of lingering as `failed`; `grep`/`rg` no-match exits are treated as non-errors; collapsed and live bursts show the **most recent** unrecovered failures (with `… +N more failed` when >3 fail) and cap long command labels on narrow panes so the error reason stays visible; `first_error_snippet` recognizes timeouts/missing-path errors and skips `cargo:rerun-if-changed=` lines; `summarize_shell_cmd` strips dangling unclosed quotes on multi-line `-c` invocations (e.g. `python3 -c (+18 lines)`).
+
+## [2.1.16] - 2026-12-21
+
+### Fixed
+- Rebuilt macOS release binaries with `MACOSX_DEPLOYMENT_TARGET=14.0` and Developer ID signing (`Clack 0.5.1`), restoring complete JS SDK tree in release archives.
+
+## [2.1.15] - 2026-12-21
+
+### Changed
+- Rebuilt native Gauss binary on Clack v0.5.1.
+
 ## [2.1.14] - 2026-12-21
 
 ### Fixed

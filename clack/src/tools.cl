@@ -364,8 +364,10 @@ fn command(args: &Json) -> String {
     let mut cmd = j::text(args,"command");
     if cmd == "" { cmd = j::text(args,"cmd"); }
     if cmd.trim() == "" { return ""; }
-    // run_batch invokes /bin/sh. Pass the command as ONE quoted Bash argument.
-    format!("exec /bin/bash --noprofile --norc -c '{}'",cmd.replace("'","'\\''"))
+    // run_batch invokes /bin/sh without redirecting stdin; detach from any parent TTY via </dev/null
+    // so child commands never see isatty(0)==true or steal raw-mode TUI keystrokes, while heredocs
+    // inside -c still override fd 0 for their target command.
+    format!("exec /bin/bash --noprofile --norc -c '{}' </dev/null",cmd.replace("'","'\\''"))
 }
 
 // Replace invalid UTF-8 byte sequences and NUL bytes with U+FFFD (�) in O(N) time
@@ -422,21 +424,33 @@ pub fn sanitize_utf8_lossy(raw: String) -> String {
     out
 }
 
-fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize) {
+fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize, timeout_ms: i64) {
     let raw = sanitize_utf8_lossy(format!("{}{}",j::text(out,"stdout"),j::text(out,"stderr")));
     let mut body = String::new();
     if raw.len() > 16384 {
-        body.push_str(store::preview(raw.clone(),16000));
+        // Smart 60/40 head+tail truncation so compiler errors, tracebacks, and test summaries at the
+        // tail remain immediately visible to both the model and TUI error snippets.
+        let head = store::preview(raw.clone(),9600);
+        let tail = store::tail_preview(raw.clone(),6400);
+        let kept = head.len() + tail.len();
+        let omitted: i64 = if raw.len() > kept { (raw.len() - kept) as i64 } else { 0 };
+        body.push_str(head);
         let dir = std::path::join(std::path::parent(path.clone()),"out");
         let file = std::path::join(dir.clone(),format!("t{}_c{}.txt",turn,index));
-        if path != "" && std::fs::create_dir_all(dir).is_ok() && std::fs::write_atomic(file.clone(),raw).is_ok() {
-            body.push_str(format!("\n[truncated; full output saved to {}]",file));
+        if path != "" && std::fs::create_dir_all(dir).is_ok() && std::fs::write_atomic(file.clone(),raw.clone()).is_ok() {
+            body.push_str(format!("\n[... {} bytes omitted; full output saved to {}]\n",omitted,file));
             j::put(result,"out_path",file);
-        } else { body.push_str("\n[truncated; full output not saved]"); }
-    } else { body.push_str(raw); }
+        } else { body.push_str(format!("\n[... {} bytes omitted; full output not saved]\n",omitted)); }
+        body.push_str(tail);
+    } else { body.push_str(raw.clone()); }
+    let ok = j::truth(out,"ok");
     let code = j::int(out,"exit_code");
+    if !ok && code == -1 && raw.contains("process timeout exceeded") {
+        let secs: i64 = if timeout_ms > 0 { (timeout_ms + 999) / 1000 } else { 120 };
+        body.push_str(format!("\n[timeout {}s · killed; raise timeout_s (max 170s) or run long jobs detached (`nohup CMD </dev/null > LOG 2>&1 & echo $!`) and poll LOG/PID]",secs));
+    }
     body.push_str(format!("\n[exit {}]",code));
-    result.set("is_error",j::flag(!j::truth(out,"ok")));
+    result.set("is_error",j::flag(!ok));
     j::put(result,"content",body);
 }
 
@@ -536,7 +550,8 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         if name == "bash" && command(&args) != "" {
             if n < results.len() {
                 let out = j::item(&results,n);
-                bash_result(&result,&out,j::text(cfg,"session"),turn,i);
+                let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
+                bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t);
             } else {
                 j::put(&result,"content","bash: process batch failed to return output\n[exit 1]");
                 result.set("is_error",j::flag(true));
@@ -617,6 +632,46 @@ fn lifecycle() {
     todo(&root,&bulk_done,&result);
     let t3 = j::field(&root,"todos");
     assert_eq!(open_count(&t3),0);
+}
+
+#[test]
+fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
+    let args = j::parse_json("{\"command\":\"test ! -t 0 && echo NOT_TTY\"}");
+    let wrapped = command(&args);
+    assert!(wrapped.ends_with(" </dev/null"));
+
+    let mut big = String::from("HEAD_START\n");
+    let mut k: i64 = 0;
+    while k < 400 {
+        big.push_str("cargo:rerun-if-changed=../resources/some/file/path/index.txt\n");
+        k = k + 1;
+    }
+    big.push_str("error: could not compile crate due to 2 previous errors\nTAIL_END\n");
+    let out = j::obj();
+    j::put(&out, "stdout", big);
+    j::put(&out, "stderr", "");
+    out.set("exit_code", j::num(101));
+    out.set("ok", j::flag(false));
+    let res = j::obj();
+    bash_result(&res, &out, "", 1, 0, 120000);
+    let content = j::text(&res, "content");
+    assert!(content.contains("HEAD_START"));
+    assert!(content.contains("bytes omitted"));
+    assert!(content.contains("error: could not compile crate"));
+    assert!(content.contains("TAIL_END"));
+    assert!(content.contains("[exit 101]"));
+
+    let tout = j::obj();
+    j::put(&tout, "stdout", "partial line");
+    j::put(&tout, "stderr", "\nprocess timeout exceeded");
+    tout.set("exit_code", j::num(-1));
+    tout.set("ok", j::flag(false));
+    let tres = j::obj();
+    bash_result(&tres, &tout, "", 2, 0, 120000);
+    let tc = j::text(&tres, "content");
+    assert!(tc.contains("process timeout exceeded"));
+    assert!(tc.contains("[timeout 120s · killed;"));
+    assert!(tc.contains("nohup CMD </dev/null"));
 }
 
 #[test]

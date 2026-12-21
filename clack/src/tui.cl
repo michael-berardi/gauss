@@ -1145,9 +1145,24 @@ pub fn summarize_shell_cmd(cmd: String, max_len: i64) -> String {
         return truncate(target,max_len);
     }
     if extra > 0 {
+        let mut head_line = line.trim();
+        let mut sq: i64 = 0;
+        let mut dq: i64 = 0;
+        let hb = head_line.as_bytes();
+        let mut hi: usize = 0;
+        while hi < hb.len() {
+            if hb[hi] == 39 { sq = sq + 1; }
+            else if hb[hi] == 34 { dq = dq + 1; }
+            hi = hi + 1;
+        }
+        if head_line.ends_with("'") && (sq % 2) == 1 && head_line.len() > 1 {
+            head_line = head_line.slice(0, head_line.len() - 1).trim();
+        } else if head_line.ends_with("\"") && (dq % 2) == 1 && head_line.len() > 1 {
+            head_line = head_line.slice(0, head_line.len() - 1).trim();
+        }
         let more = format!(" (+{} {})",extra,if extra == 1 { "line" } else { "lines" });
         let room = max_len - width_of(more.clone());
-        if room >= 8 { return format!("{}{}",truncate(line,room),more); }
+        if room >= 8 { return format!("{}{}",truncate(head_line,room),more); }
     }
     truncate(line,max_len)
 }
@@ -2195,6 +2210,8 @@ fn shell_summaries() {
     assert_eq!(summarize_shell_cmd("", 40), "");
     assert_eq!(summarize_shell_cmd("ls", 0), "");
     assert_eq!(summarize_shell_cmd("printf '\x1b[31m'", 40), "printf ''");
+    assert_eq!(summarize_shell_cmd("python3 -c '\nimport sys\nprint(1)\n'", 40), "python3 -c (+3 lines)");
+    assert_eq!(summarize_shell_cmd("bash -c \"\necho hi\n\"", 40), "bash -c (+2 lines)");
 }
 
 #[test]
