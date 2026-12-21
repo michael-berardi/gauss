@@ -285,6 +285,16 @@ pub fn markdown_themed_line(line: String, width: i64, in_fence: bool, color: boo
     tui::markdown_line_styled(line, width, in_fence, color, &pal)
 }
 
+pub fn markdown_themed_table(rows: &Json, width: i64, color: bool) -> String {
+    let pal = theme_palette();
+    tui::render_table_styled(rows, width, color, &pal)
+}
+
+pub fn markdown_themed_doc(text: String, width: i64, color: bool) -> String {
+    let pal = theme_palette();
+    tui::markdown_doc_styled(text, width, color, &pal)
+}
+
 // ---- 5. Tool burst row & live step tree (Node Gauss / Steak Pi parity) ----
 
 fn is_explore_summary(sum: String) -> bool {
@@ -1075,19 +1085,7 @@ fn entry_rows(entry: &Json, cols: i64, color: bool) -> String {
         }
         return row;
     }
-    let mut out = String::new();
-    let mut fence = false;
-    let lines = text.lines();
-    let mut i: usize = 0;
-    while i < lines.len() {
-        let line = lines[i].clone();
-        let row = markdown_themed_line(line.clone(),cols,fence,color);
-        out.push_str(row);
-        out.push_str("\n");
-        if tui::is_fence_line(line) { fence = !fence; }
-        i = i + 1;
-    }
-    out
+    markdown_themed_doc(text, cols, color)
 }
 
 fn terminal_height() -> i64 {
@@ -1252,6 +1250,36 @@ fn finish_burst_if_idle(cfg: &Json) {
     finish_burst(cfg);
 }
 
+fn flush_stream_table(cfg: &Json, cols: i64, color: bool, fence: bool) {
+    if !cfg.get("stream_table").is_array() { return; }
+    let tbl = j::field(cfg, "stream_table");
+    if tbl.len() == 0 { return; }
+    if tui::is_valid_table(&tbl) {
+        let rendered = markdown_themed_table(&tbl, cols, color);
+        let rlines = rendered.split("\n");
+        let mut ri: usize = 0;
+        while ri < rlines.len() {
+            commit_raw_row(cfg, rlines[ri].clone());
+            ri = ri + 1;
+        }
+        let mut ti: usize = 0;
+        while ti < tbl.len() {
+            append_stream_log_line(cfg, j::item(&tbl, ti).as_str());
+            ti = ti + 1;
+        }
+    } else {
+        let mut ti: usize = 0;
+        while ti < tbl.len() {
+            let raw_line = j::item(&tbl, ti).as_str();
+            let rendered = markdown_themed_line(raw_line.clone(), cols, fence, color);
+            commit_raw_row(cfg, rendered);
+            append_stream_log_line(cfg, raw_line);
+            ti = ti + 1;
+        }
+    }
+    cfg.set("stream_table", j::arr());
+}
+
 fn drain_stream_lines(cfg: &Json, raw: String) -> String {
     let mut pending = raw;
     let cols = tui::term_width();
@@ -1263,10 +1291,34 @@ fn drain_stream_lines(cfg: &Json, raw: String) -> String {
         let idx = nl as usize;
         let line = pending.slice(0, idx);
         pending = pending.slice(idx + 1, pending.len());
-        let rendered = markdown_themed_line(line.clone(), cols, fence, color);
-        if tui::is_fence_line(line.clone()) { fence = !fence; }
-        commit_raw_row(cfg, rendered);
-        append_stream_log_line(cfg, line);
+
+        let tbl = if cfg.get("stream_table").is_array() { j::field(cfg, "stream_table") } else { j::arr() };
+        if !fence && tui::is_table_candidate(line.clone()) {
+            if tbl.len() == 0 {
+                let next_tbl = j::arr();
+                next_tbl.push(j::strval(line));
+                cfg.set("stream_table", next_tbl);
+            } else if tbl.len() == 1 {
+                if tui::parse_table_aligns(line.clone()).len() >= 2 {
+                    tbl.push(j::strval(line));
+                    cfg.set("stream_table", tbl);
+                } else {
+                    flush_stream_table(cfg, cols, color, fence);
+                    let next_tbl = j::arr();
+                    next_tbl.push(j::strval(line));
+                    cfg.set("stream_table", next_tbl);
+                }
+            } else {
+                tbl.push(j::strval(line));
+                cfg.set("stream_table", tbl);
+            }
+        } else {
+            if tbl.len() > 0 { flush_stream_table(cfg, cols, color, fence); }
+            let rendered = markdown_themed_line(line.clone(), cols, fence, color);
+            if tui::is_fence_line(line.clone()) { fence = !fence; }
+            commit_raw_row(cfg, rendered);
+            append_stream_log_line(cfg, line);
+        }
     }
     cfg.set("stream_fence", j::flag(fence));
     pending
@@ -1289,6 +1341,7 @@ pub fn clear_live_stream(cfg: &Json) {
     j::put(cfg,"live_stream","");
     cfg.set("stream_fence",j::flag(false));
     cfg.set("stream_log_idx",j::num(-1));
+    cfg.set("stream_table",j::arr());
 }
 
 pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
@@ -1400,10 +1453,20 @@ fn flush_stream_partial(cfg: &Json, add_gap: bool) {
     let color = tui::use_color();
     let fence = j::truth(cfg,"stream_fence");
     if pending != "" {
-        let rendered = markdown_themed_line(pending.clone(), cols, fence, color);
-        commit_raw_row(cfg, rendered);
-        append_stream_log_line(cfg, pending);
+        let tbl = if cfg.get("stream_table").is_array() { j::field(cfg, "stream_table") } else { j::arr() };
+        if !fence && ((tbl.len() >= 2 && tui::is_table_candidate(pending.clone())) || (tbl.len() == 1 && tui::parse_table_aligns(pending.clone()).len() >= 2)) {
+            tbl.push(j::strval(pending));
+            cfg.set("stream_table", tbl);
+            flush_stream_table(cfg, cols, color, fence);
+        } else {
+            flush_stream_table(cfg, cols, color, fence);
+            let rendered = markdown_themed_line(pending.clone(), cols, fence, color);
+            commit_raw_row(cfg, rendered);
+            append_stream_log_line(cfg, pending);
+        }
         j::put(cfg,"live_stream","");
+    } else {
+        flush_stream_table(cfg, cols, color, fence);
     }
     if add_gap && j::int(cfg,"stream_log_idx") >= 0 {
         commit_raw_row(cfg, String::new());
@@ -1454,6 +1517,21 @@ pub fn set_context(cfg: &Json, tokens: i64) {
 
 fn live_stream_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if cfg.get("stream_table").is_array() {
+        let tbl = j::field(cfg, "stream_table");
+        if tui::is_valid_table(&tbl) {
+            let rendered = markdown_themed_table(&tbl, cols, color);
+            let lines = rendered.split("\n");
+            let mut start: usize = 0;
+            if lines.len() > 8 { start = lines.len() - 8; }
+            let mut ti = start;
+            while ti < lines.len() {
+                out.push(lines[ti].clone());
+                ti = ti + 1;
+            }
+            return out;
+        }
+    }
     let raw = j::text(cfg,"live_stream");
     if raw == "" { return out; }
     let rendered = markdown_themed_line(raw, cols, j::truth(cfg,"stream_fence"), color);

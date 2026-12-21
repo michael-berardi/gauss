@@ -264,6 +264,25 @@ fn style_code_pal(style: i64, base: String, pal: &Json) -> String {
 
 /// Split inline Markdown into styled segments: `code`, **bold**, [text](url).
 /// Unclosed markers stay literal.
+fn push_bold_with_code(segs: &Json, body: String) {
+    let b = body.as_bytes();
+    let n = body.len();
+    let mut plain: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if (b[i] as i64) == 96 && i + 1 < n {
+            let k: i64 = body.slice(i + 1, n).find("`");
+            if k > 0 {
+                if i > plain { segs.push(seg(body.slice(plain, i), 2)); }
+                segs.push(seg(body.slice(i + 1, i + 1 + (k as usize)), 1));
+                i = i + 2 + (k as usize);
+                plain = i;
+            } else { i = i + 1; }
+        } else { i = i + 1; }
+    }
+    if n > plain { segs.push(seg(body.slice(plain, n), 2)); }
+}
+
 fn inline_tokens(text: String) -> Json {
     let segs = jarr();
     let b = text.as_bytes();
@@ -302,7 +321,11 @@ fn inline_tokens(text: String) -> Json {
         }
         if end > 0 {
             if i > plain { segs.push(seg(text.slice(plain,i),0)); }
-            segs.push(seg(body,style));
+            if style == 2 && extra == "" && body.contains("`") {
+                push_bold_with_code(&segs, body);
+            } else {
+                segs.push(seg(body,style));
+            }
             if extra != "" { segs.push(seg(extra,3)); }
             i = end;
             plain = end;
@@ -543,6 +566,479 @@ pub fn markdown_line_styled(line: String, width: i64, in_fence: bool, color: boo
 pub fn render_markdown_line(line: String, width: i64) -> String {
     markdown_line(line,width,false,use_color())
 }
+
+// ---- GFM Markdown tables (rounded borders, proportional column wrapping, ANSI-exact alignment) ----
+
+pub fn table_col_clamp(w: i64) -> i64
+    ensures { result >= 1 && result <= 240 }
+{
+    if w < 1 { 1 } else if w > 240 { 240 } else { w }
+}
+
+/// Strip ANSI SGR escape sequences (`ESC [ ... m`) and measure exact visible column width.
+pub fn visible_width_ansi(s: String) -> i64 {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut plain = String::new();
+    let mut i: usize = 0;
+    let mut start: usize = 0;
+    while i < n {
+        if (b[i] as i64) == 27 && i + 1 < n && (b[i + 1] as i64) == 91 {
+            if i > start { plain.push_str(s.slice(start, i)); }
+            i = i + 2;
+            while i < n && (b[i] as i64) != 109 { i = i + 1; }
+            if i < n { i = i + 1; }
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if n > start { plain.push_str(s.slice(start, n)); }
+    width_of(plain)
+}
+
+/// Split a Markdown pipe-table row into trimmed cells. Handles optional leading/trailing `|`
+/// and escaped `\|` inside cell text.
+pub fn parse_table_cells(line: String) -> Vec<String> {
+    let mut cells: Vec<String> = Vec::new();
+    let clean = sanitize(line).trim();
+    if clean == "" || !clean.contains("|") { return cells; }
+    let b = clean.as_bytes();
+    let n = b.len();
+    let mut start: usize = 0;
+    let mut end: usize = n;
+    if start < end && (b[start] as i64) == 124 { start = start + 1; }
+    // Strip trailing unescaped `|`
+    if end > start && (b[end - 1] as i64) == 124 {
+        let mut bs: usize = 0;
+        let mut p = end - 1;
+        while p > start && (b[p - 1] as i64) == 92 { bs = bs + 1; p = p - 1; }
+        if bs % 2 == 0 { end = end - 1; }
+    }
+    let mut cur = String::new();
+    let mut i = start;
+    while i < end {
+        let ch = b[i] as i64;
+        if ch == 92 && i + 1 < end && (b[i + 1] as i64) == 124 {
+            cur.push_str("|");
+            i = i + 2;
+        } else if ch == 124 {
+            cells.push(cur.trim());
+            cur = String::new();
+            i = i + 1;
+        } else {
+            let mut nxt = i + 1;
+            while nxt < end && ((b[nxt] as i64) & 192) == 128 { nxt = nxt + 1; }
+            cur.push_str(clean.slice(i, nxt));
+            i = nxt;
+        }
+    }
+    cells.push(cur.trim());
+    cells
+}
+
+/// Returns alignment code for one GFM separator cell (`---`, `:---`, `:---:`, `---:`):
+/// 0 = invalid, 1 = left, 2 = center, 3 = right.
+fn table_sep_align(cell: String) -> i64 {
+    let s = cell.trim();
+    let b = s.as_bytes();
+    let n = b.len();
+    if n == 0 { return 0; }
+    let left_c = (b[0] as i64) == 58;
+    let right_c = n > 1 && (b[n - 1] as i64) == 58;
+    let lo: usize = if left_c { 1 } else { 0 };
+    let hi: usize = if right_c { n - 1 } else { n };
+    if hi <= lo { return 0; }
+    let mut i = lo;
+    let mut dashes: i64 = 0;
+    while i < hi {
+        if (b[i] as i64) != 45 { return 0; }
+        dashes = dashes + 1;
+        i = i + 1;
+    }
+    if dashes < 1 { return 0; }
+    if left_c && right_c { return 2; }
+    if right_c { return 3; }
+    1
+}
+
+/// Parse GFM separator row alignments; empty vec if line is not a valid table separator.
+pub fn parse_table_aligns(line: String) -> Vec<i64> {
+    let mut aligns: Vec<i64> = Vec::new();
+    let cells = parse_table_cells(line);
+    if cells.len() < 2 { return aligns; }
+    let mut i: usize = 0;
+    while i < cells.len() {
+        let a = table_sep_align(cells[i].clone());
+        if a == 0 { return Vec::new(); }
+        aligns.push(a);
+        i = i + 1;
+    }
+    aligns
+}
+
+/// True if a line (outside code fences) could belong to a GFM Markdown table.
+pub fn is_table_candidate(line: String) -> bool {
+    let trimmed = sanitize(line).trim();
+    if trimmed == "" || trimmed.starts_with("```") || !trimmed.contains("|") { return false; }
+    if is_rule(trimmed.clone()) { return false; }
+    parse_table_cells(trimmed).len() >= 2
+}
+
+/// True iff `rows` (Json array of raw lines) starts with a header + valid GFM separator row.
+pub fn is_valid_table(rows: &Json) -> bool {
+    if !rows.is_array() || rows.len() < 2 { return false; }
+    let h = parse_table_cells(jitem(rows, 0).as_str());
+    let a = parse_table_aligns(jitem(rows, 1).as_str());
+    h.len() >= 2 && a.len() >= 2
+}
+
+fn inline_plain_width(raw: String) -> i64 {
+    let segs = inline_tokens(raw);
+    let mut w: i64 = 0;
+    let mut i: usize = 0;
+    while i < segs.len() {
+        let sg = jitem(&segs, i);
+        w = w + width_of(jtext(&sg, "t"));
+        i = i + 1;
+    }
+    w
+}
+
+fn reconcile_width_drift(widths: &mut Vec<i64>, locked: &Vec<i64>, mins: &Vec<i64>, used: i64, rem_budget: i64, last_unlocked: usize) {
+    let ncols = widths.len();
+    let mut drift = used - rem_budget;
+    while drift > 0 {
+        let mut widest = last_unlocked;
+        let mut max_w: i64 = 0;
+        let mut i: usize = 0;
+        while i < ncols {
+            let fl = if i < mins.len() { mins[i] } else { 4 };
+            if locked[i] == 0 && widths[i] > fl && widths[i] > max_w { max_w = widths[i]; widest = i; }
+            i = i + 1;
+        }
+        if max_w == 0 {
+            i = 0;
+            while i < ncols {
+                if locked[i] == 0 && widths[i] > max_w { max_w = widths[i]; widest = i; }
+                i = i + 1;
+            }
+        }
+        if max_w <= 4 { break; }
+        widths[widest] = widths[widest] - 1;
+        drift = drift - 1;
+    }
+    if drift < 0 && last_unlocked < ncols {
+        widths[last_unlocked] = table_col_clamp(widths[last_unlocked] + (0 - drift));
+    }
+}
+
+fn allocate_col_widths(nat: &Vec<i64>, mins: &Vec<i64>, avail: i64) -> Vec<i64> {
+    let ncols = nat.len();
+    let mut widths: Vec<i64> = Vec::new();
+    let mut locked: Vec<i64> = Vec::new();
+    let mut sum_nat: i64 = 0;
+    let mut i: usize = 0;
+    while i < ncols {
+        let w0 = if nat[i] < 3 { 3 } else { nat[i] };
+        widths.push(w0);
+        locked.push(0);
+        sum_nat = sum_nat + w0;
+        i = i + 1;
+    }
+    if sum_nat <= avail { return widths; }
+
+    let mut rem_budget = avail;
+    let mut rem_cols = ncols as i64;
+    let mut pass: usize = 0;
+    while pass < ncols && rem_cols > 0 {
+        let share = rem_budget / rem_cols;
+        let mut newly_locked = false;
+        i = 0;
+        while i < ncols {
+            if locked[i] == 0 && widths[i] <= share {
+                locked[i] = 1;
+                rem_budget = rem_budget - widths[i];
+                rem_cols = rem_cols - 1;
+                newly_locked = true;
+            }
+            i = i + 1;
+        }
+        if !newly_locked { break; }
+        pass = pass + 1;
+    }
+
+    if rem_cols > 0 {
+        let mut unlocked_sum: i64 = 0;
+        i = 0;
+        while i < ncols {
+            if locked[i] == 0 { unlocked_sum = unlocked_sum + widths[i]; }
+            i = i + 1;
+        }
+        let mut used: i64 = 0;
+        let mut last_unlocked: usize = 0;
+        i = 0;
+        while i < ncols {
+            if locked[i] == 0 {
+                let mut cw = if unlocked_sum > 0 { (widths[i] * rem_budget) / unlocked_sum } else { rem_budget / rem_cols };
+                let fl = if i < mins.len() { mins[i] } else { 6 };
+                if cw < fl { cw = fl; }
+                widths[i] = table_col_clamp(cw);
+                used = used + widths[i];
+                last_unlocked = i;
+            }
+            i = i + 1;
+        }
+        reconcile_width_drift(&mut widths, &locked, mins, used, rem_budget, last_unlocked);
+    }
+    widths
+}
+
+fn table_border_line(widths: &Vec<i64>, left: String, mid: String, right: String, rule_code: String, color: bool) -> String {
+    let mut s = String::new();
+    s.push_str(left);
+    let mut i: usize = 0;
+    while i < widths.len() {
+        if i > 0 { s.push_str(mid.clone()); }
+        s.push_str(repeat("─", widths[i] + 2));
+        i = i + 1;
+    }
+    s.push_str(right);
+    format!(" {}", paint(s, rule_code, color))
+}
+
+fn pad_aligned_cell(line: String, col_w: i64, align: i64) -> String {
+    let vis = visible_width_ansi(line.clone());
+    let gap = if col_w > vis { col_w - vis } else { 0 };
+    if align == 3 { return format!("{}{}", pad(gap), line); }
+    if align == 2 {
+        let l = gap / 2;
+        return format!("{}{}{}", pad(l), line, pad(gap - l));
+    }
+    format!("{}{}", line, pad(gap))
+}
+
+fn render_table_row_lines(cells: &Vec<String>, widths: &Vec<i64>, aligns: &Vec<i64>, base: String, rule_code: String, color: bool, pal: &Json) -> Vec<String> {
+    let ncols = widths.len();
+    let wrapped_cols = jarr();
+    let mut max_h: usize = 1;
+    let mut c: usize = 0;
+    while c < ncols {
+        let raw = if c < cells.len() { cells[c].clone() } else { String::new() };
+        let cw = widths[c];
+        let rendered = if raw == "" {
+            String::new()
+        } else {
+            wrap_pal(&inline_tokens(raw), cw, "", 0, 0, base.clone(), color, pal)
+        };
+        let parts = rendered.split("
+");
+        let col_arr = jarr();
+        let mut p: usize = 0;
+        while p < parts.len() {
+            col_arr.push(jstr(parts[p].clone()));
+            p = p + 1;
+        }
+        if col_arr.len() > max_h { max_h = col_arr.len(); }
+        wrapped_cols.push(col_arr);
+        c = c + 1;
+    }
+    let vbar = paint("│", rule_code, color);
+    let mut out: Vec<String> = Vec::new();
+    let mut r: usize = 0;
+    while r < max_h {
+        let mut row = format!(" {}", vbar);
+        c = 0;
+        while c < ncols {
+            let col_arr = jitem(&wrapped_cols, c);
+            let piece = if r < col_arr.len() { jitem(&col_arr, r).as_str() } else { String::new() };
+            let al = if c < aligns.len() { aligns[c] } else { 1 };
+            row.push_str(format!(" {} {}", pad_aligned_cell(piece, widths[c], al), vbar));
+            c = c + 1;
+        }
+        out.push(row);
+        r = r + 1;
+    }
+    out
+}
+
+fn render_table_stacked(rows: &Json, header: &Vec<String>, ncols: usize, w: i64, c_rule: String, color: bool, pal: &Json) -> String {
+    let mut stacked = String::new();
+    let sep_w = if w > 24 { 20 } else { w - 2 };
+    let mut r: usize = 2;
+    while r < rows.len() {
+        if r > 2 { stacked.push_str(format!("\n {}", paint(repeat("─", sep_w), c_rule.clone(), color))); }
+        let cells = parse_table_cells(jitem(rows, r).as_str());
+        let mut c: usize = 0;
+        while c < ncols {
+            let hk = if c < header.len() { header[c].clone() } else { format!("Col {}", c + 1) };
+            let val = if c < cells.len() { cells[c].clone() } else { String::new() };
+            if val != "" {
+                if stacked != "" { stacked.push_str("\n"); }
+                stacked.push_str(markdown_line_styled(format!("**{}**: {}", hk, val), w, false, color, pal));
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    stacked
+}
+
+fn measure_header_floors(header: &Vec<String>, ncols: usize, avail: i64) -> Vec<i64> {
+    let mut mins: Vec<i64> = Vec::new();
+    let mut sum_m: i64 = 0;
+    let mut c: usize = 0;
+    while c < ncols {
+        let hw = if c < header.len() { inline_plain_width(header[c].clone()) } else { 4 };
+        let fl = if hw < 6 { 6 } else if hw > 12 { 12 } else { hw };
+        mins.push(fl);
+        sum_m = sum_m + fl;
+        c = c + 1;
+    }
+    if sum_m > avail {
+        let mut small: Vec<i64> = Vec::new();
+        c = 0;
+        while c < ncols { small.push(4); c = c + 1; }
+        return small;
+    }
+    mins
+}
+
+fn measure_table_widths(rows: &Json, header: &Vec<String>, ncols: usize) -> Vec<i64> {
+    let mut nat: Vec<i64> = Vec::new();
+    let mut c: usize = 0;
+    while c < ncols {
+        let hw = if c < header.len() { inline_plain_width(header[c].clone()) } else { 3 };
+        nat.push(if hw < 3 { 3 } else { hw });
+        c = c + 1;
+    }
+    let mut r: usize = 2;
+    while r < rows.len() {
+        let cells = parse_table_cells(jitem(rows, r).as_str());
+        c = 0;
+        while c < ncols && c < cells.len() {
+            let cw = inline_plain_width(cells[c].clone());
+            if cw > nat[c] { nat[c] = cw; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    nat
+}
+
+fn append_table_body(lines_out: &mut Vec<String>, rows: &Json, widths: &Vec<i64>, aligns: &Vec<i64>, c_text: String, c_rule: String, color: bool, pal: &Json) {
+    let body_groups = jarr();
+    let mut any_multiline = false;
+    let mut r: usize = 2;
+    while r < rows.len() {
+        let cells = parse_table_cells(jitem(rows, r).as_str());
+        let b_rows = render_table_row_lines(&cells, widths, aligns, c_text.clone(), c_rule.clone(), color, pal);
+        if b_rows.len() > 1 { any_multiline = true; }
+        let grp = jarr();
+        let mut k: usize = 0;
+        while k < b_rows.len() { grp.push(jstr(b_rows[k].clone())); k = k + 1; }
+        body_groups.push(grp);
+        r = r + 1;
+    }
+    let mut g: usize = 0;
+    while g < body_groups.len() {
+        if g > 0 && any_multiline {
+            lines_out.push(table_border_line(widths, "├", "┼", "┤", c_rule.clone(), color));
+        }
+        let grp = jitem(&body_groups, g);
+        let mut k: usize = 0;
+        while k < grp.len() { lines_out.push(jitem(&grp, k).as_str()); k = k + 1; }
+        g = g + 1;
+    }
+}
+
+fn join_vec_lines(lines_out: &Vec<String>) -> String {
+    let mut out = String::new();
+    let mut k: usize = 0;
+    while k < lines_out.len() {
+        if k > 0 { out.push_str("\n"); }
+        out.push_str(lines_out[k].clone());
+        k = k + 1;
+    }
+    out
+}
+
+/// Render a validated GFM Markdown table into rounded box-drawn rows, every row <= `width` cols.
+pub fn render_table_styled(rows: &Json, width: i64, color: bool, pal: &Json) -> String {
+    let w = if width < 16 { 16 } else { width };
+    if !is_valid_table(rows) {
+        let mut fallback = String::new();
+        let mut i: usize = 0;
+        while i < rows.len() {
+            if i > 0 { fallback.push_str("\n"); }
+            fallback.push_str(markdown_line_styled(jitem(rows, i).as_str(), w, false, color, pal));
+            i = i + 1;
+        }
+        return fallback;
+    }
+    let header = parse_table_cells(jitem(rows, 0).as_str());
+    let aligns = parse_table_aligns(jitem(rows, 1).as_str());
+    let mut ncols = header.len();
+    if aligns.len() > ncols { ncols = aligns.len(); }
+    if ncols > 16 { ncols = 16; }
+
+    let c_text = jtext(pal, "text");
+    let c_bright = jtext(pal, "bright");
+    let c_rule = jtext(pal, "rule");
+    let h_base = if c_bright != "" { format!("1;{}", c_bright) } else { "1" };
+
+    let overhead = (ncols as i64) * 3 + 2;
+    let avail = w - overhead;
+    if avail < (ncols as i64) * 8 {
+        return render_table_stacked(rows, &header, ncols, w, c_rule, color, pal);
+    }
+
+    let nat = measure_table_widths(rows, &header, ncols);
+    let mins = measure_header_floors(&header, ncols, avail);
+    let widths = allocate_col_widths(&nat, &mins, avail);
+    let mut lines_out: Vec<String> = Vec::new();
+    lines_out.push(table_border_line(&widths, "╭", "┬", "╮", c_rule.clone(), color));
+    let h_rows = render_table_row_lines(&header, &widths, &aligns, h_base, c_rule.clone(), color, pal);
+    let mut k: usize = 0;
+    while k < h_rows.len() { lines_out.push(h_rows[k].clone()); k = k + 1; }
+    lines_out.push(table_border_line(&widths, "├", "┼", "┤", c_rule.clone(), color));
+    append_table_body(&mut lines_out, rows, &widths, &aligns, c_text, c_rule.clone(), color, pal);
+    lines_out.push(table_border_line(&widths, "╰", "┴", "╯", c_rule, color));
+    join_vec_lines(&lines_out)
+}
+
+/// Render a full multi-line Markdown document (code fences, headings, lists, quotes, rules,
+/// and GFM tables with proportional wrapping & rounded borders). Every row fits <= `width`.
+pub fn markdown_doc_styled(text: String, width: i64, color: bool, pal: &Json) -> String {
+    let lines = text.lines();
+    let mut out = String::new();
+    let mut fence = false;
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let line = lines[i].clone();
+        if !fence && i + 1 < lines.len() && is_table_candidate(line.clone()) && parse_table_aligns(lines[i + 1].clone()).len() >= 2 {
+            let tbl = jarr();
+            tbl.push(jstr(line));
+            tbl.push(jstr(lines[i + 1].clone()));
+            i = i + 2;
+            while i < lines.len() && is_table_candidate(lines[i].clone()) {
+                tbl.push(jstr(lines[i].clone()));
+                i = i + 1;
+            }
+            out.push_str(render_table_styled(&tbl, width, color, pal));
+            out.push_str("
+");
+        } else {
+            out.push_str(markdown_line_styled(line.clone(), width, fence, color, pal));
+            out.push_str("
+");
+            if is_fence_line(line) { fence = !fence; }
+            i = i + 1;
+        }
+    }
+    out
+}
+
 
 // ---- shell command summaries ----
 
@@ -1332,4 +1828,49 @@ fn bracketed_paste_preserves_multiline_and_paths() {
     assert_eq!(jtext(&st, "buf"), "'/tmp/Shot 10.36.png' check this");
     editor_feed(&st, &hist, "\r");
     assert_eq!(jint(&st, "done"), 1);
+}
+
+
+#[test]
+fn markdown_tables_render_and_wrap_inside_width() {
+    let pal = jobj();
+    pal.set("text", jstr(""));
+    pal.set("bright", jstr(""));
+    pal.set("muted", jstr(""));
+    pal.set("dim", jstr(""));
+    pal.set("code", jstr(""));
+    pal.set("rule", jstr(""));
+
+    // 1. Compact table keeps tight natural column widths & right-aligns numbers
+    let compact = "| Tool | Ver | Count |\n| :--- | :---: | ---: |\n| **UltraPlan** | `1.0.1` | 42 |\n| Gauss | `2.1.8` | 7 |";
+    let r1 = markdown_doc_styled(compact, 80, false, &pal);
+    assert!(r1.contains("╭───────────┬───────┬───────╮"));
+    assert!(r1.contains("│ UltraPlan │ 1.0.1 │    42 │"));
+    assert!(r1.contains("╰───────────┴───────┴───────╯"));
+
+    // 2. Wide 5-column release table wraps cleanly inside 100 columns with razor-straight borders
+    let wide = "| Project | Version | Installed Binary | Verification | GitHub Release |\n| :--- | :--- | :--- | :--- | :--- |\n| **UltraPlan (`ut-todo`)** | `v1.0.1` | `~/.local/bin/ut-todo` (Developer ID signed) | `clack verify --strict` (22 proved / 0 unproved), 157/157 Vitest | https://github.com/michael-berardi/ultraplan/releases/tag/v1.0.1 |\n| **Gauss** | `v2.1.8` | `~/.local/bin/gauss` (Developer ID signed) | GPT-6.3 Astra VERDICT: PASS, 260 proved / 0 unproved | https://github.com/michael-berardi/gauss/releases/tag/v2.1.8 |";
+    let r2 = markdown_doc_styled(wide, 100, true, &pal);
+    let rows = r2.lines();
+    assert!(rows.len() >= 8);
+    let mut i: usize = 0;
+    while i < rows.len() {
+        let row = rows[i].clone();
+        if row != "" {
+            assert!(visible_width_ansi(row) <= 100);
+        }
+        i = i + 1;
+    }
+
+    // 3. Pipe in prose (no separator row) is NOT mangled as a table
+    let prose = "run `cat a | grep b` now";
+    let r3 = markdown_doc_styled(prose, 60, false, &pal);
+    assert!(!r3.contains("╭"));
+    assert!(r3.contains("cat a | grep b"));
+
+    // 4. Escaped pipe inside cell does not split column
+    let cells = parse_table_cells("| a \\| b | c |");
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0], "a | b");
+    assert_eq!(cells[1], "c");
 }
