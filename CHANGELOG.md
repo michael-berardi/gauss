@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.19] - 2026-12-21
+
+### Fixed
+- **Attach Gauss's loopback HTTP MCP bridge to native Clack `claude-code` runs (`clack/src/claude_code.cl`, `clack/src/agy.cl`, `clack/src/stream.cl`)**: native `gauss --provider claude-code` previously passed `--tools ""` and `--strict-mcp-config` with no `--mcp-config`, leaving Claude Code with zero tools (`bash`, `todo`, `usap_subagents`, `usap_hub`) even though Gauss's system prompt instructed it to use `bash`. It now reuses the authenticated loopback HTTP MCP listener (`agy::bridge_start` / `drain_bridge` / `bridge_end`), writes a per-turn `--mcp-config` (with object-map `headers`) and `--system-prompt-file`, passes `--allowedTools` for the four `mcp__gauss-tools__*` tools, streams live tool/todo/cancel events via the bridge, prevents double-execution of MCP-handled `tool_use` blocks (while keeping legacy mock-CLI `tool_use` round trips intact), separates multi-turn assistant text chunks with blank lines, prevents account failover/retry after any MCP tool has executed (avoiding duplicate side effects), prefers `stderr` diagnostics over partial assistant text on nonzero exit, and deletes the temp MCP dir on exit.
+- **Cancel in-flight MCP `bash` commands via `bridge_cancel` (`clack/src/tools.cl`)**: `run_jobs()` now executes single-job bridge bash calls through a cancellable pipe polling `bridge_cancel` (80 ms), letting Escape abort running `claude-code` and `agy` MCP bash commands promptly instead of blocking until the 170 s timeout.
+
 ## [2.1.18] - 2026-12-21
 
 ### Fixed

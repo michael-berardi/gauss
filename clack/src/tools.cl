@@ -464,7 +464,72 @@ fn batch_worker(inbox: i64) -> i64 {
     0
 }
 
+fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
+    let cmd = j::text(job,"cmd");
+    let cwd = j::text(job,"cwd");
+    let raw_timeout = j::int(job,"timeout_ms");
+    let timeout_ms = if raw_timeout > 0 { raw_timeout } else { 170000 };
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-bash-{}",agy::nonce()));
+    if std::fs::create_dir_all(dir.clone()).is_err() {
+        return "[{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"failed to create temp directory\"}]";
+    }
+    let out_path = std::path::join(dir.clone(),"out.bin");
+    let done_path = std::path::join(dir.clone(),"done");
+    let mut argv: Vec<String> = Vec::new();
+    argv.push("-c");
+    argv.push("sh -c \"$0\" >\"$1\" 2>&1; rc=$?; (printf '%s' \"$rc\" >\"$2.tmp\" && mv -f \"$2.tmp\" \"$2\") || : >\"$2\"; exit \"$rc\"");
+    argv.push(cmd);
+    argv.push(out_path.clone());
+    argv.push(done_path.clone());
+    let h = usap::spawn_pipe(cfg,"/bin/sh",argv,cwd);
+    if h <= 0 {
+        std::fs::remove_dir_all(dir);
+        return "[{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"failed to spawn bash process\"}]";
+    }
+    std::process::pipe_close_stdin(h);
+    let mut killed = false;
+    let mut timed_out = false;
+    let started = std::time::unix_ms();
+    while !std::fs::exists(done_path.clone()) {
+        if cancel_file != "" && std::fs::exists(cancel_file.clone()) {
+            killed = true;
+            break;
+        }
+        if !usap::parent_alive() {
+            killed = true;
+            break;
+        }
+        if timeout_ms > 0 && std::time::unix_ms() - started >= timeout_ms {
+            timed_out = true;
+            killed = true;
+            break;
+        }
+        std::time::sleep_ms(30);
+    }
+    let code = usap::finish_pipe(cfg,h,killed);
+    let mut stdout = String::new();
+    if std::fs::is_file(out_path.clone()) {
+        let raw_read = std::fs::read_to_string(out_path);
+        if raw_read.is_ok() { stdout = sanitize_utf8_lossy(raw_read.unwrap()); }
+    }
+    std::fs::remove_dir_all(dir);
+    let mut stderr = String::new();
+    if timed_out { stderr.push_str("process timeout exceeded"); }
+    else if killed { stderr.push_str("cancelled"); }
+    let entry = j::obj();
+    entry.set("ok",j::flag(!killed && code == 0));
+    entry.set("exit_code",j::num(if killed { -1 } else { code }));
+    j::put(&entry,"stdout",stdout);
+    j::put(&entry,"stderr",stderr);
+    j::dump(&j::single(entry))
+}
+
 fn run_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
+    let cancel_file = j::text(cfg,"bridge_cancel");
+    if cancel_file != "" && jobs.len() == 1 {
+        let job = j::item(jobs,0);
+        return run_cancellable_job(cfg,&job,cancel_file);
+    }
     if !j::truth(cfg,"tui") { return std::process::run_batch(j::dump(jobs),limit); }
     let inbox = std::sync::channel_new();
     let events = std::sync::channel_new();

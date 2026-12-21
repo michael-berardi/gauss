@@ -422,7 +422,7 @@ pub fn provider_error(cfg: &Json, message: String) -> Json {
 pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
     let provider = j::text(cfg,"provider");
     if provider == "agy" { return agy::agy_complete(cfg,root,msgs,total,turn); }
-    if provider == "claude-code" { return claude_code::claude_complete(cfg,msgs,total,turn); }
+    if provider == "claude-code" { return claude_code::claude_complete(cfg,root,msgs,total,turn); }
     let mut state = j::parse_json("{\"order\":[]}");
     if j::truth(cfg,"tui") { state = interactive_http(cfg,msgs); }
     else {

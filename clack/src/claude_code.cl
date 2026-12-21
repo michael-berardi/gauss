@@ -124,9 +124,32 @@ pub fn is_auth_error(msg: String) -> bool {
         || low.contains("api 403")
 }
 
+fn build_mcp_config(bridge: &Json) -> Json {
+    let srv = j::field(bridge,"server");
+    let headers_arr = j::field(&srv,"headers");
+    let headers_obj = j::obj();
+    let mut i: usize = 0;
+    while i < headers_arr.len() {
+        let h = j::item(&headers_arr,i);
+        let k = j::text(&h,"name");
+        if k != "" { j::put(&headers_obj,k,j::text(&h,"value")); }
+        i = i + 1;
+    }
+    let entry = j::obj();
+    j::put(&entry,"type","http");
+    j::put(&entry,"url",j::text(&srv,"url"));
+    entry.set("headers",headers_obj);
+    let servers = j::obj();
+    servers.set("gauss-tools",entry);
+    let root_cfg = j::obj();
+    root_cfg.set("mcpServers",servers);
+    root_cfg
+}
+
 // Per-child configuration avoids racing setenv with a running USAP pool,
-// and captures stderr to a private temp file so child warnings never corrupt the live TUI.
-fn launch(cfg: &Json, dir: String, stderr_path: String) -> i64 {
+// captures stderr to a private temp file so child warnings never corrupt the live TUI,
+// and attaches Gauss's loopback HTTP MCP bridge so Claude Code has Gauss's tools.
+fn launch(cfg: &Json, dir: String, stderr_path: String, mcp_path: String, sys_path: String) -> i64 {
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
     argv.push("exec /usr/bin/env \"$@\" 2>\"$0\"");
@@ -143,16 +166,52 @@ fn launch(cfg: &Json, dir: String, stderr_path: String) -> i64 {
     argv.push("--no-session-persistence");
     if j::text(cfg,"model") != "" { argv.push("--model"); argv.push(j::text(cfg,"model")); }
     if j::text(cfg,"effort") != "" { argv.push("--effort"); argv.push(j::text(cfg,"effort")); }
+    if mcp_path != "" {
+        argv.push("--mcp-config");
+        argv.push(mcp_path);
+        argv.push("--allowedTools");
+        argv.push("mcp__gauss-tools__bash,mcp__gauss-tools__todo,mcp__gauss-tools__usap_subagents,mcp__gauss-tools__usap_hub");
+    }
+    if sys_path != "" {
+        argv.push("--system-prompt-file");
+        argv.push(sys_path);
+    }
     usap::spawn_pipe(cfg,"/bin/sh",argv,j::text(cfg,"cwd"))
 }
 
-fn read_events(cfg: &Json, h: i64, state: &Json) -> String {
+fn claude_line(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json) -> Option<String> {
+    let start = std::time::monotonic_ns();
+    let mut empty: i64 = 0;
+    while std::time::monotonic_ns() - start < 180000000000 {
+        if agy::drain_bridge(cfg,root,bridge) { state.set("mcp_called",j::flag(true)); }
+        tui_chrome::poll_steering(cfg);
+        if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
+            let cancel_file = j::text(bridge,"cancel_file");
+            if cancel_file != "" { let _ = std::fs::write_atomic(cancel_file,"1"); }
+            return None;
+        }
+        let began = std::time::monotonic_ns();
+        match std::process::pipe_read_line(h,80) {
+            Some(line) => {
+                if agy::drain_bridge(cfg,root,bridge) { state.set("mcp_called",j::flag(true)); }
+                return Some(line);
+            }
+            None => {
+                if std::time::monotonic_ns() - began < 40000000 { empty = empty + 1; } else { empty = 0; }
+                if empty >= 3 { break; }
+            }
+        }
+    }
+    None
+}
+
+fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pending: &Json) -> String {
     let mut text = String::new();
     let mut fallback = String::new();
-    let mut index: i64 = 0;
+    let mut text_count: i64 = 0;
     let mut started = std::time::unix_ms();
     while true {
-        match stream::provider_line(cfg,h) {
+        match claude_line(cfg,root,bridge,h,state) {
             Some(line) => {
                 started = std::time::unix_ms();
                 let parsed = std::json::parse(line);
@@ -172,11 +231,31 @@ fn read_events(cfg: &Json, h: i64, state: &Json) -> String {
                             if name == "Bash" { j::put(&b,"name","bash"); }
                             if name.starts_with("mcp__gauss-tools__") { j::put(&b,"name",name.slice(18,name.len())); }
                             if name.starts_with("mcp__gauss__") { j::put(&b,"name",name.slice(12,name.len())); }
-                            if j::text(&b,"type") == "tool_use" || j::text(&b,"type") == "text" {
-                                let piece = stream::block_start(state,&b,index);
+                            let btype = j::text(&b,"type");
+                            if btype == "tool_use" {
+                                pending.push(b);
+                            } else if btype == "text" {
+                                let piece = j::text(&b,"text");
                                 if synthetic && piece.trim() != "" { j::put(state,"error_msg",piece.trim()); }
-                                text.push_str(piece);
-                                index = index + 1;
+                                if piece != "" {
+                                    if text != "" {
+                                        if !text.ends_with("\n") { text.push_str("\n\n"); }
+                                        else if !text.ends_with("\n\n") { text.push_str("\n"); }
+                                    }
+                                    text.push_str(piece);
+                                    text_count = text_count + 1;
+                                }
+                            }
+                            i = i + 1;
+                        }
+                    } else if kind == "user" {
+                        let msg = j::field(&event,"message");
+                        let parts = j::blocks(&msg);
+                        let mut i: usize = 0;
+                        while i < parts.len() {
+                            let b = j::item(&parts,i);
+                            if j::text(&b,"type") == "tool_result" {
+                                state.set("mcp_called",j::flag(true));
                             }
                             i = i + 1;
                         }
@@ -201,31 +280,79 @@ fn read_events(cfg: &Json, h: i64, state: &Json) -> String {
     let timeout = std::time::unix_ms() - started >= 179000 || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive();
     let code = usap::finish_pipe(cfg,h,timeout);
     if code != 0 { state.set("failed",j::flag(true)); }
-    if index == 0 { text = fallback; }
-    if text == "" && index == 0 { state.set("failed",j::flag(true)); }
+    j::put(state,"fallback_text",fallback.clone());
+    if text_count == 0 && pending.len() == 0 { text = fallback; }
     text
 }
 
-fn attempt_claude(cfg: &Json, msgs: &Json, total: &Json, turn: i64, dir: String) -> Json {
-    let stderr_path = std::path::join(std::env::temp_dir(),format!("gauss-claude-{}.err",agy::nonce()));
-    let h = launch(cfg,dir,stderr_path.clone());
+fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64, dir: String) -> Json {
     let out = j::obj();
+    let tmp_dir = std::path::join(std::env::temp_dir(),format!("gauss-claude-{}",agy::nonce()));
+    if std::fs::create_dir_all(tmp_dir.clone()).is_err() {
+        out.set("ok", j::flag(false));
+        j::put(&out, "error", "cannot create temp directory for claude-code MCP config");
+        return out;
+    }
+    let stderr_path = std::path::join(tmp_dir.clone(),"claude.err");
+    let mcp_path = std::path::join(tmp_dir.clone(),"mcp.json");
+    let sys_path = std::path::join(tmp_dir.clone(),"system.txt");
+    let cancel_file = std::path::join(tmp_dir.clone(),"bridge.cancel");
+    let bridge = agy::bridge_start(cfg,root,cancel_file);
+    if !bridge.has("server") {
+        std::fs::remove_dir_all(tmp_dir);
+        out.set("ok", j::flag(false));
+        j::put(&out, "error", "cannot start loopback MCP listener");
+        return out;
+    }
+    let mcp_json = build_mcp_config(&bridge);
+    let sys_text = request::instructions(cfg,msgs);
+    if std::fs::write_atomic(mcp_path.clone(),j::dump(&mcp_json)).is_err() || std::fs::write_atomic(sys_path.clone(),sys_text).is_err() {
+        let _ = agy::bridge_end(&bridge,root,cfg);
+        std::fs::remove_dir_all(tmp_dir);
+        out.set("ok", j::flag(false));
+        j::put(&out, "error", "cannot write claude-code MCP or system prompt config");
+        return out;
+    }
+    let h = launch(cfg,dir,stderr_path.clone(),mcp_path,sys_path);
     if h <= 0 {
-        let _ = std::fs::remove_file(stderr_path);
+        let _ = agy::bridge_end(&bridge,root,cfg);
+        std::fs::remove_dir_all(tmp_dir);
         out.set("ok", j::flag(false));
         j::put(&out, "error", "");
         return out;
     }
     let state = j::parse_json("{\"order\":[]}");
-    let prompt = format!("{}\nTranscript:\n{}\n",request::instructions(cfg,msgs),j::dump(msgs));
+    let pending = j::arr();
+    let prompt = format!("Transcript:\n{}\n",j::dump(msgs));
     let sent = std::process::pipe_write(h,prompt);
     std::process::pipe_close_stdin(h);
     let mut err_msg = String::new();
-    if !sent { usap::finish_pipe(cfg,h,true); }
-    else {
-        let text = read_events(cfg,h,&state);
+    let mut partial_text = String::new();
+    let mut mcp_called = false;
+    if !sent {
+        usap::finish_pipe(cfg,h,true);
+        mcp_called = agy::bridge_end(&bridge,root,cfg);
+        tui_chrome::clear_active_tools(cfg);
+    } else {
+        let mut text = read_events(cfg,root,&bridge,h,&state,&pending);
+        let bridge_called = agy::bridge_end(&bridge,root,cfg);
+        tui_chrome::clear_active_tools(cfg);
+        mcp_called = bridge_called || j::truth(&state,"mcp_called");
+        if mcp_called && text == "" {
+            let fb = j::text(&state,"fallback_text");
+            if fb != "" { text = fb; }
+        }
+        if !mcp_called && pending.len() > 0 {
+            let mut ci: usize = 0;
+            while ci < pending.len() {
+                let cb = j::item(&pending,ci);
+                let _ = stream::block_start(&state,&cb,ci as i64);
+                ci = ci + 1;
+            }
+        }
+        if text == "" && pending.len() == 0 && !mcp_called { state.set("failed",j::flag(true)); }
         if !j::truth(&state,"failed") {
-            let _ = std::fs::remove_file(stderr_path);
+            std::fs::remove_dir_all(tmp_dir);
             if !j::truth(cfg,"json") && text != "" { agent::display(cfg,text.clone()); }
             out.set("ok", j::flag(true));
             out.set("reply", stream::finish(cfg,state,text,total,turn));
@@ -233,19 +360,23 @@ fn attempt_claude(cfg: &Json, msgs: &Json, total: &Json, turn: i64, dir: String)
         }
         let em = j::text(&state,"error_msg");
         if em != "" { err_msg = em; }
-        else if text.trim() != "" { err_msg = tui_chrome::first_error_snippet(text, 180); }
+        partial_text = text;
     }
     if err_msg == "" && std::fs::is_file(stderr_path.clone()) {
         let er = std::fs::read_to_string(stderr_path.clone());
         if er.is_ok() { err_msg = tui_chrome::first_error_snippet(er.unwrap(), 180); }
     }
-    let _ = std::fs::remove_file(stderr_path);
+    if err_msg == "" && partial_text.trim() != "" {
+        err_msg = tui_chrome::first_error_snippet(partial_text, 180);
+    }
+    std::fs::remove_dir_all(tmp_dir);
     out.set("ok", j::flag(false));
+    out.set("mcp_called", j::flag(mcp_called));
     j::put(&out, "error", err_msg);
     out
 }
 
-pub fn claude_complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
+pub fn claude_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
     let raw_dirs = j::text(cfg,"config-dir").trim();
     if raw_dirs != "" {
         let dirs = raw_dirs.replace(":",",").split(",");
@@ -253,7 +384,7 @@ pub fn claude_complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json
         let mut n: usize = 0;
         while n < dirs.len() {
             let idx = ((j::int(cfg,"account-index") as usize) + n) % dirs.len();
-            let res = attempt_claude(cfg,msgs,total,turn,dirs[idx].trim());
+            let res = attempt_claude(cfg,root,msgs,total,turn,dirs[idx].trim());
             if j::truth(&res,"ok") {
                 cfg.set("account-index",j::num(idx as i64));
                 return j::field(&res,"reply");
@@ -261,6 +392,10 @@ pub fn claude_complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json
             let em = j::text(&res,"error");
             if em != "" { last_err = em; }
             if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
+            if j::truth(&res,"mcp_called") {
+                if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed after executing a tool: {}",last_err)); }
+                return stream::provider_error(cfg,"claude-code failed after executing a tool");
+            }
             n = n + 1;
         }
         if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
@@ -290,13 +425,17 @@ pub fn claude_complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json
                 j::put(cfg,"routed-account-id",active_id.clone());
                 j::put(cfg,"routed-config-dir",active_dir.clone());
             }
-            let res = attempt_claude(cfg,msgs,total,turn,active_dir);
+            let res = attempt_claude(cfg,root,msgs,total,turn,active_dir);
             if j::truth(&res,"ok") {
                 return j::field(&res,"reply");
             }
             if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
             let em = j::text(&res,"error");
             if em != "" { last_err = em.clone(); }
+            if j::truth(&res,"mcp_called") {
+                if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed after executing a tool: {}",last_err)); }
+                return stream::provider_error(cfg,"claude-code failed after executing a tool");
+            }
             if !is_auth_error(em) {
                 if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
                 return stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");
@@ -312,7 +451,7 @@ pub fn claude_complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json
         return stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");
     }
 
-    let res = attempt_claude(cfg,msgs,total,turn,"");
+    let res = attempt_claude(cfg,root,msgs,total,turn,"");
     if j::truth(&res,"ok") {
         return j::field(&res,"reply");
     }
@@ -328,4 +467,16 @@ fn claude_auth_error_detection() {
     assert!(is_auth_error("API 401: invalid key"));
     assert!(is_auth_error("Not logged in · Please run /login"));
     assert!(!is_auth_error("API 529: overloaded"));
+}
+
+#[test]
+fn claude_mcp_config_uses_header_map() {
+    let bridge = j::parse_json("{\"server\":{\"type\":\"http\",\"name\":\"gauss-tools\",\"url\":\"http://127.0.0.1:9999/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer abc\"}]}}");
+    let cfg = build_mcp_config(&bridge);
+    let srv = j::field(&j::field(&cfg,"mcpServers"),"gauss-tools");
+    assert_eq!(j::text(&srv,"type"), "http");
+    assert_eq!(j::text(&srv,"url"), "http://127.0.0.1:9999/mcp");
+    let headers = j::field(&srv,"headers");
+    assert!(headers.is_object());
+    assert_eq!(j::text(&headers,"Authorization"), "Bearer abc");
 }

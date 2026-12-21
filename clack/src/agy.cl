@@ -234,7 +234,7 @@ fn bridge_loop(channel: i64) -> i64 {
     0
 }
 
-fn bridge_start(cfg: &Json, root: &Json, cancel_file: String) -> Json {
+pub fn bridge_start(cfg: &Json, root: &Json, cancel_file: String) -> Json {
     let listener = std::net::tcp_listen("127.0.0.1",0);
     let port = listener_port(listener);
     if listener < 0 || port <= 0 { return j::obj(); }
@@ -274,7 +274,8 @@ fn bridge_start(cfg: &Json, root: &Json, cancel_file: String) -> Json {
     bridge
 }
 
-fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) {
+pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
+    let mut saw_tool = false;
     let events_ch = j::int(bridge,"events");
     if events_ch >= 0 {
         while true {
@@ -285,6 +286,7 @@ fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) {
                         let ev: Json = parsed.unwrap();
                         let kind = j::text(&ev,"event");
                         if kind == "tool_start" {
+                            saw_tool = true;
                             let id = j::text(&ev,"id");
                             let name = j::text(&ev,"name");
                             let summary = j::text(&ev,"summary");
@@ -292,6 +294,7 @@ fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) {
                             tui_chrome::tool_start(cfg,id.clone(),name.clone(),summary);
                             ui_transcript::emit_tool_call(cfg,id,name,&input);
                         } else if kind == "tool_end" {
+                            saw_tool = true;
                             let id = j::text(&ev,"id");
                             let name = j::text(&ev,"name");
                             let summary = j::text(&ev,"summary");
@@ -337,9 +340,10 @@ fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) {
             i = i + 1;
         }
     }
+    saw_tool
 }
 
-fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) {
+pub fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) -> bool {
     let cancel_file = j::text(bridge,"cancel_file");
     if cancel_file != "" { let _ = std::fs::write_atomic(cancel_file,"1"); }
     let channel = j::int(bridge,"channel");
@@ -347,7 +351,7 @@ fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) {
     let steer_ch = j::int(bridge,"steer");
     std::sync::channel_send(channel,"stop");
     std::thread::join(j::int(bridge,"thread"));
-    drain_bridge(cfg,root,bridge);
+    let saw_tool = drain_bridge(cfg,root,bridge);
     // Any steering message sent to bridge that never had a subsequent tool call returns to steer.queue so it is NEVER dropped!
     if steer_ch >= 0 && cfg.has("steer") {
         let steer = j::field(cfg,"steer");
@@ -375,6 +379,7 @@ fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) {
     std::sync::channel_drop(channel);
     std::sync::channel_drop(events_ch);
     std::sync::channel_drop(steer_ch);
+    saw_tool
 }
 
 fn bridge_call(call: &Json) -> bool {
@@ -594,7 +599,7 @@ fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: 
     if last_scan <= 0 { last_scan = start; state.set("last_scan_ns",j::num(last_scan)); }
     let mut empty: i64 = 0;
     while std::time::monotonic_ns() - start < 300000000000 {
-        drain_bridge(cfg,root,bridge);
+        let _ = drain_bridge(cfg,root,bridge);
         tui_chrome::poll_steering(cfg);
         if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return None; }
         let now = std::time::monotonic_ns();
@@ -625,7 +630,7 @@ fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, 
     while true {
         match acp_poll_line(cfg,root,bridge,state,base_ui,h) {
             Some(line) => {
-                drain_bridge(cfg,root,bridge);
+                let _ = drain_bridge(cfg,root,bridge);
                 let parsed = std::json::parse(line);
                 if parsed.is_ok() {
                     let msg: Json = parsed.unwrap();
@@ -778,7 +783,7 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
     j::put(&prompt,"sessionId",sid);
     prompt.set("prompt",format_prompt_blocks(msgs));
     let response = acp(cfg,root,bridge,base_ui,h,3,"session/prompt",prompt,state);
-    drain_bridge(cfg,root,bridge);
+    let _ = drain_bridge(cfg,root,bridge);
     final_usage(state,&response);
     if j::text(state,"text") == "" { j::put(state,"text",j::text(&response,"text")); }
     !j::truth(state,"failed") && j::text(state,"text") != ""
@@ -816,7 +821,7 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     let ok = acp_session(h,cfg,root,msgs,&bridge,&state,&base_ui);
     std::process::pipe_close_stdin(h);
     usap::finish_pipe(cfg,h,true);
-    bridge_end(&bridge,root,cfg);
+    let _ = bridge_end(&bridge,root,cfg);
     tui_chrome::clear_active_tools(cfg);
     let mut detail = j::text(&state,"error_msg");
     if !ok && detail == "" && std::fs::is_file(stderr_path.clone()) {
