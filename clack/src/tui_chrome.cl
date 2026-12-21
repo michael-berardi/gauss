@@ -1730,6 +1730,42 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     out
 }
 
+fn composer_visible_styled(buf: String, cur: usize, pastes: &Json, cols: i64, color: bool) -> Json {
+    let before = tui::tail_fit(buf.slice(0, cur), cols - 4);
+    let bw = tui::width_of(before.clone());
+    let after = tui::head_fit(buf.slice(cur, buf.len()), cols - 3 - bw);
+    let win_start = cur - before.len();
+    let win_end = cur + after.len();
+    let spans = tui::active_paste_spans(buf.clone(), pastes);
+    let mut out = String::new();
+    let mut pos = win_start;
+    let mut i: usize = 0;
+    while i < spans.len() && pos < win_end {
+        let sp = j::item(&spans, i);
+        let s = j::int(&sp, "start") as usize;
+        let e = j::int(&sp, "end") as usize;
+        if e <= win_start { i = i + 1; continue; }
+        if s >= win_end { break; }
+        let cs = if s > pos { s } else { pos };
+        let ce = if e < win_end { e } else { win_end };
+        if cs > pos {
+            out.push_str(p_style(tui::sanitize(buf.slice(pos, cs)), "bright", false, color));
+        }
+        if ce > cs {
+            out.push_str(p_style(tui::sanitize(buf.slice(cs, ce)), "accent", false, color));
+        }
+        pos = ce;
+        i = i + 1;
+    }
+    if pos < win_end {
+        out.push_str(p_style(tui::sanitize(buf.slice(pos, win_end)), "bright", false, color));
+    }
+    let res = j::obj();
+    j::put(&res, "text", out);
+    res.set("before_w", j::num(bw));
+    res
+}
+
 fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let color = tui::use_color();
     let cols = tui::term_width();
@@ -1748,10 +1784,10 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
         frame.push_str(empty_composer_line(color));
     } else {
         frame.push_str(p_style("╰─ ","accent",false,color));
-        let before = tui::tail_fit(tui::sanitize(buf.slice(0,cur)),cols - 4);
-        x = x + tui::width_of(before.clone());
-        let after = tui::head_fit(tui::sanitize(buf.slice(cur,buf.len())),cols - x);
-        frame.push_str(p_style(format!("{}{}",before,after),"bright",false,color));
+        let pastes = j::field(st, "pastes");
+        let styled = composer_visible_styled(buf.clone(), cur, &pastes, cols, color);
+        x = x + j::int(&styled, "before_w");
+        frame.push_str(j::text(&styled, "text"));
     }
     let suggestions = slash_menu_rows(buf,j::text(cfg,"effort"),hint,cols,color);
     let mut below: i64 = 0;
@@ -1813,15 +1849,8 @@ pub fn begin_turn_steering(cfg: &Json) {
             }
         }
     }
-    let steer = j::obj();
-    steer.set("buf", j::strval(""));
-    steer.set("cur", j::num(0));
-    steer.set("hist", j::num(0));
-    steer.set("draft", j::strval(""));
-    steer.set("carry", j::strval(""));
-    steer.set("done", j::num(0));
-    steer.set("pasting", j::num(0));
-    steer.set("has_unread", j::num(0));
+    let empty_hist = j::arr();
+    let steer = tui::editor_state(&empty_hist);
     steer.set("queue", prev_queue);
     steer.set("cancel", j::flag(false));
     let pending_in = j::text(cfg, "pending_input");
@@ -1873,13 +1902,12 @@ pub fn poll_steering(cfg: &Json) {
             if key.len() == 0 { break; }
             reads = reads + 1;
         }
-        if handle_midturn_shortcut(cfg, key.clone()) { continue; }
+        if j::int(&steer, "pasting") == 0 && handle_midturn_shortcut(cfg, key.clone()) { continue; }
         tui::editor_feed(&steer, &empty_hist, key);
         let done = j::int(&steer, "done");
         if done == 1 {
-            let msg = j::text(&steer, "buf").trim();
-            steer.set("buf", j::strval(""));
-            steer.set("cur", j::num(0));
+            let msg = tui::editor_submit_text(&steer).trim();
+            tui::editor_clear_input(&steer);
             steer.set("done", j::num(0));
             if msg != "" {
                 let q = j::field(&steer, "queue");
@@ -1888,8 +1916,7 @@ pub fn poll_steering(cfg: &Json) {
                 render_note(cfg,format!("Steering queued: {}",msg),"accent");
             }
         } else if done == 2 {
-            steer.set("buf", j::strval(""));
-            steer.set("cur", j::num(0));
+            tui::editor_clear_input(&steer);
             steer.set("done", j::num(0));
             steer.set("cancel", j::flag(true));
             render_note(cfg,"Interrupt requested — stopping after current step.","warning");
@@ -1970,6 +1997,8 @@ pub fn end_turn_steering(cfg: &Json) {
     let leftover = j::text(&steer, "buf");
     if leftover != "" {
         j::put(cfg, "pending_draft", leftover);
+        cfg.set("pending_draft_pastes", j::copy(&j::field(&steer, "pastes")));
+        cfg.set("pending_draft_paste_seq", j::num(j::int(&steer, "paste_seq")));
     }
     if j::truth(&steer, "raw") {
         if !j::truth(cfg, "session_raw") { std::term::raw_exit(); }
@@ -2071,6 +2100,20 @@ fn handle_composer_shortcut(cfg: &Json, st: &Json, key: String, hint: String) ->
     false
 }
 
+fn restore_pending_draft(cfg: &Json, st: &Json) {
+    let carried = j::text(cfg, "pending_draft");
+    if carried == "" { return; }
+    st.set("buf", j::strval(carried.clone()));
+    st.set("cur", j::num(carried.len() as i64));
+    if cfg.get("pending_draft_pastes").is_object() {
+        st.set("pastes", j::copy(&j::field(cfg, "pending_draft_pastes")));
+        st.set("paste_seq", j::num(j::int(cfg, "pending_draft_paste_seq")));
+        cfg.set("pending_draft_pastes", j::obj());
+        cfg.set("pending_draft_paste_seq", j::num(0));
+    }
+    j::put(cfg, "pending_draft", "");
+}
+
 pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String> {
     let queued = take_queued_steer(cfg, history);
     if queued != "" { return Some(queued); }
@@ -2080,12 +2123,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
         return std::io::read_line();
     }
     let st = tui::editor_state(history);
-    let carried_draft = j::text(cfg, "pending_draft");
-    if carried_draft != "" {
-        st.set("buf", j::strval(carried_draft.clone()));
-        st.set("cur", j::num(carried_draft.len() as i64));
-        j::put(cfg, "pending_draft", "");
-    }
+    restore_pending_draft(cfg, &st);
     let pending_in = j::text(cfg, "pending_input");
     if pending_in != "" {
         j::put(cfg, "pending_input", "");
@@ -2108,9 +2146,9 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
             if resized(cfg) || usap_panel_sig(&usap_runs_idle) != j::text(cfg, "usap_sig") { render_composer_block(cfg,&st,hint.clone()); }
         } else {
             idle = 0;
-            if handle_composer_shortcut(cfg, &st, key.clone(), hint.clone()) { continue; }
+            if j::int(&st, "pasting") == 0 && handle_composer_shortcut(cfg, &st, key.clone(), hint.clone()) { continue; }
             let kb = key.as_bytes();
-            if kb.len() == 1 && (kb[0] as i64) == 3 && j::text(&st, "buf") == "" {
+            if j::int(&st, "pasting") == 0 && kb.len() == 1 && (kb[0] as i64) == 3 && j::text(&st, "buf") == "" {
                 ctrlc_empty = ctrlc_empty + 1;
                 if ctrlc_empty >= 2 {
                     st.set("done", j::num(3));
@@ -2125,10 +2163,9 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
             feed_composer_key(&st, history, key);
             if j::int(&st, "done") == 2 {
                 st.set("done", j::num(0));
-                st.set("buf", j::strval(""));
-                st.set("cur", j::num(0));
+                tui::editor_clear_input(&st);
             }
-            if j::int(&st, "done") == 0 {
+            if j::int(&st, "done") == 0 && j::int(&st, "pasting") == 0 {
                 render_composer_block(cfg,&st,hint.clone());
             }
         }
@@ -2142,9 +2179,9 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
         let tail = j::text(&st, "carry");
         if tail != "" { j::put(cfg, "pending_input", tail); }
     }
-    let line = j::text(&st,"buf");
-    if line.trim() != "" { history.push(j::strval(line.clone())); }
-    Some(line)
+    let expanded = tui::editor_submit_text(&st);
+    tui::editor_push_history(history, &st);
+    Some(expanded)
 }
 
 // ---- 10. Interactive slash command handlers ----

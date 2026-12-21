@@ -1339,12 +1339,303 @@ fn next_boundary(s: String, cur: usize) -> usize {
     i
 }
 
-// Start of the word before `cur` (for Ctrl-W).
-fn word_start(s: String, cur: usize) -> usize {
+// ---- Condensed paste chips & 1.3s hold-delete (Node Gauss src/tui/app.js parity) ----
+
+/// Hold Backspace/Delete continuously for >1.3s (repeat gap <= 200ms) to clear whole input.
+#[total]
+pub fn hold_delete_clear_ms() -> i64
+    ensures { result == 1300 }
+{
+    1300
+}
+
+#[total]
+fn hold_delete_gap_ms() -> i64
+    ensures { result == 200 }
+{
+    200
+}
+
+#[total]
+fn paste_large_chars() -> i64
+    ensures { result == 400 }
+{
+    400
+}
+
+fn jfield(o: &Json, key: String) -> Json { o.get(key) }
+
+fn jcopy_str(raw: String) -> Json {
+    match std::json::parse(raw) {
+        Ok(c) => c,
+        Err(_) => jobj()
+    }
+}
+
+fn paste_char_count(s: String) -> i64 {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut c: i64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let v = b[i] as i64;
+        if v < 128 || v >= 192 { c = c + 1; }
+        i = i + 1;
+    }
+    c
+}
+
+// Normalize CRLF/CR to LF and strip ASCII/C1 control chars except LF (10) and TAB (9).
+fn clean_paste_text(raw: String) -> String {
+    let norm = raw.replace("\r\n", "\n").replace("\r", "\n");
+    let b = norm.as_bytes();
+    let n = b.len();
+    let mut out = String::new();
+    let mut run: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let v = b[i] as i64;
+        let mut skip: usize = 0;
+        if v == 10 || v == 9 { skip = 0; }
+        else if v < 32 || v == 127 { skip = 1; }
+        else if v == 194 && i + 1 < n && (b[i + 1] as i64) >= 128 && (b[i + 1] as i64) < 160 { skip = 2; }
+        if skip > 0 {
+            if i > run { out.push_str(norm.slice(run, i)); }
+            i = i + skip;
+            run = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if n > run { out.push_str(norm.slice(run, n)); }
+    out
+}
+
+fn is_ascii_digit(v: i64) -> bool { v >= 48 && v <= 57 }
+
+// Match `[paste #<id> +<n> lines]` or `[paste #<id> <n> chars]` starting at byte `at`.
+fn parse_paste_chip_at(buf: String, at: usize) -> Json {
+    let empty = jobj();
+    let b = buf.as_bytes();
+    let n = b.len();
+    if at + 15 > n { return empty; }
+    if buf.slice(at, at + 8) != "[paste #" { return empty; }
+    let mut i = at + 8;
+    let id_start = i;
+    while i < n && is_ascii_digit(b[i] as i64) { i = i + 1; }
+    if i == id_start || i >= n || (b[i] as i64) != 32 { return empty; }
+    let id = buf.slice(id_start, i);
+    i = i + 1;
+    if i >= n { return empty; }
+    let mut is_lines = false;
+    if (b[i] as i64) == 43 {
+        is_lines = true;
+        i = i + 1;
+    }
+    let num_start = i;
+    while i < n && is_ascii_digit(b[i] as i64) { i = i + 1; }
+    if i == num_start { return empty; }
+    let suffix = if is_lines { " lines]" } else { " chars]" };
+    let slen = suffix.len();
+    if i + slen > n || buf.slice(i, i + slen) != suffix { return empty; }
+    let res = jobj();
+    res.set("end", jnum((i + slen) as i64));
+    res.set("id", jstr(id));
+    res
+}
+
+/// Active paste chip byte spans [{start, end, id}] backed by `pastes`.
+pub fn active_paste_spans(buf: String, pastes: &Json) -> Json {
+    let spans = jarr();
+    if !pastes.is_object() || !buf.contains("[paste #") { return spans; }
+    let n = buf.len();
+    let mut i: usize = 0;
+    while i < n {
+        let rel: i64 = buf.slice(i, n).find("[paste #");
+        if rel < 0 { break; }
+        let at = i + (rel as usize);
+        let hit = parse_paste_chip_at(buf.clone(), at);
+        if hit.has("id") {
+            let id = jtext(&hit, "id");
+            let end = jint(&hit, "end") as usize;
+            if pastes.has(id.clone()) && pastes.get(id.clone()).is_str() {
+                let sp = jobj();
+                sp.set("start", jnum(at as i64));
+                sp.set("end", jnum(end as i64));
+                sp.set("id", jstr(id));
+                spans.push(sp);
+                i = end;
+                continue;
+            }
+        }
+        i = at + 8;
+    }
+    spans
+}
+
+// mode: 1 = end (pos > start && pos <= end), 2 = start (pos >= start && pos < end),
+// 3 = inside (pos > start && pos < end).
+fn paste_span_touching(st: &Json, pos: usize, mode: i64) -> Json {
+    let pastes = jfield(st, "pastes");
+    let spans = active_paste_spans(jtext(st, "buf"), &pastes);
+    let mut i: usize = 0;
+    while i < spans.len() {
+        let sp = jitem(&spans, i);
+        let s = jint(&sp, "start") as usize;
+        let e = jint(&sp, "end") as usize;
+        if (mode == 1 && pos > s && pos <= e) || (mode == 2 && pos >= s && pos < e) || (mode == 3 && pos > s && pos < e) {
+            let hit = jobj();
+            hit.set("start", jnum(s as i64));
+            hit.set("end", jnum(e as i64));
+            hit.set("id", jstr(jtext(&sp, "id")));
+            return hit;
+        }
+        i = i + 1;
+    }
+    jobj()
+}
+
+fn prune_unused_pastes(st: &Json) {
+    let buf = jtext(st, "buf");
+    if buf == "" {
+        st.set("pastes", jobj());
+        st.set("paste_seq", jnum(0));
+        return;
+    }
+    let pastes = jfield(st, "pastes");
+    if !pastes.is_object() { return; }
+    let spans = active_paste_spans(buf, &pastes);
+    let kept = jobj();
+    let mut i: usize = 0;
+    while i < spans.len() {
+        let sp = jitem(&spans, i);
+        let id = jtext(&sp, "id");
+        kept.set(id.clone(), jstr(jtext(&pastes, id)));
+        i = i + 1;
+    }
+    st.set("pastes", kept);
+}
+
+fn max_paste_seq(buf: String, pastes: &Json) -> i64 {
+    let spans = active_paste_spans(buf, pastes);
+    let mut mx: i64 = 0;
+    let mut i: usize = 0;
+    while i < spans.len() {
+        let sp = jitem(&spans, i);
+        let id_str = jtext(&sp, "id");
+        let parsed = std::json::parse(id_str);
+        if parsed.is_ok() {
+            let v = parsed.unwrap().as_i64();
+            if v > mx { mx = v; }
+        }
+        i = i + 1;
+    }
+    mx
+}
+
+/// Expand all active `[paste #N ...]` chips backed by `pastes`; literal unbacked text stays unchanged.
+pub fn editor_expand_pastes(buf: String, pastes: &Json) -> String {
+    if !pastes.is_object() || !buf.contains("[paste #") { return buf; }
+    let spans = active_paste_spans(buf.clone(), pastes);
+    if spans.len() == 0 { return buf; }
+    let mut out = String::new();
+    let mut pos: usize = 0;
+    let mut i: usize = 0;
+    while i < spans.len() {
+        let sp = jitem(&spans, i);
+        let s = jint(&sp, "start") as usize;
+        let e = jint(&sp, "end") as usize;
+        let id = jtext(&sp, "id");
+        if s > pos { out.push_str(buf.slice(pos, s)); }
+        out.push_str(jtext(pastes, id));
+        pos = e;
+        i = i + 1;
+    }
+    if pos < buf.len() { out.push_str(buf.slice(pos, buf.len())); }
+    out
+}
+
+/// Return the expanded text ready for submission (preserving full pasted content).
+pub fn editor_submit_text(st: &Json) -> String {
+    let pastes = jfield(st, "pastes");
+    editor_expand_pastes(jtext(st, "buf"), &pastes)
+}
+
+fn reset_hold_delete(st: &Json) {
+    st.set("hold_del_key", jnum(0));
+    st.set("hold_del_start", jnum(-1));
+    st.set("hold_del_last", jnum(-1));
+    st.set("hold_del_cleared", jnum(0));
+}
+
+/// Clear the entire composer buffer, pastes, and hold-delete tracking.
+pub fn editor_clear_input(st: &Json) {
+    st.set("buf", jstr(""));
+    st.set("cur", jnum(0));
+    st.set("pastes", jobj());
+    st.set("paste_seq", jnum(0));
+    st.set("paste_buf", jstr(""));
+    st.set("pasting", jnum(0));
+    reset_hold_delete(st);
+}
+
+// Track continuous Backspace/Delete presses; returns true when whole input was cleared
+// (or remains suppressed while key is still held down).
+fn track_hold_delete(st: &Json, which: i64, now_ms: i64) -> bool {
+    let prev_key = jint(st, "hold_del_key");
+    let start = jint(st, "hold_del_start");
+    let last = jint(st, "hold_del_last");
+    if prev_key != which || start < 0 || last < 0 || now_ms - last > hold_delete_gap_ms() {
+        st.set("hold_del_key", jnum(which));
+        st.set("hold_del_start", jnum(now_ms));
+        st.set("hold_del_cleared", jnum(0));
+    }
+    st.set("hold_del_last", jnum(now_ms));
+    if jint(st, "hold_del_cleared") != 0 { return true; }
+    if now_ms - jint(st, "hold_del_start") > hold_delete_clear_ms() {
+        st.set("hold_del_cleared", jnum(1));
+        st.set("buf", jstr(""));
+        st.set("cur", jnum(0));
+        st.set("pastes", jobj());
+        st.set("paste_seq", jnum(0));
+        return true;
+    }
+    false
+}
+
+/// Push the submitted editor entry onto `history` (preserving paste maps for Up-arrow recall).
+pub fn editor_push_history(history: &Json, st: &Json) {
+    if !history.is_array() { return; }
+    let buf = jtext(st, "buf");
+    if buf.trim() == "" { return; }
+    let pastes = jfield(st, "pastes");
+    let spans = active_paste_spans(buf.clone(), &pastes);
+    if spans.len() > 0 {
+        let entry = jobj();
+        entry.set("buf", jstr(buf));
+        entry.set("pastes", jcopy_str(std::json::stringify(&pastes)));
+        history.push(entry);
+        return;
+    }
+    let n = history.len();
+    if n == 0 {
+        history.push(jstr(buf));
+    } else {
+        let prev = jitem(history, n - 1);
+        let prev_buf = if prev.is_object() { jtext(&prev, "buf") } else { prev.as_str() };
+        if prev_buf != buf { history.push(jstr(buf)); }
+    }
+}
+
+// Start of the word before `cur` (for Ctrl-W / Alt-Backspace), paste-chip aware.
+fn word_start(st: &Json, cur: usize) -> usize {
+    let s = jtext(st, "buf");
     let b = s.as_bytes();
     let mut i = cur;
-    while i > 0 && (b[i - 1] as i64) == 32 { i = i - 1; }
-    while i > 0 && (b[i - 1] as i64) != 32 { i = i - 1; }
+    while i > 0 && ((b[i - 1] as i64) == 32 || (b[i - 1] as i64) == 9) { i = i - 1; }
+    let sp = paste_span_touching(st, i, 1);
+    if sp.has("start") { return jint(&sp, "start") as usize; }
+    while i > 0 && (b[i - 1] as i64) != 32 && (b[i - 1] as i64) != 9 { i = i - 1; }
     i
 }
 
@@ -1387,8 +1678,11 @@ fn csi_action(fin: i64, params: String) -> i64 {
     if fin == 68 { return 4; }
     if fin == 72 { return 5; }
     if fin == 70 { return 6; }
+    if fin == 117 {
+        if params == "127" || params == "127;1" { return 8; }
+    }
     if fin == 126 {
-        if params == "3" { return 7; }
+        if params == "3" || params == "3;1" { return 7; }
         if params == "1" || params == "7" { return 5; }
         if params == "4" || params == "8" { return 6; }
     }
@@ -1401,17 +1695,43 @@ fn editor_history(st: &Json, history: &Json, step: i64) {
     if hist > hlen || hist < 0 { hist = hlen; }
     let target = hist + step;
     if target < 0 || target > hlen { return; }
-    if hist == hlen { st.set("draft",jstr(jtext(st,"buf"))); }
-    let line = if target == hlen { jtext(st,"draft") } else { jitem(history,target as usize).as_str() };
+    if hist == hlen {
+        st.set("draft",jstr(jtext(st,"buf")));
+        st.set("draft_pastes", jcopy_str(std::json::stringify(&jfield(st, "pastes"))));
+    }
+    let mut line = String::new();
+    let mut pastes = jobj();
+    if target == hlen {
+        line = jtext(st,"draft");
+        let dp = jfield(st, "draft_pastes");
+        if dp.is_object() { pastes = jcopy_str(std::json::stringify(&dp)); }
+    } else {
+        let item = jitem(history,target as usize);
+        if item.is_object() {
+            line = jtext(&item, "buf");
+            let ip = jfield(&item, "pastes");
+            if ip.is_object() { pastes = jcopy_str(std::json::stringify(&ip)); }
+        } else {
+            line = item.as_str();
+        }
+    }
     st.set("cur",jnum(line.len() as i64));
-    st.set("buf",jstr(line));
+    st.set("buf",jstr(line.clone()));
+    st.set("pastes", jcopy_str(std::json::stringify(&pastes)));
+    st.set("paste_seq", jnum(max_paste_seq(line, &pastes)));
     st.set("hist",jnum(target));
 }
 
-fn editor_apply(st: &Json, history: &Json, act: i64) {
+fn editor_apply(st: &Json, history: &Json, act: i64, now_ms: i64) {
+    if act != 7 && act != 8 { reset_hold_delete(st); }
     if act == 0 { return; }
     if act == 1 { editor_history(st,history,-1); return; }
     if act == 2 { editor_history(st,history,1); return; }
+    if act == 8 {
+        if track_hold_delete(st, 8, now_ms) { return; }
+    } else if act == 7 {
+        if track_hold_delete(st, 7, now_ms) { return; }
+    }
     let buf = jtext(st,"buf");
     let n = buf.len();
     let mut cur = jint(st,"cur") as usize;
@@ -1421,18 +1741,37 @@ fn editor_apply(st: &Json, history: &Json, act: i64) {
     if act == 14 && n == 0 { st.set("done",jnum(3)); return; }
     let mut from = cur;
     let mut to = cur;
-    if act == 3 { cur = next_boundary(buf.clone(),cur); }
-    else if act == 4 { cur = prev_boundary(buf.clone(),cur); }
-    else if act == 5 { cur = 0; }
+    if act == 3 {
+        let sp = paste_span_touching(st, cur, 2);
+        cur = if sp.has("end") { jint(&sp, "end") as usize } else { next_boundary(buf.clone(), cur) };
+    } else if act == 4 {
+        let sp = paste_span_touching(st, cur, 1);
+        cur = if sp.has("start") { jint(&sp, "start") as usize } else { prev_boundary(buf.clone(), cur) };
+    } else if act == 5 { cur = 0; }
     else if act == 6 { cur = n; }
-    else if act == 7 || act == 14 { to = next_boundary(buf.clone(),cur); }
-    else if act == 8 { from = prev_boundary(buf.clone(),cur); }
-    else if act == 9 { from = 0; }
+    else if act == 7 || act == 14 {
+        let sp = paste_span_touching(st, cur, 2);
+        if sp.has("start") {
+            from = jint(&sp, "start") as usize;
+            to = jint(&sp, "end") as usize;
+        } else {
+            to = next_boundary(buf.clone(), cur);
+        }
+    } else if act == 8 {
+        let sp = paste_span_touching(st, cur, 1);
+        if sp.has("start") {
+            from = jint(&sp, "start") as usize;
+            to = jint(&sp, "end") as usize;
+        } else {
+            from = prev_boundary(buf.clone(), cur);
+        }
+    } else if act == 9 { from = 0; }
     else if act == 10 { to = n; }
-    else if act == 11 { from = word_start(buf.clone(),cur); }
+    else if act == 11 { from = word_start(st, cur); }
     if to > from {
         st.set("buf",jstr(format!("{}{}",buf.slice(0,from),buf.slice(to,n))));
         cur = from;
+        prune_unused_pastes(st);
     }
     st.set("cur",jnum(cur as i64));
 }
@@ -1441,41 +1780,80 @@ fn editor_insert(st: &Json, text: String) {
     let buf = jtext(st,"buf");
     let mut cur = jint(st,"cur") as usize;
     if cur > buf.len() { cur = buf.len(); }
+    // Never splice typed characters into the middle of an active paste chip.
+    let inside = paste_span_touching(st, cur, 3);
+    if inside.has("end") { cur = jint(&inside, "end") as usize; }
     st.set("buf",jstr(format!("{}{}{}",buf.slice(0,cur),text,buf.slice(cur,buf.len()))));
     st.set("cur",jnum((cur + text.len()) as i64));
 }
 
+/// Insert pasted text: multi-line (>=2 lines) or large (>400 chars) compresses to a compact
+/// `[paste #N +L lines]` / `[paste #N C chars]` chip; small single-line pastes stay inline.
+pub fn editor_insert_paste(st: &Json, raw: String) {
+    let clean = clean_paste_text(raw);
+    if clean == "" { return; }
+    let trimmed = if clean.ends_with("\n") { clean.slice(0, clean.len() - 1) } else { clean.clone() };
+    if trimmed == "" { return; }
+    let lines = trimmed.split("\n");
+    let nchars = paste_char_count(trimmed.clone());
+    if lines.len() >= 2 || nchars > paste_large_chars() {
+        let id = jint(st, "paste_seq") + 1;
+        st.set("paste_seq", jnum(id));
+        let pastes = if st.get("pastes").is_object() { st.get("pastes") } else { jobj() };
+        pastes.set(format!("{}", id), jstr(clean));
+        st.set("pastes", pastes);
+        let chip = if lines.len() >= 2 {
+            format!("[paste #{} +{} lines]", id, lines.len())
+        } else {
+            format!("[paste #{} {} chars]", id, nchars)
+        };
+        editor_insert(st, chip);
+        return;
+    }
+    editor_insert(st, trimmed.replace("\t", " "));
+}
+
 // Handle the escape sequence starting at byte `at` of `chunk`; returns the next byte offset.
 // An unfinished sequence is saved in `carry` for the next read.
-fn editor_escape(st: &Json, history: &Json, chunk: String, at: usize) -> usize {
+fn editor_escape(st: &Json, history: &Json, chunk: String, at: usize, now_ms: i64) -> usize {
     let b = chunk.as_bytes();
     let n = b.len();
     let lead = at + 1;
     if lead >= n { st.set("carry",jstr("\x1b")); return n; }
     let kind = b[lead] as i64;
-    if kind != 91 && kind != 79 { return lead + 1; }
+    if kind != 91 && kind != 79 {
+        if jint(st, "pasting") == 0 {
+            if kind == 127 || kind == 8 { editor_apply(st, history, 11, now_ms); }
+            else { reset_hold_delete(st); }
+        }
+        return lead + 1;
+    }
     let mut k = lead + 1;
     while k < n && (b[k] as i64) >= 48 && (b[k] as i64) < 64 { k = k + 1; }
     if k >= n { st.set("carry",jstr(chunk.slice(at,n))); return n; }
     let fin = b[k] as i64;
     let params = chunk.slice(lead + 1,k);
     if fin == 126 && params == "200" {
+        reset_hold_delete(st);
         st.set("pasting",jnum(1));
+        st.set("paste_buf",jstr(""));
         return k + 1;
     }
     if fin == 126 && params == "201" {
         st.set("pasting",jnum(0));
+        let raw = jtext(st, "paste_buf");
+        st.set("paste_buf",jstr(""));
+        editor_insert_paste(st, raw);
         return k + 1;
     }
     if jint(st,"pasting") == 0 {
-        editor_apply(st,history,csi_action(fin,params));
+        editor_apply(st,history,csi_action(fin,params),now_ms);
     }
     k + 1
 }
 
-/// Apply one chunk of raw input to the editor state `st`
-/// ({buf, cur, hist, draft, carry, done, pasting}); `done` becomes 1 submit, 2 cancel, 3 EOF.
-/// Pure state transition: no terminal I/O, so every key path is unit-testable.
+/// Apply one chunk of raw input to the editor state `st` at explicit timestamp `now_ms`.
+/// Pure state transition: no terminal I/O, so every key, paste, and hold-delete path is unit-testable.
 fn valid_utf8_prefix(s: String, at: usize, len: usize) -> bool {
     let b = s.as_bytes();
     let mut k: usize = 1;
@@ -1487,7 +1865,26 @@ fn valid_utf8_prefix(s: String, at: usize, len: usize) -> bool {
     true
 }
 
-pub fn editor_feed(st: &Json, history: &Json, input: String) {
+// Trailing incomplete UTF-8 sequence length at the end of chunk[start..end] (0 if complete).
+fn incomplete_utf8_tail(s: String, start: usize, end: usize) -> usize {
+    let b = s.as_bytes();
+    if end <= start { return 0; }
+    let mut p = end;
+    let limit = if end > start + 3 { end - 3 } else { start };
+    while p > limit {
+        p = p - 1;
+        let v = b[p] as i64;
+        if v < 128 { return 0; }
+        if v >= 192 {
+            let need = seq_len(v) as usize;
+            if p + need > end { return end - p; }
+            return 0;
+        }
+    }
+    0
+}
+
+pub fn editor_feed_at(st: &Json, history: &Json, input: String, now_ms: i64) {
     let chunk = format!("{}{}",jtext(st,"carry"),input);
     st.set("carry",jstr(""));
     let b = chunk.as_bytes();
@@ -1496,24 +1893,34 @@ pub fn editor_feed(st: &Json, history: &Json, input: String) {
     while i < n && jint(st,"done") == 0 {
         let v = b[i] as i64;
         let mut next = i + 1;
-        if v == 27 { next = editor_escape(st,history,chunk.clone(),i); }
+        if v == 27 { next = editor_escape(st,history,chunk.clone(),i,now_ms); }
         else if jint(st,"pasting") != 0 {
-            if v == 13 || v == 10 || v == 9 {
-                editor_insert(st," ");
-            } else if v >= 32 && v != 127 {
-                if v < 128 || v >= 192 {
-                    let len = seq_len(v) as usize;
-                    if len > 1 && !valid_utf8_prefix(chunk.clone(),i,len) { next = i + 1; }
-                    else if i + len > n { st.set("carry",jstr(chunk.slice(i,n))); next = n; }
-                    else { editor_insert(st,chunk.slice(i,i + len)); next = i + len; }
+            // Fast O(N) scan up to next ESC or end of chunk.
+            let start = i;
+            let mut end = i;
+            while end < n && (b[end] as i64) != 27 { end = end + 1; }
+            let mut cut = end;
+            if end == n {
+                let tail = incomplete_utf8_tail(chunk.clone(), start, end);
+                if tail > 0 {
+                    cut = end - tail;
+                    st.set("carry", jstr(chunk.slice(cut, n)));
                 }
             }
-        } else if v < 32 || v == 127 { editor_apply(st,history,ctrl_action(v)); }
+            if cut > start {
+                st.set("paste_buf", jstr(format!("{}{}", jtext(st, "paste_buf"), chunk.slice(start, cut))));
+            }
+            next = end;
+        } else if v < 32 || v == 127 { editor_apply(st,history,ctrl_action(v),now_ms); }
         else if v < 128 || v >= 192 {
             let len = seq_len(v) as usize;
             if len > 1 && !valid_utf8_prefix(chunk.clone(),i,len) { next = i + 1; }
             else if i + len > n { st.set("carry",jstr(chunk.slice(i,n))); next = n; }
-            else { editor_insert(st,chunk.slice(i,i + len)); next = i + len; }
+            else {
+                reset_hold_delete(st);
+                editor_insert(st,chunk.slice(i,i + len));
+                next = i + len;
+            }
         }
         i = next;
     }
@@ -1525,16 +1932,28 @@ pub fn editor_feed(st: &Json, history: &Json, input: String) {
     }
 }
 
+pub fn editor_feed(st: &Json, history: &Json, input: String) {
+    editor_feed_at(st, history, input, std::time::monotonic_ns() / 1000000);
+}
+
 pub fn editor_state(history: &Json) -> Json {
     let st = jobj();
     st.set("buf",jstr(""));
     st.set("cur",jnum(0));
     st.set("hist",jnum(if history.is_array() { history.len() as i64 } else { 0 }));
     st.set("draft",jstr(""));
+    st.set("draft_pastes",jobj());
     st.set("carry",jstr(""));
     st.set("done",jnum(0));
     st.set("pasting",jnum(0));
+    st.set("paste_buf",jstr(""));
+    st.set("pastes",jobj());
+    st.set("paste_seq",jnum(0));
     st.set("has_unread",jnum(0));
+    st.set("hold_del_key",jnum(0));
+    st.set("hold_del_start",jnum(-1));
+    st.set("hold_del_last",jnum(-1));
+    st.set("hold_del_cleared",jnum(0));
     st
 }
 
@@ -1588,12 +2007,9 @@ pub fn prompt_line(prompt_label: String, history: &Json) -> Option<String> {
     let done = jint(&st,"done");
     if done == 3 { return None; }
     if done == 2 { return Some(String::new()); }
-    let line = jtext(&st,"buf");
-    if history.is_array() && line.trim() != "" {
-        let n = history.len();
-        if n == 0 || jitem(history,n - 1).as_str() != line { history.push(jstr(line.clone())); }
-    }
-    Some(line)
+    let expanded = editor_submit_text(&st);
+    editor_push_history(history, &st);
+    Some(expanded)
 }
 
 // ---- tests ----
@@ -1819,15 +2235,116 @@ fn prompt_line_without_terminal_reads_plain_lines() {
 }
 
 #[test]
-fn bracketed_paste_preserves_multiline_and_paths() {
+fn bracketed_paste_condenses_multiline_and_expands_on_submit() {
     let hist = jarr();
     let st = editor_state(&hist);
-    editor_feed(&st, &hist, "\x1b[200~'/tmp/Shot 10.36.png'\ncheck this\x1b[201~");
+
+    // 1. Small single-line paste (even with trailing newline) stays inline
+    editor_feed(&st, &hist, "\x1b[200~check this:\n\x1b[201~");
     assert_eq!(jint(&st, "done"), 0);
     assert_eq!(jint(&st, "pasting"), 0);
-    assert_eq!(jtext(&st, "buf"), "'/tmp/Shot 10.36.png' check this");
+    assert_eq!(jtext(&st, "buf"), "check this:");
+    assert_eq!(jint(&st, "paste_seq"), 0);
+
+    // 2. Multi-line paste (including split chunks & CRLF) compresses to [paste #1 +3 lines]
+    editor_feed(&st, &hist, " \x1b[200~line one\r\nline ");
+    assert_eq!(jint(&st, "pasting"), 1);
+    editor_feed(&st, &hist, "two\nline three\x1b[201~");
+    assert_eq!(jint(&st, "pasting"), 0);
+    assert_eq!(jtext(&st, "buf"), "check this: [paste #1 +3 lines]");
+
+    // 3. Second multi-line paste gets #2; Left jumps atomically; Backspace deletes whole chip #2
+    editor_feed(&st, &hist, " \x1b[200~alpha\nbeta\x1b[201~!");
+    assert_eq!(jtext(&st, "buf"), "check this: [paste #1 +3 lines] [paste #2 +2 lines]!");
+    editor_feed(&st, &hist, "\x1b[D"); // before "!"
+    editor_feed(&st, &hist, "\x7f");  // deletes entire [paste #2 +2 lines]
+    assert_eq!(jtext(&st, "buf"), "check this: [paste #1 +3 lines] !");
+    assert!(!st.get("pastes").has("2"));
+
+    // 4. Left across space + chip #1 jumps to before chip #1; typing inserts cleanly before it
+    editor_feed(&st, &hist, "\x1b[D\x1b[D");
+    editor_feed(&st, &hist, "X");
+    assert_eq!(jtext(&st, "buf"), "check this: X[paste #1 +3 lines] !");
+
+    // 5. Submit expands chip #1 to full multi-line text while history preserves compact chip
     editor_feed(&st, &hist, "\r");
     assert_eq!(jint(&st, "done"), 1);
+    assert_eq!(editor_submit_text(&st), "check this: Xline one\nline two\nline three !");
+    editor_push_history(&hist, &st);
+
+    // 6. Up arrow recalls compact chip AND expands cleanly on re-submit
+    let st2 = editor_state(&hist);
+    editor_feed(&st2, &hist, "\x1b[A");
+    assert_eq!(jtext(&st2, "buf"), "check this: X[paste #1 +3 lines] !");
+    assert_eq!(editor_submit_text(&st2), "check this: Xline one\nline two\nline three !");
+
+    // 7. Large single-line paste (>400 chars) compresses to [paste #1 520 chars]
+    let st3 = editor_state(&hist);
+    let long_line = repeat("a", 520);
+    editor_feed(&st3, &hist, format!("\x1b[200~{}\x1b[201~", long_line));
+    assert_eq!(jtext(&st3, "buf"), "[paste #1 520 chars]");
+    assert_eq!(editor_submit_text(&st3), long_line);
+
+    // 8. Literal unbacked marker typed by user is never falsely expanded
+    let st4 = editor_state(&hist);
+    editor_feed(&st4, &hist, "literal [paste #1 +3 lines] stays");
+    assert_eq!(editor_submit_text(&st4), "literal [paste #1 +3 lines] stays");
+}
+
+#[test]
+fn hold_delete_clears_input_after_1300ms() {
+    assert_eq!(hold_delete_clear_ms(), 1300);
+    let hist = jarr();
+    let st = editor_state(&hist);
+    editor_feed_at(&st, &hist, format!("hello {}", repeat("x", 80)), 0);
+
+    // Continuous Backspace every 100ms up to 1300ms must NOT clear the whole buffer yet
+    let mut t: i64 = 0;
+    while t <= 1300 {
+        editor_feed_at(&st, &hist, "\x7f", t);
+        t = t + 100;
+    }
+    assert!(jtext(&st, "buf").len() > 0);
+
+    // Next tick past 1300ms clears entire buffer & pastes
+    editor_feed_at(&st, &hist, "\x7f", 1400);
+    assert_eq!(jtext(&st, "buf"), "");
+    assert_eq!(jint(&st, "cur"), 0);
+
+    // Separated taps (>200ms apart) delete single chars and never wipe the buffer
+    editor_feed_at(&st, &hist, "abcdef", 2000);
+    editor_feed_at(&st, &hist, "\x7f", 2400);
+    editor_feed_at(&st, &hist, "\x7f", 2800);
+    editor_feed_at(&st, &hist, "\x7f", 3200);
+    assert_eq!(jtext(&st, "buf"), "abc");
+
+    // Typing another key resets hold timer
+    editor_clear_input(&st);
+    editor_feed_at(&st, &hist, format!("keep {}", repeat("y", 40)), 4000);
+    let mut k: i64 = 0;
+    while k < 12 {
+        editor_feed_at(&st, &hist, "\x7f", 4100 + k * 100);
+        k = k + 1;
+    }
+    editor_feed_at(&st, &hist, "z", 5300);
+    k = 0;
+    while k < 8 {
+        editor_feed_at(&st, &hist, "\x7f", 5400 + k * 100);
+        k = k + 1;
+    }
+    assert!(jtext(&st, "buf").starts_with("keep "));
+
+    // Forward Delete (ESC[3~) held >1300ms also clears entire buffer + pastes
+    editor_clear_input(&st);
+    editor_feed_at(&st, &hist, format!("{}\x1b[200~a\nb\nc\x1b[201~\x01", repeat("w", 40)), 7000);
+    assert!(jtext(&st, "buf").contains("[paste #1 +3 lines]"));
+    k = 0;
+    while k <= 14 {
+        editor_feed_at(&st, &hist, "\x1b[3~", 7100 + k * 100);
+        k = k + 1;
+    }
+    assert_eq!(jtext(&st, "buf"), "");
+    assert_eq!(jint(&st, "paste_seq"), 0);
 }
 
 
