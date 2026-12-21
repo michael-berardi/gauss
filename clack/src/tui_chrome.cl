@@ -331,16 +331,30 @@ fn is_explore_summary(sum: String) -> bool {
         || s.starts_with("which ") || s.starts_with("ps ") || s.starts_with("read ")
 }
 
+fn is_error_like_line(s: String) -> bool {
+    let low = s.to_lower();
+    low.contains("error") || low.contains("traceback") || low.contains("exception")
+        || low.contains("failed") || low.contains("not permitted") || low.contains("permission denied")
+        || low.contains("fatal:") || low.contains("no such file") || low.contains("command not found")
+        || low.contains("panic") || low.contains("cannot ") || low.contains("unable to ")
+}
+
 pub fn first_error_snippet(content: String, max_cols: i64) -> String {
+    let lim = if max_cols < 12 { 12 } else { max_cols };
     let lines = content.lines();
+    let mut first = String::new();
     let mut i: usize = 0;
     while i < lines.len() {
         let t = clean_single(lines[i].clone());
         if t != "" && !t.starts_with("[exit ") && !t.starts_with("[truncated") {
-            return tui::truncate(t, if max_cols < 12 { 12 } else { max_cols });
+            if first == "" { first = t.clone(); }
+            if is_error_like_line(t.clone()) {
+                return tui::truncate(t, lim);
+            }
         }
         i = i + 1;
     }
+    if first != "" { return tui::truncate(first, lim); }
     ""
 }
 
@@ -2268,6 +2282,7 @@ fn dispatch_sgr_mouse(cfg: &Json, params: String, fin: i64) -> bool {
 pub fn process_input_controls(cfg: &Json, st: &Json, raw: String) -> String {
     let mut chunk = j::text(st, "ctrl_carry");
     j::put(st, "ctrl_carry", "");
+    st.set("ctrl_carry_ts", j::num(0));
     chunk.push_str(raw);
     let b = chunk.as_bytes();
     let n = b.len();
@@ -2281,7 +2296,7 @@ pub fn process_input_controls(cfg: &Json, st: &Json, raw: String) -> String {
             continue;
         }
         if i + 1 >= n {
-            out.push_str(chunk.slice(i, n));
+            j::put(st, "ctrl_carry", chunk.slice(i, n));
             break;
         }
         if (b[i + 1] as i64) != 91 {
@@ -2369,6 +2384,9 @@ pub fn process_input_controls(cfg: &Json, st: &Json, raw: String) -> String {
         out.push_str(chunk.slice(i, i + 2));
         i = i + 2;
     }
+    if j::text(st, "ctrl_carry") != "" {
+        st.set("ctrl_carry_ts", j::num(std::time::unix_ms()));
+    }
     if out.len() > 0 && j::truth(cfg, "unfocused") {
         cfg.set("unfocused", j::flag(false));
         cfg.set("dirty", j::flag(true));
@@ -2445,11 +2463,59 @@ pub fn poll_steering(cfg: &Json) {
             steer.set("done", j::num(0));
         }
     }
-    if j::text(&steer, "carry") == "\x1b" {
-        let more = std::term::read_key(25);
+    if j::text(&steer, "ctrl_carry") != "" {
+        let more = std::term::read_key(60);
         if more.len() > 0 {
             reads = reads + 1;
-            tui::editor_feed(&steer, &empty_hist, more);
+            let more = drain_input_burst(more);
+            let cleaned = process_input_controls(cfg, &steer, more);
+            if cleaned.len() > 0 {
+                if !(j::int(&steer, "pasting") == 0 && handle_midturn_shortcut(cfg, cleaned.clone())) {
+                    tui::editor_feed(&steer, &empty_hist, cleaned);
+                    let done = j::int(&steer, "done");
+                    if done == 1 {
+                        let msg = tui::editor_submit_text(&steer).trim();
+                        tui::editor_clear_input(&steer);
+                        steer.set("done", j::num(0));
+                        if msg != "" {
+                            let q = j::field(&steer, "queue");
+                            q.push(j::strval(msg.clone()));
+                            steer.set("queue", q);
+                            render_note(cfg,format!("Steering queued: {}",msg),"accent");
+                        }
+                    } else if done == 2 {
+                        tui::editor_clear_input(&steer);
+                        steer.set("done", j::num(0));
+                        steer.set("cancel", j::flag(true));
+                        render_note(cfg,"Interrupt requested — stopping after current step.","warning");
+                    } else if done == 3 {
+                        steer.set("done", j::num(0));
+                    }
+                }
+            }
+        } else {
+            let pending_ctrl = j::text(&steer, "ctrl_carry");
+            j::put(&steer, "ctrl_carry", "");
+            if pending_ctrl == "\x1b" {
+                steer.set("carry", j::strval(""));
+                steer.set("buf", j::strval(""));
+                steer.set("cur", j::num(0));
+                steer.set("done", j::num(0));
+                steer.set("cancel", j::flag(true));
+                reads = reads + 1;
+                render_note(cfg,"Interrupt requested — stopping after current step.","warning");
+            }
+        }
+    }
+    if j::text(&steer, "carry") == "\x1b" {
+        let more = std::term::read_key(60);
+        if more.len() > 0 {
+            reads = reads + 1;
+            let more = drain_input_burst(more);
+            let combined = format!("\x1b{}", more);
+            steer.set("carry", j::strval(""));
+            let cleaned = process_input_controls(cfg, &steer, combined);
+            if cleaned.len() > 0 { tui::editor_feed(&steer, &empty_hist, cleaned); }
             if j::int(&steer, "done") == 2 {
                 steer.set("buf", j::strval(""));
                 steer.set("cur", j::num(0));
@@ -2665,7 +2731,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
         let key = std::term::read_key(100);
         if key.len() == 0 {
             if j::text(&st, "carry") == "\x1b" { st.set("carry", j::strval("")); }
-            if j::text(&st, "ctrl_carry") != "" { j::put(&st, "ctrl_carry", ""); }
+            if j::text(&st, "ctrl_carry") != "" && std::time::unix_ms() - j::int(&st, "ctrl_carry_ts") >= 250 { j::put(&st, "ctrl_carry", ""); st.set("ctrl_carry_ts", j::num(0)); }
             if std::time::monotonic_ns() - began < 20000000 { idle = idle + 1; } else { idle = 0; }
             if idle >= 25 { st.set("done", j::num(3)); }
             let usap_runs_idle = usap::active_runs_snapshot(cfg);
@@ -3153,4 +3219,16 @@ fn chrome_mouse_click_and_focus_controls() {
 
     // Mouse wheel & X10 release never leak into text; normal typing passes through
     assert_eq!(process_input_controls(&cfg, &st, "\x1b[<64;10;5Mhi\x1b[M#!!"), "hi");
+
+    // Split right after bare ESC: SGR click, FocusOut, and Arrow key all reassemble cleanly
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b"), "");
+    assert_eq!(process_input_controls(&cfg, &st, "[<0;12;11M"), "");
+    assert!(j::truth(&cfg, "todo_collapsed"));
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b"), "");
+    assert_eq!(process_input_controls(&cfg, &st, "[O"), "");
+    assert!(j::truth(&cfg, "unfocused"));
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b"), "");
+    assert_eq!(process_input_controls(&cfg, &st, "[A"), "\x1b[A");
+    assert!(!j::truth(&cfg, "unfocused"));
+    assert_eq!(first_error_snippet("=== HEADER ===\nline 2\nTraceback (most recent call last):\nSyntaxError: bad", 80), "Traceback (most recent call last):");
 }

@@ -85,6 +85,10 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     let max = core::turns(j::int(cfg,"max-turns"));
     let mut turn: i64 = 0;
     while turn < max {
+        if !usap::parent_alive() {
+            finalize_turn(cfg,root,path,msgs,"aborted","");
+            return;
+        }
         turn = turn + 1;
         tui_chrome::working(cfg,root,"thinking");
         let request_msgs = compress::fit_context(cfg,&msgs,false);
@@ -128,6 +132,10 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         root.set("turn",j::num(serial));
         root.set("usage",j::copy(&usage));
         if calls.len() > 0 {
+            if !usap::parent_alive() {
+                finalize_turn(cfg,root,path,fitted,"aborted","");
+                return;
+            }
             tui_chrome::working(cfg,root,"running");
             tools::execute(root,&calls,&fitted,cfg,serial);
             let _ = inject_steering(cfg,&fitted);

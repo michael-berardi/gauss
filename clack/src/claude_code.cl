@@ -78,7 +78,7 @@ fn read_events(cfg: &Json, h: i64, state: &Json) -> String {
             None => { break; }
         }
     }
-    let timeout = std::time::unix_ms() - started >= 179000 || tui_chrome::steer_cancelled(cfg);
+    let timeout = std::time::unix_ms() - started >= 179000 || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive();
     let code = usap::finish_pipe(cfg,h,timeout);
     if code != 0 { state.set("failed",j::flag(true)); }
     if index == 0 { text = fallback; }
@@ -117,7 +117,7 @@ pub fn claude_complete(cfg: &Json, msgs: &Json, total: &Json, turn: i64) -> Json
             if er.is_ok() { last_err = tui_chrome::first_error_snippet(er.unwrap(), 180); }
         }
         let _ = std::fs::remove_file(stderr_path);
-        if tui_chrome::steer_cancelled(cfg) { return j::arr(); }
+        if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
         n = n + 1;
     }
     if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }

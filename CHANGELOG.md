@@ -2,6 +2,14 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.14] - 2026-12-21
+
+### Fixed
+- **Orphaned USAP workers auto-exit when parent Gauss exits (`clack/src/usap.cl`, `clack/src/store.cl`, `clack/src/agent.cl`, `clack/src/stream.cl`, `clack/src/agy.cl`, `clack/src/claude_code.cl`)**: USAP workers now receive `GAUSS_PARENT_PID` and cooperatively abort active HTTP/SSE streams, ACP/CLI pipes, and turn loops within <500ms if their parent Gauss process dies (preventing reparented `PPID=1` workers from burning tokens after a pane closes).
+- **Immediate Escape cancel during AGY `usap_hub wait` (`clack/src/agy.cl`, `clack/src/usap.cl`)**: AGY's loopback MCP bridge now passes a per-session cancel marker touched before thread join, unblocking `usap::wait_run` in <50ms on Escape instead of freezing the TUI for up to `timeoutSeconds`.
+- **Actionable USAP diagnostics & per-task provider overrides (`clack/src/usap.cl`, `clack/src/request.cl`)**: workers hitting `max-turns` or exiting `0` with empty text now report their exact `stopReason` and turn count instead of opaque `GAUSS_EXIT:0`; multi-line worker stderr is accumulated (capped at 4 KiB) instead of overwritten by only the last line; `tasks: [null]` returns an actionable `tasksJson` fallback hint; and tasks accept optional `configDir` / `baseUrl` overrides while remaining strictly provider-neutral.
+- **Split-ESC reassembly for mouse clicks & focus events + smarter error snippets (`clack/src/tui_chrome.cl`)**: trailing bare `\x1b` bytes are buffered in `ctrl_carry` with a 250ms idle window (60ms mid-turn) and reassembled through `process_input_controls`, preventing dropped split SGR clicks/FocusOut events and false interrupts under load; `first_error_snippet` now prefers traceback/error lines over leading stdout banners.
+
 ## [2.1.13] - 2026-12-21
 
 ### Fixed

@@ -5,6 +5,16 @@ extern "C" {
     #[axiom] fn kill(pid: i32, sig: i32) -> i32;
 }
 
+pub fn current_pid() -> i64 {
+    let p = unsafe { getpid() };
+    p as i64
+}
+
+pub fn pid_alive(pid: i64) -> bool {
+    if pid <= 1 { return false; }
+    unsafe { kill(pid as i32, 0) == 0 }
+}
+
 pub fn load(path: String) -> Json {
     if path == "" || !std::fs::exists(path.clone()) {
         return j::parse_json("{\"version\":1,\"messages\":[],\"todos\":[]}");

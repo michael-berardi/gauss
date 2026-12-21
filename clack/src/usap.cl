@@ -559,13 +559,40 @@ fn active(job: &Json) -> bool {
     j::text(&run,"state") == "running" && !std::fs::exists(j::text(job,"stop"))
 }
 
+pub fn parent_alive() -> bool {
+    if j::env("GAUSS_WORKER") != "1" { return true; }
+    let ppid_s = j::env("GAUSS_PARENT_PID").trim();
+    if ppid_s == "" { return true; }
+    let ppid = ppid_s.parse_i64().unwrap_or(0);
+    if ppid <= 1 { return true; }
+    store::pid_alive(ppid)
+}
+
+pub fn format_empty_exit_error(stop_reason: String, turns: i64) -> String {
+    if stop_reason == "max_turns" {
+        return format!("worker reached max-turns ({} turns) without a final text answer; retry with higher maxTurns or narrower scope", turns);
+    }
+    if stop_reason != "" {
+        return format!("worker exited 0 with empty text (stopReason={}, turns={})", stop_reason, turns);
+    }
+    String::from("worker exited 0 with empty output")
+}
+
+fn append_raw_line(acc: String, line: String) -> String {
+    if line == "" { return acc; }
+    if acc == "" { return store::preview(line, 4096); }
+    if acc.len() >= 4096 { return acc; }
+    store::preview(format!("{}\n{}", acc, line), 4096)
+}
+
 fn run_worker(job: &Json) {
     if !active(job) { return; }
     update_worker(job,"running","");
     if !active(job) { return; }
+    let parent_pid = store::current_pid();
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
-    argv.push("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION_ID GAUSS_WORKER=1 \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"");
+    argv.push(format!("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION_ID GAUSS_WORKER=1 GAUSS_PARENT_PID={} \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", parent_pid));
     argv.push("gauss-worker");
     argv.push(j::text(job,"bin"));
     argv.push("--json");
@@ -584,6 +611,8 @@ fn run_worker(job: &Json) {
     if h <= 0 { update_worker(job,"failed","could not start worker"); return; }
     std::process::pipe_close_stdin(h);
     let mut json_output = String::new();
+    let mut stop_reason = String::new();
+    let mut json_turns: i64 = 0;
     let mut raw_output = String::new();
     let start = std::time::unix_ms();
     while active(job) && std::time::unix_ms() - start < 3600000 {
@@ -593,7 +622,9 @@ fn run_worker(job: &Json) {
                     finish_pipe(job,h,false);
                     let ok_out = if json_output != "" { json_output.clone() } else { raw_output.clone() };
                     if line == "GAUSS_EXIT:0" && ok_out != "" { update_worker(job,"completed",ok_out); }
-                    else {
+                    else if line == "GAUSS_EXIT:0" {
+                        update_worker(job,"failed",format_empty_exit_error(stop_reason, json_turns));
+                    } else {
                         let err_out = if raw_output != "" { raw_output } else { json_output };
                         update_worker(job,"failed",if err_out != "" { format!("{} {}",line,err_out) } else { line });
                     }
@@ -604,10 +635,17 @@ fn run_worker(job: &Json) {
                     let parsed = std::json::parse(trimmed.clone());
                     if parsed.is_ok() {
                         let response: Json = parsed.unwrap();
-                        if response.has("text") { json_output = j::text(&response,"text"); }
-                        else { raw_output = trimmed; }
+                        if response.is_object() && (response.has("text") || response.has("stopReason")) {
+                            if response.has("text") { json_output = j::text(&response,"text"); }
+                            if response.has("stopReason") { stop_reason = j::text(&response,"stopReason"); }
+                            if response.has("turns") { json_turns = j::int(&response,"turns"); }
+                            let err_field = j::text(&response,"error");
+                            if err_field != "" { raw_output = append_raw_line(raw_output, err_field); }
+                        } else {
+                            raw_output = append_raw_line(raw_output, trimmed);
+                        }
                     } else {
-                        raw_output = trimmed;
+                        raw_output = append_raw_line(raw_output, trimmed);
                     }
                 }
             }
@@ -705,7 +743,10 @@ fn wait_run(cfg: &Json, path: String, seconds: i64) -> Json {
     let start = std::time::unix_ms();
     let mut run = read_state(path.clone());
     let poll_ui = j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode");
+    let cancel_file = j::text(cfg,"bridge_cancel");
     while j::text(&run,"state") == "running" && std::time::unix_ms() - start < seconds * 1000 {
+        if cancel_file != "" && std::fs::exists(cancel_file.clone()) { break; }
+        if !parent_alive() { break; }
         if poll_ui {
             tui_chrome::poll_steering(cfg);
             if tui_chrome::steer_cancelled(cfg) { break; }
@@ -769,6 +810,10 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
     let mut i: usize = 0;
     while i < tasks.len() {
         let task = j::item(&tasks,i);
+        if !task.is_object() && !task.is_str() {
+            error(result,"each worker needs a task object (if your MCP client dropped nested objects in tasks to null, pass tasksJson as a JSON-encoded string instead)");
+            return;
+        }
         let brief = task_brief(&task);
         if brief.trim() == "" { error(result,"each worker needs a task"); return; }
         let mut cwd = inherit(&task,cfg,"cwd");
@@ -781,10 +826,16 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
 
         let job = j::obj();
         let provider = inherit(&task,cfg,"provider");
+        let mut t_base = j::text(&task,"baseUrl");
+        if t_base == "" { t_base = j::text(&task,"base-url"); }
+        let mut t_cdir = j::text(&task,"configDir");
+        if t_cdir == "" { t_cdir = j::text(&task,"config-dir"); }
         if provider == j::text(cfg,"provider") {
-            j::put(&job,"base-url",j::text(cfg,"base-url"));
-            j::put(&job,"config-dir",j::text(cfg,"config-dir"));
+            if t_base == "" { t_base = j::text(cfg,"base-url"); }
+            if t_cdir == "" { t_cdir = j::text(cfg,"config-dir"); }
         }
+        if t_base != "" { j::put(&job,"base-url",t_base); }
+        if t_cdir != "" { j::put(&job,"config-dir",t_cdir); }
         j::put(&job,"provider",provider);
         j::put(&job,"model",inherit(&task,cfg,"model"));
         j::put(&job,"effort",inherit(&task,cfg,"effort"));

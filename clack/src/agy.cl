@@ -234,7 +234,7 @@ fn bridge_loop(channel: i64) -> i64 {
     0
 }
 
-fn bridge_start(cfg: &Json, root: &Json) -> Json {
+fn bridge_start(cfg: &Json, root: &Json, cancel_file: String) -> Json {
     let listener = std::net::tcp_listen("127.0.0.1",0);
     let port = listener_port(listener);
     if listener < 0 || port <= 0 { return j::obj(); }
@@ -246,6 +246,7 @@ fn bridge_start(cfg: &Json, root: &Json) -> Json {
     // Bridge thread never paints TUI or touches ui_transcript directly; it streams structured events to main thread.
     info.set("tui",j::flag(false));
     info.set("bridge_mode",j::flag(true));
+    j::put(&info,"bridge_cancel",cancel_file.clone());
     info.set("display_log",j::arr());
     info.set("steer",j::obj());
     let temp = j::obj();
@@ -268,6 +269,7 @@ fn bridge_start(cfg: &Json, root: &Json) -> Json {
     bridge.set("events",j::num(events_ch));
     bridge.set("steer",j::num(steer_ch));
     bridge.set("thread",j::num(thread));
+    j::put(&bridge,"cancel_file",cancel_file);
     bridge.set("server",server);
     bridge
 }
@@ -338,6 +340,8 @@ fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) {
 }
 
 fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) {
+    let cancel_file = j::text(bridge,"cancel_file");
+    if cancel_file != "" { let _ = std::fs::write_atomic(cancel_file,"1"); }
     let channel = j::int(bridge,"channel");
     let events_ch = j::int(bridge,"events");
     let steer_ch = j::int(bridge,"steer");
@@ -592,7 +596,7 @@ fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: 
     while std::time::monotonic_ns() - start < 300000000000 {
         drain_bridge(cfg,root,bridge);
         tui_chrome::poll_steering(cfg);
-        if tui_chrome::steer_cancelled(cfg) { return None; }
+        if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return None; }
         let now = std::time::monotonic_ns();
         if now - last_scan >= 1500000000 {
             last_scan = now;
@@ -805,7 +809,8 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     let h = usap::spawn_pipe(cfg,"/bin/sh",args,dir.clone());
     if h < 1 { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"could not launch agy acp"); }
     let base_ui = j::copy(&j::field(cfg,"ui"));
-    let bridge = bridge_start(cfg,root);
+    let cancel_file = std::path::join(dir.clone(),"bridge.cancel");
+    let bridge = bridge_start(cfg,root,cancel_file);
     if !bridge.has("server") { std::process::pipe_close_stdin(h); usap::finish_pipe(cfg,h,true); std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"agy: cannot start loopback MCP listener"); }
     let state = j::parse_json("{\"order\":[]}");
     let ok = acp_session(h,cfg,root,msgs,&bridge,&state,&base_ui);

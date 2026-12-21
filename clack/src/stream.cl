@@ -289,7 +289,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     let mut seen = false;
     let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui");
     while true {
-        if cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some() {
+        if !usap::parent_alive() || (cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some()) {
             std::http::sse_close(sse);
             j::put(state,"cancelled","1");
             return "";
@@ -429,7 +429,7 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
         let problem = http_response(cfg,msgs,&state,-1,-1);
         j::put(&state,"problem",problem);
     }
-    if j::text(&state,"cancelled") != "" || tui_chrome::steer_cancelled(cfg) {
+    if j::text(&state,"cancelled") != "" || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
         j::put(cfg,"phase","stopped");
         return j::arr();
     }
@@ -508,7 +508,7 @@ pub fn provider_line(cfg: &Json, h: i64) -> Option<String> {
     let mut empty: i64 = 0;
     while std::time::monotonic_ns() - start < 180000000000 {
         tui_chrome::poll_steering(cfg);
-        if tui_chrome::steer_cancelled(cfg) { return None; }
+        if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return None; }
         let began = std::time::monotonic_ns();
         match std::process::pipe_read_line(h,100) {
             Some(line) => { return Some(line); }
