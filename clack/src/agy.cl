@@ -58,6 +58,10 @@ fn declared(name: String) -> bool {
     name == "bash" || name == "todo" || name == "usap_subagents" || name == "usap_hub"
 }
 
+fn bridge_allowed(name: String) -> bool {
+    declared(name.clone()) || name == "load_tools"
+}
+
 fn summarize_call(name: String, args: &Json) -> String {
     if name == "bash" {
         let mut cmd = j::text(args,"command");
@@ -87,6 +91,12 @@ fn mcp(cfg: &Json, root: &Json, msg: &Json, events_ch: i64, steer_ch: i64) -> St
     } else if method == "tools/list" { result.set("tools",request::declarations("mcp")); }
     else if method == "tools/call" {
         let name = j::text(&params,"name");
+        if name == "load_tools" {
+            result.set("content",j::single(j::block("All gauss-tools tools (bash, todo, usap_subagents, usap_hub) are already loaded and ready to call directly; load_tools is retired.")));
+            result.set("isError",j::flag(false));
+            reply.set("result",result);
+            return j::dump(&reply);
+        }
         if !declared(name.clone()) || !params.get("arguments").is_object() {
             rpc_error(&reply,-32602,"undeclared tool or invalid arguments");
             return j::dump(&reply);
@@ -369,12 +379,12 @@ fn bridge_call(call: &Json) -> bool {
     if call.has("args") { args = j::field(call,"args"); }
     let server = j::text(&args,"ServerName");
     if server != "" && server != "gauss-tools" { return false; }
-    if name.starts_with("mcp__gauss-tools__") { return declared(name.slice(18,name.len())); }
-    if name.starts_with("mcp_gauss-tools_") { return declared(name.slice(16,name.len())); }
+    if name.starts_with("mcp__gauss-tools__") { return bridge_allowed(name.slice(18,name.len())); }
+    if name.starts_with("mcp_gauss-tools_") { return bridge_allowed(name.slice(16,name.len())); }
     let mcp_name = name == "call_mcp_tool" || name == "mcp_tool" || name == "mcp";
-    if mcp_name && server == "gauss-tools" { return declared(j::text(&args,"ToolName")); }
+    if mcp_name && server == "gauss-tools" { return bridge_allowed(j::text(&args,"ToolName")); }
     let title = j::text(call,"title");
-    if (name == "" || mcp_name) && title.starts_with("MCP Tool ") { return declared(title.slice(9,title.len())); }
+    if (name == "" || mcp_name) && title.starts_with("MCP Tool ") { return bridge_allowed(title.slice(9,title.len())); }
     false
 }
 
@@ -617,7 +627,19 @@ fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, 
                     let msg: Json = parsed.unwrap();
                     let kind = j::text(&msg,"method");
                     if kind == "" && j::int(&msg,"id") == id {
-                        if msg.has("error") { state.set("failed",j::flag(true)); return j::obj(); }
+                        if msg.has("error") {
+                            let err = j::field(&msg,"error");
+                            let emsg = j::text(&err,"message");
+                            let ecode = j::int(&err,"code");
+                            if emsg != "" {
+                                if ecode != 0 { j::put(state,"error_msg",format!("{} (code {})",emsg,ecode)); }
+                                else { j::put(state,"error_msg",emsg); }
+                            } else if ecode != 0 {
+                                j::put(state,"error_msg",format!("ACP error code {}",ecode));
+                            }
+                            state.set("failed",j::flag(true));
+                            return j::obj();
+                        }
                         let result = msg.get("result");
                         return result;
                     } else if kind != "" && msg.has("id") {
@@ -765,7 +787,14 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     let folder = std::path::join(dir.clone(),".agents/agents/gauss-bridge");
     let spec = "---\nname: gauss-bridge\ndescription: Gauss MCP bridge\ntools: []\nexcludeDefaultComponents: true\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: off\n---\nUse only the declared gauss-tools MCP tools. Never call native tools.\n";
     if std::fs::create_dir_all(folder.clone()).is_err() || std::fs::write_atomic(std::path::join(folder,"agent.md"),spec).is_err() { return stream::provider_error(cfg,"agy: cannot create isolated agent"); }
+    let bin = agy_bin();
+    if bin.contains("/") && !std::fs::is_file(bin.clone()) { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,format!("agy binary not found: {}",bin)); }
+    let stderr_path = std::path::join(dir.clone(),"agy.stderr");
     let mut args: Vec<String> = Vec::new();
+    args.push("-c");
+    args.push("exec \"$@\" 2>\"$0\"");
+    args.push(stderr_path.clone());
+    args.push(bin);
     args.push("acp");
     args.push("--agent");
     args.push("gauss-bridge");
@@ -773,9 +802,7 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     args.push("--disable-telemetry");
     args.push("--add-dir");
     args.push(j::text(cfg,"cwd"));
-    let bin = agy_bin();
-    if bin.contains("/") && !std::fs::is_file(bin.clone()) { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,format!("agy binary not found: {}",bin)); }
-    let h = usap::spawn_pipe(cfg,bin,args,dir.clone());
+    let h = usap::spawn_pipe(cfg,"/bin/sh",args,dir.clone());
     if h < 1 { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"could not launch agy acp"); }
     let base_ui = j::copy(&j::field(cfg,"ui"));
     let bridge = bridge_start(cfg,root);
@@ -786,10 +813,19 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     usap::finish_pipe(cfg,h,true);
     bridge_end(&bridge,root,cfg);
     tui_chrome::clear_active_tools(cfg);
+    let mut detail = j::text(&state,"error_msg");
+    if !ok && detail == "" && std::fs::is_file(stderr_path.clone()) {
+        let err_read = std::fs::read_to_string(stderr_path);
+        if err_read.is_ok() { detail = tui_chrome::first_error_snippet(err_read.unwrap(), 180); }
+    }
     std::fs::remove_dir_all(dir);
     // Restore base_ui right before stream::finish so final authoritative totals are added exactly once.
     if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
-    if !ok { if tui_chrome::steer_cancelled(cfg) { return j::arr(); } return stream::provider_error(cfg,"agy ACP failed; check GAUSS_AGY_BIN, login, and HTTP MCP support"); }
+    if !ok {
+        if tui_chrome::steer_cancelled(cfg) { return j::arr(); }
+        if detail != "" { return stream::provider_error(cfg,format!("agy ACP failed: {}",detail)); }
+        return stream::provider_error(cfg,"agy ACP failed; check GAUSS_AGY_BIN, login, and HTTP MCP support");
+    }
     let text = j::text(&state,"text");
     let blocks = stream::finish(cfg,state,text.clone(),total,turn);
     if !j::truth(cfg,"json") { agent::display(cfg,text); }
@@ -804,4 +840,8 @@ fn declared_only() {
     assert!(!bridge_call(&native));
     assert!(bridge_call(&registered));
     assert!(!bridge_call(&other));
+    let loader = j::parse_json("{\"name\":\"call_mcp_tool\",\"rawInput\":{\"ServerName\":\"gauss-tools\",\"ToolName\":\"load_tools\"}}");
+    assert!(bridge_call(&loader));
+    let other_loader = j::parse_json("{\"name\":\"call_mcp_tool\",\"rawInput\":{\"ServerName\":\"other\",\"ToolName\":\"load_tools\"}}");
+    assert!(!bridge_call(&other_loader));
 }

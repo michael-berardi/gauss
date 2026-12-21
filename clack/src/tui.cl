@@ -1124,12 +1124,21 @@ pub fn summarize_shell_cmd(cmd: String, max_len: i64) -> String {
     let mut first: usize = 0;
     while first + 1 < lines.len() && is_preamble(jitem(&lines,first).as_str()) { first = first + 1; }
     let mut line = jitem(&lines,first).as_str();
-    let extra = (lines.len() - first - 1) as i64;
     let mut pass: i64 = 0;
     while pass < 4 {
         let next = strip_chain(line.clone());
         if next == line { pass = 4; } else { line = next; pass = pass + 1; }
     }
+    while line == "\\" && first + 1 < lines.len() {
+        first = first + 1;
+        line = jitem(&lines,first).as_str();
+        let mut p2: i64 = 0;
+        while p2 < 4 {
+            let next = strip_chain(line.clone());
+            if next == line { p2 = 4; } else { line = next; p2 = p2 + 1; }
+        }
+    }
+    let extra = (lines.len() - first - 1) as i64;
     let target = heredoc_target(line.clone());
     if target != "" {
         if extra > 2 { return truncate(format!("{} ({} lines)",target,extra - 1),max_len); }
@@ -1867,6 +1876,11 @@ fn editor_escape(st: &Json, history: &Json, chunk: String, at: usize, now_ms: i6
     if k >= n { st.set("carry",jstr(chunk.slice(at,n))); return n; }
     let fin = b[k] as i64;
     let params = chunk.slice(lead + 1,k);
+    // Legacy X10 mouse report: ESC [ M <cb> <cx> <cy> (3 raw coordinate bytes).
+    if kind == 91 && fin == 77 && params == "" {
+        if k + 4 > n { st.set("carry",jstr(chunk.slice(at,n))); return n; }
+        return k + 4;
+    }
     if fin == 126 && params == "200" {
         reset_hold_delete(st);
         st.set("pasting",jnum(1));
@@ -2170,6 +2184,7 @@ fn markdown_wraps_inside_width() {
 fn shell_summaries() {
     assert_eq!(summarize_shell_cmd("ls -la", 40), "ls -la");
     assert_eq!(summarize_shell_cmd("cd /tmp && ls", 40), "ls");
+    assert_eq!(summarize_shell_cmd("cd ~/.cache/foo && \\\npython3 -B ./test.py", 60), "python3 -B ./test.py");
     assert_eq!(summarize_shell_cmd("set -euo pipefail\ncd /repo\nnpm test", 40), "npm test");
     assert_eq!(summarize_shell_cmd("set -e; export A=1 && make all", 40), "make all");
     assert_eq!(summarize_shell_cmd("# note\ngrep -rn foo .\nwc -l x", 40), "grep -rn foo . (+1 line)");

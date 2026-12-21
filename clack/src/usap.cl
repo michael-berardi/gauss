@@ -565,7 +565,7 @@ fn run_worker(job: &Json) {
     if !active(job) { return; }
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
-    argv.push("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION_ID GAUSS_WORKER=1 \"$@\"; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"");
+    argv.push("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION_ID GAUSS_WORKER=1 \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"");
     argv.push("gauss-worker");
     argv.push(j::text(job,"bin"));
     argv.push("--json");
@@ -583,23 +583,31 @@ fn run_worker(job: &Json) {
     let h = spawn_pipe(job,"/bin/sh",argv,j::text(job,"cwd"));
     if h <= 0 { update_worker(job,"failed","could not start worker"); return; }
     std::process::pipe_close_stdin(h);
-    let mut output = String::new();
+    let mut json_output = String::new();
+    let mut raw_output = String::new();
     let start = std::time::unix_ms();
     while active(job) && std::time::unix_ms() - start < 3600000 {
         match std::process::pipe_read_line(h,100) {
             Some(line) => {
                 if line.starts_with("GAUSS_EXIT:") {
                     finish_pipe(job,h,false);
-                    if line == "GAUSS_EXIT:0" && output != "" { update_worker(job,"completed",output); }
-                    else { update_worker(job,"failed",format!("{} {}",line,output)); }
+                    let ok_out = if json_output != "" { json_output.clone() } else { raw_output.clone() };
+                    if line == "GAUSS_EXIT:0" && ok_out != "" { update_worker(job,"completed",ok_out); }
+                    else {
+                        let err_out = if raw_output != "" { raw_output } else { json_output };
+                        update_worker(job,"failed",if err_out != "" { format!("{} {}",line,err_out) } else { line });
+                    }
                     return;
                 }
-                if line != "" {
-                    let parsed = std::json::parse(line.clone());
-                    output = line;
+                let trimmed = line.trim();
+                if trimmed != "" {
+                    let parsed = std::json::parse(trimmed.clone());
                     if parsed.is_ok() {
                         let response: Json = parsed.unwrap();
-                        if response.has("text") { output = j::text(&response,"text"); }
+                        if response.has("text") { json_output = j::text(&response,"text"); }
+                        else { raw_output = trimmed; }
+                    } else {
+                        raw_output = trimmed;
                     }
                 }
             }

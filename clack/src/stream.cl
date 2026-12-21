@@ -360,7 +360,7 @@ fn http_worker(inbox: i64) -> i64 {
 
 pub fn wait_worker_cancel(cfg: &Json, inbox: i64, events: i64, thread: i64, cancel_ch: i64) -> String {
     if thread < 1 {
-        if j::truth(cfg,"tui") { std::io::eprint("\x1b[?2004l\x1b[?25h"); std::term::raw_exit(); }
+        if j::truth(cfg,"tui") { std::io::eprint(tui_chrome::tui_mode_exit()); std::term::raw_exit(); }
         agent::fail("could not start worker");
     }
     let mut result = String::new();

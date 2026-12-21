@@ -160,7 +160,7 @@ def run_suite():
         assert "OLD STALE TODO" not in p1, f"BUG: inherited GAUSS_TRANSCRIPT hijacked fresh launch!\n{p1}"
         assert "Resumed session" not in p1, f"BUG: fresh launch resumed inherited GAUSS_TRANSCRIPT!\n{p1}"
         assert "◫ 0%/1M" in p1, f"Missing fresh 0%/1M meter:\n{p1}"
-        assert "╰─  Message" in p1, f"Missing composer placeholder:\n{p1}"
+        assert "╰─   Message" in p1, f"Missing composer placeholder:\n{p1}"
         print("PASS 1/7: fresh launch ignores inherited GAUSS_TRANSCRIPT & renders clean truecolor TUI")
 
         # 2. Live slash command menu + Tab completion
@@ -214,7 +214,7 @@ def run_suite():
         screen = subprocess.check_output(["tmux", "capture-pane", "-p", "-t", sess]).decode("utf-8")
         todo_headers = screen.count("TODO 1/2 done")
         assert todo_headers == 1, f"BUG: duplicated TODO box after resize (found {todo_headers}):\n{screen}"
-        assert "╰─  Message" in screen, f"Missing composer after resize:\n{screen}"
+        assert "╰─   Message" in screen, f"Missing composer after resize:\n{screen}"
         print("PASS 5/7: live tmux resize 100 -> 66 -> 52 cols leaves ZERO duplicated TODO box fragments")
     finally:
         subprocess.run(["tmux", "kill-session", "-t", sess], check=False)

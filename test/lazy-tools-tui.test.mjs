@@ -1293,3 +1293,39 @@ test("Steak Pi-parity boxed USAP pinned panel: layout, width adaptation, sanitiz
   assert.equal(tui.lastUsapRowSpan, null);
   tui.close();
 });
+
+test("TUI enables DECSET 1004 focus reporting and hides hardware cursor on FocusOut without leaking bytes", () => {
+  const vt = new VirtualTerm(90, 30);
+  const { input, output } = makeTtyPair(vt);
+  const writes = [];
+  const origWrite = output.write.bind(output);
+  output.write = (chunk) => { writes.push(String(chunk)); return origWrite(chunk); };
+  const tui = new GaussTui({ input, output, env: {}, model: { name: "test-model", effort: "high" } });
+  tui.start({ provider: "agy/test-model", cwd: "/tmp" });
+  const initRaw = writes.join("");
+  assert.match(initRaw, /\x1b\[\?1004h/);
+  writes.length = 0;
+
+  // FocusOut hides hardware cursor (?25l) and never leaks 'O' into composer
+  input.write("\x1b[O");
+  assert.equal(tui.buf, "");
+  assert.equal(tui.unfocused, true);
+  assert.ok(writes.join("").includes("\x1b[?25l"), "FocusOut should hide hardware cursor");
+
+  // Subsequent redraw while unfocused keeps cursor hidden (?25l, never ?25h)
+  writes.length = 0;
+  tui.render(true);
+  const blurFrame = writes.join("");
+  assert.ok(blurFrame.includes("\x1b[?25l") && !blurFrame.includes("\x1b[?25h"), `Unfocused frame showed hardware cursor: ${JSON.stringify(blurFrame)}`);
+
+  // FocusIn restores hardware cursor (?25h) and never leaks 'I'
+  writes.length = 0;
+  input.write("\x1b[I");
+  assert.equal(tui.buf, "");
+  assert.equal(tui.unfocused, false);
+  assert.ok(writes.join("").includes("\x1b[?25h"), "FocusIn should restore hardware cursor");
+
+  writes.length = 0;
+  tui.close();
+  assert.match(writes.join(""), /\x1b\[\?1004l\x1b\[\?2004l\x1b\[\?25h$/);
+});

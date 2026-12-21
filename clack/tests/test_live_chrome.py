@@ -113,7 +113,7 @@ def pty_check(env, provider):
     os.close(slave)
     try:
         raw = read(master, .45)
-        assert '● ready' in plain(raw) and '1.05M' in raw and '╰─  Message' in plain(raw), repr(raw)
+        assert '● ready' in plain(raw) and '1.05M' in raw and '╰─   Message' in plain(raw), repr(raw)
         assert '\x1b[3C\x1b[?25h\x1b[?2026l' in raw
         os.write(master, b'hello\r')
         live = read(master, 1.23)
@@ -224,7 +224,7 @@ def escape_cancel_check(env):
         dt = time.monotonic() - t0
         txt = plain(stopped)
         assert 'Interrupt requested' in txt and 'stopped' in txt and 'failed' not in txt, (dt, repr(txt))
-        assert '╰─  Message' in txt, repr(txt)
+        assert '╰─   Message' in txt, repr(txt)
         print(f'PTY escape-cancel: ok ({dt:.2f}s)')
         os.write(master, b'/quit\r')
         read(master, .25)

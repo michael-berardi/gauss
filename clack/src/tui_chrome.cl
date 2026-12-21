@@ -487,8 +487,9 @@ pub fn burst_entry_rows(calls: &Json, expanded: bool, width: i64, color: bool) -
     let sum = burst_summary_parts(&cnt);
     let icon = if failed > 0 { p_style("!", "error", true, color) } else { p_style("✓", "success", false, color) };
     let mut out = if expanded {
-        let hint = " · Ctrl+O to collapse";
-        let fit = tui::truncate(sum, if w > 28 { w - 28 } else { 8 });
+        let hint: String = if mouse_enabled() && w >= 42 { " · click or Ctrl+O to collapse" } else { " · Ctrl+O to collapse" };
+        let h_w = tui::width_of(hint.clone()) + 6;
+        let fit = tui::truncate(sum, if w > h_w + 6 { w - h_w } else { 8 });
         format!(" {} {} {}{}", p_style("▾", "accent", false, color), icon, p_style(fit, "text", false, color), p_style(hint, "dim", false, color))
     } else {
         let fit = tui::truncate(sum, if w > 8 { w - 6 } else { 6 });
@@ -614,15 +615,18 @@ fn usap_box_header(c: &Json, inner: i64, expanded: bool, color: bool) -> String 
     if queued > 0 { counts.push_str(format!(" · {} queued", queued)); }
     counts.push_str(format!(" · {}/{} done", done, total));
     if failed > 0 { counts.push_str(format!(" · {} failed", failed)); }
-    let hint = if expanded { " · Ctrl+U to collapse" } else { " · Ctrl+U to expand" };
+    let click_hint = if expanded { " · click or Ctrl+U to collapse" } else { " · click or Ctrl+U to expand" };
+    let short_hint = if expanded { " · Ctrl+U to collapse" } else { " · Ctrl+U to expand" };
     let head_role = if failed > 0 { "warning" } else { "accent" };
     let mut head = format!(
         "{}{}",
         p_style("Subagents", head_role, true, color),
         p_style(counts.clone(), if failed > 0 { "warning" } else { "muted" }, false, color)
     );
-    if tui::width_of(format!("Subagents{}{}", counts, hint)) <= inner {
-        head.push_str(p_style(hint, "dim", false, color));
+    if mouse_enabled() && tui::width_of(format!("Subagents{}{}", counts, click_hint)) <= inner {
+        head.push_str(p_style(click_hint, "dim", false, color));
+    } else if tui::width_of(format!("Subagents{}{}", counts, short_hint)) <= inner {
+        head.push_str(p_style(short_hint, "dim", false, color));
     } else if tui::width_of(format!("Subagents{}", counts)) > inner {
         head = p_style(tui::truncate(format!("Subagents{}", counts), inner), head_role, true, color);
     }
@@ -781,15 +785,18 @@ fn todo_box_header(done: i64, total: i64, blocked: i64, show_body: bool, inner: 
     let all_done = done == total;
     let counts = format!(" {}/{} done", done, total);
     let blk = if blocked > 0 { format!(" · {} blocked", blocked) } else { String::new() };
-    let hint = if show_body { " · Ctrl+T to collapse" } else { " · Ctrl+T to expand" };
+    let click_hint = if show_body { " · click or Ctrl+T to collapse" } else { " · click or Ctrl+T to expand" };
+    let short_hint = if show_body { " · Ctrl+T to collapse" } else { " · Ctrl+T to expand" };
     let mut head = format!(
         "{}{}{}",
         p_style("TODO", if all_done { "success" } else { "accent" }, true, color),
         p_style(counts.clone(), "dim", false, color),
         p_style(blk.clone(), "warning", false, color)
     );
-    if tui::width_of(format!("TODO{}{}{}", counts, blk, hint)) <= inner {
-        head.push_str(p_style(hint, "dim", false, color));
+    if mouse_enabled() && tui::width_of(format!("TODO{}{}{}", counts, blk, click_hint)) <= inner {
+        head.push_str(p_style(click_hint, "dim", false, color));
+    } else if tui::width_of(format!("TODO{}{}{}", counts, blk, short_hint)) <= inner {
+        head.push_str(p_style(short_hint, "dim", false, color));
     }
     head
 }
@@ -1120,9 +1127,30 @@ fn resized(cfg: &Json) -> bool {
     j::int(cfg,"draw_cols") != tui::term_width() || j::int(cfg,"draw_rows") != terminal_height()
 }
 
+pub fn mouse_enabled() -> bool {
+    j::env("GAUSS_NO_MOUSE") != "1"
+}
+
+pub fn tui_mode_enter() -> String {
+    if mouse_enabled() {
+        String::from("\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1006h")
+    } else {
+        String::from("\x1b[?2004h\x1b[?1004h")
+    }
+}
+
+pub fn tui_mode_exit() -> String {
+    if mouse_enabled() {
+        String::from("\x1b[?1006l\x1b[?1000l\x1b[?1004l\x1b[?2004l\x1b[?25h")
+    } else {
+        String::from("\x1b[?1004l\x1b[?2004l\x1b[?25h")
+    }
+}
+
 fn replay(cfg: &Json, cols: i64, height: i64) -> String {
     // ED2 and even ED0 from home can push stale rows into tmux history.
-    let mut out = String::from("\x1b[?2004h\x1b[3J");
+    cfg.set("viewport_scroll_top", j::num(0));
+    let mut out = format!("{}\x1b[3J", tui_mode_enter());
     let mut r: i64 = 1;
     while r <= height {
         out.push_str(format!("\x1b[{};1H\x1b[2K",r));
@@ -1174,12 +1202,16 @@ pub fn start_screen(cfg: &Json, reset: bool) {
     cfg.set("stream_log_idx",j::num(-1));
     cfg.set("streamed_any",j::flag(false));
     cfg.set("todo_collapsed",j::flag(false));
+    cfg.set("live_burst_expanded",j::flag(false));
+    cfg.set("unfocused",j::flag(false));
+    cfg.set("viewport_scroll_top",j::num(0));
+    cfg.set("log_rev",j::num(0));
     j::put(cfg,"phase","ready");
     if reset { cfg.set("draw_cols",j::num(0)); return; }
     let cols = tui::term_width();
     cfg.set("draw_cols",j::num(cols));
     cfg.set("draw_rows",j::num(terminal_height()));
-    std::io::eprint(format!("\x1b[?2004h\x1b[?2026h\x1b[?25l{}\r\n\r\n\x1b[?2026l",header_row(cols,tui::use_color())));
+    std::io::eprint(format!("{}\x1b[?2026h\x1b[?25l{}\r\n\r\n\x1b[?2026l",tui_mode_enter(),header_row(cols,tui::use_color())));
 }
 
 pub fn end_screen(cfg: &Json) {
@@ -1189,7 +1221,7 @@ pub fn end_screen(cfg: &Json) {
         flush_stream_partial(cfg, true);
     }
     clear_working_banner(cfg);
-    std::io::eprint("\x1b[?2004l\x1b[?25h");
+    std::io::eprint(tui_mode_exit());
 }
 
 pub fn render_user_blocks(cfg: &Json, text: String, blocks: &Json) {
@@ -1224,6 +1256,7 @@ fn append_stream_log_line(cfg: &Json, line: String) {
             i = i + 1;
         }
         cfg.set("display_log", next);
+        cfg.set("log_rev", j::num(j::int(cfg, "log_rev") + 1));
     } else {
         let entry = j::obj();
         j::put(&entry, "kind", "assistant");
@@ -1232,6 +1265,7 @@ fn append_stream_log_line(cfg: &Json, line: String) {
         log.push(entry);
         cfg.set("display_log", log);
         cfg.set("stream_log_idx", j::num(new_idx));
+        cfg.set("log_rev", j::num(j::int(cfg, "log_rev") + 1));
     }
 }
 
@@ -1258,12 +1292,15 @@ pub fn finish_burst(cfg: &Json) {
         if j::truth(&c, "done") { done_calls.push(c); } else { running_calls.push(c); }
         i = i + 1;
     }
+    let was_expanded = j::truth(cfg, "live_burst_expanded");
+    let no_running = running_calls.len() == 0;
     cfg.set("burst_calls", running_calls);
+    if no_running { cfg.set("live_burst_expanded", j::flag(false)); }
     if done_calls.len() == 0 { return; }
     let entry = j::obj();
     j::put(&entry, "kind", "burst");
     entry.set("calls", done_calls);
-    entry.set("expanded", j::flag(false));
+    entry.set("expanded", j::flag(was_expanded));
     commit(cfg, entry);
 }
 
@@ -1471,6 +1508,7 @@ fn commit(cfg: &Json, entry: Json) {
     let log = j::field(cfg,"display_log");
     log.push(entry);
     cfg.set("display_log",log);
+    cfg.set("log_rev", j::num(j::int(cfg, "log_rev") + 1));
 }
 
 fn flush_stream_partial(cfg: &Json, add_gap: bool) {
@@ -1573,13 +1611,71 @@ fn live_stream_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
     out
 }
 
-fn active_tool_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
+fn active_tool_rows(cfg: &Json, cols: i64, height: i64, color: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if !cfg.get("burst_calls").is_array() { return out; }
     let calls = j::field(cfg,"burst_calls");
     if calls.len() == 0 { return out; }
     let now_ms = std::time::unix_ms();
     let w = if cols < 16 { 16 } else { cols };
+    let live_expanded = j::truth(cfg, "live_burst_expanded");
+    if live_expanded {
+        let cnt = burst_counts(&calls);
+        let running = j::int(&cnt, "running");
+        let head_lbl = if running > 0 { "Working" } else { "Thinking" };
+        let sum = burst_summary_parts(&cnt);
+        let hint: String = if mouse_enabled() && w >= 48 { " · click or Ctrl+O to collapse" } else { " · Ctrl+O to collapse" };
+        let used = 16 + tui::width_of(hint.clone());
+        let room = if w > used + 4 { w - used } else { 4 };
+        out.push(format!(
+            " {} {} {}{} {}{}",
+            p_style("▾", "accent", false, color),
+            p_style("◆", "accent", true, color),
+            p_style(head_lbl, "text", true, color),
+            p_style(" ·", "dim", false, color),
+            p_style(tui::truncate(sum, room), "muted", false, color),
+            p_style(hint, "dim", false, color)
+        ));
+        let mut cap: usize = 12;
+        if height > 12 {
+            let hcap = (height - 10) as usize;
+            if hcap < cap { cap = hcap; }
+        } else {
+            cap = 4;
+        }
+        let start_i = if calls.len() > cap { calls.len() - cap } else { 0 };
+        if start_i > 0 {
+            out.push(format!(
+                "   {} {}",
+                p_style("…", "dim", false, color),
+                p_style(format!("{} earlier steps", start_i), "dim", false, color)
+            ));
+        }
+        let mut i = start_i;
+        while i < calls.len() {
+            let item = j::item(&calls, i);
+            if !j::truth(&item, "done") {
+                let started = j::int(&item, "started");
+                let dur = if started > 0 && now_ms >= started {
+                    format!(" {}", fmt_elapsed_short(now_ms - started))
+                } else { String::new() };
+                let r_room = w - 16 - tui::width_of(dur.clone());
+                let fit = tui::truncate(burst_call_label(&item), if r_room > 4 { r_room } else { 4 });
+                out.push(format!(
+                    "   {} {} {}{}{}",
+                    p_style("└", "dim", false, color),
+                    p_style("◆", "accent", true, color),
+                    p_style("Running ", "text", false, color),
+                    p_style(fit, "muted", false, color),
+                    p_style(dur, "dim", false, color)
+                ));
+            } else {
+                out.push(burst_expanded_call_row(&item, w, color));
+            }
+            i = i + 1;
+        }
+        return out;
+    }
     if calls.len() == 1 {
         let item = j::item(&calls, 0);
         let lbl = burst_call_label(&item);
@@ -1669,9 +1765,9 @@ fn active_tool_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
 }
 
 pub fn empty_composer_line(color: bool) -> String {
-    // Hardware cursor rests on col 3 right after `╰─ `, followed by 2 blank cells and dim `Message`
-    // (exact match to Node Gauss src/tui/app.js & ut-coordinator cleanup_input_clear).
-    format!("{} {}", p_style("╰─ ","accent",false,color), p_style("Message","dim",false,color))
+    // Hardware cursor rests on col 3 right after `╰─ `, followed by a blank gap cell and dim `Message`
+    // (exact match to Node Gauss src/tui/app.js & ut-coordinator cleanup_input_clear {1,2} spaces).
+    format!("{}  {}", p_style("╰─ ","accent",false,color), p_style("Message","dim",false,color))
 }
 
 fn append_panel_box(out: &Json, box_txt: String, band_count: i64, height: i64) {
@@ -1726,15 +1822,29 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     let out = j::obj();
     j::put(&out,"body","");
     out.set("rows",j::num(0));
+    out.set("live_burst_start",j::num(-1));
+    out.set("live_burst_len",j::num(0));
+    out.set("usap_start",j::num(-1));
+    out.set("usap_len",j::num(0));
+    out.set("todo_start",j::num(-1));
+    out.set("todo_len",j::num(0));
     let phase = j::text(cfg,"phase");
     if phase == "thinking" || phase == "running" || phase == "responding" {
         let srows = live_stream_rows(cfg,cols,color);
-        let trows = active_tool_rows(cfg,cols,color);
+        let trows = active_tool_rows(cfg,cols,height,color);
         let has_s = srows.len() > 0;
         let has_t = trows.len() > 0;
         if has_s { append_live_lines(&out,srows,band_count,height); }
         if has_s && has_t { append_blank_row(&out,band_count,height); }
-        if has_t { append_live_lines(&out,trows,band_count,height); }
+        if has_t {
+            let lb_start = j::int(&out,"rows");
+            append_live_lines(&out,trows,band_count,height);
+            let lb_len = j::int(&out,"rows") - lb_start;
+            if lb_len > 0 {
+                out.set("live_burst_start",j::num(lb_start));
+                out.set("live_burst_len",j::num(lb_len));
+            }
+        }
         if j::int(&out,"rows") > 0 { append_blank_row(&out,band_count,height); }
     }
     let before_panels = j::int(&out,"rows");
@@ -1742,11 +1852,23 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     let ubox = usap_box_text_opt(&usap_runs,cols,color,j::truth(cfg,"usap_expanded"));
     j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
     let has_u = ubox != "";
+    let u_start = j::int(&out,"rows");
     append_panel_box(&out,ubox,band_count,height);
+    let u_len = j::int(&out,"rows") - u_start;
+    if u_len > 0 {
+        out.set("usap_start",j::num(u_start));
+        out.set("usap_len",j::num(u_len));
+    }
     let todos = j::field(cfg,"live_todos");
     let tbox = todo_box_text_opt(&todos,cols,color,j::truth(cfg,"todo_collapsed"));
     if has_u && tbox != "" { append_blank_row(&out,band_count,height); }
+    let t_start = j::int(&out,"rows");
     append_panel_box(&out,tbox,band_count,height);
+    let t_len = j::int(&out,"rows") - t_start;
+    if t_len > 0 {
+        out.set("todo_start",j::num(t_start));
+        out.set("todo_len",j::num(t_len));
+    }
     if j::int(&out,"rows") > before_panels { append_blank_row(&out,band_count,height); }
     let above = j::int(&out,"rows");
     if above + band_count < height {
@@ -1757,6 +1879,103 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
         out.set("rows",j::num(above + band_count));
     }
     out
+}
+
+fn phys_lines_of(rendered: String, cols: i64) -> i64 {
+    let w = if cols < 1 { 1 } else { cols };
+    let parts = rendered.split("\n");
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let pw = tui::width_of(parts[i].clone());
+        let p = if pw <= w { 1 } else { (pw + w - 1) / w };
+        total = total + p;
+        i = i + 1;
+    }
+    total
+}
+
+fn make_span(start: i64, end: i64) -> Json {
+    let s = j::obj();
+    s.set("start", j::num(start));
+    s.set("end", j::num(end));
+    s
+}
+
+fn update_hit_spans(cfg: &Json, top: &Json, cols: i64, height: i64, live_phys: i64, color: bool) {
+    let rev = j::int(cfg, "log_rev");
+    let mut committed_phys: i64 = 2; // header row + blank line
+    let mut burst_offsets = j::arr();
+    let cache = j::field(cfg, "hit_cache");
+    if cache.is_object() && j::int(&cache, "cols") == cols && j::int(&cache, "rev") == rev {
+        committed_phys = j::int(&cache, "committed_phys");
+        burst_offsets = j::field(&cache, "bursts");
+    } else {
+        let log = j::field(cfg, "display_log");
+        let mut i: usize = 0;
+        while i < log.len() {
+            let entry = j::item(&log, i);
+            let rendered = entry_rows(&entry, cols, color);
+            let lines = phys_lines_of(rendered.clone(), cols);
+            if j::text(&entry, "kind") == "burst" {
+                let vis = if rendered.ends_with("\n") && lines > 1 { lines - 1 } else { lines };
+                if vis > 0 {
+                    let b = j::obj();
+                    b.set("idx", j::num(i as i64));
+                    b.set("offset", j::num(committed_phys));
+                    b.set("len", j::num(vis));
+                    burst_offsets.push(b);
+                }
+            }
+            committed_phys = committed_phys + lines;
+            i = i + 1;
+        }
+        let next_cache = j::obj();
+        next_cache.set("cols", j::num(cols));
+        next_cache.set("rev", j::num(rev));
+        next_cache.set("committed_phys", j::num(committed_phys));
+        next_cache.set("bursts", burst_offsets.clone());
+        cfg.set("hit_cache", next_cache);
+    }
+    let prev_scroll = j::int(cfg, "viewport_scroll_top");
+    let need_scroll = committed_phys + live_phys - height;
+    let scroll_top = if need_scroll > prev_scroll { need_scroll } else { prev_scroll };
+    cfg.set("viewport_scroll_top", j::num(scroll_top));
+    let live_top_row = if committed_phys - scroll_top + 1 > 1 { committed_phys - scroll_top + 1 } else { 1 };
+
+    let hits = j::obj();
+    let lb_len = j::int(top, "live_burst_len");
+    if lb_len > 0 {
+        let s = live_top_row + j::int(top, "live_burst_start");
+        hits.set("live_burst", make_span(s, s + lb_len - 1));
+    }
+    let u_len = j::int(top, "usap_len");
+    if u_len > 0 {
+        let s = live_top_row + j::int(top, "usap_start");
+        hits.set("usap", make_span(s, s + u_len - 1));
+    }
+    let t_len = j::int(top, "todo_len");
+    if t_len > 0 {
+        let s = live_top_row + j::int(top, "todo_start");
+        hits.set("todo", make_span(s, s + t_len - 1));
+    }
+    let visible_bursts = j::arr();
+    let mut bi: usize = burst_offsets.len();
+    while bi > 0 {
+        bi = bi - 1;
+        let b = j::item(&burst_offsets, bi);
+        let off = j::int(&b, "offset");
+        let blen = j::int(&b, "len");
+        let s_row = off - scroll_top + 1;
+        let e_row = off + blen - scroll_top;
+        if e_row < 1 { break; }
+        if s_row >= live_top_row { continue; }
+        let sp = make_span(if s_row < 1 { 1 } else { s_row }, if e_row >= live_top_row { live_top_row - 1 } else { e_row });
+        sp.set("idx", j::field(&b, "idx"));
+        visible_bursts.push(sp);
+    }
+    hits.set("bursts", visible_bursts);
+    cfg.set("hit_spans", hits);
 }
 
 fn composer_style_slice(buf: String, win_start: usize, win_end: usize, spans: &Json, color: bool) -> String {
@@ -1885,13 +2104,16 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
         frame.push_str(format!("\r\n{}",suggestions[below as usize]));
         below = below + 1;
     }
+    let live_phys = above + comp_rows + below;
+    update_hit_spans(cfg, &top, cols, height, live_phys, color);
     let up_from_bottom = (comp_rows - 1 - cur_row) + below;
     if up_from_bottom > 0 { frame.push_str(format!("\x1b[{}A",up_from_bottom)); }
-    if x > 0 { frame.push_str(format!("\r\x1b[{}C\x1b[?25h\x1b[?2026l",x)); }
-    else { frame.push_str("\r\x1b[?25h\x1b[?2026l"); }
+    let show_cur = if j::truth(cfg, "unfocused") { "\x1b[?25l" } else { "\x1b[?25h" };
+    if x > 0 { frame.push_str(format!("\r\x1b[{}C{}\x1b[?2026l",x,show_cur)); }
+    else { frame.push_str(format!("\r{}\x1b[?2026l",show_cur)); }
     std::io::eprint(frame);
     cfg.set("cursor_row",j::num(above + cur_row));
-    cfg.set("live_rows",j::num(above + comp_rows + below));
+    cfg.set("live_rows",j::num(live_phys));
 }
 
 pub fn clear_working_banner(cfg: &Json) {
@@ -1924,6 +2146,7 @@ pub fn begin_turn_steering(cfg: &Json) {
     cfg.set("started",j::num(std::time::monotonic_ns() / 1000000));
     cfg.set("active_tools",j::arr());
     cfg.set("burst_calls",j::arr());
+    cfg.set("live_burst_expanded",j::flag(false));
     j::put(cfg,"live_stream","");
     cfg.set("stream_fence",j::flag(false));
     cfg.set("stream_log_idx",j::num(-1));
@@ -1957,11 +2180,212 @@ pub fn begin_turn_steering(cfg: &Json) {
     if j::int(&j::field(cfg, "steer"), "has_unread") != 0 { poll_steering(cfg); }
 }
 
+fn toggle_burst_at(cfg: &Json, target: i64) -> bool {
+    let log = j::field(cfg, "display_log");
+    if target < 0 || (target as usize) >= log.len() { return false; }
+    let cur = j::item(&log, target as usize);
+    if j::text(&cur, "kind") != "burst" { return false; }
+    let next = j::arr();
+    let mut k: usize = 0;
+    while k < log.len() {
+        let e = j::item(&log, k);
+        if (k as i64) == target {
+            e.set("expanded", j::flag(!j::truth(&e, "expanded")));
+        }
+        next.push(e);
+        k = k + 1;
+    }
+    cfg.set("display_log", next);
+    cfg.set("log_rev", j::num(j::int(cfg, "log_rev") + 1));
+    true
+}
+
+fn span_contains(sp: &Json, row: i64) -> bool {
+    sp.is_object() && sp.has("start") && row >= j::int(sp, "start") && row <= j::int(sp, "end")
+}
+
+pub fn handle_mouse_click(cfg: &Json, _col: i64, row: i64) -> bool {
+    if row < 1 { return false; }
+    let hits = j::field(cfg, "hit_spans");
+    if !hits.is_object() { return false; }
+    let usap_sp = j::field(&hits, "usap");
+    if span_contains(&usap_sp, row) {
+        cfg.set("usap_expanded", j::flag(!j::truth(cfg, "usap_expanded")));
+        cfg.set("dirty", j::flag(true));
+        return true;
+    }
+    let todo_sp = j::field(&hits, "todo");
+    if span_contains(&todo_sp, row) {
+        cfg.set("todo_collapsed", j::flag(!j::truth(cfg, "todo_collapsed")));
+        cfg.set("dirty", j::flag(true));
+        return true;
+    }
+    let live_sp = j::field(&hits, "live_burst");
+    if span_contains(&live_sp, row) {
+        cfg.set("live_burst_expanded", j::flag(!j::truth(cfg, "live_burst_expanded")));
+        cfg.set("dirty", j::flag(true));
+        return true;
+    }
+    let bursts = j::field(&hits, "bursts");
+    if bursts.is_array() {
+        let mut i: usize = 0;
+        while i < bursts.len() {
+            let sp = j::item(&bursts, i);
+            if span_contains(&sp, row) {
+                if toggle_burst_at(cfg, j::int(&sp, "idx")) {
+                    cfg.set("draw_cols", j::num(0));
+                    cfg.set("dirty", j::flag(true));
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+fn dispatch_sgr_mouse(cfg: &Json, params: String, fin: i64) -> bool {
+    if !params.starts_with("<") { return false; }
+    let parts = params.slice(1, params.len()).split(";");
+    if parts.len() != 3 { return false; }
+    let btn = parts[0].parse_i64().unwrap_or(-1);
+    let col = parts[1].parse_i64().unwrap_or(0);
+    let row = parts[2].parse_i64().unwrap_or(0);
+    // Left button press (btn == 0, final 'M' = 77)
+    if btn == 0 && fin == 77 {
+        if j::truth(cfg, "unfocused") {
+            cfg.set("unfocused", j::flag(false));
+            cfg.set("dirty", j::flag(true));
+        }
+        return handle_mouse_click(cfg, col, row);
+    }
+    false
+}
+
+/// Filter terminal mouse reports (SGR/X10/URXVT), focus events (CSI I / CSI O), and private CSI
+/// replies before they reach the composer editor. Dispatches click & focus state changes on `cfg`
+/// and returns remaining keyboard/paste input bytes. Preserves partial escape tails in `st.ctrl_carry`.
+pub fn process_input_controls(cfg: &Json, st: &Json, raw: String) -> String {
+    let mut chunk = j::text(st, "ctrl_carry");
+    j::put(st, "ctrl_carry", "");
+    chunk.push_str(raw);
+    let b = chunk.as_bytes();
+    let n = b.len();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < n {
+        if (b[i] as i64) != 27 {
+            let start = i;
+            while i < n && (b[i] as i64) != 27 { i = i + 1; }
+            out.push_str(chunk.slice(start, i));
+            continue;
+        }
+        if i + 1 >= n {
+            out.push_str(chunk.slice(i, n));
+            break;
+        }
+        if (b[i + 1] as i64) != 91 {
+            out.push_str(chunk.slice(i, i + 2));
+            i = i + 2;
+            continue;
+        }
+        if i + 2 >= n {
+            j::put(st, "ctrl_carry", chunk.slice(i, n));
+            break;
+        }
+        let pfx = b[i + 2] as i64;
+        // FocusIn: ESC [ I (73), FocusOut: ESC [ O (79)
+        if pfx == 73 || pfx == 79 {
+            let now_unfocused = pfx == 79;
+            if j::truth(cfg, "unfocused") != now_unfocused {
+                cfg.set("unfocused", j::flag(now_unfocused));
+                if now_unfocused {
+                    if j::truth(cfg, "tui") { std::io::eprint("\x1b[?25l"); }
+                } else {
+                    cfg.set("dirty", j::flag(true));
+                }
+            }
+            i = i + 3;
+            continue;
+        }
+        // Legacy X10 mouse: ESC [ M <cb> <cx> <cy>
+        if pfx == 77 {
+            if i + 6 > n {
+                j::put(st, "ctrl_carry", chunk.slice(i, n));
+                break;
+            }
+            let cb = (b[i + 3] as i64) - 32;
+            let cx = (b[i + 4] as i64) - 32;
+            let cy = (b[i + 5] as i64) - 32;
+            if cb == 0 && cx >= 1 && cy >= 1 && j::int(st, "pasting") == 0 {
+                let _ = handle_mouse_click(cfg, cx, cy);
+            }
+            i = i + 6;
+            continue;
+        }
+        // Private CSI (SGR mouse ESC [ < ... M/m, DA/DEC replies ESC [ ? / > / = ...)
+        if pfx == 60 || pfx == 61 || pfx == 62 || pfx == 63 {
+            let mut k = i + 3;
+            while k < n && (((b[k] as i64) >= 48 && (b[k] as i64) <= 57) || (b[k] as i64) == 59) {
+                k = k + 1;
+            }
+            if k >= n {
+                if n - i < 64 { j::put(st, "ctrl_carry", chunk.slice(i, n)); }
+                break;
+            }
+            let fin = b[k] as i64;
+            if fin >= 64 && fin <= 126 {
+                if pfx == 60 && j::int(st, "pasting") == 0 {
+                    let _ = dispatch_sgr_mouse(cfg, chunk.slice(i + 2, k), fin);
+                }
+                i = k + 1;
+                continue;
+            }
+            i = k;
+            continue;
+        }
+        // URXVT mouse: ESC [ <digits>;<digits>;<digits> M
+        if pfx >= 48 && pfx <= 57 {
+            let mut k = i + 2;
+            let mut semis: i64 = 0;
+            while k < n && (((b[k] as i64) >= 48 && (b[k] as i64) <= 57) || (b[k] as i64) == 59) {
+                if (b[k] as i64) == 59 { semis = semis + 1; }
+                k = k + 1;
+            }
+            if k < n && (b[k] as i64) == 77 && semis == 2 {
+                if j::int(st, "pasting") == 0 {
+                    let parts = chunk.slice(i + 2, k).split(";");
+                    if parts.len() == 3 {
+                        let cb = parts[0].parse_i64().unwrap_or(-1) - 32;
+                        let cx = parts[1].parse_i64().unwrap_or(0);
+                        let cy = parts[2].parse_i64().unwrap_or(0);
+                        if cb == 0 && cx >= 1 && cy >= 1 { let _ = handle_mouse_click(cfg, cx, cy); }
+                    }
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        out.push_str(chunk.slice(i, i + 2));
+        i = i + 2;
+    }
+    if out.len() > 0 && j::truth(cfg, "unfocused") {
+        cfg.set("unfocused", j::flag(false));
+        cfg.set("dirty", j::flag(true));
+    }
+    out
+}
+
 fn handle_midturn_shortcut(cfg: &Json, key: String) -> bool {
     let kb = key.as_bytes();
     if kb.len() != 1 { return false; }
     let code = kb[0] as i64;
     if code == 15 {
+        if cfg.get("burst_calls").is_array() && j::field(cfg, "burst_calls").len() >= 1 {
+            cfg.set("live_burst_expanded", j::flag(!j::truth(cfg, "live_burst_expanded")));
+            cfg.set("dirty", j::flag(true));
+            return true;
+        }
         if toggle_last_burst(cfg) { cfg.set("draw_cols", j::num(0)); cfg.set("dirty", j::flag(true)); }
         return true;
     }
@@ -1997,6 +2421,8 @@ pub fn poll_steering(cfg: &Json) {
             key = drain_input_burst(key);
             reads = reads + 1;
         }
+        let key = process_input_controls(cfg, &steer, key);
+        if key.len() == 0 { continue; }
         if j::int(&steer, "pasting") == 0 && handle_midturn_shortcut(cfg, key.clone()) { continue; }
         tui::editor_feed(&steer, &empty_hist, key);
         let done = j::int(&steer, "done");
@@ -2164,25 +2590,13 @@ fn toggle_last_burst(cfg: &Json) -> bool {
         let e = j::item(&log, i);
         if j::text(&e, "kind") == "burst" {
             let calls = j::field(&e, "calls");
-            if calls.is_array() && calls.len() >= 2 {
+            if calls.is_array() && calls.len() >= 1 {
                 target = i as i64;
                 break;
             }
         }
     }
-    if target < 0 { return false; }
-    let next = j::arr();
-    let mut k: usize = 0;
-    while k < log.len() {
-        let e = j::item(&log, k);
-        if (k as i64) == target {
-            e.set("expanded", j::flag(!j::truth(&e, "expanded")));
-        }
-        next.push(e);
-        k = k + 1;
-    }
-    cfg.set("display_log", next);
-    true
+    toggle_burst_at(cfg, target)
 }
 
 fn handle_composer_shortcut(cfg: &Json, st: &Json, key: String, hint: String) -> bool {
@@ -2251,6 +2665,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
         let key = std::term::read_key(100);
         if key.len() == 0 {
             if j::text(&st, "carry") == "\x1b" { st.set("carry", j::strval("")); }
+            if j::text(&st, "ctrl_carry") != "" { j::put(&st, "ctrl_carry", ""); }
             if std::time::monotonic_ns() - began < 20000000 { idle = idle + 1; } else { idle = 0; }
             if idle >= 25 { st.set("done", j::num(3)); }
             let usap_runs_idle = usap::active_runs_snapshot(cfg);
@@ -2258,6 +2673,14 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
         } else {
             idle = 0;
             let key = drain_input_burst(key);
+            let key = process_input_controls(cfg, &st, key);
+            if key.len() == 0 {
+                if j::truth(cfg, "dirty") {
+                    cfg.set("dirty", j::flag(false));
+                    render_composer_block(cfg,&st,hint.clone());
+                }
+                continue;
+            }
             if j::int(&st, "pasting") == 0 && handle_composer_shortcut(cfg, &st, key.clone(), hint.clone()) { continue; }
             let kb = key.as_bytes();
             if j::int(&st, "pasting") == 0 && kb.len() == 1 && (kb[0] as i64) == 3 && j::text(&st, "buf") == "" {
@@ -2671,7 +3094,7 @@ fn chrome_token_and_elapsed_formatters() {
 #[test]
 fn chrome_empty_composer_matches_coordinator_contract() {
     let plain = empty_composer_line(false);
-    assert_eq!(plain, "╰─  Message");
+    assert_eq!(plain, "╰─   Message");
     let runs = j::parse_json("[{\"state\":\"running\",\"workers\":[{\"label\":\"audit-home\",\"model\":\"gpt-6.3\",\"status\":\"running\",\"startedAt\":0},{\"label\":\"audit-blog\",\"model\":\"gpt-6.3\",\"status\":\"queued\",\"startedAt\":0}]}]");
     let ubox = usap_box_text(&runs, 72, false);
     assert!(ubox.contains("Subagents · 1 working · 1 queued · 0/2 done"));
@@ -2683,4 +3106,51 @@ fn chrome_empty_composer_matches_coordinator_contract() {
     assert!(cmd.contains("✓ Ran npm run build"));
     let fail = tool_burst_row("bash", "false", false, 50, 80, false);
     assert!(fail.contains("! false"));
+}
+
+#[test]
+fn chrome_mouse_click_and_focus_controls() {
+    let cfg = j::obj();
+    cfg.set("tui", j::flag(false));
+    cfg.set("todo_collapsed", j::flag(false));
+    cfg.set("usap_expanded", j::flag(false));
+    cfg.set("live_burst_expanded", j::flag(false));
+    cfg.set("unfocused", j::flag(false));
+    let log = j::arr();
+    let burst = j::parse_json("{\"kind\":\"burst\",\"expanded\":false,\"calls\":[{\"name\":\"bash\",\"summary\":\"ls\",\"ok\":true,\"ms\":10},{\"name\":\"bash\",\"summary\":\"pwd\",\"ok\":true,\"ms\":12}]}");
+    log.push(burst);
+    cfg.set("display_log", log);
+    let hits = j::parse_json("{\"todo\":{\"start\":10,\"end\":14},\"usap\":{\"start\":7,\"end\":9},\"live_burst\":{\"start\":5,\"end\":6},\"bursts\":[{\"idx\":0,\"start\":3,\"end\":4}]}");
+    cfg.set("hit_spans", hits);
+
+    let hist = j::arr();
+    let st = tui::editor_state(&hist);
+
+    // Split SGR mouse click on TODO row toggles todo_collapsed with ZERO leaked text
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;12;"), "");
+    assert_eq!(process_input_controls(&cfg, &st, "11M\x1b[<0;12;11m"), "");
+    assert!(j::truth(&cfg, "todo_collapsed"));
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;12;10M"), "");
+    assert!(!j::truth(&cfg, "todo_collapsed"));
+
+    // Click on live thinking burst toggles live_burst_expanded
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;5;5M"), "");
+    assert!(j::truth(&cfg, "live_burst_expanded"));
+
+    // Click on USAP panel toggles usap_expanded
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;8;8M"), "");
+    assert!(j::truth(&cfg, "usap_expanded"));
+
+    // Click on committed burst toggles display_log[0].expanded
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;4;3M"), "");
+    assert!(j::truth(&j::item(&j::field(&cfg, "display_log"), 0), "expanded"));
+
+    // FocusOut hides hardware cursor state; FocusIn restores it; neither leaks text
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[O"), "");
+    assert!(j::truth(&cfg, "unfocused"));
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[I"), "");
+    assert!(!j::truth(&cfg, "unfocused"));
+
+    // Mouse wheel & X10 release never leak into text; normal typing passes through
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[<64;10;5Mhi\x1b[M#!!"), "hi");
 }

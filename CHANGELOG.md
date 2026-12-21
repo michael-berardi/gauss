@@ -2,6 +2,15 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.13] - 2026-12-21
+
+### Fixed
+- **Restored click-to-expand on thinking steps, committed tool bursts, TODO list, and USAP Subagents panel (`clack/src/tui_chrome.cl`, `clack/src/tui.cl`, `clack/src/stream.cl`)**: re-enabled SGR mouse reporting (`\x1b[?1000h\x1b[?1006h`, opt-out via `GAUSS_NO_MOUSE=1`), added split-safe SGR/X10/URXVT mouse & private-CSI filtering before the composer editor (zero leaked escape bytes), restored viewport row-span hit-testing for committed bursts, live `◆ Thinking` / `◆ Working` bursts (click or `Ctrl+O`), the rounded TODO panel (click or `Ctrl+T`), and the USAP Subagents panel (click or `Ctrl+U`).
+- **Unfocused terminal cursor defect (`clack/src/tui_chrome.cl`, `src/tui/app.js`)**: enabled DECSET 1004 focus reporting (`\x1b[?1004h` / `\x1b[?1004l`), immediately hide the hardware cursor (`\x1b[?25l`) on FocusOut (`\x1b[O`) and restore (`\x1b[?25h`) on FocusIn (`\x1b[I`) or input so inactive panes never display an unfocused hollow square box, and restored the 2-space composer placeholder gap (`╰─   Message`) matching Node Gauss and `ut-coordinator`.
+- **AGY ACP crash on retired `load_tools`, opaque ACP errors & stderr isolation (`clack/src/agy.cl`)**: allowed `gauss-tools/load_tools` in ACP permission checks and return an idempotent already-loaded MCP response instead of rejecting permission and cancelling the AGY cascade; preserved JSON-RPC error messages/codes and redirected `agy` stderr to a private session temp file so child warnings never corrupt the TUI and failures name their exact cause.
+- **USAP worker stderr TUI ghost-row corruption & `claude-code` auth error surfacing (`clack/src/usap.cl`, `clack/src/claude_code.cl`)**: redirected USAP worker stderr (`2>&1`) so failed workers never write directly into the parent's live TUI terminal (preventing cursor-row drift and duplicated `◆ Thinking` ghost rows) and report their actual error detail instead of blank `GAUSS_EXIT:1 `; captured `<synthetic>` / `api_error` / stderr messages in `claude_code.cl`.
+- **Backslash continuation command labels & macOS `setpgid` EPERM race (`clack/src/tui.cl`, Clack runtime)**: `summarize_shell_cmd` now skips bare trailing `\` after `cd ... && \` continuations instead of displaying `Running \ (+1 line)`, and rebuilding against the patched Clack runtime eliminates intermittent `Operation not permitted [exit -1]` failures on concurrent bash tool calls.
+
 ## [2.1.12] - 2026-12-21
 
 ### Fixed

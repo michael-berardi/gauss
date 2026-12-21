@@ -313,6 +313,7 @@ export class GaussTui {
     this.usapExpanded = false;
     this._usapSig = "";
     this.mouseEnabled = env?.GAUSS_NO_MOUSE !== "1";
+    this.unfocused = false;
     this.lastUsapRowSpan = null; // { startRow, endRow } in 1-based terminal rows
     this.lastTodoRowSpan = null; // { startRow, endRow } in 1-based terminal rows
     this.lastBurstSpans = []; // [{ logIndex, startRow, endRow }] in 1-based terminal rows
@@ -348,7 +349,7 @@ export class GaussTui {
       emitKeypressEvents(this._keyStream, { escapeCodeTimeout: ESC_TIMEOUT_MS });
       this.input.setRawMode?.(true);
       this.input.resume();
-      this.output.write(this.mouseEnabled ? "\x1b[?2004h\x1b[?1000h\x1b[?1006h" : "\x1b[?2004h");
+      this.output.write(this.mouseEnabled ? "\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1006h" : "\x1b[?2004h\x1b[?1004h");
       this._onKey = (s, k) => this.key(s, k);
       this._keyStream.on("keypress", this._onKey);
       this._onData = (chunk) => this._feedInput(chunk);
@@ -356,7 +357,7 @@ export class GaussTui {
       this._onResize = () => this.resize();
       this.output.on("resize", this._onResize);
       // However the process ends, the terminal is not left pasting in brackets or without a cursor.
-      this._onProcessExit = () => { if (!this.closed) this.output.write(this.mouseEnabled ? "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h" : "\x1b[?2004l\x1b[?25h"); };
+      this._onProcessExit = () => { if (!this.closed) this.output.write(this.mouseEnabled ? "\x1b[?1006l\x1b[?1000l\x1b[?1004l\x1b[?2004l\x1b[?25h" : "\x1b[?1004l\x1b[?2004l\x1b[?25h"); };
       process.once("exit", this._onProcessExit);
     }
     this.header(headerInfo);
@@ -384,7 +385,7 @@ export class GaussTui {
       this._keyStream?.end();
       this._keyStream = null;
       this.output.off("resize", this._onResize);
-      this.output.write(this.mouseEnabled ? "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h" : "\x1b[?2004l\x1b[?25h");
+      this.output.write(this.mouseEnabled ? "\x1b[?1006l\x1b[?1000l\x1b[?1004l\x1b[?2004l\x1b[?25h" : "\x1b[?1004l\x1b[?2004l\x1b[?25h");
       try { this.input.setRawMode?.(false); } catch { /* ignore */ }
       this.input.pause();
     } else {
@@ -1621,7 +1622,7 @@ export class GaussTui {
 
     const paintedLive = rows.map((r, i) => (rowWidths[i] < cols ? `${paint(r)}\x1b[K` : `\x1b[2K${paint(r)}`)).join("\r\n");
     const curCol = Math.min(cursor.col, Math.max(0, cols - 1));
-    const frameKey = `${cols}\0${height}\0${newLivePhys}\0${cursorPhys}\0${curCol}\0${paintedLive}`;
+    const frameKey = `${cols}\0${height}\0${newLivePhys}\0${cursorPhys}\0${curCol}\0${this.unfocused ? 1 : 0}\0${paintedLive}`;
     // Skip no-op tick repaints when nothing committed, screen wasn't cleared, and the live frame is byte-identical.
     if (!force && pendingCount === 0 && prevLivePhys > 0 && prevLivePhys === newLivePhys && frameKey === this._lastLiveFrameKey) {
       return;
@@ -1634,7 +1635,7 @@ export class GaussTui {
 
     const fromBottom = extra + (newLivePhys - 1 - cursorPhys);
     if (fromBottom > 0) out.push(`\x1b[${fromBottom}A`);
-    out.push(`\r${curCol > 0 ? `\x1b[${curCol}C` : ""}\x1b[?25h\x1b[?2026l`);
+    out.push(`\r${curCol > 0 ? `\x1b[${curCol}C` : ""}${this.unfocused ? "\x1b[?25l" : "\x1b[?25h"}\x1b[?2026l`);
 
     this.output.write(out.join(""));
     this._lastLiveFrameKey = frameKey;
@@ -1856,6 +1857,7 @@ export class GaussTui {
     let out = "";
     const flushOut = () => {
       if (!out || this.closed || !this._keyStream) { out = ""; return; }
+      if (this.unfocused) this.unfocused = false;
       this._keyStream.write(out);
       out = "";
     };
@@ -1881,6 +1883,18 @@ export class GaussTui {
         break;
       }
       const pfx = rest[2];
+      // FocusIn (`\x1b[I`) / FocusOut (`\x1b[O`): hide hardware cursor while unfocused to avoid hollow box
+      if (pfx === "I" || pfx === "O") {
+        flushOut();
+        const nextUnfocused = pfx === "O";
+        if (this.unfocused !== nextUnfocused) {
+          this.unfocused = nextUnfocused;
+          if (nextUnfocused) this.output.write("\x1b[?25l");
+          else this.render(true);
+        }
+        i += 3;
+        continue;
+      }
       // Private-parameter CSI (SGR mouse `\x1b[<...M/m`, DA1/DA2 `\x1b[?...`, `\x1b[>...`, `\x1b[=...`)
       if (pfx === "<" || pfx === "=" || pfx === ">" || pfx === "?") {
         const m = PRIVATE_CSI_COMPLETE_RE.exec(rest);
