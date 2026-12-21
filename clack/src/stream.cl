@@ -280,7 +280,7 @@ fn check_status(provider: String, status: i64) -> String {
 
 // TUI requests run all blocking HTTP operations (including opening the stream
 // and the non-SSE fallback) off the terminal thread. Only strings cross threads.
-fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64) -> String {
+fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: i64) -> String {
     let provider = j::text(cfg,"provider");
     let body = request::payload(cfg,msgs,true);
     let sse = std::http::sse_open("POST",endpoint(cfg,true),headers(cfg,true),j::dump(&body),180000);
@@ -289,6 +289,11 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64) -> String {
     let mut seen = false;
     let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui");
     while true {
+        if cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some() {
+            std::http::sse_close(sse);
+            j::put(state,"cancelled","1");
+            return "";
+        }
         match std::http::sse_next(sse) {
             Some(raw) => {
                 let envelope = j::parse_json(raw);
@@ -318,6 +323,10 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64) -> String {
     let failed = check_status(provider.clone(),status);
     if failed != "" { return failed; }
     if error != "" { return format!("{}: stream transport failed",provider); }
+    if cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some() {
+        j::put(state,"cancelled","1");
+        return "";
+    }
     if !seen {
         let fallback = request::payload(cfg,msgs,false);
         let response = std::http::post_json(endpoint(cfg,false),headers(cfg,false),j::dump(&fallback));
@@ -341,23 +350,37 @@ fn http_worker(inbox: i64) -> i64 {
     let cfg = j::parse_json(std::sync::channel_recv(inbox).unwrap());
     let msgs = j::parse_json(std::sync::channel_recv(inbox).unwrap());
     let events = j::int(&cfg,"events");
+    let cancel_ch = j::int(&cfg,"cancel_ch");
     let state = j::parse_json("{\"order\":[]}");
-    let err = http_response(&cfg,&msgs,&state,events);
+    let err = http_response(&cfg,&msgs,&state,events,cancel_ch);
     j::put(&state,"problem",err);
     std::sync::channel_send(events,j::dump(&state));
     0
 }
 
-pub fn wait_worker(cfg: &Json, inbox: i64, events: i64, thread: i64) -> String {
-    if thread < 1 { agent::fail("could not start worker"); }
+pub fn wait_worker_cancel(cfg: &Json, inbox: i64, events: i64, thread: i64, cancel_ch: i64) -> String {
+    if thread < 1 {
+        if j::truth(cfg,"tui") { std::io::eprint("\x1b[?2004l\x1b[?25h"); std::term::raw_exit(); }
+        agent::fail("could not start worker");
+    }
     let mut result = String::new();
+    let mut sent_cancel = false;
     while true {
         tui_chrome::poll_steering(cfg);
+        if !sent_cancel && cancel_ch >= 0 && tui_chrome::steer_cancelled(cfg) {
+            std::sync::channel_send(cancel_ch, "1");
+            sent_cancel = true;
+        }
         match std::sync::channel_try_recv(events) {
             Some(msg) => {
-                if msg == "responding" { tui_chrome::set_phase(cfg,"responding"); }
-                else if msg.starts_with("delta:") { tui_chrome::stream_chunk(cfg,msg.slice(6,msg.len())); }
-                else { result = msg; break; }
+                if msg == "responding" {
+                    if !sent_cancel { tui_chrome::set_phase(cfg,"responding"); }
+                } else if msg.starts_with("delta:") {
+                    if !sent_cancel { tui_chrome::stream_chunk(cfg,msg.slice(6,msg.len())); }
+                } else {
+                    result = msg;
+                    break;
+                }
             }
             None => { std::time::sleep_ms(35); }
         }
@@ -365,20 +388,27 @@ pub fn wait_worker(cfg: &Json, inbox: i64, events: i64, thread: i64) -> String {
     std::thread::join(thread);
     std::sync::channel_drop(inbox);
     std::sync::channel_drop(events);
+    if cancel_ch >= 0 { std::sync::channel_drop(cancel_ch); }
     result
+}
+
+pub fn wait_worker(cfg: &Json, inbox: i64, events: i64, thread: i64) -> String {
+    wait_worker_cancel(cfg,inbox,events,thread,-1)
 }
 
 fn interactive_http(cfg: &Json, msgs: &Json) -> Json {
     let inbox = std::sync::channel_new();
     let events = std::sync::channel_new();
+    let cancel_ch = std::sync::channel_new();
     let info = j::copy(cfg);
     info.set("display_log",j::arr());
     info.set("steer",j::obj());
     info.set("events",j::num(events));
+    info.set("cancel_ch",j::num(cancel_ch));
     std::sync::channel_send(inbox,j::dump(&info));
     std::sync::channel_send(inbox,j::dump(msgs));
     let thread = std::thread::spawn(http_worker,inbox);
-    j::parse_json(wait_worker(cfg,inbox,events,thread))
+    j::parse_json(wait_worker_cancel(cfg,inbox,events,thread,cancel_ch))
 }
 
 pub fn provider_error(cfg: &Json, message: String) -> Json {
@@ -396,8 +426,12 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
     let mut state = j::parse_json("{\"order\":[]}");
     if j::truth(cfg,"tui") { state = interactive_http(cfg,msgs); }
     else {
-        let problem = http_response(cfg,msgs,&state,-1);
+        let problem = http_response(cfg,msgs,&state,-1,-1);
         j::put(&state,"problem",problem);
+    }
+    if j::text(&state,"cancelled") != "" || tui_chrome::steer_cancelled(cfg) {
+        j::put(cfg,"phase","stopped");
+        return j::arr();
     }
     let error = j::text(&state,"problem");
     if error != "" { return provider_error(cfg,error); }

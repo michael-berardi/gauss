@@ -82,6 +82,27 @@ pub fn cp_width(cp: i64) -> i64
     else if cp >= 65072 && cp <= 65135 { 2 }
     else if cp >= 65280 && cp <= 65376 { 2 }
     else if cp >= 65504 && cp <= 65510 { 2 }
+    else if cp >= 8986 && cp <= 8987 { 2 }
+    else if cp >= 9193 && cp <= 9196 { 2 }
+    else if cp == 9200 || cp == 9203 { 2 }
+    else if cp >= 9725 && cp <= 9726 { 2 }
+    else if cp >= 9748 && cp <= 9749 { 2 }
+    else if cp >= 9800 && cp <= 9811 { 2 }
+    else if cp == 9855 || cp == 9875 || cp == 9889 { 2 }
+    else if cp >= 9898 && cp <= 9899 { 2 }
+    else if cp >= 9917 && cp <= 9918 { 2 }
+    else if cp >= 9924 && cp <= 9925 { 2 }
+    else if cp == 9934 || cp == 9940 || cp == 9962 { 2 }
+    else if cp >= 9970 && cp <= 9971 { 2 }
+    else if cp == 9973 || cp == 9978 || cp == 9981 { 2 }
+    else if cp == 9989 || (cp >= 9994 && cp <= 9995) || cp == 10024 { 2 }
+    else if cp == 10060 || cp == 10062 || (cp >= 10067 && cp <= 10069) || cp == 10071 { 2 }
+    else if cp >= 10133 && cp <= 10135 { 2 }
+    else if cp == 10160 || cp == 10175 { 2 }
+    else if cp >= 11035 && cp <= 11036 { 2 }
+    else if cp == 11088 || cp == 11093 { 2 }
+    else if cp == 126980 || cp == 127183 || cp == 127374 || (cp >= 127377 && cp <= 127386) { 2 }
+    else if cp >= 127462 && cp <= 127487 { 2 }
     else if cp >= 127744 && cp <= 128591 { 2 }
     else if cp >= 128640 && cp <= 128767 { 2 }
     else if cp >= 129280 && cp <= 129535 { 2 }
@@ -2046,6 +2067,30 @@ pub fn prompt_line(prompt_label: String, history: &Json) -> Option<String> {
 }
 
 // ---- tests ----
+
+#[test]
+fn emoji_table_width_and_alignment() {
+    assert_eq!(cp_width(9989), 2);  // ✅
+    assert_eq!(cp_width(10060), 2); // ❌
+    assert_eq!(cp_width(9889), 2);  // ⚡
+    assert_eq!(cp_width(11088), 2); // ⭐
+    assert_eq!(width_of("│ ✅ OK │"), width_of("│ Ready │"));
+    let tbl = jarr();
+    tbl.push(jstr("| Feature | Status | Label |"));
+    tbl.push(jstr("|---|---|---|"));
+    tbl.push(jstr("| Tables | ✅ OK | 日本語 |"));
+    tbl.push(jstr("| Paste | Ready | Chips |"));
+    let pal = jobj();
+    let rendered = render_table_styled(&tbl, 60, false, &pal);
+    let lines = rendered.split("\n");
+    assert!(lines.len() >= 5);
+    let w0 = width_of(lines[0].clone());
+    let mut i: usize = 1;
+    while i < lines.len() {
+        assert_eq!(width_of(lines[i].clone()), w0);
+        i = i + 1;
+    }
+}
 
 #[test]
 fn widths_and_truncation() {

@@ -213,15 +213,36 @@ pub fn user_band_text(text: String, width: i64, color: bool) -> String {
         let mut first_chunk = true;
         while first_chunk || rem.len() > 0 {
             first_chunk = false;
-            let chunk = tui::head_fit(rem.clone(), inner);
-            let taken = chunk.len();
+            let mut chunk = tui::head_fit(rem.clone(), inner);
+            let mut taken = chunk.len();
+            let mut skip_sp: usize = 0;
+            if taken > 0 && taken < rem.len() {
+                let rb = rem.as_bytes();
+                if (rb[taken] as i64) != 32 {
+                    let min_sp = taken / 3;
+                    let mut sp = taken;
+                    while sp > min_sp {
+                        if (rb[sp - 1] as i64) == 32 {
+                            chunk = rem.slice(0, sp - 1);
+                            taken = sp - 1;
+                            skip_sp = 1;
+                            break;
+                        }
+                        sp = sp - 1;
+                    }
+                } else {
+                    skip_sp = 1;
+                }
+            }
             let row_text = if w >= 3 { format!(" {}", chunk) } else { chunk };
             let rw = tui::width_of(row_text.clone());
             let fill = if w > rw { rep(" ", w - rw) } else { String::new() };
             if out.len() > 0 { out.push_str("\n"); }
             out.push_str(p_raised(format!("{}{}", row_text, fill), "bright", color));
-            if taken == 0 || taken >= rem.len() { break; }
-            rem = rem.slice(taken, rem.len());
+            if taken == 0 && skip_sp == 0 { break; }
+            let next_pos = taken + skip_sp;
+            if next_pos >= rem.len() { break; }
+            rem = rem.slice(next_pos, rem.len());
         }
         li = li + 1;
     }
@@ -229,6 +250,7 @@ pub fn user_band_text(text: String, width: i64, color: bool) -> String {
 }
 
 pub fn render_user_band(cfg: &Json, text: String) {
+    if !j::truth(cfg,"tui") { return; }
     let entry = j::obj();
     j::put(&entry,"kind","user");
     j::put(&entry,"text",text);
@@ -258,6 +280,7 @@ pub fn note_text(text: String, tone: String, width: i64, color: bool) -> String 
 }
 
 pub fn render_note(cfg: &Json, text: String, tone: String) {
+    if !j::truth(cfg,"tui") { return; }
     let entry = j::obj();
     j::put(&entry,"kind","note");
     j::put(&entry,"text",text);
@@ -1162,7 +1185,7 @@ pub fn start_screen(cfg: &Json, reset: bool) {
 pub fn end_screen(cfg: &Json) {
     if !j::truth(cfg,"tui") { return; }
     finish_burst(cfg);
-    if j::int(cfg,"stream_log_idx") >= 0 || j::text(cfg,"live_stream") != "" {
+    if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
         flush_stream_partial(cfg, true);
     }
     clear_working_banner(cfg);
@@ -1177,6 +1200,7 @@ pub fn render_user_blocks(cfg: &Json, text: String, blocks: &Json) {
 }
 
 fn commit_raw_row(cfg: &Json, rendered: String) {
+    if !j::truth(cfg,"tui") { return; }
     let cols = tui::term_width();
     let mut frame = frame_start(cfg,cols,terminal_height());
     frame.push_str(rendered.replace("\n","\r\n"));
@@ -1314,6 +1338,8 @@ fn drain_stream_lines(cfg: &Json, raw: String) -> String {
             }
         } else {
             if tbl.len() > 0 { flush_stream_table(cfg, cols, color, fence); }
+            let cur_idx = if cfg.has("stream_log_idx") { j::int(cfg,"stream_log_idx") } else { -1 };
+            if !fence && cur_idx < 0 && line.trim() == "" { continue; }
             let rendered = markdown_themed_line(line.clone(), cols, fence, color);
             if tui::is_fence_line(line.clone()) { fence = !fence; }
             commit_raw_row(cfg, rendered);
@@ -1346,7 +1372,7 @@ pub fn clear_live_stream(cfg: &Json) {
 
 pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
     if !j::truth(cfg,"tui") { return; }
-    if j::int(cfg,"stream_log_idx") >= 0 || j::text(cfg,"live_stream") != "" {
+    if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
         flush_stream_partial(cfg, false);
     }
     let calls = if cfg.get("burst_calls").is_array() { j::field(cfg,"burst_calls") } else { j::arr() };
@@ -1435,6 +1461,7 @@ pub fn sync_live_usage(cfg: &Json, base_ui: &Json, step: &Json) {
 }
 
 fn commit(cfg: &Json, entry: Json) {
+    if !j::truth(cfg,"tui") { return; }
     let cols = tui::term_width();
     let mut frame = frame_start(cfg,cols,terminal_height());
     let rows = entry_rows(&entry,cols,tui::use_color());
@@ -1447,6 +1474,7 @@ fn commit(cfg: &Json, entry: Json) {
 }
 
 fn flush_stream_partial(cfg: &Json, add_gap: bool) {
+    if !j::truth(cfg,"tui") { return; }
     let raw = j::text(cfg,"live_stream").replace("\r\n","\n").replace("\r","\n");
     let pending = drain_stream_lines(cfg, raw);
     let cols = tui::term_width();
@@ -1468,7 +1496,7 @@ fn flush_stream_partial(cfg: &Json, add_gap: bool) {
     } else {
         flush_stream_table(cfg, cols, color, fence);
     }
-    if add_gap && j::int(cfg,"stream_log_idx") >= 0 {
+    if add_gap && cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0 {
         commit_raw_row(cfg, String::new());
     }
     cfg.set("stream_fence",j::flag(false));
@@ -1476,8 +1504,9 @@ fn flush_stream_partial(cfg: &Json, add_gap: bool) {
 }
 
 pub fn render_assistant(cfg: &Json, text: String) {
+    if !j::truth(cfg,"tui") { return; }
     finish_burst(cfg);
-    let idx = j::int(cfg,"stream_log_idx");
+    let idx = if cfg.has("stream_log_idx") { j::int(cfg,"stream_log_idx") } else { -1 };
     if j::truth(cfg,"streamed_any") || idx >= 0 || j::text(cfg,"live_stream") != "" {
         flush_stream_partial(cfg, true);
         cfg.set("streamed_any",j::flag(false));
@@ -1942,6 +1971,8 @@ fn handle_midturn_shortcut(cfg: &Json, key: String) -> bool {
         return true;
     }
     if code == 21 {
+        let runs = usap::active_runs_snapshot(cfg);
+        if runs.len() == 0 { return false; }
         cfg.set("usap_expanded", j::flag(!j::truth(cfg, "usap_expanded")));
         cfg.set("dirty", j::flag(true));
         return true;
@@ -2045,8 +2076,9 @@ pub fn steer_cancelled(cfg: &Json) -> bool {
 }
 
 pub fn end_turn_steering(cfg: &Json) {
+    if !j::truth(cfg,"tui") { return; }
     clear_active_tools(cfg);
-    if j::int(cfg,"stream_log_idx") >= 0 || j::text(cfg,"live_stream") != "" {
+    if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
         flush_stream_partial(cfg, true);
     }
     if !cfg.has("steer") { return; }
@@ -2170,6 +2202,8 @@ fn handle_composer_shortcut(cfg: &Json, st: &Json, key: String, hint: String) ->
         return true;
     }
     if code == 21 {
+        let runs = usap::active_runs_snapshot(cfg);
+        if runs.len() == 0 { return false; }
         cfg.set("usap_expanded", j::flag(!j::truth(cfg, "usap_expanded")));
         render_composer_block(cfg, st, hint);
         return true;

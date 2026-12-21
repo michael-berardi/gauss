@@ -121,7 +121,7 @@ fn setup(cfg: &Json) {
         if token == "" { agent::fail("openai-codex: sign in with codex or set GAUSS_CODEX_AUTH_PATH"); }
         j::put(cfg, "api-key", token);
         j::put(cfg, "account", j::text(&auth, "account"));
-        if j::text(cfg, "model") == "" { j::put(cfg, "model", "gpt-5-codex"); }
+        if j::text(cfg, "model") == "" { agent::fail("specify --model <id>"); }
         return;
     }
     let mut var: String = j::text(cfg, "api-key-env");

@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.12] - 2026-12-21
+
+### Fixed
+- **Zero ANSI TUI leakage in non-TUI modes (`clack/src/tui_chrome.cl`, `clack/src/agent.cl`)**: guarded `commit`, `commit_raw_row`, `render_note`, `render_user_band`, `render_assistant`, `flush_stream_partial`, and `end_turn_steering` on `cfg.tui`, checked `cfg.has("stream_log_idx")` before treating it as `>= 0`, and removed unconditional raw-mode escape sequences from `agent::fail()` so `--json`, `-p`, `--rpc`, and error exits stay completely clean on PTYs.
+- **BMP emoji & regional-indicator width in GFM tables and narrow panes (`clack/src/tui.cl`)**: added `Emoji_Presentation=Yes` BMP code points (e.g., `✅`, `❌`, `⚡`, `⭐`) and regional indicators as width `2` in `cp_width()`, fixing misaligned table right borders and phantom narrow-pane line wraps.
+- **Word-wrapped user message bands & no leading blank line on streamed replies (`clack/src/tui_chrome.cl`)**: `user_band_text` now wraps at word boundaries when a space exists past the first third of a line (while still hard-wrapping unbroken tokens), and leading blank lines before streamed assistant replies/tables are suppressed.
+- **Immediate cooperative Escape cancellation during streaming (`clack/src/stream.cl`)**: added a `cancel_ch` channel between `wait_worker_cancel` and `http_response` to freeze output immediately, close the active SSE stream on the next event, skip fallback HTTP requests, and transition cleanly to `stopped` without emitting a spurious `"provider returned an empty response"` error.
+- **Standard readline `Ctrl+U` kill-line when no USAP panel is active (`clack/src/tui_chrome.cl`)**: `Ctrl+U` now falls through to clearing the composer buffer (including paste chips) when there are no active USAP runs, while keeping USAP panel toggling intact whenever a run panel is visible.
+- **Strict provider neutrality for `openai-codex` (`clack/src/main.cl`)**: removed the hardcoded default model fallback and fail closed with `specify --model <id>` when `--model` is omitted.
+
 ## [2.1.2] - 2026-12-20
 
 ### Fixed

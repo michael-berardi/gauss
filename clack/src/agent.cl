@@ -1,5 +1,4 @@
 pub fn fail(msg: String) {
-    if tui::is_interactive() { std::io::eprint("\x1b[?2004l\x1b[?25h"); std::term::raw_exit(); }
     std::io::eprintln(format!("gauss: {}",msg));
     std::process::exit(1);
 }
