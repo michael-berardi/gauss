@@ -1,4 +1,4 @@
-pub fn version() -> String { "2.1.9" }
+pub fn version() -> String { "2.1.10" }
 pub fn strval(s: String) -> Json { std::Json::str(s) }
 pub fn num(i: i64) -> Json { parse_json(format!("{}",i)) }
 pub fn flag(b: bool) -> Json { std::Json::bool(b) }

@@ -1099,7 +1099,7 @@ fn resized(cfg: &Json) -> bool {
 
 fn replay(cfg: &Json, cols: i64, height: i64) -> String {
     // ED2 and even ED0 from home can push stale rows into tmux history.
-    let mut out = String::from("\x1b[3J");
+    let mut out = String::from("\x1b[?2004h\x1b[3J");
     let mut r: i64 = 1;
     while r <= height {
         out.push_str(format!("\x1b[{};1H\x1b[2K",r));
@@ -1730,18 +1730,12 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     out
 }
 
-fn composer_visible_styled(buf: String, cur: usize, pastes: &Json, cols: i64, color: bool) -> Json {
-    let before = tui::tail_fit(buf.slice(0, cur), cols - 4);
-    let bw = tui::width_of(before.clone());
-    let after = tui::head_fit(buf.slice(cur, buf.len()), cols - 3 - bw);
-    let win_start = cur - before.len();
-    let win_end = cur + after.len();
-    let spans = tui::active_paste_spans(buf.clone(), pastes);
+fn composer_style_slice(buf: String, win_start: usize, win_end: usize, spans: &Json, color: bool) -> String {
     let mut out = String::new();
     let mut pos = win_start;
     let mut i: usize = 0;
     while i < spans.len() && pos < win_end {
-        let sp = j::item(&spans, i);
+        let sp = j::item(spans, i);
         let s = j::int(&sp, "start") as usize;
         let e = j::int(&sp, "end") as usize;
         if e <= win_start { i = i + 1; continue; }
@@ -1760,10 +1754,73 @@ fn composer_visible_styled(buf: String, cur: usize, pastes: &Json, cols: i64, co
     if pos < win_end {
         out.push_str(p_style(tui::sanitize(buf.slice(pos, win_end)), "bright", false, color));
     }
+    out
+}
+
+fn composer_gutter(row_idx: i64, gutter_w: i64, color: bool) -> String {
+    if gutter_w == 0 { return String::new(); }
+    if row_idx == 0 { p_style("╰─ ", "accent", false, color) } else { "   " }
+}
+
+fn composer_window_result(rows: Vec<String>, cur_row: i64, cur_col: i64, max_rows: i64) -> Json {
+    let limit = if max_rows < 1 { 1 } else { max_rows };
+    let total = rows.len() as i64;
+    let mut start_r: i64 = 0;
+    if total > limit {
+        start_r = cur_row - limit + 1;
+        if start_r < 0 { start_r = 0; }
+        if start_r + limit > total { start_r = total - limit; }
+    }
+    let end_r = if start_r + limit < total { start_r + limit } else { total };
+    let mut body = String::new();
+    let mut ri = start_r;
+    while ri < end_r {
+        if ri > start_r { body.push_str("\r\n"); }
+        body.push_str(rows[ri as usize].clone());
+        ri = ri + 1;
+    }
     let res = j::obj();
-    j::put(&res, "text", out);
-    res.set("before_w", j::num(bw));
+    j::put(&res, "body", body);
+    res.set("rows", j::num(end_r - start_r));
+    res.set("cur_row", j::num(cur_row - start_r));
+    res.set("cur_col", j::num(cur_col));
     res
+}
+
+/// Multi-line wrapped composer rows matching Node Gauss `composerRows()` (with accent-colored paste chips).
+fn composer_wrap_rows(buf: String, cur_in: usize, pastes: &Json, cols: i64, max_rows: i64, color: bool) -> Json {
+    let w = if cols < 16 { 16 } else { cols };
+    let gutter_w: i64 = if w >= 6 { 3 } else { 0 };
+    let avail: i64 = if w > gutter_w + 1 { w - gutter_w } else { 1 };
+    let spans = tui::active_paste_spans(buf.clone(), pastes);
+    let n = buf.len();
+    let cur = if cur_in > n { n } else { cur_in };
+    let mut rows: Vec<String> = Vec::new();
+    let mut cur_row: i64 = 0;
+    let mut cur_col: i64 = gutter_w;
+    let mut found_cur = false;
+    let mut p: usize = 0;
+    while p < n {
+        let piece = tui::head_fit(buf.slice(p, n), avail);
+        let plen = if piece.len() > 0 { piece.len() } else { 1 };
+        let row_end = p + plen;
+        let r_idx = rows.len() as i64;
+        if !found_cur && cur >= p && (cur < row_end || (cur == row_end && row_end == n && tui::width_of(piece.clone()) < avail)) {
+            cur_row = r_idx;
+            cur_col = gutter_w + tui::width_of(buf.slice(p, cur));
+            if cur_col >= w { cur_col = w - 1; }
+            found_cur = true;
+        }
+        rows.push(format!("{}{}", composer_gutter(r_idx, gutter_w, color), composer_style_slice(buf.clone(), p, row_end, &spans, color)));
+        p = row_end;
+    }
+    if !found_cur {
+        let r_idx = rows.len() as i64;
+        rows.push(composer_gutter(r_idx, gutter_w, color));
+        cur_row = r_idx;
+        cur_col = gutter_w;
+    }
+    composer_window_result(rows, cur_row, cur_col, max_rows)
 }
 
 fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
@@ -1779,27 +1836,33 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let top = composer_above(cfg,cols,height,band,band_count,color);
     frame.push_str(j::text(&top,"body"));
     let above = j::int(&top,"rows");
+    let mut comp_rows: i64 = 1;
+    let mut cur_row: i64 = 0;
     let mut x: i64 = 3;
     if buf == "" {
         frame.push_str(empty_composer_line(color));
     } else {
-        frame.push_str(p_style("╰─ ","accent",false,color));
         let pastes = j::field(st, "pastes");
-        let styled = composer_visible_styled(buf.clone(), cur, &pastes, cols, color);
-        x = x + j::int(&styled, "before_w");
-        frame.push_str(j::text(&styled, "text"));
+        let max_comp = if height - above > 1 { height - above } else { 1 };
+        let wrapped = composer_wrap_rows(buf.clone(), cur, &pastes, cols, max_comp, color);
+        frame.push_str(j::text(&wrapped, "body"));
+        comp_rows = j::int(&wrapped, "rows");
+        cur_row = j::int(&wrapped, "cur_row");
+        x = j::int(&wrapped, "cur_col");
     }
     let suggestions = slash_menu_rows(buf,j::text(cfg,"effort"),hint,cols,color);
     let mut below: i64 = 0;
-    while below < (suggestions.len() as i64) && above + below + 1 < height {
+    while below < (suggestions.len() as i64) && above + comp_rows + below < height {
         frame.push_str(format!("\r\n{}",suggestions[below as usize]));
         below = below + 1;
     }
-    if below > 0 { frame.push_str(format!("\x1b[{}A",below)); }
-    frame.push_str(format!("\r\x1b[{}C\x1b[?25h\x1b[?2026l",x));
+    let up_from_bottom = (comp_rows - 1 - cur_row) + below;
+    if up_from_bottom > 0 { frame.push_str(format!("\x1b[{}A",up_from_bottom)); }
+    if x > 0 { frame.push_str(format!("\r\x1b[{}C\x1b[?25h\x1b[?2026l",x)); }
+    else { frame.push_str("\r\x1b[?25h\x1b[?2026l"); }
     std::io::eprint(frame);
-    cfg.set("cursor_row",j::num(above));
-    cfg.set("live_rows",j::num(above + below + 1));
+    cfg.set("cursor_row",j::num(above + cur_row));
+    cfg.set("live_rows",j::num(above + comp_rows + below));
 }
 
 pub fn clear_working_banner(cfg: &Json) {
@@ -1900,6 +1963,7 @@ pub fn poll_steering(cfg: &Json) {
         } else {
             key = std::term::read_key(0);
             if key.len() == 0 { break; }
+            key = drain_input_burst(key);
             reads = reads + 1;
         }
         if j::int(&steer, "pasting") == 0 && handle_midturn_shortcut(cfg, key.clone()) { continue; }
@@ -2027,6 +2091,19 @@ fn take_queued_steer(cfg: &Json, history: &Json) -> String {
     ""
 }
 
+// Coalesce a multi-chunk paste burst queued in the PTY buffer (since read_key reads 16 bytes at a time).
+// Zero added latency for normal typing / Backspace (< 16 bytes returns immediately).
+fn drain_input_burst(first: String) -> String {
+    if first.len() < 16 { return first; }
+    let mut out = first;
+    while out.len() < 131072 {
+        let more = std::term::read_key(3);
+        if more.len() == 0 { break; }
+        out.push_str(more);
+    }
+    out
+}
+
 fn feed_composer_key(st: &Json, history: &Json, key: String) {
     let use_tab = key.contains("\t") && j::int(st, "pasting") == 0 && !key.contains("\x1b[200~") && j::text(st, "buf").starts_with("/");
     if !use_tab { tui::editor_feed(st, history, key); return; }
@@ -2146,6 +2223,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
             if resized(cfg) || usap_panel_sig(&usap_runs_idle) != j::text(cfg, "usap_sig") { render_composer_block(cfg,&st,hint.clone()); }
         } else {
             idle = 0;
+            let key = drain_input_burst(key);
             if j::int(&st, "pasting") == 0 && handle_composer_shortcut(cfg, &st, key.clone(), hint.clone()) { continue; }
             let kb = key.as_bytes();
             if j::int(&st, "pasting") == 0 && kb.len() == 1 && (kb[0] as i64) == 3 && j::text(&st, "buf") == "" {

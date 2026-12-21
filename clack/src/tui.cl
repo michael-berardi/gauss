@@ -1351,9 +1351,16 @@ pub fn hold_delete_clear_ms() -> i64
 
 #[total]
 fn hold_delete_gap_ms() -> i64
-    ensures { result == 200 }
+    ensures { result == 280 }
 {
-    200
+    280
+}
+
+#[total]
+fn hold_delete_initial_gap_ms() -> i64
+    ensures { result == 550 }
+{
+    550
 }
 
 #[total]
@@ -1565,6 +1572,7 @@ fn reset_hold_delete(st: &Json) {
     st.set("hold_del_key", jnum(0));
     st.set("hold_del_start", jnum(-1));
     st.set("hold_del_last", jnum(-1));
+    st.set("hold_del_count", jnum(0));
     st.set("hold_del_cleared", jnum(0));
 }
 
@@ -1585,10 +1593,15 @@ fn track_hold_delete(st: &Json, which: i64, now_ms: i64) -> bool {
     let prev_key = jint(st, "hold_del_key");
     let start = jint(st, "hold_del_start");
     let last = jint(st, "hold_del_last");
-    if prev_key != which || start < 0 || last < 0 || now_ms - last > hold_delete_gap_ms() {
+    let count = jint(st, "hold_del_count");
+    let max_gap = if count == 1 { hold_delete_initial_gap_ms() } else { hold_delete_gap_ms() };
+    if prev_key != which || start < 0 || last < 0 || now_ms - last > max_gap {
         st.set("hold_del_key", jnum(which));
         st.set("hold_del_start", jnum(now_ms));
+        st.set("hold_del_count", jnum(1));
         st.set("hold_del_cleared", jnum(0));
+    } else {
+        st.set("hold_del_count", jnum(count + 1));
     }
     st.set("hold_del_last", jnum(now_ms));
     if jint(st, "hold_del_cleared") != 0 { return true; }
@@ -1884,7 +1897,26 @@ fn incomplete_utf8_tail(s: String, start: usize, end: usize) -> usize {
     0
 }
 
+/// Detect an unbracketed paste burst (no ESC sequences, >=2 lines or >400 chars),
+/// matching Node Gauss `src/tui/app.js` unbracketed paste fallback.
+pub fn is_unbracketed_paste_burst(chunk: String) -> bool {
+    if chunk.len() < 2 || chunk.contains("\x1b") { return false; }
+    let clean = clean_paste_text(chunk);
+    if clean == "" { return false; }
+    let trimmed = if clean.ends_with("\n") { clean.slice(0, clean.len() - 1) } else { clean };
+    if trimmed == "" { return false; }
+    let lines = trimmed.split("\n");
+    if lines.len() >= 2 { return true; }
+    paste_char_count(trimmed) > paste_large_chars()
+}
+
 pub fn editor_feed_at(st: &Json, history: &Json, input: String, now_ms: i64) {
+    if jint(st, "pasting") == 0 && jtext(st, "carry") == "" && is_unbracketed_paste_burst(input.clone()) {
+        reset_hold_delete(st);
+        editor_insert_paste(st, input);
+        st.set("has_unread", jnum(0));
+        return;
+    }
     let chunk = format!("{}{}",jtext(st,"carry"),input);
     st.set("carry",jstr(""));
     let b = chunk.as_bytes();
@@ -1953,6 +1985,7 @@ pub fn editor_state(history: &Json) -> Json {
     st.set("hold_del_key",jnum(0));
     st.set("hold_del_start",jnum(-1));
     st.set("hold_del_last",jnum(-1));
+    st.set("hold_del_count",jnum(0));
     st.set("hold_del_cleared",jnum(0));
     st
 }
@@ -2289,6 +2322,24 @@ fn bracketed_paste_condenses_multiline_and_expands_on_submit() {
     let st4 = editor_state(&hist);
     editor_feed(&st4, &hist, "literal [paste #1 +3 lines] stays");
     assert_eq!(editor_submit_text(&st4), "literal [paste #1 +3 lines] stays");
+
+    // 9. Unbracketed multi-line & >400-char paste bursts also condense cleanly; single-line + Enter still submits
+    let st5 = editor_state(&hist);
+    editor_feed(&st5, &hist, "first line\rsecond line\rthird line");
+    assert_eq!(jint(&st5, "done"), 0);
+    assert_eq!(jtext(&st5, "buf"), "[paste #1 +3 lines]");
+    assert_eq!(editor_submit_text(&st5), "first line\nsecond line\nthird line");
+
+    let st6 = editor_state(&hist);
+    let unb_big = repeat("b", 450);
+    editor_feed(&st6, &hist, unb_big.clone());
+    assert_eq!(jtext(&st6, "buf"), "[paste #1 450 chars]");
+    assert_eq!(editor_submit_text(&st6), unb_big);
+
+    let st7 = editor_state(&hist);
+    editor_feed(&st7, &hist, "normal submit\r");
+    assert_eq!(jint(&st7, "done"), 1);
+    assert_eq!(jtext(&st7, "buf"), "normal submit");
 }
 
 #[test]

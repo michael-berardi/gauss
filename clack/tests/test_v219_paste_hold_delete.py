@@ -137,7 +137,7 @@ def main():
         assert seen[0].strip() == "check: line one\nline two\nline three\nline four", f"wrong expanded text: {seen[0]!r}"
         for ln in ("line one", "line two", "line three", "line four"):
             assert ln in plain4, f"user band missing {ln}: {plain4!r}"
-        print("PASS 1/4: condensed multi-line paste chip, atomic Backspace delete, full submit expansion")
+        print("PASS 1/6: condensed multi-line paste chip, atomic Backspace delete, full submit expansion")
 
         # 2. Large single-line paste (>400 chars) compresses to [paste #1 450 chars] and expands on submit
         big = "z" * 450
@@ -148,7 +148,7 @@ def main():
         out6 = read_pty(master, 0.7)
         assert "ACK_2" in strip_ansi(out6)
         assert seen[1] == big, f"expected 450 z's, got len={len(seen[1])}"
-        print("PASS 2/4: large single-line paste (>400 chars) condenses and expands cleanly")
+        print("PASS 2/6: large single-line paste (>400 chars) condenses and expands cleanly")
 
         # 3. Hold Backspace >1.3s clears entire long buffer + paste chip
         os.write(master, ("prefix " + "x" * 60 + " \x1b[200~a\nb\nc\x1b[201~ tail").encode())
@@ -168,20 +168,51 @@ def main():
         out9 = read_pty(master, 0.7)
         assert "ACK_3" in strip_ansi(out9)
         assert seen[2] == "after clear", f"hold-delete left stale input: {seen[2]!r}"
-        print("PASS 3/4: holding Backspace >1.3s clears entire buffer + paste chips")
+        print("PASS 3/6: holding Backspace >1.3s clears entire buffer + paste chips")
 
         # 4. Separated Backspace taps (>200ms apart) delete single chars without wiping
         os.write(master, b"abcdef")
         _ = read_pty(master, 0.15)
         for _ in range(3):
-            time.sleep(0.28)
+            time.sleep(0.34)
             os.write(master, b"\x7f")
         _ = read_pty(master, 0.15)
         os.write(master, b"\r")
         out10 = read_pty(master, 0.7)
         assert "ACK_4" in strip_ansi(out10)
         assert seen[3] == "abc", f"separated taps corrupted input: {seen[3]!r}"
-        print("PASS 4/4: separated Backspace taps delete single chars cleanly")
+        print("PASS 4/6: separated Backspace taps delete single chars cleanly")
+
+        # 5. Unbracketed paste bursts (without ESC[200~) ALSO condense cleanly
+        os.write(master, b"unb1\runb2\runb3")
+        out_u1 = read_pty(master, 0.3)
+        assert "[paste #1 +3 lines]" in strip_ansi(out_u1), f"unbracketed multiline failed: {strip_ansi(out_u1)!r}"
+        os.write(master, b"\r")
+        out_u2 = read_pty(master, 0.7)
+        assert "ACK_5" in strip_ansi(out_u2)
+        assert seen[4] == "unb1\nunb2\nunb3", f"unbracketed multiline expand wrong: {seen[4]!r}"
+
+        big_unb = "q" * 460
+        os.write(master, big_unb.encode())
+        out_u3 = read_pty(master, 0.3)
+        assert "[paste #1 460 chars]" in strip_ansi(out_u3), f"unbracketed 460 chars failed: {strip_ansi(out_u3)!r}"
+        os.write(master, b"\r")
+        out_u4 = read_pty(master, 0.7)
+        assert "ACK_6" in strip_ansi(out_u4)
+        assert seen[5] == big_unb
+        print("PASS 5/6: unbracketed multi-line & >400-char paste bursts condense and expand cleanly")
+
+        # 6. Medium inline single-line prompt (240 chars) wraps cleanly across multiple composer rows (no left cutoff)
+        med = "START_MARKER " + ("word " * 42) + "END_MARKER"
+        os.write(master, f"\x1b[200~{med}\x1b[201~".encode())
+        out_m = read_pty(master, 0.3)
+        plain_m = strip_ansi(out_m)
+        assert "START_MARKER" in plain_m and "END_MARKER" in plain_m, f"wrapped composer clipped start or end: {plain_m!r}"
+        os.write(master, b"\r")
+        out_m2 = read_pty(master, 0.7)
+        assert "ACK_7" in strip_ansi(out_m2)
+        assert seen[6] == med
+        print("PASS 6/6: multi-line wrapped composer keeps full inline prompt visible without horizontal clipping")
 
         os.write(master, b"/quit\r")
         _ = read_pty(master, 0.3)
