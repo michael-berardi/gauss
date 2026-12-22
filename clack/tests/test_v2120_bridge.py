@@ -1426,10 +1426,14 @@ text("A reply that is longer than any of these panes, so it has to wrap.")
                 raw += self.pump(master, 8, lambda: (self.work / "ready").exists())
                 raw += self.pump(master, 0.8)
                 os.write(master, b"\x0f")
-                raw += self.pump(master, 4)
+                # The open list names its key once the turn is over, and only then is the reply there.
+                end, text = time.time() + 30, lambda: re.sub(r"\x1b\][^\x07]*\x07|\x1b\[[0-9;]*m", "", raw.decode(errors="replace"))
+                while "Ctrl" not in text().replace("\n", "") and time.time() < end:
+                    raw += self.pump(master, 0.3)
+                raw += self.pump(master, 0.8)
             finally:
                 proc.kill(); proc.wait(); os.close(master)
-            shown = re.sub(r"\x1b\][^\x07]*\x07|\x1b\[[0-9;]*m", "", raw.decode(errors="replace"))
+            shown = text()
             self.assertIn("Ctrl", shown.replace("\n", ""), f"{cols} columns: the tool list never opened")
             # What is left between cursor moves and line ends is one row on the screen.
             for row in re.split(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b.|[\r\n]", shown):
