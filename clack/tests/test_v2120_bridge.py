@@ -644,6 +644,16 @@ text("ok")
             proc = self.agy_mock(f'if n == 1: chunk("Let me check."); ask({call}); done("cancelled")\nelse: chunk("Real answer 42"); done()')
             self.assertEqual(json.loads(proc.stdout)["text"], "Real answer 42", call)
 
+    def test_agy_words_before_a_refused_list_are_not_the_answer(self) -> None:
+        # The call is announced before permission is asked, so the refusal alone comes too late.
+        for call in ({"name": "todo"}, {"name": "call_mcp_tool", "rawInput": {"ServerName": "other", "ToolName": "todo"}}):
+            proc = self.agy_mock(f'''
+if n == 1: post("todo", {{"op": "init", "items": ["x"]}}); chunk("Let me check."); send(method="session/update", params={{"sessionId": "s", "update": {{"sessionUpdate": "tool_call", **{call!r}}}}}); ask(**{call!r}); done("cancelled")
+else: post("todo", {{"op": "clear"}}); chunk("Real answer 42"); done()
+''')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["text"], "Real answer 42", call)
+
     def test_escape_stops_a_waiting_gate(self) -> None:
         # The gate lets the first command pass and waits for the second; nothing of the turn may run after Escape.
         pid = self.tmp / "pid"

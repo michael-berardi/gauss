@@ -1053,7 +1053,9 @@ fn call_name(call: &Json) -> String {
     let name = j::text(call,"name");
     let args = call_args(call);
     let title = j::text(call,"title");
-    if j::text(&args,"ToolName") == "todo" || name.ends_with("_todo") || title == "todo" || title == "MCP Tool todo" { "todo" } else { name }
+    if j::text(&args,"ToolName") != "todo" && name != "todo" && !name.ends_with("_todo") && title != "todo" && title != "MCP Tool todo" { return name; }
+    // The list of another server is a step like any other.
+    if bridge_call(call) { "todo" } else { "" }
 }
 
 fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Json) {
