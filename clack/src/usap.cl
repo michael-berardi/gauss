@@ -708,7 +708,8 @@ pub fn init(cfg: &Json, argv0: String) {
         }
     }
     cfg.set("threads",threads);
-    end_runs(dir,true);
+    cfg.set("began",j::num(std::time::unix_ms()));
+    end_runs(cfg,dir,true);
 }
 
 // Another conversation takes over. Runs that still work keep writing to the files they started with.
@@ -716,13 +717,13 @@ pub fn use_session(cfg: &Json) {
     if j::truth(cfg,"no-persist") { return; }
     let dir = format!("{}.usap",j::text(cfg,"session"));
     j::put(cfg,"run-dir",dir.clone());
-    end_runs(dir,true);
+    end_runs(cfg,dir,true);
 }
 
 // Marks runs that nobody works on any more: its own when Gauss ends, and at the start those a crash or a power cut left as
 // running. Otherwise the model waits for them and their files stay closed to new workers. Another Gauss with the same
 // conversation keeps its runs.
-fn end_runs(dir: String, orphans: bool) {
+fn end_runs(cfg: &Json, dir: String, orphans: bool) {
     if dir == "" || !std::fs::is_dir(dir.clone()) { return; }
     let entries = std::fs::read_dir(dir.clone());
     if entries.is_err() { return; }
@@ -734,7 +735,8 @@ fn end_runs(dir: String, orphans: bool) {
         let full = std::path::join(dir.clone(),name.clone());
         if !name.starts_with("usap-") || !name.ends_with(".json") || name.ends_with(".jobs.json") { continue; }
         let run = read_state(full.clone());
-        let own = j::int(&run,"pid") == store::current_pid();
+        // After a restart this Gauss can have the number of the one that is gone.
+        let own = j::int(&run,"pid") == store::current_pid() && j::int(&run,"startedAt") >= j::int(cfg,"began");
         if own && !orphans { let _ = std::fs::remove_file(jobs_file_for(full.clone())); }
         if j::text(&run,"state") != "running" || own == orphans { continue; }
         if orphans {
@@ -759,7 +761,7 @@ pub fn shutdown(cfg: &Json) {
         i = i + 1;
     }
     // Finalize any still-running background runs and retire surviving .jobs.json sidecars
-    end_runs(dir.clone(),false);
+    end_runs(cfg,dir.clone(),false);
     std::sync::channel_drop(queue);
     std::sync::mutex_drop(j::int(cfg,"pipe-lock"));
     std::sync::mutex_drop(j::int(cfg,"state-lock"));

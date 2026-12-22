@@ -33,19 +33,18 @@ fn cut_text(s: String) -> String {
     format!("{}\n[truncated]", store::preview(s, 262144))
 }
 
+// The file stays open. When another conversation takes its name, late lines of this one go to the file that is gone.
 fn append_row(state: &Json, line: String) {
-    let file = j::text(state, "file");
-    if file == "" || j::truth(state, "broken") { return; }
-    // Something else wrote there. When another conversation has the file now, it is not ours to go on in.
-    if std::fs::file_size(file.clone()) != j::int(state, "size") && !headed(state, file.clone()) { state.set("broken", j::flag(true)); return; }
-    if std::fs::append_str(file.clone(), line).is_err() { state.set("broken", j::flag(true)); return; }
-    state.set("size", j::num(std::fs::file_size(file)));
+    if j::truth(state, "broken") || !state.has("fd") { return; }
+    if !store::add_line(j::int(state, "fd"), line) { state.set("broken", j::flag(true)); }
 }
 
-// Does the file still start with the line this Gauss knows?
-fn headed(state: &Json, file: String) -> bool {
-    let raw = std::fs::read_to_string(file);
-    raw.is_ok() && raw.unwrap().starts_with(format!("{}\n", j::text(state, "head")))
+fn hold(state: &Json) -> bool {
+    if state.has("fd") { std::net::close(j::int(state, "fd")); state.remove("fd"); }
+    let fd = store::open_end(j::text(state, "file"));
+    if fd < 0 { return false; }
+    state.set("fd", j::num(fd));
+    true
 }
 
 pub fn open_log(cfg: &Json, msgs: &Json) {
@@ -81,7 +80,9 @@ fn conversation(cfg: &Json) -> String {
 // A terminal that reopens with the same conversation goes on in the same file.
 fn same_chat(cfg: &Json, file: String) -> bool {
     let chat = conversation(cfg);
-    if chat == "" || !std::fs::is_file(file.clone()) { return false; }
+    let st = j::field(cfg, "ui_transcript");
+    // Opened before it is read: what is checked here is what the lines go to.
+    if chat == "" || !std::fs::is_file(file.clone()) || !hold(&st) { return false; }
     let raw = std::fs::read_to_string(file.clone());
     if raw.is_err() { return false; }
     let body = raw.unwrap();
@@ -89,7 +90,6 @@ fn same_chat(cfg: &Json, file: String) -> bool {
     let head = std::json::parse(rows[0].clone());
     if head.is_err() { return false; }
     let known: Json = head.unwrap();
-    let st = j::field(cfg, "ui_transcript");
     if j::text(&known, "conversationId") != chat || j::text(&known, "id") != j::text(&st, "id") { return false; }
     // A crash can leave half a line at the end. Then the file is written again from the conversation.
     if !body.ends_with("\n") { return false; }
@@ -103,8 +103,6 @@ fn same_chat(cfg: &Json, file: String) -> bool {
         // Nothing ended the last turn, so it was cut off and is not running any more.
         cut = shown && j::text(&j::field(&row, "message"), "stopReason") == "";
     }
-    j::put(&st, "head", rows[0].clone());
-    st.set("size", j::num(body.len() as i64));
     cfg.set("ui_transcript", st);
     if cut && !store::busy_elsewhere(j::text(cfg, "session")) { emit_end(cfg, "aborted", ""); }
     true
@@ -123,7 +121,6 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
     if chat != "" { j::put(&head, "conversationId", chat); }
     j::put(&st, "last_id", "");
     st.remove("broken");
-    j::put(&st, "head", j::dump(&head));
     let mut body = format!("{}\n", j::dump(&head));
     let mut i: usize = 0;
     let mut ended = true;
@@ -152,8 +149,7 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
     }
     // A turn that was cut off is not running any more.
     if !ended { body.push_str(message_line(&st, &end_msg("aborted", ""), 0)); }
-    st.set("size", j::num(body.len() as i64));
-    if !store::replace_file(j::text(&st, "file"), body) { st.set("broken", j::flag(true)); }
+    if !store::replace_file(j::text(&st, "file"), body) || !hold(&st) { st.set("broken", j::flag(true)); }
     cfg.set("ui_transcript", st);
 }
 

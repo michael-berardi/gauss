@@ -73,18 +73,28 @@ pub fn log_call(cfg: &Json, root: &Json, id: String, name: String, did: String, 
 // A turn that a crash, a restart or a power cut ended was never saved. Its log holds the finished steps, so the conversation
 // goes on from there, as after a stopped turn. Returns the number of tool calls it knew of. Nothing is run again.
 pub fn recover(cfg: &Json, root: &Json) -> i64 {
-    // Under the lock, and from what the file holds now: another Gauss may have brought the turn back a moment ago.
+    // When another Gauss holds the lock, the next turn looks again.
     if !store::has_steps(cfg) || !store::acquire_turn_lock(cfg) { return -1; }
-    let now = store::load(j::text(cfg,"session"));
+    let calls = catch_up(cfg,root);
+    store::release_turn_lock(cfg);
+    calls
+}
+
+// What the file holds counts, not what was read when Gauss started: another Gauss may have gone on with the conversation, or
+// brought its cut-off turn back. The caller holds the turn lock.
+fn catch_up(cfg: &Json, root: &Json) -> i64 {
+    let path = j::text(cfg,"session");
+    if path == "" || !std::fs::is_file(path.clone()) { return -1; }
+    let now = store::load(path);
     let mut keys = "messages todos turn usage sessionUsage".split(" ");
     let mut k: usize = 0;
     while k < keys.len() {
         if now.has(keys[k].clone()) { root.set(keys[k].clone(),j::field(&now,keys[k].clone())); }
         k = k + 1;
     }
+    if !store::has_steps(cfg) { return -1; }
     let calls = recover_steps(cfg,root);
     store::end_steps(cfg);
-    store::release_turn_lock(cfg);
     calls
 }
 
@@ -438,8 +448,18 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     }
     let path = j::text(cfg,"session");
     j::put(cfg,"last_error","");
-    cfg.set("delivered",j::arr());
+    let known = j::field(root,"messages").len();
+    let kept = catch_up(cfg,root);
     let mut msgs = j::field(root,"messages");
+    if msgs.len() != known {
+        cfg.set("ui",store::saved_usage(root));
+        cfg.set("live_todos",j::field(root,"todos"));
+        ui_transcript::start_over(cfg,&msgs);
+        if j::truth(cfg,"tui") {
+            tui_chrome::render_note(cfg,if kept >= 0 { recovered_note(kept) } else { format!("Another Gauss went on with this conversation. It has {} messages now.",msgs.len()) },"warning");
+        }
+    }
+    cfg.set("delivered",j::arr());
     let user_blocks = images::user_content_blocks(prompt.clone());
     msgs.push(j::message("user",user_blocks));
     ui_transcript::emit_user(cfg,prompt);

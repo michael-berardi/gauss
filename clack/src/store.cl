@@ -6,18 +6,41 @@ extern "C" {
     #[axiom] fn wmemcpy(to: &Address, from: &String, wide: usize) -> i64;
     #[axiom] fn open(path: i64, flags: i32) -> i32;
     #[axiom] fn fsync(fd: i32) -> i32;
+    #[axiom] fn flock(fd: i32, op: i32) -> i32;
+    #[axiom] fn mkdir(path: i64, mode: i32) -> i32;
+    #[axiom] fn writev(fd: i32, from: &String, parts: i32) -> i64;
 }
-// The first eight bytes of a String are the address of its text.
+// A String starts with the address of its text and its length, as writev(2) takes them.
 struct Address { at: i64 }
+
+fn address(s: &String) -> i64 {
+    let a = Address { at: 0 };
+    let _ = unsafe { wmemcpy(&a,s,2) };
+    a.at
+}
+
+// Opens what is there already. No command that Gauss starts gets the open file.
+fn open_file(path: String, flags: i32) -> i64 {
+    let own: i32 = if std::fs::is_dir("/proc/self") { 524288 } else { 16777216 };
+    unsafe { open(address(&path),flags + own) as i64 }
+}
+
+// Opens a file to add lines at its end, and keeps to that very file: when another one takes the name, the lines do not go there.
+pub fn open_end(path: String) -> i64 {
+    // Write only and append; on macOS not through a link either.
+    open_file(path,if std::fs::is_dir("/proc/self") { 1025 } else { 265 })
+}
+
+pub fn add_line(fd: i64, line: String) -> bool {
+    fd >= 0 && unsafe { writev(fd as i32,&line,1) } == line.len() as i64
+}
 
 // Hands a written file to the disk, so that it outlives a power cut.
 pub fn flush_file(path: String) -> bool {
-    let a = Address { at: 0 };
-    let _ = unsafe { wmemcpy(&a,&path,2) };
-    let fd = unsafe { open(a.at,0) };
+    let fd = open_file(path,0);
     if fd < 0 { return false; }
-    let done = unsafe { fsync(fd) } == 0;
-    std::net::close(fd as i64);
+    let done = unsafe { fsync(fd as i32) } == 0;
+    std::net::close(fd);
     done
 }
 
@@ -103,13 +126,18 @@ pub fn other_gauss(pid: i64, since_ms: i64) -> bool {
     if pid == current_pid() || !pid_alive(pid) { return false; }
     let known = std::fs::read_to_string(format!("/proc/{}/comm",pid));
     if known.is_ok() && !known.unwrap().contains("gauss") { return false; }
-    let mut args: Vec<String> = Vec::new();
-    args.push("-o"); args.push("etime=,comm="); args.push("-p"); args.push(format!("{}",pid));
-    let r = std::process::run_timeout("/bin/ps",args,"/",2000);
+    // One -o for each column: a strict ps takes all that follows the first = for a title.
+    let mut args = "-o etime= -o stat= -o comm= -p".split(" ");
+    args.push(format!("{}",pid));
+    let r = std::process::run_timeout(if std::fs::is_file("/bin/ps") { "/bin/ps" } else { "/usr/bin/ps" },args,"/",2000);
     if r.code != 0 { return pid_alive(pid); }
     let shown = r.stdout.trim();
     let first = shown.split(" ")[0].clone();
-    if !std::path::file_name(shown.slice(first.len(),shown.len()).trim()).contains("gauss") { return false; }
+    let rest = shown.slice(first.len(),shown.len()).trim();
+    // Ended, and only its parent has not noticed yet.
+    if rest.starts_with("Z") { return false; }
+    let state = rest.split(" ")[0].clone();
+    if !std::path::file_name(rest.slice(state.len(),rest.len()).trim()).contains("gauss") { return false; }
     let age = ps_seconds(first);
     age < 0 || since_ms <= 0 || std::time::unix_ms() - age * 1000 <= since_ms + 5000
 }
@@ -168,25 +196,13 @@ pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: St
 }
 
 
-// Atomic POSIX mkdir(2) single-writer turn lock (portable across macOS & Linux).
+// One turn at a time works on a conversation: mkdir(2) makes the lock, and the holder leaves its number and the time in it.
 fn lock_path_for(session_path: String) -> String {
     if session_path == "" { return ""; }
     if is_dedicated_session_transcript(session_path.clone()) {
         return std::path::join(std::path::parent(session_path), ".turn.lock");
     }
     format!("{}.turn.lock", session_path)
-}
-
-fn try_create_lock(lpath: String, my_pid: i64) -> bool {
-    let dir = std::path::parent(lpath.clone());
-    if std::fs::create_dir_all(dir).is_err() { return false; }
-    let mut args: Vec<String> = Vec::new();
-    args.push(lpath.clone());
-    let res = std::process::run_timeout("/bin/mkdir", args, "/", 1000);
-    if res.code != 0 { return false; }
-    let _ = std::fs::write_atomic(std::path::join(lpath.clone(), "at"), format!("{}", std::time::unix_ms()));
-    let _ = std::fs::write_atomic(std::path::join(lpath, "pid"), format!("{}", my_pid));
-    true
 }
 
 fn number_in(lpath: String, name: String) -> i64 {
@@ -215,35 +231,48 @@ pub fn busy_elsewhere(session: String) -> bool {
     lpath != "" && lock_holder(lpath) > 0
 }
 
+// One Gauss at a time looks at a turn lock and takes it, so two that find a dead one never both go on. The system lets go of
+// this guard when its holder ends, however that happens. A file system without such locks says so at once: then it is not held.
+fn lock_guard(dir: String) -> i64 {
+    let fd = open_file(dir,0);
+    let mut tries: i64 = 0;
+    // A signal can end the wait early.
+    while fd >= 0 && tries < 20 && unsafe { flock(fd as i32,2) } != 0 { tries = tries + 1; }
+    fd
+}
+
+fn unguard(fd: i64) {
+    if fd < 0 { return; }
+    let _ = unsafe { flock(fd as i32,8) };
+    std::net::close(fd);
+}
+
 pub fn acquire_turn_lock(cfg: &Json) -> bool {
     let lpath = lock_path_for(j::text(cfg,"session"));
     if lpath == "" { return true; }
-    let my_pid = unsafe { getpid() } as i64;
-    if try_create_lock(lpath.clone(), my_pid) {
-        j::put(cfg, "turn_lock_path", lpath);
-        return true;
+    let dir = std::path::parent(lpath.clone());
+    if j::text(cfg,"turn_lock_path") == lpath || std::fs::create_dir_all(dir.clone()).is_err() { return false; }
+    let held = lock_guard(dir);
+    let mut got = lock_holder(lpath.clone()) == 0;
+    if got {
+        let _ = std::fs::remove_dir_all(lpath.clone());
+        got = unsafe { mkdir(address(&lpath),448) } == 0;
     }
-    if j::text(cfg, "turn_lock_path") == lpath || lock_holder(lpath.clone()) > 0 { return false; }
-    // Its holder is gone. Two that see this at once must not both go on: only one can move the old lock away, and one that moved
-    // the new lock of the other puts it back.
-    let seen = number_in(lpath.clone(), "at");
-    let old = format!("{}.{}.old", lpath, my_pid);
-    let _ = std::fs::remove_dir_all(old.clone());
-    if std::fs::rename(lpath.clone(), old.clone()).is_ok() && number_in(old.clone(), "at") != seen {
-        let _ = std::fs::rename(old, lpath);
-        return false;
+    if got {
+        let _ = std::fs::write_atomic(std::path::join(lpath.clone(),"at"),format!("{}",std::time::unix_ms()));
+        let _ = std::fs::write_atomic(std::path::join(lpath.clone(),"pid"),format!("{}",current_pid()));
+        j::put(cfg,"turn_lock_path",lpath);
     }
-    let _ = std::fs::remove_dir_all(old);
-    if !try_create_lock(lpath.clone(), my_pid) { return false; }
-    j::put(cfg, "turn_lock_path", lpath);
-    true
+    unguard(held);
+    got
 }
 
 pub fn release_turn_lock(cfg: &Json) {
-    let lpath = j::text(cfg, "turn_lock_path");
+    let lpath = j::text(cfg,"turn_lock_path");
     if lpath == "" { return; }
-    let _ = std::fs::remove_dir_all(lpath);
-    j::put(cfg, "turn_lock_path", "");
+    let pid = number_in(lpath.clone(),"pid");
+    if pid == current_pid() || pid == 0 { let _ = std::fs::remove_dir_all(lpath); }
+    j::put(cfg,"turn_lock_path","");
 }
 
 // One model call can hold hours of work (claude-code, agy), and the transcript is written between calls only. Until the next

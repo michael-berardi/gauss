@@ -3146,12 +3146,12 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         root.set("messages", j::field(&loaded, "messages"));
         root.set("todos", j::field(&loaded, "todos"));
         root.set("turn", j::num(j::int(&loaded, "turn")));
+        root.set("usage",j::field(&loaded,"usage"));
+        root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
         let kept = agent::recover(cfg, root);
         ui_transcript::start_over(cfg, &j::field(root, "messages"));
         let st = store::stats(&j::field(root, "messages"));
         start_screen(cfg,true);
-        root.set("usage",j::field(&loaded,"usage"));
-        root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
         cfg.set("live_todos", j::field(root, "todos"));
         cfg.set("ui", store::saved_usage(root));
         store::write_meta(cfg, root, "idle");

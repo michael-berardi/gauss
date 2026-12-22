@@ -336,7 +336,7 @@ fn todo(root: &Json, args: &Json, result: &Json) {
     let new_status = j::text(args,"status");
 
     // Bulk items array support (UltraPlan parity: append/done/start/block/unblock/drop/rm with items:[...])
-    if args.get("items").is_array() {
+    if args.get("items").is_array() && op != "clear" && op != "list" && op != "view" {
         let items = j::field(args,"items");
         if items.len() == 0 {
             j::put(result,"content","todo: items array must be non-empty");
