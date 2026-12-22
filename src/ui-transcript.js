@@ -1,11 +1,12 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { randomBytes } from "node:crypto";
 
 /**
  * Optional publisher for the harness-neutral UI transcript contract (`ultraterm.transcript/1`).
  * Active only when the launcher exports ULTRATERM_UI_TRANSCRIPT_FILE + ULTRATERM_UI_SESSION_ID.
- * Append-only JSONL, exclusive create, 0600, never through a symlink. Inert otherwise.
+ * Append-only JSONL, 0600, never through a symlink. Inert otherwise. The header names the saved conversation: a terminal that
+ * is opened again with it goes on in the same file; another conversation replaces the file as a whole.
  */
 
 const MAX_TEXT = 262144;
@@ -23,25 +24,37 @@ function cutArgs(obj) {
   return out;
 }
 
-export function openUiTranscript({ env = process.env, cwd = process.cwd() } = {}) {
+/** What an existing file holds when it can go on: the same terminal, the same conversation, no line cut in half. */
+function sameChat(file, id, conversationId) {
+  if (!conversationId) return null;
+  try {
+    const st = lstatSync(file);
+    if (!st.isFile() || st.nlink !== 1) return null;
+    const body = readFileSync(file, "utf8");
+    const rows = body.trimEnd().split("\n");
+    const head = JSON.parse(rows[0]);
+    if (head.id !== id || head.conversationId !== conversationId || !body.endsWith("\n")) return null;
+    const last = rows.length > 1 ? JSON.parse(rows[rows.length - 1]) : null;
+    return { lastId: last?.id ?? null, cut: Boolean(last && !last.message?.stopReason) };
+  } catch {
+    return null;
+  }
+}
+
+export function openUiTranscript({ env = process.env, cwd = process.cwd(), conversationId = "", messages = [] } = {}) {
   const file = env.ULTRATERM_UI_TRANSCRIPT_FILE;
   const id = env.ULTRATERM_UI_SESSION_ID;
   if (!file || !id || !isAbsolute(file) || !file.endsWith(".jsonl") || !/^[0-9a-f-]{36}$/i.test(id)) return null;
   let fd;
-  try {
-    fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_APPEND | (constants.O_NOFOLLOW || 0), 0o600);
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.nlink !== 1 || lstatSync(file).isSymbolicLink()) {
-      closeSync(fd);
-      return null;
-    }
-  } catch {
-    if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ }
-    return null;
-  }
-
   let lastId = null;
   let broken = false;
+  const open = (path, flags) => {
+    const opened = openSync(path, constants.O_WRONLY | constants.O_APPEND | (constants.O_NOFOLLOW || 0) | flags, 0o600);
+    const st = fstatSync(opened);
+    if (st.isFile() && st.nlink === 1) return opened;
+    closeSync(opened);
+    throw new Error("not a file of its own");
+  };
   const write = (row) => {
     if (broken) return;
     try {
@@ -50,7 +63,26 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd() } = {}
       broken = true;
     }
   };
-  write({ type: "session", version: 3, id, cwd });
+  /** Writes the file from the start beside the old one, then puts it in its place. */
+  const restart = ({ conversationId: chat = "", messages: past = [] } = {}) => {
+    const fresh = `${file}.${process.pid}.new`;
+    const before = fd;
+    try {
+      rmSync(fresh, { force: true });
+      fd = open(fresh, constants.O_CREAT | constants.O_EXCL);
+      broken = false;
+      lastId = null;
+      write({ type: "session", version: 3, id, cwd, ...(chat ? { conversationId: chat } : {}) });
+      for (const m of past) replay(m);
+      if (broken) throw new Error("not written");
+      renameSync(fresh, file);
+    } catch {
+      broken = true;
+      rmSync(fresh, { force: true });
+    }
+    if (before !== undefined) try { closeSync(before); } catch { /* ignore */ }
+    return !broken;
+  };
 
   const message = (msg) => {
     const rowId = randomBytes(6).toString("hex");
@@ -58,8 +90,9 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd() } = {}
     lastId = rowId;
   };
 
-  return {
+  const ui = {
     file,
+    restart,
     user(text) {
       message({ role: "user", content: cut(text) });
     },
@@ -83,4 +116,34 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd() } = {}
       try { closeSync(fd); } catch { /* ignore */ }
     },
   };
+
+  /** One saved message as rows. A user message may hold tool results. */
+  const replay = (m) => {
+    const blocks = Array.isArray(m?.content) ? m.content : m?.content ? [{ type: "text", text: String(m.content) }] : [];
+    const text = blocks.filter((b) => b?.type === "text").map((b) => b.text).join("\n");
+    if (m?.role === "assistant") {
+      ui.assistant(blocks);
+      if (!blocks.some((b) => b?.type === "tool_use")) ui.end("stop");
+      return;
+    }
+    if (m?.role !== "user") return;
+    for (const b of blocks) {
+      if (b?.type !== "tool_result") continue;
+      const out = Array.isArray(b.content) ? b.content.map((c) => c?.text ?? "").join("") : String(b.content ?? "");
+      ui.toolResult({ id: b.tool_use_id, name: b.name || "bash", text: out, isError: b.is_error });
+    }
+    if (text) ui.user(text);
+  };
+
+  const known = sameChat(file, id, conversationId);
+  if (known) {
+    try {
+      fd = open(file, 0);
+      lastId = known.lastId;
+      // Nothing ended the last turn, so it was cut off and is not running any more.
+      if (known.cut) ui.end("aborted");
+      return ui;
+    } catch { /* write it again */ }
+  }
+  return restart({ conversationId, messages }) ? ui : null;
 }

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClaudeCodeProvider } from "../src/providers/claude-code/index.js";
@@ -137,10 +137,44 @@ test("UI transcript: exclusive 0600 file, header + chained rows, inert without e
     assert.equal(rows[2].message.content[1].type, "toolCall");
     assert.equal(rows[3].message.role, "toolResult");
     assert.equal(rows.at(-1).message.stopReason, "stop");
-    assert.equal(openUiTranscript({ env, cwd: dir }), null, "never reopens an existing file");
+    openUiTranscript({ env, cwd: dir }).close();
+    assert.equal(readFileSync(file, "utf8").trim().split("\n").length, 1, "a file of no known conversation is replaced, never added to");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("UI transcript goes on in the same file for the same conversation and is replaced for another", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-ui-again-"));
+  const file = join(dir, "t.jsonl");
+  const env = { ULTRATERM_UI_TRANSCRIPT_FILE: file, ULTRATERM_UI_SESSION_ID: "11111111-2222-4333-8444-555555555555" };
+  const rows = () => readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const first = openUiTranscript({ env, cwd: dir, conversationId: "s1" });
+  first.user("one");
+  first.close();
+  const inode = statSync(file).ino;
+  const again = openUiTranscript({ env, cwd: dir, conversationId: "s1" });
+  again.user("two");
+  assert.equal(statSync(file).ino, inode);
+  assert.deepEqual(rows().map((r) => r.conversationId ?? r.message.stopReason ?? r.message.content), ["s1", "one", "aborted", "two"]);
+  const list = rows().slice(1);
+  for (let i = 1; i < list.length; i++) assert.equal(list[i].parentId, list[i - 1].id);
+  const past = [{ role: "user", content: "old" }, { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "bash", input: { command: "ls" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "a.txt" }] }, { role: "assistant", content: [{ type: "text", text: "done" }] }];
+  assert.equal(again.restart({ conversationId: "s2", messages: past }), true);
+  again.user("next");
+  assert.notEqual(statSync(file).ino, inode);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const now = rows();
+  assert.equal(now[0].conversationId, "s2");
+  assert.deepEqual(now.slice(1).map((r) => [r.message.role, r.message.stopReason ?? ""]),
+    [["user", ""], ["assistant", ""], ["toolResult", ""], ["assistant", ""], ["assistant", "stop"], ["user", ""]]);
+  again.close();
+  writeFileSync(file, `${readFileSync(file, "utf8")}{"type":"mess`);
+  const repaired = openUiTranscript({ env, cwd: dir, conversationId: "s2", messages: past });
+  assert.equal(rows().length, 6);
+  repaired.close();
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test("bash tools never inherit the pane's UI transcript variables", async () => {

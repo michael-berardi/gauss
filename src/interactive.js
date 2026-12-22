@@ -148,7 +148,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   // A session that is not kept leaves nothing behind: its undo snapshots go when it ends.
   const tempSnapshots = agent.persistSession ? "" : join(tmpdir(), `gauss-undo-${randomBytes(8).toString("hex")}`);
   let snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
-  const ui = openUiTranscript({ env, cwd: agent.cwd });
+  const chat = () => ({ conversationId: agent.persistSession ? agent.sessionId : "", messages: agent.transcript.messages });
+  const ui = openUiTranscript({ env, cwd: agent.cwd, ...chat() });
   let activeAbort = null;
   let draining = false;
   let exiting = false;
@@ -337,6 +338,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         const nextId = await agent.newSession();
         snapshots = new SnapshotManager(agent.cwd, tempSnapshots || agent.sessionDir);
         tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
+        ui?.restart(chat());
         lazyTools?.syncSession?.();
         tui.plain(agent.persistSession ? `started new session ${nextId}` : "started new session");
         return;
@@ -358,6 +360,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
           snapshots = new SnapshotManager(agent.cwd, agent.sessionDir);
           tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
           lazyTools?.syncSession?.();
+          ui?.restart(chat());
           const msgLabel = `${res.messages} ${res.messages === 1 ? "msg" : "msgs"}`;
           const lines = [`resumed ${res.sessionId} (${msgLabel})`];
           let lastUser = "";
@@ -499,6 +502,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         }
         await lazyTools?.resetSession?.({ clearTodo: true });
         await agent.clearSession();
+        ui?.restart(chat());
         tui.reset({ provider: `${agent.provider.name}/${agent.model}`, cwd: agent.cwd, account: agent.provider.account?.label });
         tui.plain("conversation cleared");
         return;
