@@ -314,7 +314,8 @@ test("automatic check is silent outside interactive text, and off by default ins
   assert.deepEqual(f.requests(), []);
   const notice = f.run(session, terminal);
   assert.match(notice.stderr, /available .*gauss update/);
-  assert.doesNotMatch(notice.stdout, /available/);
+  // A quick answer also shows in the session itself, as its own line with /update.
+  assert.doesNotMatch(notice.stdout, /available .*gauss update/);
   assert.doesNotMatch(f.run(session, terminal).stderr, /available/);
   assert.equal(f.requests().length, 1);
   assert.equal(f.version(), current);

@@ -378,7 +378,7 @@ test("CLI validates --resume, parses --long, and GaussAgent protects last_good, 
   assert.throws(
     () => execFileSync(process.execPath, [bin, "--provider", "openai", "--model", "m1", "--resume", "../escape", "-p", "hi"], {
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, OPENAI_API_KEY: "x" },
+      env: { ...process.env, OPENAI_API_KEY: "x", GAUSS_CONFIG_DIR: join(tmpdir(), "gauss-no-config") }, // not the settings of whoever runs the tests
     }),
     /Invalid --resume/i,
   );

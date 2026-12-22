@@ -201,6 +201,8 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
         """Some network drives have no flock. It still works in /tmp, unless it is to fail anywhere."""
         source, lib = self.tmp / "no-flock.c", self.tmp / f"no-flock-{anywhere}.so"
         mac = sys.platform == "darwin"
+        if mac and "runtime" in subprocess.run(["codesign", "-dv", v20.BIN], capture_output=True, text=True).stderr.partition("flags=")[2].split(" ")[0]:
+            self.skipTest("a release signature refuses the stand-in for flock; run this on the build before it is signed")
         source.write_text('''#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -711,4 +713,6 @@ if __name__ == "__main__":
     if opts.bin:
         v20.BIN = Path(opts.bin).resolve()
     v20.BIN = str(v20.BIN)
+    if "gauss" not in Path(v20.BIN).name:
+        sys.exit("name the program under test gauss: a running Gauss is recognised by its name")
     unittest.main(argv=[sys.argv[0], *rest])
