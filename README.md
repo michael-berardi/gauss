@@ -132,7 +132,7 @@ It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `op
 
 | Metric (2.1.24) | Node.js SDK CLI | Native binary | Native advantage |
 |---|---:|---:|---:|
-| Size on disk | 998 KB JS + 39.8 MB Node | **1.4 MB** | **28× smaller with its runtime** |
+| Size on disk | 998 KB JS + 39.8 MB Node | **1.4 MB** | **29× smaller with its runtime** |
 | `--version` startup, fastest of 1,350 | 51.5 ms | **3.6 ms** | **14× faster** |
 | Tool turn, fastest of 360 | 108.1 ms | **14.2 ms** | **7.6× faster** |
 | Peak RSS (`--version`) | 38.8 MB | **6.0 MB** | **6.4× smaller** |

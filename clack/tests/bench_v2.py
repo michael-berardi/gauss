@@ -280,24 +280,24 @@ def main():
     def smaller(a, b):
         return f'{b / a:.1f}x smaller' if a and b else ''
 
-    rows = [
-        ('binary size', fmt_bytes(n['size_bytes']),
-         f'{fmt_bytes(d.get("size_bytes"))} JS + {fmt_bytes(d.get("runtime_bytes"))} runtime' if have_node else 'n/a',
-         (smaller(n['size_bytes'], d.get('size_bytes', 0)) + ' than the JS alone') if have_node else ''),
-        (f'--version startup (median of {opts.reps_startup})', fmt_ms(n['startup']), fmt_ms(d.get('startup')) if have_node else 'n/a', speed('startup')),
-        ('peak RSS, --version', fmt_bytes(n['rss_version_bytes']), fmt_bytes(d.get('rss_version_bytes')) if have_node else 'n/a',
-         smaller(n['rss_version_bytes'], d.get('rss_version_bytes') if have_node else 0)),
-        (f'mock-SSE tool turn (median of {opts.reps_turn})', fmt_ms(n['turn']), fmt_ms(d.get('turn')) if have_node else 'n/a', speed('turn')),
-        ('peak RSS, tool turn', fmt_bytes(n['rss_turn_bytes']), fmt_bytes(d.get('rss_turn_bytes')) if have_node else 'n/a',
-         smaller(n['rss_turn_bytes'], d.get('rss_turn_bytes') if have_node else 0)),
-    ]
-    widths = [max(len(r[i]) for r in rows + [('metric', 'native (Clack)', 'Node', 'native advantage')]) for i in range(4)]
+    both = lambda key: (n.get(key), d.get(key) if have_node else None)
+    with_runtime = (d.get('size_bytes') or 0) + (d.get('runtime_bytes') or 0) if have_node else None
+    rows = [('size, runtime included', fmt_bytes(n['size_bytes']), fmt_bytes(with_runtime), smaller(n['size_bytes'], with_runtime))]
+    for key, label, reps in (('startup', 'startup', opts.reps_startup), ('turn', 'tool turn', opts.reps_turn)):
+        rows.append((f'{label} (median of {reps})', fmt_ms(n[key]), fmt_ms(d.get(key)) if have_node else 'n/a', speed(key)))
+    for key, label in (('rss_version_bytes', 'peak memory, startup'), ('rss_turn_bytes', 'peak memory, tool turn')):
+        a, b = both(key)
+        rows.append((label, fmt_bytes(a), fmt_bytes(b), smaller(a, b)))
+    head = ('', 'native', 'Node', 'native is')
+    widths = [max(len(r[i]) for r in rows + [head]) for i in range(4)]
     line = lambda r: '  '.join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip()
     print(f'gauss bench v2 · {results["host"]["system"]} {results["host"]["machine"]}')
-    print(f'  native: {native} ({n["startup"].get("version", "?")})')
-    print(f'  node:   {node_entry} ({d.get("startup", {}).get("version", "?")}, node {d.get("node", "?")})' if have_node else f'  node:   {d["skipped"]}')
+    # A shared table names no home folder.
+    short = lambda path: str(path).replace(str(Path.home()), '~', 1)
+    print(f'  native: {short(native)} ({n["startup"].get("version", "?")})')
+    print(f'  node:   {short(node_entry)} ({d.get("startup", {}).get("version", "?")}, node {d.get("node", "?")})' if have_node else f'  node:   {d["skipped"]}')
     print()
-    print(line(('metric', 'native (Clack)', 'Node', 'native advantage')))
+    print(line(head))
     print(line(tuple('-' * w for w in widths)))
     for r in rows:
         print(line(r))
