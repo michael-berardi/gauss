@@ -90,8 +90,9 @@ export function routeRefusal(provider, model, env = process.env) {
   const list = raw.blockedModels;
   if (!Array.isArray(list) || !list.every((e) => e && typeof e.match === "string" && e.match
     && (e.reason === undefined || typeof e.reason === "string"))) return shape;
-  const name = String(provider || "");
-  const id = String(model || "");
+  // Trimmed as createProvider does it.
+  const name = String(provider || "").trim();
+  const id = String(model || "").trim();
   if (!name && !id) return "";
   const names = SAME_PROVIDER.find((group) => group.includes(name.toLowerCase())) || [name];
   const hit = list.find((e) => [id, ...names.map((n) => `${n}/${id}`)].some((v) => globMatch(e.match, v)));

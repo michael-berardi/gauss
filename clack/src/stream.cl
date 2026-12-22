@@ -321,15 +321,16 @@ fn canonical(cfg: &Json, state: Json, text: String, turn: i64) -> Json {
         j::put(&b,"id",id.clone());
         j::put(&b,"name",j::text(&call,"name"));
         let mut input = j::field(&call,"input");
-        if call.has("arguments") {
-            let raw = j::text(&call,"arguments").trim();
+        let raw = j::text(&call,"arguments").trim();
+        if raw != "" {
             let parsed = std::json::parse(raw.clone());
             if parsed.is_ok() { input = parsed.unwrap(); }
-            // The model gets this as the result of the call and can send it again. The other calls of the step run.
-            if !input.is_object() && (raw != "" || limit) {
-                j::put(&bad,id.clone(),if limit { "Not run: the reply reached the output limit in the middle of this call. Send a shorter one; write a long file in parts." }
-                    else { "Not run: the arguments of this call are not a JSON object. Send the call again." });
-            }
+        }
+        // The model gets this as the result of the call and can send it again. The other calls of the step run. Without a word of
+        // arguments the call has none, unless the limit came first.
+        if !input.is_object() && (raw != "" || limit) {
+            j::put(&bad,id.clone(),if limit { "Not run: the reply reached the output limit in the middle of this call. Send a shorter one; write a long file in parts." }
+                else { "Not run: the arguments of this call are not a JSON object. Send the call again." });
         }
         if !input.is_object() { input = j::obj(); }
         b.set("input",input);

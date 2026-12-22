@@ -866,8 +866,8 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         let job = j::obj();
         let provider = inherit(&task,cfg,"provider");
         if !config::known_provider(provider.clone()) { error(result,format!("worker {}: {}; use one of {}",label,if provider == "" { String::from("no provider named") } else { format!("there is no provider {}",provider) },config::providers().replace("|",", "))); return; }
-        // Nothing is queued before every task has passed. The worker strips a provider prefix from its model.
-        let refusal = config::route_refusal(provider.clone(),config::split_provider_model(inherit(&task,cfg,"model"))[1].clone());
+        // Nothing is queued before every task has passed. The worker reads its model the same way.
+        let refusal = config::route_refusal(provider.clone(),config::named_route(provider.clone(),inherit(&task,cfg,"model"))[1].clone());
         if refusal != "" { error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,refusal)); return; }
         let mut t_base = j::text(&task,"baseUrl");
         if t_base == "" { t_base = j::text(&task,"base-url"); }

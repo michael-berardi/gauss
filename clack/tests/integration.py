@@ -304,6 +304,12 @@ def test_bad_arguments_do_not_end_the_turn():
     assert 'missing command' in bodies[1]['messages'][-1]['content']
     out, bodies, _ = run('openai-chat', chat(calls=('{"command": "cat > f <<E',), end='length'), chat('fine'), flags=['--json','--no-persist'])
     assert 'output limit in the middle of this call' in bodies[1]['messages'][-1]['content'] and json.loads(out)['text'] == 'fine'
+    # The limit can come before the first word of the arguments.
+    none = [dict(type='message_start',message=dict(usage=dict(input_tokens=1))), dict(type='content_block_start',index=0,content_block=dict(type='tool_use',id='c',name='bash',input={})),
+            dict(type='message_delta',delta=dict(stop_reason='max_tokens'),usage=dict(output_tokens=4)), dict(type='message_stop')]
+    for provider, first, second in (('anthropic', none, anthropic('fine')), ('openai-chat', chat(calls=('',),end='length'), chat('fine'))):
+        out, bodies, _ = run(provider,first,second,flags=['--json','--no-persist'])
+        assert 'output limit in the middle of this call' in json.dumps(bodies[1]) and json.loads(out)['text'] == 'fine', (provider, bodies[1]['messages'][-1])
     print('PASS a call with broken or cut-off arguments gets an error result and the turn goes on')
 
 
@@ -346,6 +352,8 @@ def test_anthropic_conversation_cache():
     plain = lambda ms: json.dumps(ms).replace(', "cache_control": {"type": "ephemeral"}','')
     assert plain(bodies[3]['messages']).startswith(plain(bodies[2]['messages'])[:-1]), 'the start of the conversation stays the same'
     assert bodies[0]['max_tokens'] == 16384
+    _, bodies, _ = run('anthropic',anthropic('done'),flags=['--no-persist','--max-output-tokens','8192'])
+    assert bodies[0]['max_tokens'] == 8192
     print('PASS Anthropic reads the conversation from its cache')
 
 

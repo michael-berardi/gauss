@@ -103,6 +103,7 @@ test("matching: exact, glob, provider-wide, case, model alone, aliases and look-
     ["acme/model-x", "openai-chat", "acme/model-x"],
     ["agy/*", "antigravity", "model-x"],
     ["claude-code/*", "claude", "model-x"],
+    ["acme/model-x", " acme ", " model-x "],
   ]) assert.match(why(match, provider, model), /is blocked \(blockedModels in /, `${match} should block ${provider}/${model}`);
   for (const [match, provider, model] of [
     ["acme/model-x", "acme", "model-x2"],
@@ -161,6 +162,29 @@ for (const [name, cli, skip] of CLIS) {
     assert.equal(res.code, 1, res.err);
     assert.ok(res.err.includes(`claude-code/model-x is blocked: ${BAN.reason}`), res.err);
     assert.equal(existsSync(marker), false);
+  });
+
+  test(`${name}: a ban holds for every name of the provider`, { skip }, async () => {
+    const box = sandbox();
+    for (const [match, provider] of [
+      ["agy/*", "antigravity"], ["antigravity/*", "antigravity"], ["antigravity/*", "agy"], ["openai/*", "openai-codex"], ["OpenAI-Codex/*", "openai"],
+      ["claude/*", "claude-code"], ["openai-compatible/*", "openai-chat"],
+    ]) {
+      box.setConfig({ blockedModels: [{ match }] });
+      const res = await run(cli, ["--provider", provider, "--model", "model-x", "-p", "hi"], box.env, box.dir);
+      assert.equal(res.code, 1, `${match}, ${provider}: ${res.err}`);
+      assert.match(res.err, /model-x is blocked/, `${match}, ${provider}`);
+    }
+  });
+
+  test(`${name}: provider/model on the command line wins over a banned default; a gateway gets the whole name`, { skip }, async (t) => {
+    const mock = await mockModel(t);
+    const box = sandbox({ provider: "anthropic", model: "model-old", blockedModels: [{ match: "anthropic/*" }] });
+    const one = await run(cli, ["-m", `openai-chat/${ALLOWED}`, "--base-url", mock.url, "-p", "hi"], box.env, box.dir);
+    assert.equal(one.code, 0, one.err);
+    const two = await run(cli, ["--provider", "openai-chat", "-m", "openai/model-x", "--base-url", mock.url, "-p", "hi"], box.env, box.dir);
+    assert.equal(two.code, 0, two.err);
+    assert.deepEqual(mock.models(), [ALLOWED, "openai/model-x"]);
   });
 
   test(`${name}: a wrong shape refuses by name, and an absent key changes nothing`, { skip }, async (t) => {

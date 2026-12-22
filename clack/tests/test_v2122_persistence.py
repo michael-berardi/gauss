@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Gauss 2.1.22: a conversation outlives a crash in the middle of a turn, and UltraTerm finds it again."""
 import argparse
+import fcntl
 import http.server
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -194,6 +196,60 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
         self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith((".turn", "steps"))], [])
 
     def test_a_dead_lock_is_taken_by_one_only(self) -> None:
+        self.take_dead_locks({})
+
+    def test_a_dead_lock_is_taken_by_one_only_without_file_locks(self) -> None:
+        # Some network drives have no flock.
+        source, lib = self.tmp / "no-flock.c", self.tmp / "no-flock.so"
+        mac = sys.platform == "darwin"
+        source.write_text("#include <errno.h>\n#include <sys/file.h>\n" + ('''static int none(int fd, int op) { errno = ENOTSUP; return -1; }
+__attribute__((used, section("__DATA,__interpose"))) static struct { const void *now, *was; } swap = { none, flock };
+''' if mac else "int flock(int fd, int op) { errno = ENOTSUP; return -1; }\n"))
+        subprocess.run(["cc", "-shared", "-fPIC", "-o", str(lib), str(source)], check=True)
+        self.take_dead_locks({"DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": str(lib)})
+
+    def test_a_lock_of_an_older_gauss_that_came_first_is_kept(self) -> None:
+        # Gauss before 2.1.22 does not ask for the guard: it can put its lock there while this one still looks at the dead one.
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        self.extra = {}
+        holder, lock, first = self.other_gauss(), self.dir / ".turn.lock", 0
+        for _ in range(12):
+            lock.mkdir()
+            (lock / "pid").write_text(str(os.getpid()))
+            (lock / "at").write_text(str(int(time.time() * 1000)))
+            proc = subprocess.Popen([v20.BIN, "--provider", "claude-code", "--model", "m", "--cwd", str(self.work), "--resume", "s1", "--json", "-p", "go on"],
+                                    env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            guard, held = os.open(self.dir, os.O_RDONLY), False
+            while not held and proc.poll() is None:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(guard, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held = True
+            os.close(guard)
+            shutil.rmtree(lock, ignore_errors=True)
+            try:
+                lock.mkdir()
+            except FileExistsError:  # This one was faster, and that is fair.
+                self.assertEqual((proc.communicate(timeout=40), proc.returncode)[1], 0)
+                continue
+            for name, value in (("pid", holder.pid), ("at", int(time.time() * 1000))):
+                end = time.time() + 1
+                while time.time() < end:
+                    try:
+                        (lock / name).write_text(str(value))
+                        break
+                    except FileNotFoundError:  # moved aside for a moment
+                        pass
+            _, err = proc.communicate(timeout=40)
+            self.assertIn("already running", err)
+            self.assertEqual((lock / "pid").read_text(), str(holder.pid))
+            shutil.rmtree(lock)
+            first += 1
+        self.assertGreater(first, 3)
+
+    def take_dead_locks(self, more: dict) -> None:
         # Each turn leaves a mark while it runs and counts the marks it sees.
         self.client(ANSWER)
         self.go_on("--session-id", "s1")
@@ -205,7 +261,7 @@ with open("most", "a") as f: f.write(f"{most}\\n")
 mine.unlink()
 text("ok")
 ''')
-        self.extra = {}
+        self.extra = more
         for pid, at in ((str(os.getpid()), 1700000000000), (str(os.getpid()), None), ("", None)) * 3:
             lock = self.dir / ".turn.lock"
             lock.mkdir()
@@ -295,6 +351,56 @@ text("ok")
             self.assertEqual(self.ui.read_text(), taken)
             proc.kill()
             proc.wait()
+
+    def test_a_terminal_file_that_another_conversation_took_survives_a_changed_conversation(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        master, proc = self.tui(flags=("--resume", "s1"))
+        self.addCleanup(proc.kill)
+        self.pump(master, 1.5)
+        taken = self.ui.read_text().splitlines(keepends=True)[0].replace('"conversationId":"s1"', '"conversationId":"s2"')
+        fresh = self.ui.with_suffix(".new")
+        fresh.write_text(taken)
+        fresh.replace(self.ui)
+        ui, self.extra = self.extra, {}
+        self.go_on()
+        self.extra = ui
+        before = len(self.saved())
+        self.type(master, "hello")
+        self.pump(master, 20, lambda: len(self.saved()) >= before + 2)
+        self.assertGreaterEqual(len(self.saved()), before + 2)
+        self.assertEqual(self.ui.read_text(), taken)
+
+    def test_a_conversation_that_changed_without_growing_is_read_whole(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        master, proc = self.tui(flags=("--resume", "s1"))
+        self.addCleanup(proc.kill)
+        self.pump(master, 1.5)
+        # Another Gauss cleared the conversation and went on: as many messages as before, all of them new.
+        path = self.dir / "transcript.json"
+        root = json.loads(path.read_text())
+        before = len(root["messages"])
+        root["messages"][0]["content"][0]["text"] = "brand new topic"
+        root.update(todos=[{"id": 1, "task": "New list", "status": "pending"}], sessionUsage={"input": 99999, "output": 7})
+        fresh = self.dir / "fresh"
+        fresh.write_text(json.dumps(root))
+        fresh.replace(path)
+        self.type(master, "hello")
+        self.pump(master, 20, lambda: len(self.saved()) >= before + 2)
+        self.pump(master, 5, lambda: "hello" in self.ui.read_text())
+        self.assertEqual([r["message"]["content"] for r in self.rows()[1:] if r["message"]["role"] == "user"], ["brand new topic", "hello"])
+        self.assertGreaterEqual(json.loads(path.read_text())["sessionUsage"]["input"], 99999)
+
+    def test_a_replaced_terminal_file_is_not_kept_open(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        master, proc = self.tui(flags=("--session-id", "s2"))
+        self.addCleanup(proc.kill)
+        self.pump(master, 10, lambda: self.rows()[0]["conversationId"] == "s2")
+        self.pump(master, 0.5)
+        held = subprocess.run(["lsof", "-a", "-p", str(proc.pid), "-d", "0-255", "-Fan"], capture_output=True, text=True).stdout
+        self.assertEqual(held.count(self.ui.name), 1, held)
 
     def test_a_terminal_file_written_again_closes_the_killed_turn(self) -> None:
         self.client(WORK.replace('text("I will look at the folder first.")', "").replace('text("Now the slow part.")', ""))

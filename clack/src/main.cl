@@ -63,6 +63,7 @@ fn usage() {
     println!("  --max-parallel <n>          Concurrent Bash commands (default 4, cap 32)");
     println!("  --max-workers <n>           Concurrent subagents (default 8, cap 32)");
     println!("  --context-window <n>        Override context window size in tokens");
+    println!("  --max-output-tokens <n>     Longest Anthropic reply (default 16384)");
     println!("  --json                      Emit one JSON result per prompt instead of streaming text");
     println!("  --tool-gate <program>       Ask this program before every Bash command; only exit 0 lets it run");
     println!("  --config-dir <dirs>         Claude config directory (comma-separated for failover)");
@@ -89,6 +90,8 @@ fn defaults() -> Json {
     j::put(&cfg, "api-key-env", j::env("GAUSS_API_KEY_ENV"));
     let cw = j::env("GAUSS_CONTEXT_WINDOW").parse_i64().unwrap_or(0);
     if cw > 0 { cfg.set("context", j::num(cw)); }
+    let mo = j::env("GAUSS_MAX_OUTPUT_TOKENS").parse_i64().unwrap_or(0);
+    if mo > 0 { cfg.set("max-output", j::num(mo)); }
     config::apply_file_defaults(&cfg);
     cfg
 }
@@ -97,11 +100,7 @@ fn option(cfg: &Json, flag: String, value: String) {
     if flag == "--prompt" || flag == "-p" || flag == "--print" {
         j::put(cfg, "prompt", value);
     } else if flag == "-m" || flag == "--model" {
-        let pm = config::split_provider_model(value);
-        if pm[0] != "" && j::text(cfg, "provider") == "" {
-            j::put(cfg, "provider", pm[0].clone());
-        }
-        j::put(cfg, "model", pm[1].clone());
+        j::put(cfg, "model-flag", value);
     } else if flag == "--thinking" || flag == "--effort" {
         j::put(cfg, "effort", value);
     } else if flag == "--api-base" || flag == "--base-url" {
@@ -119,6 +118,11 @@ fn option(cfg: &Json, flag: String, value: String) {
         let integer = value.parse_i64();
         if integer.is_err() || integer.unwrap() <= 0 { agent::fail("--context-window requires a positive integer"); }
         cfg.set("context", j::num(integer.unwrap()));
+    } else if flag == "--max-output-tokens" {
+        let integer = value.parse_i64();
+        if integer.is_err() || integer.unwrap() <= 0 { agent::fail("--max-output-tokens requires a positive integer"); }
+        cfg.set("max-output", j::num(integer.unwrap()));
+        std::env::set_var("GAUSS_MAX_OUTPUT_TOKENS", value); // for workers
     } else if flag == "--max-turns" || flag == "--max-parallel" || flag == "--max-workers" {
         let integer = value.parse_i64();
         if integer.is_err() { agent::fail(format!("{} requires an integer", flag)); }
@@ -129,6 +133,7 @@ fn option(cfg: &Json, flag: String, value: String) {
         std::env::set_var("GAUSS_TOOL_GATE", value);
     } else if flag == "--provider" || flag == "--api-key" || flag == "--api-key-env" || flag == "--session" || flag == "--config-dir" {
         j::put(cfg, flag.slice(2, flag.len()), value);
+        if flag == "--provider" { cfg.set("provider-flag", j::flag(true)); }
     } else {
         agent::fail(format!("unknown option {}", flag));
     }
@@ -202,8 +207,8 @@ fn main() {
     let mut i: usize = 1;
     let cfg = defaults();
     let bin = std::path::file_name(args[0].clone());
-    if bin == "gauss-agy" { j::put(&cfg, "provider", "agy"); }
-    if bin == "gauss-claude" { j::put(&cfg, "provider", "claude-code"); }
+    if bin == "gauss-agy" { option(&cfg, "--provider", "agy"); }
+    if bin == "gauss-claude" { option(&cfg, "--provider", "claude-code"); }
     while i < args.len() {
         let flag = args[i].clone();
         i = i + 1;
@@ -239,6 +244,12 @@ fn main() {
         if i >= args.len() { agent::fail(format!("missing value for {}", flag)); }
         option(&cfg, flag, args[i].clone());
         i = i + 1;
+    }
+    // Only now is it known whether the command line names a provider; one from the environment or config.json is a default.
+    if cfg.has("model-flag") {
+        let route = config::named_route(if j::truth(&cfg, "provider-flag") { j::text(&cfg, "provider") } else { String::new() }, j::text(&cfg, "model-flag"));
+        if route[0] != "" { j::put(&cfg, "provider", route[0].clone()); }
+        j::put(&cfg, "model", route[1].clone());
     }
     j::put(&cfg, "ultracompress", compress::discover());
     if j::truth(&cfg, "update") { update::run(&cfg, j::truth(&cfg, "check")); return; }

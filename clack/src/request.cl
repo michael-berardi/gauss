@@ -345,7 +345,8 @@ pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
         let header = j::block(system);
         header.set("cache_control",ephemeral());
         body.set("system",j::single(header));
-        body.set("max_tokens",j::num(16384));
+        let most = j::int(cfg,"max-output");
+        body.set("max_tokens",j::num(if most > 0 { most } else { 16384 }));
         body.set("messages",pinned(grouped(msgs,false)));
     } else if provider == "openai-chat" {
         if stream { body.set("stream_options",j::parse_json("{\"include_usage\":true}")); }

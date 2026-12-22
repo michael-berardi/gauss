@@ -39,8 +39,12 @@ fn append_row(state: &Json, line: String) {
     if !store::add_line(j::int(state, "fd"), line) { state.set("broken", j::flag(true)); }
 }
 
-fn hold(state: &Json) -> bool {
+fn let_go(state: &Json) {
     if state.has("fd") { std::net::close(j::int(state, "fd")); state.remove("fd"); }
+}
+
+fn hold(state: &Json) -> bool {
+    let_go(state);
     let fd = store::open_end(j::text(state, "file"));
     if fd < 0 { return false; }
     state.set("fd", j::num(fd));
@@ -77,20 +81,37 @@ fn conversation(cfg: &Json) -> String {
     if config::is_valid_session_id(id.clone()) { id } else { "" }
 }
 
+// The first line of a terminal file names this terminal and this conversation.
+fn is_ours(cfg: &Json, st: &Json, line: String) -> bool {
+    let head = std::json::parse(line);
+    if head.is_err() { return false; }
+    let known: Json = head.unwrap();
+    j::text(&known, "conversationId") == conversation(cfg) && j::text(&known, "id") == j::text(st, "id")
+}
+
+// The saved conversation has changed, so its terminal file is written again. One that another conversation took stays as it is.
+pub fn refresh(cfg: &Json, msgs: &Json) {
+    if !cfg.has("ui_transcript") { return; }
+    let st = j::field(cfg, "ui_transcript");
+    let raw = std::fs::read_to_string(j::text(&st, "file"));
+    if raw.is_ok() && is_ours(cfg, &st, raw.unwrap().split("\n")[0].clone()) { start_over(cfg, msgs); return; }
+    let_go(&st);
+    st.set("broken", j::flag(true));
+    cfg.set("ui_transcript", st);
+}
+
 // A terminal that reopens with the same conversation goes on in the same file.
 fn same_chat(cfg: &Json, file: String) -> bool {
     let chat = conversation(cfg);
     let st = j::field(cfg, "ui_transcript");
-    // Opened before it is read: what is checked here is what the lines go to.
+    // Opened before it is read: when another file takes the name in between, no line of this conversation goes there.
     if chat == "" || !std::fs::is_file(file.clone()) || !hold(&st) { return false; }
+    cfg.set("ui_transcript", j::copy(&st));
     let raw = std::fs::read_to_string(file.clone());
     if raw.is_err() { return false; }
     let body = raw.unwrap();
     let rows = body.split("\n");
-    let head = std::json::parse(rows[0].clone());
-    if head.is_err() { return false; }
-    let known: Json = head.unwrap();
-    if j::text(&known, "conversationId") != chat || j::text(&known, "id") != j::text(&st, "id") { return false; }
+    if !is_ours(cfg, &st, rows[0].clone()) { return false; }
     // A crash can leave half a line at the end. Then the file is written again from the conversation.
     if !body.ends_with("\n") { return false; }
     let mut cut = false;
@@ -121,6 +142,7 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
     if chat != "" { j::put(&head, "conversationId", chat); }
     j::put(&st, "last_id", "");
     st.remove("broken");
+    let_go(&st);
     let mut body = format!("{}\n", j::dump(&head));
     let mut i: usize = 0;
     let mut ended = true;

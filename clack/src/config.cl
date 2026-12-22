@@ -61,6 +61,19 @@ fn blocked_shape(path: String) -> String {
     format!("blockedModels in {} must be a list of {{\"match\": \"provider/model\", \"reason\": \"text\"}} entries in valid JSON", path)
 }
 
+// Names that reach the same provider: a ban on one holds for the other, as in the Node.js package.
+fn same_provider(name: String) -> Vec<String> {
+    let low = name.to_lower();
+    let groups = "agy,antigravity|claude-code,claude|openai-chat,openai-compatible|openai,openai-codex".split("|");
+    let mut i: usize = 0;
+    while i < groups.len() {
+        let names = groups[i].split(",");
+        if names[0] == low || names[1] == low { return names; }
+        i = i + 1;
+    }
+    name.split("\n")
+}
+
 /// Why `provider` and `model` must not be used under the user's `blockedModels`, or "" when they may be.
 /// The file is read each time, so a ban added while Gauss runs holds for the next switch and worker.
 pub fn route_refusal(provider: String, model: String) -> String {
@@ -81,6 +94,7 @@ pub fn route_refusal(provider: String, model: String) -> String {
     let list = j::field(&file, "blockedModels");
     if !list.is_array() { return blocked_shape(path); }
     let name = if provider == "antigravity" { String::from("agy") } else { provider };
+    let names = same_provider(name.clone());
     let route = format!("{}/{}", name, model);
     let mut refusal = String::new();
     let mut i: usize = 0;
@@ -89,7 +103,13 @@ pub fn route_refusal(provider: String, model: String) -> String {
         if !entry.is_object() { return blocked_shape(path); }
         let pattern = j::text(&entry, "match");
         if pattern == "" || (entry.has("reason") && !j::field(&entry, "reason").is_str()) { return blocked_shape(path); }
-        if refusal == "" && (name != "" || model != "") && (glob_match(pattern.clone(), route.clone()) || glob_match(pattern, model.clone())) {
+        let mut hit = glob_match(pattern.clone(), model.clone());
+        let mut n: usize = 0;
+        while !hit && n < names.len() {
+            hit = glob_match(pattern.clone(), format!("{}/{}", names[n].clone(), model));
+            n = n + 1;
+        }
+        if hit && refusal == "" && (name != "" || model != "") {
             let why = j::text(&entry, "reason");
             refusal = format!("{} is blocked{} (blockedModels in {})", route, if why == "" { String::new() } else { format!(": {}", why) }, path);
         }
@@ -126,6 +146,8 @@ pub fn apply_file_defaults(cfg: &Json) {
     if cw > 0 && j::env("GAUSS_CONTEXT_WINDOW") == "" {
         cfg.set("context", j::num(cw));
     }
+    let mo = j::int(&f, "maxOutputTokens");
+    if mo > 0 && j::int(cfg, "max-output") <= 0 { cfg.set("max-output", j::num(mo)); }
     let mt = j::int(&f, "maxTurns");
     if mt > 0 { cfg.set("max-turns", j::num(mt)); }
 }
@@ -251,6 +273,27 @@ pub fn split_provider_model(raw: String) -> Vec<String> {
     out.push("");
     out.push(raw);
     out
+}
+
+/// The provider and model that a `--model` value means. `provider/model` names both. Beside a provider that is named already, the
+/// prefix is dropped; behind a gateway it stays, because there `vendor/model` is the whole name of the model.
+pub fn named_route(provider: String, raw: String) -> Vec<String> {
+    let pm = split_provider_model(raw.clone());
+    if provider == "" { return pm; }
+    let mut out: Vec<String> = Vec::new();
+    out.push(provider.clone());
+    out.push(if provider == "openai-chat" && pm[0] != "openai-chat" { raw } else { pm[1].clone() });
+    out
+}
+
+#[test]
+fn test_named_route() {
+    assert!(named_route("", "gemini/model-x")[0] == "gemini");
+    assert!(named_route("", "gemini/model-x")[1] == "model-x");
+    assert!(named_route("", "model-x")[0] == "");
+    assert!(named_route("gemini", "gemini/model-x")[1] == "model-x");
+    assert!(named_route("openai-chat", "anthropic/model-x")[1] == "anthropic/model-x");
+    assert!(named_route("openai-chat", "openai-chat/acme/model-x")[1] == "acme/model-x");
 }
 
 #[test]
