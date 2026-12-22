@@ -3178,6 +3178,9 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
             if parts[i].trim() != "" { clean_parts.push(parts[i].trim()); }
             i = i + 1;
         }
+        let was_provider = j::text(cfg, "provider");
+        let was_model = j::text(cfg, "model");
+        let was_effort = j::text(cfg, "effort");
         if clean_parts.len() == 1 {
             let pm = config::split_provider_model(clean_parts[0].clone());
             if pm[0] != "" { j::put(cfg, "provider", pm[0].clone()); }
@@ -3192,6 +3195,14 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
                 j::put(cfg, "model", p0);
                 j::put(cfg, "effort", clean_parts[1].clone());
             }
+        }
+        let refusal = config::route_refusal(j::text(cfg, "provider"), j::text(cfg, "model"));
+        if refusal != "" {
+            j::put(cfg, "provider", was_provider);
+            j::put(cfg, "model", was_model);
+            j::put(cfg, "effort", was_effort);
+            render_note(cfg, refusal, "warning");
+            return 1;
         }
         if j::env("GAUSS_CONTEXT_WINDOW") == "" {
             cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));

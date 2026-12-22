@@ -67,6 +67,37 @@ export function writeJsonAtomic(file, data, mode = 0o600) {
   try { chmodSync(file, mode); } catch { /* ignore on non-POSIX */ }
 }
 
+// Names that reach the same provider here: a ban on one holds for the other.
+const SAME_PROVIDER = [["agy", "antigravity"], ["claude-code", "claude"], ["openai-chat", "openai-compatible"], ["openai", "openai-codex"]];
+
+/** `*` matches any run of characters; case does not count. */
+function globMatch(pattern, value) {
+  const source = pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[\\s\\S]*");
+  return new RegExp(`^${source}$`, "i").test(value);
+}
+
+/** Why `provider` and `model` must not be used under the user's `blockedModels`, or "" when they may be. */
+export function routeRefusal(provider, model, env = process.env) {
+  const file = configPath(env);
+  let text;
+  try { text = readFileSync(file, "utf8"); } catch { return ""; }
+  const shape = `blockedModels in ${file} must be a list of {"match": "provider/model", "reason": "text"} entries in valid JSON`;
+  let raw = null;
+  try { raw = JSON.parse(text); } catch { /* reported below if it names a ban */ }
+  // A broken file is otherwise ignored; one that names a ban must not lose it that way.
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return text.includes('"blockedModels"') ? shape : "";
+  if (!Object.hasOwn(raw, "blockedModels")) return "";
+  const list = raw.blockedModels;
+  if (!Array.isArray(list) || !list.every((e) => e && typeof e.match === "string" && e.match
+    && (e.reason === undefined || typeof e.reason === "string"))) return shape;
+  const name = String(provider || "");
+  const id = String(model || "");
+  if (!name && !id) return "";
+  const names = SAME_PROVIDER.find((group) => group.includes(name.toLowerCase())) || [name];
+  const hit = list.find((e) => [id, ...names.map((n) => `${n}/${id}`)].some((v) => globMatch(e.match, v)));
+  return hit ? `${name}/${id} is blocked${hit.reason ? `: ${hit.reason}` : ""} (blockedModels in ${file})` : "";
+}
+
 export function loadConfig(env = process.env) {
   const raw = readJsonSafe(configPath(env), {});
   const cfg = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};

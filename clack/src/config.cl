@@ -39,6 +39,65 @@ pub fn load_file() -> Json {
     v
 }
 
+/// `*` matches any run of characters; case does not count.
+pub fn glob_match(pattern: String, value: String) -> bool {
+    let parts = pattern.to_lower().split("*");
+    let text = value.to_lower();
+    if parts.len() == 1 { return parts[0] == text; }
+    if !text.starts_with(parts[0].clone()) { return false; }
+    let mut rest = text.slice(parts[0].len(), text.len());
+    let last = parts.len() - 1;
+    let mut i: usize = 1;
+    while i < last {
+        let at = rest.find(parts[i].clone());
+        if at < 0 { return false; }
+        rest = rest.slice(at as usize + parts[i].len(), rest.len());
+        i = i + 1;
+    }
+    rest.ends_with(parts[last].clone())
+}
+
+fn blocked_shape(path: String) -> String {
+    format!("blockedModels in {} must be a list of {{\"match\": \"provider/model\", \"reason\": \"text\"}} entries in valid JSON", path)
+}
+
+/// Why `provider` and `model` must not be used under the user's `blockedModels`, or "" when they may be.
+/// The file is read each time, so a ban added while Gauss runs holds for the next switch and worker.
+pub fn route_refusal(provider: String, model: String) -> String {
+    let path = config_path();
+    if !std::fs::is_file(path.clone()) { return ""; }
+    let r = std::fs::read_to_string(path.clone());
+    if r.is_err() { return ""; }
+    let raw: String = r.unwrap();
+    let parsed = std::json::parse(raw.clone());
+    let mut file = j::obj();
+    if parsed.is_ok() { file = parsed.unwrap(); }
+    // A broken file is otherwise ignored; one that names a ban must not lose it that way.
+    if parsed.is_err() || !file.is_object() {
+        if raw.contains("\"blockedModels\"") { return blocked_shape(path); }
+        return "";
+    }
+    if !file.has("blockedModels") { return ""; }
+    let list = j::field(&file, "blockedModels");
+    if !list.is_array() { return blocked_shape(path); }
+    let name = if provider == "antigravity" { String::from("agy") } else { provider };
+    let route = format!("{}/{}", name, model);
+    let mut refusal = String::new();
+    let mut i: usize = 0;
+    while i < list.len() {
+        let entry = j::item(&list, i);
+        if !entry.is_object() { return blocked_shape(path); }
+        let pattern = j::text(&entry, "match");
+        if pattern == "" || (entry.has("reason") && !j::field(&entry, "reason").is_str()) { return blocked_shape(path); }
+        if refusal == "" && (name != "" || model != "") && (glob_match(pattern.clone(), route.clone()) || glob_match(pattern, model.clone())) {
+            let why = j::text(&entry, "reason");
+            refusal = format!("{} is blocked{} (blockedModels in {})", route, if why == "" { String::new() } else { format!(": {}", why) }, path);
+        }
+        i = i + 1;
+    }
+    refusal
+}
+
 pub fn apply_file_defaults(cfg: &Json) {
     let f = load_file();
     cfg.set("rates", j::field(&f, "rates"));
@@ -192,6 +251,17 @@ pub fn split_provider_model(raw: String) -> Vec<String> {
     out.push("");
     out.push(raw);
     out
+}
+
+#[test]
+fn test_glob_match() {
+    assert!(glob_match("acme/*", "acme/model-x"));
+    assert!(glob_match("ACME/*-Mini", "acme/model-mini"));
+    assert!(glob_match("*", ""));
+    assert!(glob_match("a*b*c", "a-b-b-c"));
+    assert!(!glob_match("acme/*-mini", "acme/model-minimal"));
+    assert!(!glob_match("model-x", "model-x2"));
+    assert!(!glob_match("ab*ba", "aba"));
 }
 
 #[test]

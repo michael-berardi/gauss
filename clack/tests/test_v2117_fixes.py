@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-BIN = Path(__file__).resolve().parent.parent / ".clack-out" / "gauss"
+BIN = Path(os.environ.get("GAUSS_BIN") or Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 
 

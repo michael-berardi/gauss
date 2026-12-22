@@ -14,7 +14,7 @@ import { fmtTokens } from "./tui/term.js";
 import { SnapshotManager } from "./snapshot.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelContextWindow } from "./model-context.js";
 import { createProvider } from "./providers/index.js";
-import { gaussConfigDir, readJsonSafe, sessionsRoot } from "./config.js";
+import { gaussConfigDir, readJsonSafe, routeRefusal, sessionsRoot } from "./config.js";
 import { listChatGptModels, loginChatGpt, logoutChatGpt, readChatGptCredential } from "./providers/chatgpt-auth.js";
 import { openUiTranscript } from "./ui-transcript.js";
 import { GaussTui, SLASH_COMMANDS, THINKING_LEVELS } from "./tui/app.js";
@@ -216,6 +216,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
       // Only the session's exact provider inherits its endpoint and key (a Responses worker never gets a Chat gateway's).
       const ownEndpoint = providerKind(targetProv) === providerKind(opts.provider);
       const targetModel = workerModel || agent.model;
+      const refusal = routeRefusal(targetProv, targetModel, env);
+      if (refusal) throw new Error(refusal);
       const targetEffort = workerEffort !== undefined ? workerEffort : (providerFamily(targetProv) === providerFamily(agent.provider.name) ? agent.effort : "");
       const workerProvider = createProvider(targetProv, {
         cwd,
@@ -246,6 +248,7 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
         env,
       });
     },
+    checkRoute: (provider, model) => routeRefusal(provider, model, env),
     onTodoChange: (state) => tui.setTodoState(state),
     onUsapChange: (runs) => tui.setUsapRuns(runs),
     onAutoActivate: () => {
@@ -813,6 +816,8 @@ export async function runInteractive({ agent, opts, input = process.stdin, outpu
   }
 
   async function switchModel(newProv, newModel, newEffort) {
+        const refusal = routeRefusal(newProv, newModel, env);
+        if (refusal) { tui.note(refusal, "warning"); return; }
         // The configured endpoint and key belong to the configured provider: another one must not get them.
         // The configured endpoint and key belong to that exact provider: a Responses model picked from a sign-in's
         // list never inherits a Chat Completions gateway, nor the other way round.

@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   configPath, isValidSessionId, loadConfig, packageVersion, readJsonSafe,
-  requireRoute, saveConfigPatch, sessionsRoot, trustDir,
+  requireRoute, routeRefusal, saveConfigPatch, sessionsRoot, trustDir,
 } from "./config.js";
 import { describeError } from "./errors.js";
 import { FINISH_GUARD_MAX_PUSH_CAP, finishGuardSettings } from "./finish-guard.js";
@@ -609,6 +609,11 @@ export async function runCli(argv, { compatMode = "gauss", env = process.env } =
   if (opts.subcommand) {
     return await runSubcommand(opts.subcommand, opts.subArgs, env);
   }
+
+  // Before the session starts, so a refused route causes no request and no child process.
+  const route = loadConfig(env);
+  const refusal = routeRefusal(opts.provider || route.provider, opts.model || route.model, env);
+  if (refusal) throw new Error(refusal);
 
   // Protect provider loading and session initialization as well as the turn.
   const { retryPendingAutoUpdate, startSession } = await import("./update-install.js");

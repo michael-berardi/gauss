@@ -10,7 +10,7 @@ import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, tem
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-BIN = str(Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
+BIN = os.environ.get("GAUSS_BIN") or str(Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
 
 TABLE_MD = """### Shipped Releases
 

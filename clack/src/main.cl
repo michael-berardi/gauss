@@ -137,6 +137,9 @@ fn option(cfg: &Json, flag: String, value: String) {
 fn setup(cfg: &Json) {
     survive_broken_pipes();
     let provider = j::text(cfg, "provider");
+    // Before any session file, request or child process. Workers are Gauss processes, so they refuse here too.
+    let refusal = config::route_refusal(provider.clone(), j::text(cfg, "model"));
+    if refusal != "" { agent::fail(refusal); }
     workspace(cfg);
     if j::int(cfg, "context") <= 0 {
         cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));

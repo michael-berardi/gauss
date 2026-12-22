@@ -61,12 +61,13 @@ export function createLazyToolset({
   preload = false,
   createWorkerAgent,
   getWorkerDefaults,
+  checkRoute,
   onTodoChange,
   onUsapChange,
   onAutoActivate,
 } = {}) {
   const todoTool = createTodoTool({ getSessionDir, persistSession, onChange: onTodoChange });
-  const usap = createUsapManager({ createAgent: createWorkerAgent, getDefaults: getWorkerDefaults, onChange: onUsapChange });
+  const usap = createUsapManager({ createAgent: createWorkerAgent, getDefaults: getWorkerDefaults, checkRoute, onChange: onUsapChange });
 
   let loaded = Boolean(preload) || (persistSession && hasActiveTodoPlan(getSessionDir?.()));
   let reason = loaded ? (preload ? "preload" : "existing_plan") : "";

@@ -9,7 +9,7 @@ import json, os, shutil, subprocess, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-BIN = str(Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
+BIN = os.environ.get("GAUSS_BIN") or str(Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
 
 def anthropic_sse(*items):
     events = [{"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 0}}}]

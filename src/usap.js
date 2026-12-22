@@ -911,7 +911,7 @@ function attachEventObserver(childAgent, handler) {
   };
 }
 
-export function createUsapManager({ createAgent, getDefaults, onChange, maxGlobalConcurrency = USAP_MAX_CONCURRENCY } = {}) {
+export function createUsapManager({ createAgent, getDefaults, checkRoute, onChange, maxGlobalConcurrency = USAP_MAX_CONCURRENCY } = {}) {
   const runs = new Map();
   // Cleared runs are hidden, but keep their slots through close (up to the drain ceiling).
   const draining = new Set();
@@ -1317,6 +1317,11 @@ export function createUsapManager({ createAgent, getDefaults, onChange, maxGloba
         error: "",
       };
     });
+    // Every task is checked before the run exists, so one refused task starts none of them.
+    for (const w of workers) {
+      const refusal = checkRoute?.(w.provider || parentProvider, w.model || parentModel);
+      if (refusal) throw new Error(`usap_subagents: worker "${w.label}": ${refusal}. No worker was started.`);
+    }
 
     const runId = `usap-${randomBytes(4).toString("hex")}`;
     const abort = new AbortController();

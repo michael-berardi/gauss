@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-unset GAUSS_TRANSCRIPT GAUSS_PROVIDER GAUSS_MODEL GAUSS_BASE_URL GAUSS_CONTEXT_WINDOW
+# Started from a Gauss terminal or worker, the tests would inherit its settings.
+for name in $(compgen -e | grep -E '^(GAUSS|ULTRATERM)_'); do unset "$name"; done
 CLACK="${CLACK:-clack}"
 "$CLACK" verify --strict .
 "$CLACK" test .
@@ -11,10 +12,11 @@ version=$(awk -F'"' '/^version = / { print $2 }' clack.toml)
 test "$("$bin" --version)" = "gauss $version"
 "$bin" doctor | grep -Fq "$("$CLACK" --version | head -1)" || { echo "j::clack_version() does not match $("$CLACK" --version)" >&2; exit 1; }
 "$bin" doctor --json
+export GAUSS_BIN="$bin"
 python3 tests/integration.py "$bin"
-python3 tests/e2e_v2.py --bin "$bin"
 python3 tests/test_tui_pty.py "$bin"
 python3 tests/test_live_chrome.py "$bin"
 python3 tests/test_v213_parity.py "$bin"
-python3 tests/test_v2119_claude_mcp.py --bin "$bin"
-python3 tests/test_v2120_bridge.py --bin "$bin"
+python3 tests/test_v2113_fixes.py "$bin"
+for name in v217_dag_ultraplan v218_tables v219_paste_hold_delete v2114_fixes v2117_fixes; do python3 "tests/test_$name.py"; done
+for name in e2e_v2 test_v2118_claude_accounts test_v2119_claude_mcp test_v2120_bridge test_v2122_persistence; do python3 "tests/$name.py" --bin "$bin"; done

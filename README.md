@@ -73,6 +73,16 @@ gauss --provider claude-code --model <model-id>
 
 On a light terminal background set `GAUSS_THEME=light` (detected by itself where the terminal sets `COLORFGBG`). A direct API request that fails with a server or network error is sent up to twice more; `GAUSS_MAX_RETRIES` changes that.
 
+### Blocked models
+
+`config.json` can list routes Gauss must not use:
+
+```json
+{ "blockedModels": [ { "match": "acme/*-mini", "reason": "No plan left; use model-y" } ] }
+```
+
+`match` ignores case, `*` matches any run of characters, and it is tried on `provider/model` and on `model` alone (`acme/*` blocks a whole provider). `reason` is optional. A blocked route is refused at start and resume, on `/model` and for every worker in a `usap_subagents` call, with the reason and the file's path. A list of the wrong shape stops Gauss from starting. With `claude-code` or `agy` and no model given, that CLI picks one, so only a provider-wide ban applies. The check covers both command lines, not SDK hosts that build their own `GaussAgent`. It guards against mistakes, not against a command that edits the file.
+
 ### Parallel workers
 
 `usap_subagents` starts workers and `usap_hub` lists, inspects, waits for or cancels a run. Give each editor its own nonempty `ownedPaths` array: Gauss refuses a run whose paths overlap those of a run in progress and tells each worker to stay inside its own. That is guidance to the worker, not a sandbox. `background: true` returns a run ID as soon as the run is accepted, and `usap_hub({action: "wait", runId, timeout_s: 60})` waits without cancelling the run. Up to 8 workers run at once (`--max-workers`); the rest wait their turn.
