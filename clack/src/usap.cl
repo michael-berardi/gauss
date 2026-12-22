@@ -431,6 +431,16 @@ fn find_worker_output(workers: &Json, lbl: String) -> String {
     ""
 }
 
+// A long answer goes into a file of its own beside the run. The run keeps its start and its end and says where the rest is.
+fn kept_output(run: String, index: i64, output: String) -> String {
+    if output.len() <= 16384 { return output; }
+    let file = format!("{}.{}.txt",run.slice(0,run.len() - 5),index);
+    let head = store::preview(output.clone(),9600);
+    let tail = store::tail_preview(output.clone(),6400);
+    let place = if std::fs::write_atomic(file.clone(),output.clone()).is_ok() { format!("the whole answer is in {}",file) } else { String::from("the whole answer could not be saved") };
+    format!("{}\n[... {} bytes omitted; {}]\n{}",head,output.len() - head.len() - tail.len(),place,tail)
+}
+
 // Serialize read/modify/write. Readers see complete snapshots via atomic rename.
 // Advances DAG waves: unblocks waiting workers once all dependsOn complete, fails closed
 // if deferred job payload is missing, or cascades cancellation on upstream failure.
@@ -452,7 +462,7 @@ fn update_worker(job: &Json, status: String, output: String) {
             if (i as i64) == j::int(job,"index") {
                 if status == "running" { row.set("startedAt",j::num(std::time::unix_ms())); }
                 j::put(&row,"status",status.clone());
-                j::put(&row,"output",store::preview(output.clone(),16384));
+                j::put(&row,"output",kept_output(path.clone(),i as i64,output.clone()));
             }
             next.push(row);
             i = i + 1;
@@ -498,7 +508,9 @@ fn update_worker(job: &Json, status: String, output: String) {
                             let mut ui: usize = 0;
                             while ui < deps.len() {
                                 let dl = j::item(&deps,ui).as_str();
-                                let dout = store::preview(find_worker_output(&next,dl.clone()),2048);
+                                let whole = find_worker_output(&next,dl.clone());
+                                let mut dout = store::preview(whole.clone(),2048);
+                                if dout.len() < whole.len() { dout.push_str(format!("\n[cut here; the rest is in {}, worker {}]",path,dl)); }
                                 if dout != "" {
                                     upstream.push_str(format!("\nUpstream result [{}]:\n{}\n",dl,dout));
                                 }

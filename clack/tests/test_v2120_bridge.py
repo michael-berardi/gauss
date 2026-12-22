@@ -38,7 +38,7 @@ first = next_input()["message"]["content"]
 prompt = "".join(part.get("text", "") for part in first)
 if "bounded parallel worker" in prompt:
     time.sleep(3)
-    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "worker done"}]}}), flush=True)
+    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": os.environ.get("WORKER_SAYS", "worker done")}]}}), flush=True)
     sys.exit(0)
 srv = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text())["mcpServers"]["gauss-tools"]
 STREAM = "application/json, text/event-stream"

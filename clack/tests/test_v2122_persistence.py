@@ -576,6 +576,17 @@ OUT.write_text(json.dumps(got)); text("ok")
         self.assertEqual([t for t, _ in states[5]], ["five", "six"])
         self.assertEqual((states[6], states[7]), (states[5], []))
 
+    def test_a_long_worker_answer_is_kept_whole(self) -> None:
+        said = "first line\n" + "x" * 40000 + "\nlast line"
+        self.extra["WORKER_SAYS"] = said
+        self.client('OUT.write_text(tool("usap_subagents", {"goal": "g", "tasks": [{"label": "one", "task": "t"}]}, ident=1)[0]["result"]["content"][0]["text"])\ntext("ok")\n')
+        self.go_on("--session-id", "s1")
+        answer = self.result()["workers"][0]["output"]
+        self.assertTrue(answer.startswith("first line\n") and answer.endswith("\nlast line"), answer[-200:])
+        whole = Path(answer.split("the whole answer is in ")[1].split("]")[0])
+        self.assertEqual(whole.read_text().strip(), said)
+        self.assertLess(len(answer), 17000)
+
     def test_a_worker_on_a_provider_that_does_not_exist_is_refused_before_it_starts(self) -> None:
         self.client('OUT.write_text(json.dumps(tool("usap_subagents", {"goal": "g", "tasks": [{"label": "one", "task": "t", "provider": "claude", "model": "m"}]}, ident=1)[0]["result"]))\ntext("ok")\n')
         self.go_on("--session-id", "s1")

@@ -22,6 +22,7 @@ All notable changes to Gauss are documented in this file.
 - **`transcript.json` is replaced whole or not at all (`clack/src/store.cl`)**: it is written beside the old file, flushed to the disk and then renamed.
 - **`todo` takes a list for any operation (`clack/src/tools.cl`)**: `update` with `todos`, or `done` with `list`, was refused. A list of ids may hold them as text.
 - **A worker on a provider that does not exist is refused before it starts (`clack/src/usap.cl`)**, with the names that do exist. An unknown `runId` says where to find the right one.
+- **A long worker answer is kept whole (`clack/src/usap.cl`)**: everything after 16 KB was dropped without a word. The run now shows the start and the end and names the file with the whole answer.
 - **Words before a refused tool list are no longer taken for the answer (`clack/src/agy.cl`)**.
 
 ### Changed
