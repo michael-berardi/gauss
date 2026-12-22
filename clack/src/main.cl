@@ -244,6 +244,8 @@ fn main() {
     if j::truth(&cfg, "update") { update::run(&cfg, j::truth(&cfg, "check")); return; }
     if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }
     setup(&cfg);
+    // Looked at before it is read: what changes in between is seen as a change.
+    store::note_saved(&cfg);
     let root = store::load(j::text(&cfg, "session"));
     let kept = agent::recover(&cfg, &root);
     cfg.set("recovered", j::num(kept));

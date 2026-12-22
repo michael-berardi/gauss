@@ -84,7 +84,7 @@ pub fn recover(cfg: &Json, root: &Json) -> i64 {
 // brought its cut-off turn back. The caller holds the turn lock.
 fn catch_up(cfg: &Json, root: &Json) -> i64 {
     let path = j::text(cfg,"session");
-    if path == "" || !std::fs::is_file(path.clone()) { return -1; }
+    if path == "" || !std::fs::is_file(path.clone()) || (!store::has_steps(cfg) && !store::changed_by_another(cfg)) { return -1; }
     let now = store::load(path);
     let mut keys = "messages todos turn usage sessionUsage".split(" ");
     let mut k: usize = 0;
@@ -431,6 +431,7 @@ fn finalize_turn(cfg: &Json, root: &Json, path: String, msgs: Json, state: Strin
     root.set("messages",msgs);
     if cfg.get("ui").is_object() { root.set("sessionUsage",j::field(cfg,"ui")); }
     store::save(path,root);
+    store::note_saved(cfg);
     store::end_steps(cfg);
     store::write_meta_state(cfg,root,state,err_msg.clone());
     store::release_turn_lock(cfg);

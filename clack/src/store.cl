@@ -89,6 +89,22 @@ pub fn save(path: String, root: &Json) {
     }
 }
 
+// Length and end of the saved conversation. The end holds the turn and the usage, so another turn never leaves both the same.
+fn saved_look(cfg: &Json) -> String {
+    let raw = std::fs::read_to_string(j::text(cfg,"session"));
+    if raw.is_err() { return ""; }
+    let body = raw.unwrap();
+    format!("{} {}",body.len(),tail_preview(body.clone(),600))
+}
+
+// This Gauss holds what is saved now.
+pub fn note_saved(cfg: &Json) { j::put(cfg,"seen",saved_look(cfg)); }
+
+pub fn changed_by_another(cfg: &Json) -> bool {
+    let seen = j::text(cfg,"seen");
+    seen == "" || seen != saved_look(cfg)
+}
+
 fn is_dedicated_session_transcript(path: String) -> bool {
     if path == "" { return false; }
     if std::path::file_name(path.clone()) != "transcript.json" { return false; }
