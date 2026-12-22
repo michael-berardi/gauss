@@ -804,7 +804,7 @@ fn bridge_call(call: &Json) -> bool {
     false
 }
 
-fn permission(cfg: &Json, root: &Json, msg: &Json, state: &Json) -> Json {
+fn permission(cfg: &Json, root: &Json, bridge: &Json, msg: &Json, state: &Json) -> Json {
     let reply = rpc_reply(msg);
     if j::text(msg,"method") != "session/request_permission" {
         rpc_error(&reply,-32601,"ACP method not permitted");
@@ -815,6 +815,7 @@ fn permission(cfg: &Json, root: &Json, msg: &Json, state: &Json) -> Json {
     let allow = bridge_call(&call);
     if !allow {
         // Like any call it ends the words before it, which are progress. Only what comes after it can be the answer.
+        read_lists(bridge,state,false);
         agent::step_begins(cfg,root,state,call_name(&call));
         j::put(state,"refused",asked_for(&call));
     }
@@ -966,6 +967,7 @@ fn next_round(state: &Json) {
         i = i + 1;
     }
     if has_cost(state) { kept.set("costUsd",j::parse_json(format!("{}",total_cost(state)))); }
+    kept.set("contextTokens",j::num(if j::int(state,"contextTokens") > 0 { j::int(state,"contextTokens") } else { earlier(state,"contextTokens") }));
     state.remove("costUsd");
     state.set("contextTokens",j::num(0));
     state.set("lastOccupancy",j::num(0));
@@ -975,7 +977,7 @@ fn next_round(state: &Json) {
 // The totals of the whole session, for the finished turn.
 fn settle_usage(state: &Json) {
     let step = build_live_step(state);
-    let mut keys = "input cacheRead cacheWrite output costUsd".split(" ");
+    let mut keys = "input cacheRead cacheWrite output costUsd contextTokens".split(" ");
     let mut i: usize = 0;
     while i < keys.len() {
         if step.has(keys[i].clone()) { state.set(keys[i].clone(),j::field(&step,keys[i].clone())); }
@@ -1000,6 +1002,7 @@ fn build_live_step(state: &Json) -> Json {
         step.set("output",j::num(j::int(state,"output") + earlier(state,"output")));
         let mut ctx = j::int(state,"contextTokens");
         if ctx <= 0 { ctx = j::int(state,"input") + j::int(state,"cacheRead") + j::int(state,"cacheWrite"); }
+        if ctx <= 0 { ctx = earlier(state,"contextTokens"); }
         step.set("contextTokens",j::num(ctx));
     }
     let win = j::int(state,"contextWindow");
@@ -1138,15 +1141,15 @@ fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, 
                         let result = msg.get("result");
                         return result;
                     } else if kind != "" && msg.has("id") {
-                        let reply = permission(cfg,root,&msg,state);
+                        let reply = permission(cfg,root,bridge,&msg,state);
                         if !std::process::pipe_write(h,format!("{}\n",j::dump(&reply))) { break; }
                     } else if kind == "session/update" {
                         let p = j::field(&msg,"params");
                         let update = j::field(&p,"update");
-                        let called = if j::text(&update,"sessionUpdate") == "tool_call" { call_name(&update) } else { "" };
-                        if called != "" { read_lists(bridge,state,false); }
+                        let call = j::text(&update,"sessionUpdate") == "tool_call";
+                        if call { read_lists(bridge,state,false); }
                         acp_update(cfg,root,state,base_ui,&update);
-                        if called == "todo" { state.set("todo_calls",j::num(j::int(state,"todo_calls") + 1)); }
+                        if call && call_name(&update) == "todo" { state.set("todo_calls",j::num(j::int(state,"todo_calls") + 1)); }
                     }
                 }
             }
@@ -1307,7 +1310,8 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
         if j::truth(state,"failed") { return false; }
         // Only words of this round count: what an earlier one said on the way is not an answer.
         let refused = j::text(state,"refused");
-        if j::text(state,"text").len() > before && (refused == "" || j::text(state,"answer").trim() != "") { settle_usage(state); return true; }
+        let all = j::text(state,"text");
+        if all.slice(before as i64,all.len() as i64).trim() != "" && (refused == "" || j::text(state,"answer").trim() != "") { settle_usage(state); return true; }
         // The turn ended in the middle of the work: agy stops at a refused call, and a model sometimes ends without a word.
         // The session still knows everything, so it is asked to go on instead of losing the work.
         if round >= 2 {

@@ -337,9 +337,16 @@ fn todo(root: &Json, args: &Json, result: &Json) {
         let mut all_ok = true;
         while bi < items.len() {
             let it = j::item(&items,bi);
-            let lbl = if it.is_str() { it.as_str() } else { j::text(&it,"task") };
+            let mut lbl = if it.is_str() { it.as_str() } else { j::text(&it,"task") };
+            let mut names = "text content title".split(" ");
+            let mut ni: usize = 0;
+            while lbl == "" && ni < names.len() { lbl = j::text(&it,names[ni].clone()); ni = ni + 1; }
+            // What an item says about itself counts before what the call says about all of them.
+            let own_status = j::text(&it,"status");
+            let own_phase = j::text(&it,"phase");
+            let own_reason = j::text(&it,"reason");
             let cur_snap = j::copy(&cur);
-            let step = todo_apply_op(&cur_snap,op.clone(),0,lbl,new_status.clone(),ph.clone(),reason.clone(),bi == 0);
+            let step = todo_apply_op(&cur_snap,op.clone(),0,lbl,if own_status != "" { own_status } else { new_status.clone() },if own_phase != "" { own_phase } else { ph.clone() },if own_reason != "" { own_reason } else { reason.clone() },bi == 0);
             if !j::truth(&step,"ok") { all_ok = false; break; }
             let step_next = j::field(&step,"next");
             cur = j::parse_json(j::dump(&step_next));
@@ -474,6 +481,12 @@ fn batch_worker(inbox: i64) -> i64 {
     0
 }
 
+fn why_unstarted(cmd: String, cwd: String) -> String {
+    if !std::fs::is_dir(cwd.clone()) { return format!("the command could not start: its folder {} does not exist",cwd); }
+    if cmd.len() > 200000 { return format!("the command could not start: at {} bytes it is too long for the system. Write long text to a file in parts",cmd.len()); }
+    "the command ended without a status"
+}
+
 fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let cmd = j::text(job,"cmd");
     let cwd = j::text(job,"cwd");
@@ -501,8 +514,16 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let mut killed = false;
     let mut timed_out = false;
     let own_cancel = j::text(cfg,"call_cancel");
+    // In the terminal a gate can wait for a person, on the thread that reads the keys.
+    let keys = j::truth(job,"keys") && j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode");
+    let mut unstarted = String::new();
+    let mut gone: i64 = 0;
     let started = std::time::unix_ms();
     while !std::fs::exists(done_path.clone()) {
+        if keys {
+            tui_chrome::poll_steering(cfg);
+            if tui_chrome::steer_cancelled(cfg) { killed = true; break; }
+        }
         if (cancel_file != "" && std::fs::exists(cancel_file.clone())) || (own_cancel != "" && std::fs::exists(own_cancel.clone())) {
             killed = true;
             break;
@@ -516,7 +537,15 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
             killed = true;
             break;
         }
-        std::time::sleep_ms(30);
+        // The shell writes the status before it goes, so when it is gone without one there is nothing to wait for.
+        // A closed pipe answers at once instead of after the 30 ms.
+        let began = std::time::monotonic_ns();
+        let _ = std::process::pipe_read_line(h,30);
+        if std::time::monotonic_ns() - began < 10000000 { gone = gone + 1; } else { gone = 0; }
+        if gone >= 3 {
+            if !std::fs::exists(done_path.clone()) { unstarted = why_unstarted(j::text(job,"cmd"),j::text(job,"cwd")); }
+            break;
+        }
     }
     let code = usap::finish_pipe(cfg,h,killed);
     let mut stdout = String::new();
@@ -528,9 +557,11 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let mut stderr = String::new();
     if timed_out { stderr.push_str("process timeout exceeded"); }
     else if killed { stderr.push_str("cancelled"); }
+    else { stderr.push_str(unstarted.clone()); }
+    let failed = killed || unstarted != "";
     let entry = j::obj();
-    entry.set("ok",j::flag(!killed && code == 0));
-    entry.set("exit_code",j::num(if killed { -1 } else { code }));
+    entry.set("ok",j::flag(!failed && code == 0));
+    entry.set("exit_code",j::num(if failed { -1 } else { code }));
     j::put(&entry,"stdout",stdout);
     j::put(&entry,"stderr",stderr);
     j::dump(&j::single(entry))
@@ -609,12 +640,13 @@ fn gate_refusal(cfg: &Json, args: &Json) -> String {
     j::put(&job,"cmd",format!("exec {} tool-gate bash {} {}",shell_quote(gate),shell_quote(cmd),shell_quote(cwd.clone())));
     j::put(&job,"cwd",cwd);
     job.set("timeout_ms",j::num(3900000));
+    job.set("keys",j::flag(true));
     let out = j::item(&j::parse_json(run_cancellable_job(cfg,&job,j::text(cfg,"bridge_cancel"))),0);
     if j::truth(&out,"ok") && j::int(&out,"exit_code") == 0 { return ""; }
     let mut why = j::text(&out,"stdout").trim();
     if why == "" { why = j::text(&out,"stderr").trim(); }
     if why == "" { why = "the tool gate gave no answer"; }
-    format!("Not run: {}",why)
+    format!("Not run: {}",tui::truncate(why,4000))
 }
 
 fn tool_summary(name: String, args: &Json) -> String {

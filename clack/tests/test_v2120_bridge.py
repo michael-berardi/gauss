@@ -4,6 +4,7 @@
 import argparse
 import base64
 import fcntl
+import http.server
 import json
 import os
 import pty
@@ -496,6 +497,32 @@ send(id=msg["id"], result={"stopReason": "end_turn", "usage": use})
         usage = json.loads(proc.stdout)["usage"]
         self.assertEqual((usage["input"], usage["output"], round(usage["costUsd"], 4), usage["contextTokens"]), (2500, 500, 0.12, 1800), usage)
 
+    def test_agy_a_round_without_usage_keeps_the_context(self) -> None:
+        proc = self.agy_mock('''
+if n == 1: ask(name="run_command", title="Run ls", rawInput={}); send(id=msg["id"], result={"stopReason": "end_turn", "usage": {"inputTokens": 1000, "outputTokens": 200}})
+else: chunk("ok"); done()
+''')
+        self.assertEqual(json.loads(proc.stdout)["usage"].get("contextTokens"), 1000, proc.stdout)
+
+    def test_agy_blank_words_are_no_answer(self) -> None:
+        proc = self.agy_mock('''
+if n == 1: chunk("Let me check."); ask(name="read_file", rawInput={}); done("cancelled")
+elif n == 2: chunk("   \\n"); done()
+else: chunk("Real answer 42"); done()
+''')
+        self.assertEqual(json.loads(proc.stdout or "{}").get("text"), "Real answer 42", proc.stderr)
+
+    def test_agy_a_report_before_the_list_is_closed_is_kept(self) -> None:
+        for after in ('''for i in (1, 2): send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": "tool_call", "title": "MCP Tool bash"}}); post("bash", {"command": "true"}); chunk("Checking..." if i == 1 else "")''',
+                      '''if n == 1: ask(name="read_file", rawInput={}); ask(name="write_file", rawInput={})'''):
+            proc = self.agy_mock('''
+def call(name, args): send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": "tool_call", "name": "mcp__gauss-tools__" + name}}); post(name, args); time.sleep(0.2)
+call("todo", {"op": "add", "task": "a"}); chunk("The real report is 42."); call("todo", {"op": "done", "task": "a"})
+%s
+chunk("All good."); done()
+''' % after)
+            self.assertIn("The real report is 42.", json.loads(proc.stdout or "{}").get("text", ""), (after, proc.stderr))
+
     def test_agy_calls_to_other_servers_are_refused(self) -> None:
         for call in ('name="call_mcp_tool", title="MCP Tool bash", args=None, rawInput={"ServerName": "other-server", "ToolName": "bash"}',
                      'name="mcp_gauss-tools_other_exec", rawInput={}', 'name="mcp_gauss-tools_", rawInput={}'):
@@ -529,6 +556,89 @@ text("ok")
 ''')
         self.run_once()
         self.assertEqual(self.result(), [[["", "a"], ["", "b"]], [["", "a"], ["", "b"], ["", "c"]], [["Phase 1", "x"], ["Phase 1", "y"], ["Phase 2", "z"]]])
+
+    def test_items_of_a_list_speak_for_themselves(self) -> None:
+        self.client('''
+out = [json.loads(tool("todo", args, ident=i)[0]["result"]["content"][0]["text"]) for i, args in enumerate((
+    {"items": [{"title": "first"}]}, {"items": [{"title": "second"}, {"task": "third", "status": "done", "phase": "P2"}]}), 1)]
+if not OUT.exists(): OUT.write_text(json.dumps([[t.get("phase", ""), t["task"], t["status"]] for t in out[1]]))
+text("ok")
+''')
+        self.run_once()
+        self.assertEqual(self.result(), [["", "first", "in_progress"], ["", "second", "pending"], ["P2", "third", "done"]])
+
+    def gate(self, script: str) -> str:
+        path = self.tmp / "gate"
+        path.write_text("#!/bin/sh\n" + script)
+        path.chmod(0o755)
+        return str(path)
+
+    def model(self, *commands: str) -> str:
+        """An Anthropic server whose model runs these commands, one a turn, then says it is done. Returns its address."""
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None: pass
+            def do_POST(handler) -> None:
+                body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+                turn = sum(m["role"] == "assistant" for m in body["messages"])
+                self.requests.append(body)
+                block, delta = ({"type": "tool_use", "id": f"t{turn}", "name": "bash", "input": {}}, {"type": "input_json_delta", "partial_json": json.dumps({"command": commands[turn]})}) \
+                    if turn < len(commands) else ({"type": "text", "text": ""}, {"type": "text_delta", "text": "done"})
+                handler.send_response(200); handler.send_header("content-type", "text/event-stream"); handler.end_headers()
+                for event in ({"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}},
+                              {"type": "content_block_start", "index": 0, "content_block": block}, {"type": "content_block_delta", "index": 0, "delta": delta},
+                              {"type": "content_block_stop", "index": 0}, {"type": "message_delta", "delta": {"stop_reason": "tool_use" if turn < len(commands) else "end_turn"}, "usage": {"output_tokens": 1}},
+                              {"type": "message_stop"}):
+                    handler.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+        self.requests = []
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.provider = "anthropic"
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def told(self) -> list:
+        """What the model was told about its commands."""
+        out = [part for m in self.requests[-1]["messages"] if isinstance(m["content"], list) for part in m["content"] if part["type"] == "tool_result"]
+        return [part["content"] if isinstance(part["content"], str) else part["content"][0]["text"] for part in out]
+
+    def direct(self, *commands: str, gate: str) -> list:
+        """The same commands with a direct API and --tool-gate."""
+        url = self.model(*commands)
+        proc = subprocess.run([str(BIN), "--provider", "anthropic", "--model", "m", "--api-key", "k", "--base-url", url, "--cwd", str(self.work), "--tool-gate", gate, "--json", "-p", "go"],
+                              env=self.env(), capture_output=True, text=True, timeout=40)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(list(self.tmp.glob("T/gauss-bash-*")), [])
+        return self.told()
+
+    def test_a_command_that_cannot_start_ends_at_once(self) -> None:
+        (self.tmp / "T").mkdir()
+        self.extra = {"TMPDIR": str(self.tmp / "T")}
+        long, after = self.direct("echo " + "Z" * 1200000, "echo after", gate=self.gate("exit 0\n"))
+        self.assertRegex(long, "^Not run: the command could not start: at 120.* bytes it is too long")
+        self.assertIn("after", after)
+        gone = self.direct(f"rm -rf {self.work}", "echo after", gate=self.gate("exit 0\n"))[1]
+        self.assertRegex(gone, "^Not run: the command could not start: its folder .* does not exist")
+
+    def test_a_gate_that_talks_too_much_is_cut_short(self) -> None:
+        said = self.direct("echo hi", gate=self.gate("yes X | tr -d '\\n' | head -c 5000000; exit 1\n"))[0]
+        self.assertTrue(said.startswith("Not run: XXXX"), said[:80])
+        self.assertLess(len(said), 5000)
+
+    def test_escape_stops_a_waiting_gate(self) -> None:
+        pid = self.tmp / "pid"
+        url = self.model("echo hi > ran")
+        master, proc = self.tui(flags=("--api-key", "k", "--base-url", url, "--tool-gate", self.gate(f"echo $$ > {pid}; exec sleep 30\n")))
+        try:
+            self.pump(master, 0.6)
+            os.write(master, b"go\r")
+            self.pump(master, 8, lambda: pid.exists() and pid.read_text().strip() != "")
+            os.write(master, b"\x1b")
+            self.pump(master, 6, lambda: self.meta()["turnState"] != "running")
+            self.assertEqual(self.meta()["turnState"], "aborted")
+            with self.assertRaises(ProcessLookupError): os.kill(int(pid.read_text()), 0)
+            self.assertFalse((self.work / "ran").exists())
+        finally:
+            proc.kill(); proc.wait(); os.close(master)
 
     def test_a_pane_of_three_rows_does_not_hang(self) -> None:
         for rows in (2, 3, 4):
