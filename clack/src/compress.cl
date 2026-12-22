@@ -142,6 +142,7 @@ fn rpc_line(cfg: &Json, root: &Json, raw: String) -> bool {
             let msgs = fit_context(cfg,&prev,true);
             root.set("messages",msgs);
             store::save(j::text(cfg,"session"),root);
+            store::note_saved(cfg);
         }
         let current = j::field(root,"messages");
         let info = store::stats(&current);

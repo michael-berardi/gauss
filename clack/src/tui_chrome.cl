@@ -3268,6 +3268,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         let pruned = store::prune(&msgs);
         root.set("messages", pruned.clone());
         store::save(j::text(cfg, "session"), root);
+        store::note_saved(cfg);
         let after = store::stats(&pruned);
         set_context(cfg,j::int(&after,"tokens"));
         render_note(cfg, format!(

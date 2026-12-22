@@ -382,6 +382,23 @@ text("ok")
                 self.assertEqual(said, ["first", "go on", "second"])
             proc.kill()
             proc.wait()
+        # Neither has a message yet, so the two files differ in nothing but their mark.
+        first, second = self.tmp / "own-1.json", self.tmp / "own-2.json"
+        self.extra = ui
+        one, two = self.tui(flags=("--session", str(first))), None
+        self.addCleanup(one[1].kill)
+        self.opened(one[0])
+        two = self.tui(flags=("--session", str(second)))
+        self.addCleanup(two[1].kill)
+        self.opened(two[0])
+        shown = self.ui.read_text()
+        self.assertEqual(shown.count("\n"), 1)
+        self.extra = {}
+        self.go_on("--session", str(first))
+        self.type(one[0], "third")
+        self.pump(one[0], 20, lambda: first.read_text().count("Done now.") >= 2)
+        self.pump(one[0], 1)
+        self.assertEqual(self.ui.read_text(), shown, "the other conversation stays")
 
     def test_a_log_that_does_not_fit_is_gone_before_another_conversation_starts(self) -> None:
         self.client(ANSWER)

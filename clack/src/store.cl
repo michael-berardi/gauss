@@ -262,11 +262,12 @@ fn lock_guard(dir: String) -> i64 {
     let mut i: usize = 0;
     while i < places.len() {
         let fd = open_file(places[i].clone(),0);
-        let mut tries: i64 = 0;
-        // A signal can end the wait early.
-        while fd >= 0 && tries < 20 {
+        // Letting go of what is not held fails only where there are no such locks. A signal can end the wait early.
+        let mut tries: i64 = if fd >= 0 && unsafe { flock(fd as i32,8) } == 0 { 10000 } else { 0 };
+        while tries > 0 {
             if unsafe { flock(fd as i32,2) } == 0 { return fd; }
-            tries = tries + 1;
+            std::time::sleep_ms(1);
+            tries = tries - 1;
         }
         if fd >= 0 { std::net::close(fd); }
         i = i + 1;
@@ -287,7 +288,7 @@ fn make_lock(lpath: String) -> bool {
 
 // Gauss before 2.1.22 does not ask for the guard, so the folder can be another one at any moment. It is never moved or removed
 // here: a claim goes into it first, and becomes the holder's number only if it is still there after the look at who holds it.
-fn take_lock(lpath: String) -> bool {
+fn take_lock(lpath: String, guarded: bool) -> bool {
     let mine = format!("{}",current_pid());
     let pid = std::path::join(lpath.clone(),"pid");
     let at = std::path::join(lpath.clone(),"at");
@@ -300,6 +301,8 @@ fn take_lock(lpath: String) -> bool {
             let _ = std::fs::write_atomic(pid,mine);
             return true;
         }
+        // With no guard at all, a claim beside a running holder could be taken for that of another one.
+        if !guarded && lock_holder(lpath.clone()) > 0 { return false; }
         if std::fs::write_atomic(claim.clone(),mine.clone()).is_err() { continue; }
         if lock_holder(lpath.clone()) > 0 { let _ = std::fs::remove_file(claim); return false; }
         let _ = std::fs::write_atomic(at.clone(),format!("{}",std::time::unix_ms()));
@@ -317,7 +320,7 @@ pub fn acquire_turn_lock(cfg: &Json) -> bool {
     let dir = std::path::parent(lpath.clone());
     if j::text(cfg,"turn_lock_path") == lpath || std::fs::create_dir_all(dir.clone()).is_err() { return false; }
     let held = lock_guard(dir);
-    let got = take_lock(lpath.clone());
+    let got = take_lock(lpath.clone(),held >= 0);
     if got { j::put(cfg,"turn_lock_path",lpath); }
     unguard(held);
     got
@@ -326,8 +329,7 @@ pub fn acquire_turn_lock(cfg: &Json) -> bool {
 pub fn release_turn_lock(cfg: &Json) {
     let lpath = j::text(cfg,"turn_lock_path");
     if lpath == "" { return; }
-    let pid = number_in(lpath.clone(),"pid");
-    if pid == current_pid() || pid == 0 { let _ = std::fs::remove_dir_all(lpath); }
+    if number_in(lpath.clone(),"pid") == current_pid() { let _ = std::fs::remove_dir_all(lpath); }
     j::put(cfg,"turn_lock_path","");
 }
 

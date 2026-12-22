@@ -83,6 +83,7 @@ pub fn recover(cfg: &Json, root: &Json) -> i64 {
 // What the file holds counts, not what was read when Gauss started: another Gauss may have gone on with the conversation, or
 // brought its cut-off turn back. The caller holds the turn lock and knows that this Gauss is behind.
 fn catch_up(cfg: &Json, root: &Json) -> i64 {
+    store::note_saved(cfg);
     let now = store::load(j::text(cfg,"session"));
     let mut keys = "messages todos turn usage sessionUsage".split(" ");
     let mut k: usize = 0;

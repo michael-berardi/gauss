@@ -89,11 +89,9 @@ fn is_ours(cfg: &Json, st: &Json, line: String) -> bool {
     j::text(&known, "conversationId") == conversation(cfg) && j::text(&known, "id") == j::text(st, "id")
 }
 
-// A conversation at a path of its own has no name. The last row it wrote tells its file from another one's.
-fn still_ours(cfg: &Json, st: &Json, body: String) -> bool {
-    if conversation(cfg) != "" { return is_ours(cfg, st, body.split("\n")[0].clone()); }
-    let last = j::text(st, "last_id");
-    if last == "" { body.split("\n").len() <= 2 } else { body.contains(format!("\"id\":\"{}\"", last)) }
+// A conversation at a path of its own has no name, so its first line carries a mark that no other one has.
+fn still_ours(cfg: &Json, st: &Json, line: String) -> bool {
+    if conversation(cfg) == "" { line == j::text(st, "head") } else { is_ours(cfg, st, line) }
 }
 
 // The saved conversation has changed, so its terminal file is written again. One that another conversation took stays as it is.
@@ -101,7 +99,7 @@ pub fn refresh(cfg: &Json, msgs: &Json) {
     if !cfg.has("ui_transcript") { return; }
     let st = j::field(cfg, "ui_transcript");
     let raw = std::fs::read_to_string(j::text(&st, "file"));
-    if raw.is_ok() && still_ours(cfg, &st, raw.unwrap()) { start_over(cfg, msgs); return; }
+    if raw.is_ok() && still_ours(cfg, &st, raw.unwrap().split("\n")[0].clone()) { start_over(cfg, msgs); return; }
     let_go(&st);
     st.set("broken", j::flag(true));
     cfg.set("ui_transcript", st);
@@ -146,7 +144,8 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
     j::put(&head, "id", j::text(&st, "id"));
     j::put(&head, "cwd", j::text(cfg, "cwd"));
     let chat = conversation(cfg);
-    if chat != "" { j::put(&head, "conversationId", chat); }
+    if chat != "" { j::put(&head, "conversationId", chat); } else { j::put(&head, "mark", format!("{}-{}", store::current_pid(), hex_id())); }
+    j::put(&st, "head", j::dump(&head));
     j::put(&st, "last_id", "");
     st.remove("broken");
     let_go(&st);
