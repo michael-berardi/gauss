@@ -708,13 +708,52 @@ pub fn init(cfg: &Json, argv0: String) {
         }
     }
     cfg.set("threads",threads);
+    end_runs(dir,true);
+}
+
+// Another conversation takes over. Runs that still work keep writing to the files they started with.
+pub fn use_session(cfg: &Json) {
+    if j::truth(cfg,"no-persist") { return; }
+    let dir = format!("{}.usap",j::text(cfg,"session"));
+    j::put(cfg,"run-dir",dir.clone());
+    end_runs(dir,true);
+}
+
+// Marks runs that nobody works on any more: all of them when Gauss ends, and at the start those a crash or a power cut left as
+// running. Otherwise the model waits for them and their files stay closed to new workers.
+fn end_runs(dir: String, orphans: bool) {
+    if dir == "" || !std::fs::is_dir(dir.clone()) { return; }
+    let entries = std::fs::read_dir(dir.clone());
+    if entries.is_err() { return; }
+    let names: Vec<String> = entries.unwrap();
+    let mut i: usize = 0;
+    while i < names.len() {
+        let name = names[i].clone();
+        i = i + 1;
+        let full = std::path::join(dir.clone(),name.clone());
+        if !name.starts_with("usap-") || !name.ends_with(".json") { continue; }
+        if name.ends_with(".jobs.json") {
+            if !orphans { let _ = std::fs::remove_file(full); }
+            continue;
+        }
+        let run = read_state(full.clone());
+        if j::text(&run,"state") != "running" { continue; }
+        if orphans {
+            let owner = j::int(&run,"pid");
+            if owner == store::current_pid() || store::other_gauss(owner) { continue; }
+            j::put(&run,"note","Gauss or the computer stopped while this ran. Check what the workers left behind before starting them again.");
+            let _ = std::fs::remove_file(jobs_file_for(full.clone()));
+        }
+        cancel_run_workers(&run);
+        let _ = save_state(full,&run);
+    }
 }
 
 pub fn shutdown(cfg: &Json) {
     let queue = j::int(cfg,"queue");
     std::sync::channel_close(queue);
     let dir = j::text(cfg,"run-dir");
-    if std::fs::is_dir(dir.clone()) { std::fs::write_atomic(j::text(cfg,"stop"),""); }
+    if std::fs::is_dir(std::path::parent(j::text(cfg,"stop"))) { std::fs::write_atomic(j::text(cfg,"stop"),""); }
     let threads = j::field(cfg,"threads");
     let mut i: usize = 0;
     while i < threads.len() {
@@ -722,27 +761,7 @@ pub fn shutdown(cfg: &Json) {
         i = i + 1;
     }
     // Finalize any still-running background runs and retire surviving .jobs.json sidecars
-    if dir != "" && std::fs::is_dir(dir.clone()) {
-        let entries = std::fs::read_dir(dir.clone());
-        if entries.is_ok() {
-            let names: Vec<String> = entries.unwrap();
-            let mut ni: usize = 0;
-            while ni < names.len() {
-                let name = names[ni].clone();
-                let full = std::path::join(dir.clone(),name.clone());
-                if name.starts_with("usap-") && name.ends_with(".jobs.json") {
-                    let _ = std::fs::remove_file(full);
-                } else if name.starts_with("usap-") && name.ends_with(".json") {
-                    let st = read_state(full.clone());
-                    if j::text(&st,"state") == "running" {
-                        cancel_run_workers(&st);
-                        let _ = save_state(full,&st);
-                    }
-                }
-                ni = ni + 1;
-            }
-        }
-    }
+    end_runs(dir.clone(),false);
     std::sync::channel_drop(queue);
     std::sync::mutex_drop(j::int(cfg,"pipe-lock"));
     std::sync::mutex_drop(j::int(cfg,"state-lock"));
@@ -821,6 +840,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
     j::put(&run,"runId",id);
     j::put(&run,"goal",j::text(args,"goal"));
     j::put(&run,"state","running");
+    run.set("pid",j::num(store::current_pid()));
     let ready_jobs = j::arr();
     let deferred_jobs = j::obj();
     let mut has_deferred = false;
@@ -979,7 +999,10 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         }
     }
     if action == "list" { j::put(result,"content",j::dump(&runs)); return; }
-    if file == "" { error(result,"usap_hub: unknown runId"); return; }
+    if file == "" {
+        error(result,if id == "" { "usap_hub: this conversation has no runs yet" } else { "usap_hub: unknown runId. A run belongs to the conversation that started it; action list shows the runs of this one." });
+        return;
+    }
     if action == "cancel" {
         let lock = j::int(cfg,"state-lock");
         std::sync::mutex_lock(lock);

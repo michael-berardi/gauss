@@ -33,22 +33,13 @@ fn cut_text(s: String) -> String {
     format!("{}\n[truncated]", store::preview(s, 262144))
 }
 
-fn append_row(state: &Json, row: &Json) {
+fn append_row(state: &Json, line: String) {
     let file = j::text(state, "file");
     if file == "" || j::truth(state, "broken") { return; }
-    let mut body = String::new();
-    if std::fs::is_file(file.clone()) {
-        let cur = std::fs::read_to_string(file.clone());
-        if cur.is_ok() { body = cur.unwrap(); }
-    }
-    body.push_str(j::dump(row));
-    body.push_str("\n");
-    if std::fs::write_atomic(file, body).is_err() {
-        state.set("broken", j::flag(true));
-    }
+    if std::fs::append_str(file, line).is_err() { state.set("broken", j::flag(true)); }
 }
 
-pub fn open_log(cfg: &Json) {
+pub fn open_log(cfg: &Json, msgs: &Json) {
     let file = j::env("ULTRATERM_UI_TRANSCRIPT_FILE");
     let id = j::env("ULTRATERM_UI_SESSION_ID");
     // Always scrub UI transcript env vars so child bash commands never inherit them.
@@ -64,61 +55,136 @@ pub fn open_log(cfg: &Json) {
     }
     let st = j::obj();
     j::put(&st, "file", file.clone());
-    j::put(&st, "id", id.clone());
+    j::put(&st, "id", id);
     j::put(&st, "last_id", "");
     cfg.set("ui_transcript", st);
-
-    let hdr = j::obj();
-    j::put(&hdr, "type", "session");
-    hdr.set("version", j::num(3));
-    j::put(&hdr, "id", id);
-    j::put(&hdr, "cwd", j::text(cfg, "cwd"));
-    let ref_st = j::field(cfg, "ui_transcript");
-    append_row(&ref_st, &hdr);
-    cfg.set("ui_transcript", ref_st);
+    if !same_chat(cfg, file) { start_over(cfg, msgs); }
 }
 
-fn emit_message(cfg: &Json, msg: &Json) {
+// The saved conversation this terminal shows. A terminal that is opened again finds it here.
+fn conversation(cfg: &Json) -> String {
+    let path = j::text(cfg, "session");
+    if std::path::file_name(path.clone()) != "transcript.json" { return ""; }
+    let id = std::path::file_name(std::path::parent(path));
+    if config::is_valid_session_id(id.clone()) { id } else { "" }
+}
+
+// A terminal that reopens with the same conversation goes on in the same file.
+fn same_chat(cfg: &Json, file: String) -> bool {
+    let chat = conversation(cfg);
+    if chat == "" || !std::fs::is_file(file.clone()) { return false; }
+    let raw = std::fs::read_to_string(file.clone());
+    if raw.is_err() { return false; }
+    let body = raw.unwrap();
+    let rows = body.split("\n");
+    let head = std::json::parse(rows[0].clone());
+    if head.is_err() { return false; }
+    let known: Json = head.unwrap();
+    let st = j::field(cfg, "ui_transcript");
+    if j::text(&known, "conversationId") != chat || j::text(&known, "id") != j::text(&st, "id") { return false; }
+    // A crash can leave half a line at the end. Then the file is written again from the conversation.
+    if !body.ends_with("\n") { return false; }
+    let mut cut = false;
+    if rows.len() > 2 {
+        let last = std::json::parse(rows[rows.len() - 2].clone());
+        if last.is_err() { return false; }
+        let row: Json = last.unwrap();
+        let shown = j::text(&row, "type") == "message";
+        j::put(&st, "last_id", if shown { j::text(&row, "id") } else { String::new() });
+        // Nothing ended the last turn, so it was cut off and is not running any more.
+        cut = shown && j::text(&j::field(&row, "message"), "stopReason") == "";
+    }
+    cfg.set("ui_transcript", st);
+    if cut { emit_end(cfg, "aborted", ""); }
+    true
+}
+
+// Another conversation takes the terminal: its file is replaced as a whole and starts with the messages it already has.
+pub fn start_over(cfg: &Json, msgs: &Json) {
     if !cfg.has("ui_transcript") { return; }
     let st = j::field(cfg, "ui_transcript");
-    if j::text(&st, "file") == "" || j::truth(&st, "broken") { return; }
-    msg.set("timestamp", j::num(std::time::unix_ms()));
+    let head = j::obj();
+    j::put(&head, "type", "session");
+    head.set("version", j::num(3));
+    j::put(&head, "id", j::text(&st, "id"));
+    j::put(&head, "cwd", j::text(cfg, "cwd"));
+    let chat = conversation(cfg);
+    if chat != "" { j::put(&head, "conversationId", chat); }
+    j::put(&st, "last_id", "");
+    st.remove("broken");
+    let mut body = format!("{}\n", j::dump(&head));
+    let mut i: usize = 0;
+    while i < msgs.len() {
+        let msg = j::item(msgs, i);
+        let role = j::text(&msg, "role");
+        let blocks = j::blocks(&msg);
+        // Only replies carry a time; a message before one gets that of the reply.
+        let mut at: i64 = 0;
+        let mut n = i;
+        while at == 0 && n < msgs.len() { at = j::int(&j::item(msgs, n), "timestamp"); n = n + 1; }
+        if role == "assistant" {
+            let said = assistant_msg(&blocks);
+            if j::field(&said, "content").len() > 0 { body.push_str(message_line(&st, &said, at)); }
+            if !has_call(&blocks) { body.push_str(message_line(&st, &end_msg("stop", ""), at)); }
+        } else if role == "tool" {
+            body.push_str(message_line(&st, &result_msg(j::text(&msg, "tool_use_id"), j::text(&msg, "name"), j::plain(&blocks), j::truth(&msg, "is_error")), at));
+        } else if role == "user" && !j::truth(&msg, "interrupted") {
+            let said = j::plain(&blocks);
+            // Gauss wrote that one, not the user.
+            if said != "" && !said.starts_with("[finish guard]") { body.push_str(message_line(&st, &user_msg(said), at)); }
+        }
+        i = i + 1;
+    }
+    if !store::replace_file(j::text(&st, "file"), body) { st.set("broken", j::flag(true)); }
+    cfg.set("ui_transcript", st);
+}
+
+fn has_call(blocks: &Json) -> bool {
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        if j::text(&j::item(blocks, i), "type") == "tool_use" { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn message_line(st: &Json, msg: &Json, at: i64) -> String {
+    msg.set("timestamp", j::num(if at > 0 { at } else { std::time::unix_ms() }));
     let row_id = hex_id();
     let row = j::obj();
     j::put(&row, "type", "message");
     j::put(&row, "id", row_id.clone());
-    let prev = j::text(&st, "last_id");
+    let prev = j::text(st, "last_id");
     if prev != "" { j::put(&row, "parentId", prev); }
     row.set("message", j::copy(msg));
-    append_row(&st, &row);
-    j::put(&st, "last_id", row_id);
+    j::put(st, "last_id", row_id);
+    format!("{}\n", j::dump(&row))
+}
+
+fn emit_message(cfg: &Json, msg: &Json) {
+    let st = j::field(cfg, "ui_transcript");
+    if j::text(&st, "file") == "" || j::truth(&st, "broken") { return; }
+    append_row(&st, message_line(&st, msg, 0));
     cfg.set("ui_transcript", st);
 }
 
+fn user_msg(text: String) -> Json { j::message("user", j::strval(cut_text(text))) }
+
 pub fn emit_user(cfg: &Json, text: String) {
-    if !cfg.has("ui_transcript") { return; }
-    let msg = j::obj();
-    j::put(&msg, "role", "user");
-    j::put(&msg, "content", cut_text(text));
-    emit_message(cfg, &msg);
+    if cfg.has("ui_transcript") { emit_message(cfg, &user_msg(text)); }
 }
 
 pub fn emit_tool_call(cfg: &Json, call_id: String, name: String, input: &Json) {
     if !cfg.has("ui_transcript") { return; }
-    let p = j::obj();
-    j::put(&p, "type", "toolCall");
-    j::put(&p, "id", call_id);
-    j::put(&p, "name", name);
-    p.set("arguments", j::copy(input));
-    let msg = j::obj();
-    j::put(&msg, "role", "assistant");
-    msg.set("content", j::single(p));
-    j::put(&msg, "stopReason", "tool_use");
-    emit_message(cfg, &msg);
+    let call = j::obj();
+    j::put(&call, "type", "tool_use");
+    j::put(&call, "id", call_id);
+    j::put(&call, "name", name);
+    call.set("input", j::copy(input));
+    emit_assistant(cfg, &j::single(call));
 }
 
-pub fn emit_assistant(cfg: &Json, blocks: &Json, stop_reason: String) {
-    if !cfg.has("ui_transcript") { return; }
+fn assistant_msg(blocks: &Json) -> Json {
     let parts = j::arr();
     let mut i: usize = 0;
     while i < blocks.len() {
@@ -142,36 +208,38 @@ pub fn emit_assistant(cfg: &Json, blocks: &Json, stop_reason: String) {
         }
         i = i + 1;
     }
-    if parts.len() == 0 && stop_reason == "" { return; }
-    let msg = j::obj();
-    j::put(&msg, "role", "assistant");
-    msg.set("content", parts);
-    if stop_reason != "" { j::put(&msg, "stopReason", stop_reason); }
-    emit_message(cfg, &msg);
+    j::message("assistant", parts)
 }
 
-pub fn emit_tool_result(cfg: &Json, call_id: String, name: String, content: String, is_error: bool) {
+// UltraTerm takes a turn for finished at a row with "stop", so a reply that may go on carries no reason.
+pub fn emit_assistant(cfg: &Json, blocks: &Json) {
     if !cfg.has("ui_transcript") { return; }
-    let p = j::obj();
-    j::put(&p, "type", "text");
-    j::put(&p, "text", cut_text(content));
-    let msg = j::obj();
-    j::put(&msg, "role", "toolResult");
+    let msg = assistant_msg(blocks);
+    if j::field(&msg, "content").len() > 0 { emit_message(cfg, &msg); }
+}
+
+fn result_msg(call_id: String, name: String, content: String, is_error: bool) -> Json {
+    let msg = j::message("toolResult", j::single(j::block(cut_text(content))));
     j::put(&msg, "toolCallId", call_id);
     j::put(&msg, "toolName", name);
     msg.set("isError", j::flag(is_error));
-    msg.set("content", j::single(p));
-    emit_message(cfg, &msg);
+    msg
 }
 
-pub fn emit_end(cfg: &Json, stop_reason: String, error_msg: String) {
-    if !cfg.has("ui_transcript") { return; }
-    let msg = j::obj();
-    j::put(&msg, "role", "assistant");
-    msg.set("content", j::arr());
-    if stop_reason != "" { j::put(&msg, "stopReason", stop_reason); }
+pub fn emit_tool_result(cfg: &Json, call_id: String, name: String, content: String, is_error: bool) {
+    if cfg.has("ui_transcript") { emit_message(cfg, &result_msg(call_id, name, content, is_error)); }
+}
+
+// How the turn ended: "stop", "error" or "aborted".
+fn end_msg(reason: String, error_msg: String) -> Json {
+    let msg = j::message("assistant", j::arr());
+    j::put(&msg, "stopReason", reason);
     if error_msg != "" { j::put(&msg, "errorMessage", cut_text(error_msg)); }
-    emit_message(cfg, &msg);
+    msg
+}
+
+pub fn emit_end(cfg: &Json, reason: String, error_msg: String) {
+    if cfg.has("ui_transcript") { emit_message(cfg, &end_msg(reason, error_msg)); }
 }
 
 #[test]

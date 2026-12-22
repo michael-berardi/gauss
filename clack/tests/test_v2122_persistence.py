@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Gauss 2.1.22: a conversation outlives a crash in the middle of a turn, and UltraTerm finds it again."""
+import argparse
+import http.server
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_v2120_bridge as v20
+
+UI_ID = "12345678-1234-4234-8234-123456789abc"
+WORK = '''
+text("I will look at the folder first.")
+use("bash", {"command": "echo alpha-out"}, ident=1)
+use("todo", {"op": "add", "task": "Ship the fix"}, ident=2)
+text("Now the slow part.")
+Path("ready").write_text("1")
+use("bash", {"command": "echo beta-start; sleep 30"}, ident=3)
+'''
+ANSWER = '''
+OUT.write_text(json.dumps(prompt))
+use("todo", {"op": "clear"}, ident=9)
+text("Done now.")
+emit({"type": "result", "subtype": "success", "is_error": False, "result": "Done now."})
+'''
+
+
+class Persistence(v20.Bridge):
+    def setUp(self) -> None:
+        super().setUp()
+        self.ui = self.tmp / "ui" / f"{UI_ID}.jsonl"
+        self.ui.parent.mkdir()
+        self.dir = self.tmp / "sessions" / "s1"
+        self.steps = self.dir / "steps.jsonl"
+        self.extra = {"ULTRATERM_UI_TRANSCRIPT_FILE": str(self.ui), "ULTRATERM_UI_SESSION_ID": UI_ID}
+
+    def rows(self) -> list:
+        return [json.loads(line) for line in self.ui.read_text().splitlines()]
+
+    def saved(self) -> list:
+        return json.loads((self.dir / "transcript.json").read_text())["messages"]
+
+    def crash(self, *flags: str) -> None:
+        """Starts a turn and kills everything in it while its last command runs, as a power cut does."""
+        ready = self.work / "ready"
+        proc = subprocess.Popen([v20.BIN, "--provider", self.provider, "--model", "m", "--cwd", str(self.work), "--session-id", "s1", *flags, "--json", "-p", "fix it"],
+                                env=self.env(), stdout=subprocess.DEVNULL, stderr=open(self.tmp / "stderr", "w"), start_new_session=True)
+        end = time.time() + 30
+        while time.time() < end and not (ready.exists() and self.steps.exists() and "beta-start" in self.steps.read_text()):
+            self.assertIsNone(proc.poll(), (self.tmp / "stderr").read_text())
+            time.sleep(0.05)
+        self.assertIn("beta-start", self.steps.read_text())
+        kids = subprocess.run(["/usr/bin/pgrep", "-P", str(proc.pid)], capture_output=True, text=True).stdout.split()
+        for pid in (proc.pid, *map(int, kids)):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+        ready.unlink()
+
+    def go_on(self, *flags: str) -> dict:
+        proc = subprocess.run([v20.BIN, "--provider", self.provider, "--model", "m", "--cwd", str(self.work), *(flags or ("--resume", "s1")), "--json", "-p", "go on"],
+                              env=self.env(), capture_output=True, text=True, timeout=40)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def check_recovered(self) -> None:
+        self.client(ANSWER)
+        self.assertEqual(self.go_on()["text"], "Done now.")
+        asked = json.dumps(self.result())
+        for part in ("fix it", "I will look at the folder first.", "echo alpha-out", "=> alpha-out", "Now the slow part.", "echo beta-start",
+                     "it was still running", "cut off, because Gauss or the computer stopped", "go on"):
+            self.assertIn(part, asked)
+        self.assertFalse(self.steps.exists(), "a saved turn needs no log")
+        self.assertEqual([m["content"][0]["text"] for m in self.saved() if m["role"] == "user" and not m.get("interrupted")], ["fix it", "go on"])
+
+    def test_a_killed_turn_keeps_its_steps(self) -> None:
+        self.client(WORK)
+        self.crash()
+        self.assertEqual(len(self.saved()), 1, "only the request was saved before the crash")
+        self.check_recovered()
+
+    def test_a_line_cut_in_half_by_the_crash_is_skipped(self) -> None:
+        self.client(WORK)
+        self.crash()
+        with open(self.steps, "a") as f:
+            f.write('{"said":"half a li')
+        self.check_recovered()
+
+    def test_an_agy_turn_keeps_its_steps(self) -> None:
+        self.client('''
+def use(name, args, ident=1):
+    send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": "tool_call", "name": "mcp__gauss-tools__" + name}})
+    tool(name, args, ident=ident)
+def say(value): send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": value}}})
+''' + WORK.replace("\ntext(", "\nsay("), agy=True)
+        self.crash()
+        self.provider = "claude-code"
+        self.check_recovered()
+
+    def test_the_list_of_a_killed_turn_is_kept(self) -> None:
+        self.client(WORK)
+        self.crash()
+        self.client('text("ok")\nemit({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})\n')
+        self.go_on("--resume", "s1", "--max-turns", "1")
+        self.assertEqual([t["task"] for t in json.loads((self.dir / "transcript.json").read_text())["todos"]], ["Ship the fix"])
+
+    def test_a_log_that_was_saved_already_is_not_read_twice(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        before = self.saved()
+        self.steps.write_text('{"after":1,"turn":0}\n{"said":"old words"}\n')
+        self.go_on()
+        self.assertNotIn("old words", json.dumps(self.saved()))
+        self.assertEqual(self.saved()[:len(before)], before)
+        self.assertFalse(self.steps.exists())
+
+    def test_a_log_of_a_running_turn_is_left_alone(self) -> None:
+        self.client(WORK)
+        self.crash()
+        lock = self.dir / ".turn.lock"
+        fake = self.tmp / "gauss"
+        fake.symlink_to("/bin/sleep")
+        holder = subprocess.Popen([str(fake), "60"])
+        self.addCleanup(holder.kill)
+        lock.mkdir(exist_ok=True)
+        (lock / "pid").write_text(str(holder.pid))
+        before = self.steps.read_text()
+        self.client(ANSWER)
+        proc = subprocess.run([v20.BIN, "--provider", "claude-code", "--model", "m", "--cwd", str(self.work), "--resume", "s1", "--json", "-p", "go on"],
+                              env=self.env(), capture_output=True, text=True, timeout=40)
+        if sys.platform == "darwin" and "gauss" not in subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(holder.pid)], capture_output=True, text=True).stdout:
+            self.skipTest("the stand-in does not carry the name")
+        self.assertIn("already running", proc.stderr)
+        self.assertEqual(self.steps.read_text(), before)
+        holder.kill()
+        holder.wait()
+        self.check_recovered()
+
+    def test_a_lock_from_before_a_restart_does_not_hold(self) -> None:
+        # After a restart the number in the lock may belong to any program: here it is this test.
+        self.client(WORK)
+        self.crash()
+        self.assertTrue((self.dir / ".turn.lock").is_dir())
+        (self.dir / ".turn.lock" / "pid").write_text(str(os.getpid()))
+        self.check_recovered()
+
+    def test_nothing_is_left_after_a_normal_turn(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name != "transcript.json.usap"), ["meta.json", "transcript.json"])
+        self.assertEqual((self.dir / "transcript.json").stat().st_mode & 0o777, 0o600)
+
+    def test_a_run_without_a_session_writes_no_log(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--no-session")
+        self.assertFalse((self.tmp / "sessions").exists() and list((self.tmp / "sessions").rglob("*")))
+        self.assertNotIn("conversationId", self.rows()[0])
+
+    def test_the_terminal_file_names_its_conversation_and_goes_on(self) -> None:
+        self.client(WORK)
+        self.crash()
+        first, inode = self.ui.read_text(), self.ui.stat().st_ino
+        head = json.loads(first.splitlines()[0])
+        self.assertEqual((head["type"], head["id"], head["conversationId"]), ("session", UI_ID, "s1"))
+        self.client(ANSWER)
+        self.go_on()
+        self.assertTrue(self.ui.read_text().startswith(first), "rows are only added")
+        self.assertEqual(self.ui.stat().st_ino, inode)
+        self.assertEqual(self.ui.stat().st_mode & 0o777, 0o600)
+        rows = self.rows()
+        self.assertEqual([r["type"] for r in rows].count("session"), 1)
+        self.assertEqual(len({r["id"] for r in rows}), len(rows))
+        for before, row in zip(rows[1:], rows[2:]):
+            self.assertEqual(row["parentId"], before["id"], "one unbroken chain")
+        reasons = [r["message"]["stopReason"] for r in rows[1:] if "stopReason" in r["message"]]
+        self.assertEqual(reasons, ["aborted", "stop"], "the killed turn is closed, the next one completes")
+        self.assertEqual(rows[-1]["message"]["stopReason"], "stop")
+
+    def test_another_conversation_replaces_the_terminal_file(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        self.go_on("--session-id", "s2")
+        self.assertEqual(self.rows()[0]["conversationId"], "s2")
+        self.go_on("--resume", "s1")
+        rows = self.rows()
+        self.assertEqual(rows[0]["conversationId"], "s1")
+        said = [r["message"]["content"] for r in rows[1:] if r["message"]["role"] == "user"]
+        self.assertEqual(said, ["go on", "go on"], "the messages it already had are in the new file")
+        self.assertEqual([r["message"].get("stopReason") for r in rows[1:4]], [None, None, "stop"])
+
+    def test_a_terminal_file_cut_in_half_is_written_again(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        with open(self.ui, "a") as f:
+            f.write('{"type":"message","id":"x","mess')
+        self.go_on()
+        self.assertEqual([r["message"]["content"] for r in self.rows()[1:] if r["message"]["role"] == "user"], ["go on", "go on"])
+
+    def test_a_direct_turn_keeps_the_calls_of_its_last_step(self) -> None:
+        seen = []
+
+        class Api(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append(body)
+                if len(seen) == 1:
+                    msg = dict(content="Looking.", tool_calls=[dict(index=0, id="c1", type="function", function=dict(name="bash", arguments=json.dumps(dict(command="echo beta-start; sleep 30"))))])
+                else:
+                    msg = dict(content="Done now.")
+                data = "".join(f"data: {json.dumps(c)}\n\n" for c in (dict(choices=[dict(index=0, delta=msg, finish_reason=None)]),
+                               dict(choices=[dict(index=0, delta={}, finish_reason="tool_calls" if len(seen) == 1 else "stop")], usage=dict(prompt_tokens=5, completion_tokens=5)))) + "data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data.encode())
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.provider = "openai-chat"
+        flags = ("--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--api-key", "test-key-123456")
+        (self.work / "ready").write_text("1")
+        self.crash(*flags)
+        self.assertEqual(self.go_on("--resume", "s1", *flags)["text"], "Done now.")
+        asked = json.dumps(seen[-1]["messages"])
+        for part in ("fix it", "Looking.", "echo beta-start; sleep 30", "it was still running", "go on"):
+            self.assertIn(part, asked)
+        self.assertNotIn("tool_calls", asked, "a call without its result breaks the next request")
+
+    def test_a_worker_run_that_died_with_gauss_is_over(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        runs = self.dir / "transcript.json.usap"
+        runs.mkdir(exist_ok=True)
+        run = {"runId": "usap-1-1", "goal": "g", "state": "running", "workers": [{"label": "a", "status": "completed", "output": "kept"}, {"label": "b", "status": "running", "ownedPaths": ["x.txt"]}]}
+        # The number of a process that is gone, one that belongs to another program now, and none (before 2.1.22).
+        gone = subprocess.Popen(["/usr/bin/true"])
+        gone.wait()
+        for n, owner in enumerate(({"pid": gone.pid}, {"pid": os.getpid()}, {}), 1):
+            (runs / f"usap-1-{n}.json").write_text(json.dumps({**run, "runId": f"usap-1-{n}", **owner}))
+        self.client('OUT.write_text(json.dumps([tool("usap_hub", {"action": "status", "runId": f"usap-1-{n}"}, ident=n)[0]["result"]["content"][0]["text"] for n in (1, 2, 3, 4)]))\ntext("ok")\n')
+        self.go_on()
+        *known, unknown = self.result()
+        for got in map(json.loads, known):
+            self.assertEqual((got["state"], [w["status"] for w in got["workers"]], got["workers"][0]["output"]), ("cancelled", ["completed", "cancelled"], "kept"))
+            self.assertIn("computer stopped", got["note"])
+        self.assertIn("action list", unknown)
+
+    def test_a_list_for_any_todo_op_is_a_batch(self) -> None:
+        self.client('''
+def todo(**args): return tool("todo", args, ident=len(got) + 1)[0]["result"]["content"][0]["text"]
+got = []
+for args in ({"op": "init", "items": ["one", "two", "three", "four"]}, {"action": "update", "todos": [{"task": "one", "status": "done"}, {"task": "two", "status": "blocked"}]},
+             {"op": "done", "items": [3]}, {"op": "update", "list": [{"id": 4, "task": "four renamed", "status": "done"}]}, {"op": "clear"}): got.append(todo(**args))
+OUT.write_text(json.dumps(got)); text("ok")
+''')
+        self.go_on("--session-id", "s1")
+        states = [[(t["task"], t["status"]) for t in json.loads(g)] for g in self.result()]
+        self.assertEqual(states[1][:2], [("one", "done"), ("two", "blocked")])
+        self.assertEqual(states[2][2], ("three", "done"))
+        self.assertEqual(states[3][3], ("four renamed", "done"))
+
+    def test_a_new_session_and_a_cleared_one_start_a_new_terminal_file(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        v20.BIN, master, proc = str(v20.BIN), *self.tui(flags=("--resume", "s1"))
+        self.addCleanup(proc.kill)
+        self.pump(master, 1.5)
+        for command, same in (("/clear", True), ("/new", False)):
+            os.write(master, command.encode())
+            self.pump(master, 0.4)
+            os.write(master, b"\r")
+            self.pump(master, 10, lambda: len(self.rows()) == 1 and (self.rows()[0]["conversationId"] == "s1") == same)
+            rows = self.rows()
+            self.assertEqual(len(rows), 1, rows)
+            self.assertEqual(rows[0]["conversationId"] == "s1", same)
+            self.assertEqual(rows[0]["id"], UI_ID)
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(Persistence(name) for name in vars(Persistence) if name.startswith("test_"))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin")
+    opts, rest = ap.parse_known_args()
+    if opts.bin:
+        v20.BIN = Path(opts.bin).resolve()
+    v20.BIN = str(v20.BIN)
+    unittest.main(argv=[sys.argv[0], *rest])

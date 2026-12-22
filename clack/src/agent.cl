@@ -49,6 +49,85 @@ fn keep_delivered(cfg: &Json, fitted: &Json) {
     cfg.set("delivered",j::arr());
 }
 
+fn log_text(cfg: &Json, key: String, text: String) {
+    let row = j::obj();
+    j::put(&row,key,text);
+    store::log_step(cfg,&row);
+}
+
+// The model took a message in the middle of a run.
+pub fn log_message(cfg: &Json, text: String) { log_text(cfg,"user",text); }
+
+// A tool call that starts and one that ended: what it did, and for a finished one its line of the work log.
+pub fn log_call(cfg: &Json, root: &Json, id: String, name: String, did: String, line: String) {
+    let row = j::obj();
+    j::put(&row,if line == "" { "start" } else { "end" },id);
+    if line == "" { j::put(&row,"did",format!("- {}: {}",name,did.trim().replace("\n","\n  "))); }
+    else {
+        j::put(&row,"line",line);
+        if name == "todo" { row.set("todos",j::field(root,"todos")); }
+    }
+    store::log_step(cfg,&row);
+}
+
+// A turn that a crash, a restart or a power cut ended was never saved. Its log holds the finished steps, so the conversation
+// goes on from there, as after a stopped turn. Returns the number of tool calls it knew of. Nothing is run again.
+pub fn recover(cfg: &Json, root: &Json) -> i64 {
+    let rows = store::left_steps(cfg,root);
+    if rows.len() == 0 { return -1; }
+    forget_partial(cfg);
+    let done = j::arr();
+    let mut running = j::arr();
+    let mut said = String::new();
+    let mut calls: i64 = 0;
+    let mut i: usize = 0;
+    while i < rows.len() {
+        let row = j::item(&rows,i);
+        i = i + 1;
+        if row.has("said") { said = joined(said,j::text(&row,"said")); }
+        if row.has("user") {
+            j::put(&row,"role","user");
+            j::put(&row,"text",j::text(&row,"user"));
+            done.push(row);
+        } else if row.has("answer") {
+            done.push(j::field(&row,"answer"));
+            forget_partial(cfg);
+            running = j::arr();
+            said = "";
+        } else if row.has("start") {
+            running.push(row);
+            calls = calls + 1;
+        } else if row.has("end") {
+            let rest = j::arr();
+            let mut n: usize = 0;
+            while n < running.len() {
+                if j::text(&j::item(&running,n),"start") != j::text(&row,"end") { rest.push(j::item(&running,n)); }
+                n = n + 1;
+            }
+            running = rest;
+            agy::keep_work(cfg,j::text(&row,"line"));
+            if row.get("todos").is_array() { root.set("todos",j::field(&row,"todos")); }
+        }
+    }
+    i = 0;
+    while i < running.len() {
+        agy::keep_work(cfg,format!("{}\n  => no result: it was still running. Check what it left behind.",j::text(&j::item(&running,i),"did")));
+        i = i + 1;
+    }
+    cfg.set("delivered",done);
+    let fitted = j::field(root,"messages");
+    keep_delivered(cfg,&fitted);
+    keep_partial(cfg,&fitted,said,"cut off, because Gauss or the computer stopped,");
+    root.set("messages",fitted);
+    store::save(j::text(cfg,"session"),root);
+    store::end_steps(cfg);
+    calls
+}
+
+pub fn recovered_note(calls: i64) -> String {
+    format!("The last turn was cut off. Its finished steps are kept ({} tool call{}). Nothing was run again; send a message to go on.",calls,if calls == 1 { "" } else { "s" })
+}
+
 fn inject_steering(cfg: &Json, fitted: &Json) -> bool {
     let queued = tui_chrome::pop_steering(cfg);
     if queued.len() == 0 { return false; }
@@ -110,6 +189,7 @@ fn look_at_list(root: &Json, state: &Json) {
 pub fn step_begins(cfg: &Json, root: &Json, state: &Json, tool: String) {
     look_at_list(root,state);
     let said = j::text(state,"answer").trim();
+    if said != "" { log_text(cfg,"said",said.clone()); }
     if said != "" && j::truth(cfg,"reply_due") {
         // The first words after a message from the user are the reply to it.
         cfg.set("reply_due",j::flag(false));
@@ -119,7 +199,7 @@ pub fn step_begins(cfg: &Json, root: &Json, state: &Json, tool: String) {
         j::put(state,"reply",said.clone());
         j::put(state,"answer","");
         j::put(state,"fresh","");
-        ui_transcript::emit_assistant(cfg,&j::single(j::block(said.clone())),"tool_use");
+        ui_transcript::emit_assistant(cfg,&j::single(j::block(said.clone())));
         display(cfg,said);
         return;
     }
@@ -180,13 +260,16 @@ pub fn answer_and_go_on(cfg: &Json, root: &Json, state: &Json) -> Json {
     let fresh = j::text(cfg,"unshown");
     if fresh != "" {
         display(cfg,fresh.clone());
-        ui_transcript::emit_assistant(cfg,&j::single(j::block(fresh)),"tool_use");
+        ui_transcript::emit_assistant(cfg,&j::single(j::block(fresh)));
     }
     j::put(&row,"role","assistant");
     j::put(&row,"text",said);
     j::put(&row,"notes",j::text(cfg,"notes"));
     row.set("work",j::field(cfg,"work"));
     row.set("work_dropped",j::num(j::int(cfg,"work_dropped")));
+    let step = j::obj();
+    step.set("answer",j::copy(&row));
+    store::log_step(cfg,&step);
     forget_partial(cfg);
     j::put(state,"said","");
     j::put(state,"fresh","");
@@ -295,7 +378,7 @@ fn forget_partial(cfg: &Json) {
 
 // A claude-code or agy run is one long model call with its tools inside. When it is stopped or fails, the conversation keeps
 // what it said and its newest tool calls; otherwise the next message meets a model that knows nothing of the work.
-fn keep_partial(cfg: &Json, fitted: &Json, text: String, cancelled: bool) {
+fn keep_partial(cfg: &Json, fitted: &Json, text: String, why: String) {
     let said = text.trim();
     // A small context window must still hold both parts and the next message.
     let half = core::window(j::int(cfg,"context")) / 2;
@@ -311,7 +394,6 @@ fn keep_partial(cfg: &Json, fitted: &Json, text: String, cancelled: bool) {
     let log = work_log(cfg,room);
     if log != "" {
         // The error itself stays out: a provider message can quote a credential, and this goes back to the model.
-        let why = if cancelled { "stopped" } else { "ended by an error" };
         let note = format!("[interrupted turn] The run above was {} before it finished. Its tool calls did run, in the order they finished:{}",why,log);
         let msg = j::message("user",j::single(j::block(note)));
         msg.set("interrupted",j::flag(true));
@@ -324,6 +406,7 @@ fn finalize_turn(cfg: &Json, root: &Json, path: String, msgs: Json, state: Strin
     root.set("messages",msgs);
     if cfg.get("ui").is_object() { root.set("sessionUsage",j::field(cfg,"ui")); }
     store::save(path,root);
+    store::end_steps(cfg);
     store::write_meta_state(cfg,root,state,err_msg.clone());
     store::release_turn_lock(cfg);
     tui_chrome::end_turn_steering(cfg);
@@ -360,6 +443,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         let request_msgs = compress::fit_context(cfg,&msgs,false);
         root.set("messages",j::copy(&request_msgs));
         store::save(path.clone(),root);
+        store::begin_steps(cfg,root);
         store::write_meta(cfg,root,"running");
         let serial = j::int(root,"turn") + 1;
         forget_partial(cfg);
@@ -371,7 +455,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             let cancelled = tui_chrome::steer_cancelled(cfg);
             if cancelled { ui_transcript::emit_end(cfg,"aborted",""); }
             let state = if cancelled { "aborted" } else { "error" };
-            keep_partial(cfg,&fitted,j::text(cfg,"partial"),cancelled);
+            keep_partial(cfg,&fitted,j::text(cfg,"partial"),if cancelled { "stopped" } else { "ended by an error" });
             finalize_turn(cfg,root,path,fitted,state,if cancelled { "" } else { err });
             return;
         }
@@ -386,13 +470,12 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         let text = j::plain(&blocks);
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
-            keep_partial(cfg,&fitted,text.clone(),true);
+            keep_partial(cfg,&fitted,text.clone(),"stopped");
             finalize_turn(cfg,root,path,fitted,"aborted","");
             answer(cfg,text,&usage,turn,"cancelled");
             return;
         }
-        let stop_reason = if calls.len() > 0 { "tool_use" } else { "end_turn" };
-        ui_transcript::emit_assistant(cfg,&unpublished(cfg,&blocks),stop_reason);
+        ui_transcript::emit_assistant(cfg,&unpublished(cfg,&blocks));
         fitted.push(reply_message(cfg,blocks,j::text(cfg,"notes"),if calls.len() == 0 { work_log(cfg,step_room(cfg)) } else { String::new() }));
         root.set("turn",j::num(serial));
         root.set("usage",j::copy(&usage));
@@ -402,6 +485,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
                 return;
             }
             tui_chrome::working(cfg,root,"running");
+            if text.trim() != "" { log_text(cfg,"said",text.clone()); }
             tools::execute(root,&calls,&fitted,cfg,serial);
             if tui_chrome::steer_cancelled(cfg) {
                 ui_transcript::emit_end(cfg,"aborted","");
@@ -424,6 +508,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
                 let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",j::dump(&tasks));
                 fitted.push(j::message("user",j::single(j::block(reminder))));
             } else {
+                ui_transcript::emit_end(cfg,"stop","");
                 finalize_turn(cfg,root,path,fitted,"idle","");
                 answer(cfg,text,&usage,turn,"end_turn");
                 return;
@@ -432,7 +517,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         msgs = fitted;
     }
     cfg.set("turn_limit",j::flag(true));
-    ui_transcript::emit_end(cfg,"max_turns","");
+    ui_transcript::emit_end(cfg,"error","Turn limit reached.");
     finalize_turn(cfg,root,path,msgs,"max_turns","");
     answer(cfg,"",&usage,turn,"max_turns");
     if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,"Turn limit reached.","warning"); }

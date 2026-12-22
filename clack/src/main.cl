@@ -138,7 +138,6 @@ fn setup(cfg: &Json) {
     survive_broken_pipes();
     let provider = j::text(cfg, "provider");
     workspace(cfg);
-    ui_transcript::open_log(cfg);
     if j::int(cfg, "context") <= 0 {
         cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
     }
@@ -243,6 +242,9 @@ fn main() {
     if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }
     setup(&cfg);
     let root = store::load(j::text(&cfg, "session"));
+    let kept = agent::recover(&cfg, &root);
+    cfg.set("recovered", j::num(kept));
+    ui_transcript::open_log(&cfg, &j::field(&root, "messages"));
     cfg.set("ui", store::saved_usage(&root));
     let sess_path = j::text(&cfg, "session");
     if sess_path != "" && !std::fs::exists(sess_path.clone()) {
@@ -284,6 +286,7 @@ fn interactive(cfg: &Json, root: &Json) {
                 "muted"
             );
         }
+        if j::int(cfg, "recovered") >= 0 { tui_chrome::render_note(cfg, agent::recovered_note(j::int(cfg, "recovered")), "warning"); }
     }
     while true {
         let line_opt = if tty_tui {

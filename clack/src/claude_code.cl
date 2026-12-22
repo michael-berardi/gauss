@@ -302,6 +302,7 @@ fn taken(cfg: &Json, root: &Json, state: &Json, id: String) {
             j::put(state,"echo",j::text(state,"latest"));
             j::put(state,"latest","");
             j::put(&row,"role","user");
+            agent::log_message(cfg,j::text(&row,"text"));
             have.push(row);
             state.set("taken",have);
             cfg.set("reply_due",j::flag(true));

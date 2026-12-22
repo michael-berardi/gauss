@@ -648,17 +648,21 @@ fn worker_states(result: String) -> String {
 }
 
 // One line per finished call, kept until the model call ends, so a run that is stopped halfway can say what it did.
-fn note_work(cfg: &Json, name: String, did: String, content: String) {
+pub fn keep_work(cfg: &Json, line: String) {
     let all = if cfg.get("work").is_array() { j::field(cfg,"work") } else { j::arr() };
     let work = j::arr();
     let mut i: usize = if all.len() >= 64 { 1 } else { 0 };
     if i > 0 { cfg.set("work_dropped",j::num(j::int(cfg,"work_dropped") + 1)); }
     while i < all.len() { work.push(j::item(&all,i)); i = i + 1; }
+    work.push(j::strval(line));
+    cfg.set("work",work);
+}
+
+pub fn work_line(name: String, did: String, content: String) -> String {
     let result = content.trim();
     // A command's last lines carry its status.
     let shown = if name == "bash" { store::tail_preview(result,400) } else if name.starts_with("usap_") { worker_states(result) } else { store::preview(result,400) };
-    work.push(j::strval(format!("- {}: {}\n  => {}",name,did.trim().replace("\n","\n  "),shown.replace("\n","\n     "))));
-    cfg.set("work",work);
+    format!("- {}: {}\n  => {}",name,did.trim().replace("\n","\n  "),shown.replace("\n","\n     "))
 }
 
 pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
@@ -681,7 +685,9 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                             let input = j::field(&ev,"input");
                             tui_chrome::tool_start(cfg,id.clone(),name.clone(),summary.clone());
                             let command = j::text(&input,"command");
-                            j::put(bridge,format!("did-{}",id),store::preview(if name == "bash" && command != "" { command } else { summary },500));
+                            let did = store::preview(if name == "bash" && command != "" { command } else { summary },500);
+                            j::put(bridge,format!("did-{}",id),did.clone());
+                            agent::log_call(cfg,root,id.clone(),name.clone(),did,"");
                             ui_transcript::emit_tool_call(cfg,id,name,&input);
                         } else if kind == "tool_end" {
                             saw_tool = true;
@@ -706,7 +712,9 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                             }
                             let err_line = if is_err { tui_chrome::step_failure(content.clone(),120) } else { String::new() };
                             tui_chrome::tool_end(cfg,id.clone(),name.clone(),summary,!is_err,elapsed_ms,err_line);
-                            note_work(cfg,name.clone(),j::text(bridge,format!("did-{}",id)),content.clone());
+                            let line = work_line(name.clone(),j::text(bridge,format!("did-{}",id)),content.clone());
+                            keep_work(cfg,line.clone());
+                            agent::log_call(cfg,root,id.clone(),name.clone(),"",line);
                             ui_transcript::emit_tool_result(cfg,id,name,content,is_err);
                             let deliv = j::field(&ev,"delivered_steers");
                             if deliv.is_array() && deliv.len() > 0 {
@@ -715,6 +723,7 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                                 while di < deliv.len() {
                                     let stxt = j::item(&deliv,di).as_str();
                                     ui_transcript::emit_user(cfg,stxt.clone());
+                                    agent::log_message(cfg,stxt.clone());
                                     let row = j::obj();
                                     j::put(&row,"role","user");
                                     j::put(&row,"text",stxt);

@@ -320,6 +320,13 @@ fn todo(root: &Json, args: &Json, result: &Json) {
         todo_replace(root,args,op == "init",result);
         return;
     }
+    // A list for any other op is a batch, whatever it is called.
+    let mut other = "todos list tasks".split(" ");
+    let mut oi: usize = 0;
+    while oi < other.len() && !args.get("items").is_array() {
+        if args.get(other[oi].clone()).is_array() { args.set("items",j::field(args,other[oi].clone())); }
+        oi = oi + 1;
+    }
     let mut cur = j::field(root,"todos");
     let reason = j::text(args,"reason");
     let ph = j::text(args,"phase");
@@ -346,7 +353,9 @@ fn todo(root: &Json, args: &Json, result: &Json) {
             let own_phase = j::text(&it,"phase");
             let own_reason = j::text(&it,"reason");
             let cur_snap = j::copy(&cur);
-            let step = todo_apply_op(&cur_snap,op.clone(),0,lbl,if own_status != "" { own_status } else { new_status.clone() },if own_phase != "" { own_phase } else { ph.clone() },if own_reason != "" { own_reason } else { reason.clone() },bi == 0);
+            let mut iid = if it.is_int() { it.as_i64() } else { j::int(&it,"id") };
+            if iid == 0 { iid = j::text(&it,"id").parse_i64().unwrap_or(0); }
+            let step = todo_apply_op(&cur_snap,op.clone(),iid,lbl,if own_status != "" { own_status } else { new_status.clone() },if own_phase != "" { own_phase } else { ph.clone() },if own_reason != "" { own_reason } else { reason.clone() },bi == 0);
             if !j::truth(&step,"ok") { all_ok = false; break; }
             let step_next = j::field(&step,"next");
             cur = j::parse_json(j::dump(&step_next));
@@ -670,9 +679,16 @@ fn tool_summary(name: String, args: &Json) -> String {
     j::text(args,"action")
 }
 
+// What a call does, short enough for the step log.
+fn call_did(name: String, args: &Json) -> String {
+    store::preview(if name == "bash" && j::text(args,"command") != "" { j::text(args,"command") } else { tool_summary(name,args) },500)
+}
+
 fn announce_start(cfg: &Json, call: &Json, args: &Json) {
-    if !j::truth(cfg,"tui") || j::truth(cfg,"bridge_mode") { return; }
+    if j::truth(cfg,"bridge_mode") { return; }
     let cname = j::text(call,"name");
+    agent::log_call(cfg,&j::obj(),j::text(call,"id"),cname.clone(),call_did(cname.clone(),args),"");
+    if !j::truth(cfg,"tui") { return; }
     tui_chrome::tool_start(cfg,j::text(call,"id"),cname.clone(),tool_summary(cname,args));
 }
 
@@ -686,6 +702,7 @@ fn announce_end(cfg: &Json, root: &Json, call: &Json, args: &Json, result: &Json
         let err_line = if is_err { tui_chrome::step_failure(content.clone(),120) } else { String::new() };
         tui_chrome::tool_end(cfg,j::text(call,"id"),name.clone(),tool_summary(name.clone(),args),!is_err,std::time::unix_ms() - start,err_line);
     }
+    agent::log_call(cfg,root,j::text(call,"id"),name.clone(),"",agy::work_line(name.clone(),call_did(name.clone(),args),content.clone()));
     ui_transcript::emit_tool_result(cfg,j::text(call,"id"),name,content,is_err);
 }
 

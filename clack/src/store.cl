@@ -3,6 +3,32 @@
 extern "C" {
     #[axiom] fn getpid() -> i32;
     #[axiom] fn kill(pid: i32, sig: i32) -> i32;
+    #[axiom] fn wmemcpy(to: &Address, from: &String, wide: usize) -> i64;
+    #[axiom] fn open(path: i64, flags: i32) -> i32;
+    #[axiom] fn fsync(fd: i32) -> i32;
+}
+// The first eight bytes of a String are the address of its text.
+struct Address { at: i64 }
+
+// Hands a written file to the disk, so that it outlives a power cut.
+pub fn flush_file(path: String) -> bool {
+    let a = Address { at: 0 };
+    let _ = unsafe { wmemcpy(&a,&path,2) };
+    let fd = unsafe { open(a.at,0) };
+    if fd < 0 { return false; }
+    let done = unsafe { fsync(fd) } == 0;
+    std::net::close(fd as i64);
+    done
+}
+
+// Replaces a file as a whole. The new text is on disk before it takes the name: a power cut leaves the old file or the new one,
+// never an empty one.
+pub fn replace_file(path: String, body: String) -> bool {
+    let fresh = format!("{}.{}.new",path,current_pid());
+    let _ = std::fs::remove_file(fresh.clone());
+    if std::fs::append_str(fresh.clone(),body).is_ok() && flush_file(fresh.clone()) && std::fs::rename(fresh.clone(),path).is_ok() { return true; }
+    let _ = std::fs::remove_file(fresh);
+    false
 }
 
 pub fn current_pid() -> i64 {
@@ -35,7 +61,7 @@ pub fn save(path: String, root: &Json) {
     if path == "" { return; }
     root.set("version",j::num(1));
     let dir = std::path::parent(path.clone());
-    if std::fs::create_dir_all(dir).is_err() || std::fs::write_atomic(path.clone(),j::dump(root)).is_err() {
+    if std::fs::create_dir_all(dir).is_err() || !replace_file(path.clone(),j::dump(root)) {
         j::fatal(format!("cannot write {}",path));
     }
 }
@@ -48,6 +74,18 @@ fn is_dedicated_session_transcript(path: String) -> bool {
     config::is_valid_session_id(sid)
 }
 
+// Is this process another Gauss that is still running? After a restart the number may belong to any program.
+pub fn other_gauss(pid: i64) -> bool {
+    if pid == current_pid() || !pid_alive(pid) { return false; }
+    let known = std::fs::read_to_string(format!("/proc/{}/comm",pid));
+    if known.is_ok() { return known.unwrap().contains("gauss"); }
+    let mut args: Vec<String> = Vec::new();
+    args.push("-o"); args.push("comm="); args.push("-p"); args.push(format!("{}",pid));
+    let r = std::process::run_timeout("/bin/ps",args,"/",2000);
+    if r.code != 0 { return pid_alive(pid); }
+    std::path::file_name(r.stdout.trim()).contains("gauss")
+}
+
 fn active_other_owner(meta_path: String, my_pid: i64) -> bool {
     if !std::fs::is_file(meta_path.clone()) { return false; }
     let raw = std::fs::read_to_string(meta_path);
@@ -57,9 +95,7 @@ fn active_other_owner(meta_path: String, my_pid: i64) -> bool {
     let existing: Json = parsed.unwrap();
     if j::text(&existing,"turnState") != "running" { return false; }
     let other_pid = j::int(&existing,"pid");
-    if other_pid <= 0 || other_pid == my_pid { return false; }
-    let rc = unsafe { kill(other_pid as i32, 0) };
-    rc == 0
+    other_pid != my_pid && other_gauss(other_pid)
 }
 
 pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: String) {
@@ -143,8 +179,7 @@ pub fn acquire_turn_lock(cfg: &Json) -> bool {
     if raw.is_ok() {
         let holder = raw.unwrap().trim().parse_i64().unwrap_or(0);
         if holder > 0 && holder != my_pid {
-            let alive = unsafe { kill(holder as i32, 0) };
-            if alive == 0 { return false; }
+            if other_gauss(holder) { return false; }
             let _ = std::fs::remove_dir_all(lpath.clone());
             if try_create_lock(lpath.clone(), my_pid) {
                 j::put(cfg, "turn_lock_path", lpath);
@@ -161,6 +196,74 @@ pub fn release_turn_lock(cfg: &Json) {
     let _ = std::fs::remove_dir_all(lpath);
     j::put(cfg, "turn_lock_path", "");
 }
+
+// One model call can hold hours of work (claude-code, agy), and the transcript is written between calls only. Until the next
+// save, each finished step goes to a log beside it, one line per step. A turn that a crash or a power cut ended is read back
+// from there. The first line names the transcript it continues, so a log that was already saved is never read twice.
+fn steps_path(session: String) -> String {
+    if session == "" { return ""; }
+    if is_dedicated_session_transcript(session.clone()) { return std::path::join(std::path::parent(session),"steps.jsonl"); }
+    format!("{}.steps.jsonl",session)
+}
+
+fn steps_head(root: &Json) -> Json {
+    let head = j::obj();
+    head.set("after",j::num(j::field(root,"messages").len() as i64));
+    head.set("turn",j::num(j::int(root,"turn")));
+    head
+}
+
+// The transcript was just saved, so what the log held is in it.
+pub fn begin_steps(cfg: &Json, root: &Json) {
+    end_steps(cfg);
+    if j::text(cfg,"session") != "" { cfg.set("steps_head",steps_head(root)); }
+}
+
+pub fn end_steps(cfg: &Json) {
+    let path = j::text(cfg,"steps_file");
+    if path != "" { let _ = std::fs::remove_file(path); }
+    j::put(cfg,"steps_file","");
+    cfg.remove("steps_head");
+}
+
+pub fn log_step(cfg: &Json, row: &Json) {
+    if !cfg.has("steps_head") { return; }
+    let mut path = j::text(cfg,"steps_file");
+    let mut line = format!("{}\n",j::dump(row));
+    if path == "" {
+        path = steps_path(j::text(cfg,"session"));
+        let _ = std::fs::remove_file(path.clone());
+        line = format!("{}\n{}",j::dump(&j::field(cfg,"steps_head")),line);
+        j::put(cfg,"steps_file",path.clone());
+    }
+    if std::fs::append_str(path.clone(),line).is_ok() { let _ = flush_file(path); }
+}
+
+// The steps of a turn that never came to its save. The last line may be cut off.
+pub fn left_steps(cfg: &Json, root: &Json) -> Json {
+    let rows = j::arr();
+    let session = j::text(cfg,"session");
+    let path = steps_path(session.clone());
+    if path == "" || !std::fs::is_file(path.clone()) { return rows; }
+    let holder = std::fs::read_to_string(std::path::join(lock_path_for(session),"pid"));
+    if holder.is_ok() && other_gauss(holder.unwrap().trim().parse_i64().unwrap_or(0)) { return rows; }
+    let raw = std::fs::read_to_string(path.clone());
+    if raw.is_err() { return rows; }
+    j::put(cfg,"steps_file",path);
+    let lines = raw.unwrap().split("\n");
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let row = std::json::parse(lines[i].clone());
+        if row.is_ok() {
+            let step: Json = row.unwrap();
+            if i == 0 && j::dump(&step) != j::dump(&steps_head(root)) { return rows; }
+            if i > 0 { rows.push(step); }
+        } else if i == 0 { return rows; }
+        i = i + 1;
+    }
+    rows
+}
+
 pub fn write_meta(cfg: &Json, root: &Json, turn_state: String) {
     write_meta_state(cfg,root,turn_state,"");
 }

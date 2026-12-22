@@ -3091,6 +3091,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         start_screen(cfg,true);
         store::save(j::text(cfg, "session"), root);
         store::write_meta(cfg, root, "idle");
+        ui_transcript::start_over(cfg, &j::arr());
         render_note(cfg, "Conversation cleared.", "muted");
         return 1;
     }
@@ -3100,6 +3101,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         if !j::truth(cfg, "no-persist") {
             j::put(cfg, "session", new_path.clone());
             config::export_session(new_path);
+            usap::use_session(cfg);
         }
         root.set("messages", j::arr());
         root.set("todos", j::arr());
@@ -3110,6 +3112,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         start_screen(cfg,true);
         store::save(j::text(cfg, "session"), root);
         store::write_meta(cfg, root, "idle");
+        ui_transcript::start_over(cfg, &j::arr());
         render_note(cfg, "Started a new session.", "muted");
         return 1;
     }
@@ -3139,9 +3142,12 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         let loaded = store::load(target.clone());
         j::put(cfg, "session", target.clone());
         config::export_session(target);
+        usap::use_session(cfg);
         root.set("messages", j::field(&loaded, "messages"));
         root.set("todos", j::field(&loaded, "todos"));
         root.set("turn", j::num(j::int(&loaded, "turn")));
+        let kept = agent::recover(cfg, root);
+        ui_transcript::start_over(cfg, &j::field(root, "messages"));
         let st = store::stats(&j::field(root, "messages"));
         start_screen(cfg,true);
         root.set("usage",j::field(&loaded,"usage"));
@@ -3150,6 +3156,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         cfg.set("ui", store::saved_usage(root));
         store::write_meta(cfg, root, "idle");
         render_note(cfg, format!("Resumed {} ({} messages, ~{} tok).", arg, j::int(&st, "messages"), fmt_tokens(j::int(&st, "tokens"))), "accent");
+        if kept >= 0 { render_note(cfg, agent::recovered_note(kept), "warning"); }
         return 1;
     }
 
