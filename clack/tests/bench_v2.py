@@ -159,10 +159,11 @@ def bench_turn(cmd, args, env, cwd, reps, server):
     return summarize(samples)
 
 
-def fmt_bytes(n):
+def fmt_bytes(n, k=1024):
+    """Memory counts 1,024 bytes to a KB; pass k=1000 for a file, as Finder shows it."""
     if n is None:
         return 'n/a'
-    for unit, size in (('GB', 1 << 30), ('MB', 1 << 20), ('KB', 1 << 10)):
+    for unit, size in (('GB', k ** 3), ('MB', k ** 2), ('KB', k)):
         if n >= size:
             return f'{n / size:.1f} {unit}'
     return f'{n} B'
@@ -286,7 +287,7 @@ def main():
 
     both = lambda key: (n.get(key), d.get(key) if have_node else None)
     with_runtime = (d.get('size_bytes') or 0) + (d.get('runtime_bytes') or 0) if have_node else None
-    rows = [('size, runtime included', fmt_bytes(n['size_bytes']), fmt_bytes(with_runtime), smaller(n['size_bytes'], with_runtime))]
+    rows = [('size, runtime included', fmt_bytes(n['size_bytes'], 1000), fmt_bytes(with_runtime, 1000), smaller(n['size_bytes'], with_runtime))]
     for key, label, reps in (('startup', 'startup', opts.reps_startup), ('turn', 'tool turn', opts.reps_turn)):
         rows.append((f'{label} ({word} of {reps})', fmt_ms(n[key], stat), fmt_ms(d.get(key), stat) if have_node else 'n/a', speed(key)))
     for key, label in (('rss_version_bytes', 'peak memory, startup'), ('rss_turn_bytes', 'peak memory, tool turn')):

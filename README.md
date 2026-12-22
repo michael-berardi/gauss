@@ -17,7 +17,7 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 - **Zero-LLM-cost deterministic compaction + `gauss ctx`**: Models can prune their own `transcript.json` directly or in one safe shell command (`gauss ctx stat|prune|compact`), and overflow compaction collapses old tool outputs deterministically without an API call.
 - **First-class Claude Code & Antigravity compatibility shims**: Run Gauss on your existing `claude` CLI subscription login (`--provider claude-code` / `gauss-claude`) or `agy` CLI login via ACP loopback MCP bridge (`--provider agy` / `gauss-agy`), plus direct Anthropic, OpenAI Responses, OpenAI-compatible Chat Completions, and Gemini APIs.
 - **Calm, readable TUI**: Markdown replies, collapsed command bursts with exit status and timing, a live status band with context/cache/cost, multi-line composer and slash-command completion, in a muted neutral palette.
-- **Native Clack binary & embeddable SDK**: From `v2.0.0`, `gauss` (`gauss-agy`, `gauss-claude`) compiles directly from [Clack](https://github.com/michael-berardi/clack) into one `1.4 MB` native executable with zero runtime dependencies (`6.0 MB` peak RSS; `359 proved / 0 unproved` contracts), covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`. The `gauss-harness` ESM SDK remains in `src/` as the programmatic compatibility layer powering [Carl](https://github.com/michael-berardi/carl).
+- **Native Clack binary & embeddable SDK**: From `v2.0.0`, `gauss` (`gauss-agy`, `gauss-claude`) compiles directly from [Clack](https://github.com/michael-berardi/clack) into one `1.5 MB` native executable with zero runtime dependencies (`6.0 MB` peak RSS; `359 proved / 0 unproved` contracts), covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`. The `gauss-harness` ESM SDK remains in `src/` as the programmatic compatibility layer powering [Carl](https://github.com/michael-berardi/carl).
 
 ## Benchmarks
 
@@ -132,7 +132,7 @@ It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `op
 
 | Metric (2.1.24) | Node.js SDK CLI | Native binary | Native advantage |
 |---|---:|---:|---:|
-| Size on disk | 998 KB JS + 39.8 MB Node | **1.4 MB** | **29× smaller with its runtime** |
+| Size on disk | 1.0 MB JS + 41.7 MB Node | **1.5 MB** | **29× smaller with its runtime** |
 | `--version` startup, fastest of 1,350 | 51.5 ms | **3.6 ms** | **14× faster** |
 | Tool turn, fastest of 360 | 108.1 ms | **14.2 ms** | **7.6× faster** |
 | Peak RSS (`--version`) | 38.8 MB | **6.0 MB** | **6.4× smaller** |
