@@ -31,17 +31,22 @@ class SSE(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
 
+        def hold(name, seconds):
+            # tmux_check releases each state once it has seen it, however slow the machine is.
+            if name in self.server.held: self.server.held[name].wait(30)
+            else: time.sleep(seconds)
+
         def send(**event):
             self.wfile.write(('data: ' + json.dumps(event) + '\n\n').encode())
             self.wfile.flush()
 
         if turn == 0:
-            time.sleep(2.5)
+            hold('thinking', 2.5)
         send(type='message_start', message={'usage': {'input_tokens': 16000,
              'cache_read_input_tokens': 144000, 'cache_creation_input_tokens': 2000}})
         if turn in (1, 2):
             if turn == 2:
-                time.sleep(3.5)
+                hold('listed', 3.5)
             args = ({'op': 'add', 'task': 'Read ' + 'many words ' * 10} if turn == 1
                     else {'op': 'done', 'id': 1})
             block = dict(type='tool_use', name='todo', id=f'tool{turn}', input=args)
@@ -49,7 +54,7 @@ class SSE(http.server.BaseHTTPRequestHandler):
             block = dict(type='text', text='# Result\n**Clean** `answer`' if turn == 0 else 'Plan complete')
         send(type='content_block_start', index=0, content_block=block)
         if turn == 0:
-            time.sleep(.4)
+            hold('responding', .4)
         send(type='message_delta', usage={'output_tokens': 1000})
         send(type='message_stop')
 
@@ -140,18 +145,14 @@ def pty_check(env, provider):
             proc.wait()
 
 
-def tmux_check(env, size, model):
+def tmux_check(env, size, model, server):
+    held = server.held = {name: threading.Event() for name in ('thinking','responding','listed')} if size==80 else {}
     sock = f'gauss-chrome-{os.getpid()}-{size}'
     def tm(*args):
         return sp.check_output(['tmux','-L',sock,'-f','/dev/null', *args],text=True)
 
-    def snap(expected, timeout=4):
-        end = time.monotonic()+timeout
-        while time.monotonic()<end:
-            screen = tm('capture-pane','-p','-S','-')
-            if expected in screen:
-                break
-            time.sleep(.04)
+    def look(expected):
+        screen = tm('capture-pane','-p','-S','-')
         assert expected in screen, (expected,screen)
         assert screen.count('◆ GAUSS') == screen.count('╰─ ') == screen.count('◫') == 1, screen
         assert ' · ◫' not in screen and ' ·  · ' not in screen, screen
@@ -160,6 +161,15 @@ def tmux_check(env, size, model):
         assert visible[y].startswith('╰─ ') and x == (8 if 'guide' in visible[y] else 3), (x,y,visible)
         assert all(len(row)<=w for row in screen.splitlines()), screen
         return screen
+
+    def snap(expected, timeout=4):
+        # The three reads are not one moment: while an answer is being drawn they can disagree, so a bad look is taken again.
+        end = time.monotonic()+timeout
+        while True:
+            try: return look(expected)
+            except (AssertionError, IndexError):
+                if time.monotonic()>=end: raise
+            time.sleep(.04)
 
     def resize(width, expected):
         tm('resize-window','-x',str(width),'-y','20')
@@ -177,25 +187,28 @@ def tmux_check(env, size, model):
         for width in (50,100,60,80):
             assert resize(width,'● ready').count('Message')==1
         tm('send-keys','first test','Enter')
-        snap('◆ thinking 1s')
+        snap('◆ thinking 1s',10)
         tm('send-keys','guide')
-        mid = snap('╰─ guide',.6)
+        mid = snap('╰─ guide',4)
         print('tmux working:',mid.rstrip(),sep='\n')
         resize(50,'╰─ guide')
         tm('send-keys','C-u')
-        snap('◆ responding')
-        done = snap('✓ complete')
+        held['thinking'].set()
+        snap('◆ responding',10)
+        held['responding'].set()
+        done = snap('✓ complete',10)
         for expected in ('15%/1.05M','163k tok','89% cache','$0.163','Clean answer'):
             assert expected in done, (expected,done)
         print('tmux complete:',done.rstrip(),sep='\n')
         tm('send-keys','second test','Enter')
-        snap('TODO 0/1 done')
+        snap('TODO 0/1 done',10)
         for width in (40,50,60,80,120):
             pane = resize(width,'TODO 0/1 done')
             for expected in ('first test','Clean answer','second test','TODO 0/1 done','[ ] Read'):
                 assert pane.count(expected)==1, pane
             assert '│' in pane and '╯' in pane
-        snap('Plan complete',6)
+        held['listed'].set()
+        snap('Plan complete',10)
         for width in (40,50,100,60,120):
             pane = resize(width,'✓ complete')
             assert '[ ] Read' not in pane and pane.count('TODO 1/1 done')==1, pane
@@ -203,6 +216,7 @@ def tmux_check(env, size, model):
                 assert pane.count(expected)==1, pane
         print('tmux replay:',pane.rstrip(),sep='\n')
     finally:
+        for event in held.values(): event.set()
         tm('kill-server')
 
 
@@ -242,7 +256,7 @@ def main():
         mock.write_text(MOCK)
         mock.chmod(0o700)
         server = http.server.ThreadingHTTPServer(('127.0.0.1',0),SSE)
-        server.turn = 0
+        server.turn, server.held = 0, {}
         threading.Thread(target=server.serve_forever,daemon=True).start()
         (home/'config.json').write_text(json.dumps({'rates':dict(i=1e-6, cr=1e-6,cacheWrite=1e-6,output=1e-6)}))
         env = dict(HOME=scratch,PATH=os.environ['PATH'],LANG='en_US.UTF-8',GAUSS_CONFIG_DIR=scratch,
@@ -257,8 +271,8 @@ def main():
                 pty_check(env,provider)
             escape_cancel_check(env)
             server.turn=0
-            tmux_check(env,50,'claude-sonnet-5-5')
-            tmux_check(env,80,'gemini-helium')
+            tmux_check(env,50,'claude-sonnet-5-5',server)
+            tmux_check(env,80,'gemini-helium',server)
             print('PASS live chrome')
         finally:
             server.shutdown()
