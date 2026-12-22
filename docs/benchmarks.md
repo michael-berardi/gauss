@@ -1,6 +1,18 @@
 # Benchmarks
 
-No run has been published for the native 2.x binary yet. The run below used 0.11.3, the Node.js version, which kept your own Claude Code settings out of each call. The native binary does not, so these costs do not apply to it.
+## Gauss 2.1.24 · ParetoBench, 2026-12-22
+
+Native binary, 20 tasks, hidden deterministic checkers, paired on task and repeat. Every harness solved every run. Costs are list prices applied to the tokens used. Full rows: [Sonnet 5.5](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-22-harness-sonnet-short), [Haiku 5.5](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-22-harness-haiku-short), [DeepSeek V4.1 Flash](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-22-harness-deepseek-short).
+
+| Model | Repeats | Compared with | Gauss per run | Other per run | Cost ratio (95%) | Cheaper in |
+|---|---:|---|---:|---:|---|---:|
+| Claude Sonnet 5.5 | 3 | Claude Code 2.1.354 | $0.0088 | $0.0213 | 0.41 (0.38 to 0.44) | 60/60 |
+| Claude Haiku 5.5 | 3 | Claude Code 2.1.354 | $0.0011 | $0.0027 | 0.42 (0.34 to 0.52) | 58/60 |
+| DeepSeek V4.1 Flash | 2 | DeepSeek Harness 0.2.2-rc.1 | $0.00050 | $0.00094 | 0.53 (0.41 to 0.67) | 37/40 |
+
+Both Claude Code and Gauss ran without the user's own settings, `CLAUDE.md`, hooks and plugins. In normal use with `--provider claude-code` those are loaded and can add tokens. The Mac was busy, so no times are quoted here.
+
+The run below used 0.11.3, the Node.js version. It charged cache writes at the five-minute price, so its costs cannot be compared with the table above.
 
 ## Gauss 0.11.3 · verified 20-task Sonnet 5.5 run (2026-12-14)
 

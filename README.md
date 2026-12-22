@@ -21,7 +21,17 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 
 ## Benchmarks
 
-The published token-cost comparison with Steak Pi was measured on 0.11.3, the Node.js version, and does not describe the native binary, so it is no longer quoted here. One difference matters for cost: with `--provider claude-code`, the native binary lets Claude Code load your own `CLAUDE.md`, memory, plugins and hooks, which can add their tokens to every run. The recorded 0.11.3 run is kept in [docs/benchmarks.md](docs/benchmarks.md). Size, startup and memory of the native binary are [below](#native-clack-binary).
+[ParetoBench](https://github.com/michael-berardi/paretobench), 2026-12-22: 20 small coding tasks, three repeats, hidden checkers, every harness without personal settings. Claude Sonnet 5.5 on a Claude Code login:
+
+| Harness | Correct | Cost per run | Cost vs Claude Code (95%) |
+|---|---|---:|---|
+| Claude Code 2.1.354 | 60/60 | $0.0213 | 1.00 |
+| **Gauss 2.1.24** | 60/60 | $0.0088 | 0.41 (0.38 to 0.44) |
+| Steak Pi 0.54.4 | 60/60 | $0.0146 | 0.68 (0.61 to 0.76) |
+
+Gauss was cheaper in 60/60 pairs. On Claude Haiku 5.5 it cost 0.42 times as much as Claude Code (0.34 to 0.52), and on DeepSeek V4.1 Flash 0.53 times as much as stock DeepSeek Harness (0.41 to 0.67). Cost is the list price applied to the tokens used, not a bill. The tasks are short and every harness solved all of them, so this says nothing about large projects.
+
+With `--provider claude-code`, Claude Code also loads your own `CLAUDE.md`, memory, plugins and hooks, which can add their tokens to every run; the benchmark kept them out for every harness. Rows and older runs: [docs/benchmarks.md](docs/benchmarks.md). Size and memory of the native binary are [below](#native-clack-binary).
 
 If Gauss cut your token bill or simplified your agent loop, a star is the simplest way to help other developers find it. Rough edges → [open an issue](https://github.com/michael-berardi/gauss/issues).
 
