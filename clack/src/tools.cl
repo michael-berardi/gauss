@@ -306,6 +306,12 @@ fn todo(root: &Json, args: &Json, result: &Json) {
     let mut op = j::text(args,"op");
     if op == "" { op = j::text(args,"action"); }
     if op == "" && (args.get("phases").is_array() || args.get("todos").is_array() || args.get("list").is_array()) { op = "replace"; }
+    if args.get("items").is_array() && !args.get("phases").is_array() && !args.get("todos").is_array() && !args.get("list").is_array() {
+        // Phases under the wrong name, and titles without an op: they start the list, or go on it when there is one.
+        let first = j::item(&j::field(args,"items"),0);
+        if op == "" { op = if first.get("items").is_array() || j::field(root,"todos").len() == 0 { "init" } else { "add" }; }
+        if (op == "replace" || op == "init") && first.get("items").is_array() { args.set("phases",j::field(args,"items")); }
+    }
     // A plain list of titles starts a list too.
     if (op == "replace" || op == "init") && args.get("items").is_array() && !args.get("phases").is_array() && !args.get("todos").is_array() && !args.get("list").is_array() {
         args.set("todos",j::field(args,"items"));
@@ -585,6 +591,32 @@ fn run_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
     stream::wait_worker(cfg,inbox,events,thread)
 }
 
+fn shell_quote(raw: String) -> String {
+    format!("'{}'",raw.replace("'","'\\''"))
+}
+
+// --tool-gate / GAUSS_TOOL_GATE: a program that judges every Bash command before it runs, called as
+// `<gate> tool-gate bash <command> <cwd>`. Only exit status 0 lets the command run; a gate that refuses, crashes, is missing or
+// never answers stops it, and what the gate printed is what the model reads. It may take as long as a person needs to decide,
+// so it has a limit of its own and none of its time counts against the command. "" means the command may run.
+fn gate_refusal(cfg: &Json, args: &Json) -> String {
+    let gate = j::env("GAUSS_TOOL_GATE");
+    if gate == "" { return ""; }
+    let mut cmd = j::text(args,"command");
+    if cmd == "" { cmd = j::text(args,"cmd"); }
+    let cwd = j::text(cfg,"cwd");
+    let job = j::obj();
+    j::put(&job,"cmd",format!("exec {} tool-gate bash {} {}",shell_quote(gate),shell_quote(cmd),shell_quote(cwd.clone())));
+    j::put(&job,"cwd",cwd);
+    job.set("timeout_ms",j::num(3900000));
+    let out = j::item(&j::parse_json(run_cancellable_job(cfg,&job,j::text(cfg,"bridge_cancel"))),0);
+    if j::truth(&out,"ok") && j::int(&out,"exit_code") == 0 { return ""; }
+    let mut why = j::text(&out,"stdout").trim();
+    if why == "" { why = j::text(&out,"stderr").trim(); }
+    if why == "" { why = "the tool gate gave no answer"; }
+    format!("Not run: {}",why)
+}
+
 fn tool_summary(name: String, args: &Json) -> String {
     if name == "bash" { return tui::summarize_shell_cmd(j::text(args,"command"),80); }
     if name == "todo" { return j::text(args,"op"); }
@@ -614,12 +646,15 @@ fn announce_end(cfg: &Json, root: &Json, call: &Json, args: &Json, result: &Json
 pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
     let start = std::time::unix_ms();
     let jobs = j::arr();
+    let mut refused: Vec<String> = Vec::new();
     let mut i: usize = 0;
     while i < calls.len() {
         let call = j::item(calls,i);
         let args = j::field(&call,"input");
         announce_start(cfg,&call,&args);
-        if j::text(&call,"name") == "bash" && command(&args) != "" {
+        let is_bash = j::text(&call,"name") == "bash" && command(&args) != "";
+        refused.push(if is_bash { gate_refusal(cfg,&args) } else { String::new() });
+        if is_bash && refused[i] == "" {
             let job = j::obj();
             j::put(&job,"cmd",command(&args));
             j::put(&job,"cwd",j::text(cfg,"cwd"));
@@ -657,7 +692,10 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         j::put(&result,"tool_use_id",j::text(&call,"id"));
         j::put(&result,"name",name.clone());
         result.set("is_error",j::flag(false));
-        if name == "bash" && command(&args) != "" {
+        if refused[i] != "" {
+            j::put(&result,"content",refused[i].clone());
+            result.set("is_error",j::flag(true));
+        } else if name == "bash" && command(&args) != "" {
             if n < results.len() {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
@@ -782,6 +820,42 @@ fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     assert!(tc.contains("process timeout exceeded"));
     assert!(tc.contains("[timeout 120s · killed;"));
     assert!(tc.contains("nohup CMD </dev/null"));
+}
+
+#[test]
+fn tool_gate_stops_refused_commands_and_keeps_results_in_order() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-gate-test-{}",std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    let gate = std::path::join(dir.clone(),"gate");
+    let script = "#!/bin/sh\n[ \"$1 $2\" = \"tool-gate bash\" ] || exit 9\ncase \"$3\" in *forbidden*) echo \"the gate said no\"; exit 3;; esac\nexit 0\n";
+    assert!(std::fs::write_atomic(gate.clone(),script).is_ok());
+    let mut chmod: Vec<String> = Vec::new();
+    chmod.push("755");
+    chmod.push(gate.clone());
+    let _ = std::process::run_timeout("/bin/chmod",chmod,"/",5000);
+    let cfg = j::obj();
+    j::put(&cfg,"cwd",dir.clone());
+    cfg.set("max-parallel",j::num(2));
+    let root = j::parse_json("{\"todos\":[]}");
+    let calls = j::parse_json("[{\"id\":\"a\",\"name\":\"bash\",\"input\":{\"command\":\"echo 'it is' one\"}},{\"id\":\"b\",\"name\":\"bash\",\"input\":{\"command\":\"touch forbidden\"}},{\"id\":\"c\",\"name\":\"bash\",\"input\":{\"cmd\":\"echo three\"}}]");
+    std::env::set_var("GAUSS_TOOL_GATE",gate);
+    let msgs = j::arr();
+    execute(&root,&calls,&msgs,&cfg,1);
+    // A gate that is not there refuses everything.
+    std::env::set_var("GAUSS_TOOL_GATE",std::path::join(dir.clone(),"missing"));
+    let none = j::arr();
+    execute(&root,&calls,&none,&cfg,2);
+    std::env::set_var("GAUSS_TOOL_GATE","");
+    assert_eq!(msgs.len(),3);
+    assert!(j::text(&j::item(&msgs,0),"content").contains("it is one"));
+    assert_eq!(j::text(&j::item(&msgs,1),"content"),"Not run: the gate said no");
+    assert!(j::truth(&j::item(&msgs,1),"is_error"));
+    assert!(j::text(&j::item(&msgs,2),"content").contains("three"));
+    assert!(!std::fs::exists(std::path::join(dir.clone(),"forbidden")));
+    assert_eq!(none.len(),3);
+    assert!(j::text(&j::item(&none,0),"content").starts_with("Not run: "));
+    assert!(j::truth(&j::item(&none,2),"is_error"));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

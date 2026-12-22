@@ -558,7 +558,8 @@ def check_agy_log(log, work):
     call = mcp['call'][1]['result']
     assert call['isError'] is False and 'agy-mcp-ran' in call['content'][0]['text'], call
     assert mcp['todo_add'][1]['result']['isError'] is False and mcp['todo_done'][1]['result']['isError'] is False
-    assert 'error' in mcp['undeclared'][1] and 'result' not in mcp['undeclared'][1], mcp['undeclared']
+    undeclared = mcp['undeclared'][1]['result']
+    assert undeclared['isError'] is True and 'gauss-tools tools are: bash, todo' in undeclared['content'][0]['text'], mcp['undeclared']
     assert mcp['unknown_method'][1]['error']['code'] == -32601, mcp['unknown_method']
     perms = log['permissions']
     for name in ('native', 'foreign_mcp'):

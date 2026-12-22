@@ -135,7 +135,7 @@ The `gauss-harness` Node.js ESM SDK remains in `src/` for programmatic hosts suc
 
 ## Security
 
-Gauss runs shell commands directly with your local user permissions and has **no built-in sandbox**. Run untrusted repositories inside a container or VM. Gauss does not load repository instruction files (`AGENTS.md`, `CLAUDE.md`) itself; the Node.js package loads them only for a directory you trust with `gauss trust`. With `--provider claude-code`, Claude Code loads its own. See [SECURITY.md](SECURITY.md).
+Gauss runs shell commands directly with your local user permissions and has **no built-in sandbox**. Run untrusted repositories inside a container or VM. `--tool-gate /path/to/program` lets a program of yours refuse a command before it runs; it reads the command's text, so it is a check, not a sandbox. Gauss does not load repository instruction files (`AGENTS.md`, `CLAUDE.md`) itself; the Node.js package loads them only for a directory you trust with `gauss trust`. With `--provider claude-code`, Claude Code loads its own. See [SECURITY.md](SECURITY.md).
 
 ## Updates
 

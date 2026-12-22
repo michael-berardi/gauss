@@ -569,7 +569,7 @@ test("agy: only calls to Gauss's own bridge are granted", () => {
   assert.ok(granted({ title: "MCP Tool mcp_gauss-tools_edit" }));
   assert.ok(granted({ name: "call_mcp_tool", args: { ServerName: "gauss-tools", ToolName: "bash" } }));
   // A guessed name on our own server: the bridge answers it with the list of tools. A refusal would end agy's whole turn.
-  assert.ok(granted({ name: "mcp_gauss-tools_undeclared" }));
+  assert.ok(granted({ name: "mcp__gauss-tools__undeclared" }));
   assert.ok(granted({ name: "call_mcp_tool", args: { ServerName: "gauss-tools", ToolName: "read_file" } }));
 
   for (const tc of [
@@ -583,6 +583,9 @@ test("agy: only calls to Gauss's own bridge are granted", () => {
     {}, undefined,
   ]) assert.equal(granted(tc), false, JSON.stringify(tc));
   assert.equal(isDeclaredBridgeCall({ name: "mcp_gauss-tools_bash" }, new Set()), false);
+  // Another server whose name only starts like ours.
+  assert.equal(granted({ name: "mcp_gauss-tools_other_exec" }), false);
+  assert.equal(granted({ name: "mcp_gauss-tools_bash" }), true);
 });
 
 test("agy: a session that starts mid-conversation is told what it missed", () => {

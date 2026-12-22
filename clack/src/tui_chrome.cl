@@ -973,7 +973,7 @@ fn todo_box_fit(tasks: &Json, width: i64, color: bool, expanded: bool, cap: i64)
 
     let n = tasks.len() as i64;
     let horiz = rep("─", w - 2);
-    let next = if expanded && (done == total || n > TODO_PREVIEW) { "collapse" } else if !expanded && (done == total || n > cap) { "expand" } else { "" };
+    let next = if expanded { "collapse" } else if !expanded && (done == total || n > cap) { "expand" } else { "" };
     let head = todo_box_header(done, total, blocked, next, inner, color);
     let show_body = (expanded || done != total) && cap > 0;
     let mut out = format!("{}\n{}", p_style(format!("╭{}╮", horiz), "dim", false, color), box_frame_row(head, inner, color));
@@ -1956,6 +1956,7 @@ fn append_panel_box(out: &Json, box_txt: String) {
 // rows above them, which come and go many times a minute: a box that does not fit shows fewer rows, and stays that size.
 // An expanded to-do list gets the rows before the workers do.
 fn fit_panels(runs: &Json, todos: &Json, cols: i64, color: bool, workers_open: bool, todo_open: bool, room: i64) -> Json {
+    if room <= 0 { return j::parse_json("{\"usap\":\"\",\"todo\":\"\"}"); }
     let mut workers: i64 = 10;
     let mut tasks: i64 = TODO_PREVIEW;
     if todo_open && todos.is_array() {

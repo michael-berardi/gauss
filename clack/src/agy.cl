@@ -699,6 +699,11 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                                 root.set("todos",todos.clone());
                                 cfg.set("live_todos",todos);
                             }
+                            if name == "todo" {
+                                let lists = if bridge.get("lists").is_array() { j::field(bridge,"lists") } else { j::arr() };
+                                lists.push(j::strval(if is_err { "" } else { content.clone() }));
+                                bridge.set("lists",lists);
+                            }
                             let err_line = if is_err { tui_chrome::step_failure(content.clone(),120) } else { String::new() };
                             tui_chrome::tool_end(cfg,id.clone(),name.clone(),summary,!is_err,elapsed_ms,err_line);
                             note_work(cfg,name.clone(),j::text(bridge,format!("did-{}",id)),content.clone());
@@ -780,13 +785,18 @@ pub fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) -> bool {
 
 // agy ends the whole turn when a call is refused, so every call to gauss-tools goes through: the bridge runs only its own
 // tools and answers any other name with the list of them. Other servers and agy's native tools stay refused.
+fn call_args(call: &Json) -> Json {
+    if call.get("args").is_object() { j::field(call,"args") } else { j::field(call,"rawInput") }
+}
+
 fn bridge_call(call: &Json) -> bool {
     let name = j::text(call,"name");
-    let mut args = j::field(call,"rawInput");
-    if call.has("args") { args = j::field(call,"args"); }
+    let args = call_args(call);
     let server = j::text(&args,"ServerName");
     if server != "" && server != "gauss-tools" { return false; }
-    if name.starts_with("mcp__gauss-tools__") || name.starts_with("mcp_gauss-tools_") { return true; }
+    if name.starts_with("mcp__gauss-tools__") { return true; }
+    // With single underscores the server could be another one whose name only starts like ours.
+    if name.starts_with("mcp_gauss-tools_") { return bridge_allowed(name.slice(16,name.len())); }
     let mcp_name = name == "call_mcp_tool" || name == "mcp_tool" || name == "mcp";
     if mcp_name && server == "gauss-tools" { return true; }
     let title = j::text(call,"title");
@@ -794,7 +804,7 @@ fn bridge_call(call: &Json) -> bool {
     false
 }
 
-fn permission(msg: &Json, state: &Json) -> Json {
+fn permission(cfg: &Json, root: &Json, msg: &Json, state: &Json) -> Json {
     let reply = rpc_reply(msg);
     if j::text(msg,"method") != "session/request_permission" {
         rpc_error(&reply,-32601,"ACP method not permitted");
@@ -804,8 +814,9 @@ fn permission(msg: &Json, state: &Json) -> Json {
     let call = j::field(&params,"toolCall");
     let allow = bridge_call(&call);
     if !allow {
+        // Like any call it ends the words before it, which are progress. Only what comes after it can be the answer.
+        agent::step_begins(cfg,root,state,call_name(&call));
         j::put(state,"refused",asked_for(&call));
-        state.set("refused_at",j::num(j::text(state,"answer").len() as i64));
     }
     let options = j::field(&params,"options");
     let choice = j::parse_json("{\"outcome\":\"cancelled\"}");
@@ -828,8 +839,7 @@ fn permission(msg: &Json, state: &Json) -> Json {
 
 // What a refused call wanted, for the message that explains it.
 fn asked_for(call: &Json) -> String {
-    let mut args = j::field(call,"rawInput");
-    if call.has("args") { args = j::field(call,"args"); }
+    let args = call_args(call);
     let server = j::text(&args,"ServerName");
     let mut name = j::text(&args,"ToolName");
     if name == "" { name = j::text(call,"name"); }
@@ -938,6 +948,42 @@ fn acp_usage(state: &Json, u: &Json, end: bool) {
     stream::reported_cost(state,u);
 }
 
+// agy counts each prompt of a session on its own; its transcript, when there is one, counts all of them.
+fn earlier(state: &Json, key: String) -> i64 { j::int(&j::field(state,"earlier"),key) }
+
+fn total_cost(state: &Json) -> f64 { j::decimal(state,"costUsd") + j::decimal(&j::field(state,"earlier"),"costUsd") }
+
+fn has_cost(state: &Json) -> bool { state.has("costUsd") || j::field(state,"earlier").has("costUsd") }
+
+// Before another prompt in the same session: what the last one used is kept, and the live values start again.
+fn next_round(state: &Json) {
+    let kept = j::obj();
+    let mut keys = "input cacheRead cacheWrite output".split(" ");
+    let mut i: usize = 0;
+    while i < keys.len() {
+        kept.set(keys[i].clone(),j::num(earlier(state,keys[i].clone()) + j::int(state,keys[i].clone())));
+        state.set(keys[i].clone(),j::num(0));
+        i = i + 1;
+    }
+    if has_cost(state) { kept.set("costUsd",j::parse_json(format!("{}",total_cost(state)))); }
+    state.remove("costUsd");
+    state.set("contextTokens",j::num(0));
+    state.set("lastOccupancy",j::num(0));
+    state.set("earlier",kept);
+}
+
+// The totals of the whole session, for the finished turn.
+fn settle_usage(state: &Json) {
+    let step = build_live_step(state);
+    let mut keys = "input cacheRead cacheWrite output costUsd".split(" ");
+    let mut i: usize = 0;
+    while i < keys.len() {
+        if step.has(keys[i].clone()) { state.set(keys[i].clone(),j::field(&step,keys[i].clone())); }
+        i = i + 1;
+    }
+    state.set("earlier",j::obj());
+}
+
 fn build_live_step(state: &Json) -> Json {
     let step = j::obj();
     let exact = j::field(state,"cursor");
@@ -948,17 +994,17 @@ fn build_live_step(state: &Json) -> Json {
         step.set("output",j::field(&exact,"output"));
         step.set("contextTokens",j::field(&exact,"contextTokens"));
     } else {
-        step.set("input",j::num(j::int(state,"input")));
-        step.set("cacheRead",j::num(j::int(state,"cacheRead")));
-        step.set("cacheWrite",j::num(j::int(state,"cacheWrite")));
-        step.set("output",j::num(j::int(state,"output")));
+        step.set("input",j::num(j::int(state,"input") + earlier(state,"input")));
+        step.set("cacheRead",j::num(j::int(state,"cacheRead") + earlier(state,"cacheRead")));
+        step.set("cacheWrite",j::num(j::int(state,"cacheWrite") + earlier(state,"cacheWrite")));
+        step.set("output",j::num(j::int(state,"output") + earlier(state,"output")));
         let mut ctx = j::int(state,"contextTokens");
         if ctx <= 0 { ctx = j::int(state,"input") + j::int(state,"cacheRead") + j::int(state,"cacheWrite"); }
         step.set("contextTokens",j::num(ctx));
     }
     let win = j::int(state,"contextWindow");
     if win > 0 { step.set("contextWindow",j::num(win)); }
-    if state.has("costUsd") { step.set("costUsd",j::field(state,"costUsd")); }
+    if has_cost(state) { step.set("costUsd",j::parse_json(format!("{}",total_cost(state)))); }
     step
 }
 
@@ -992,7 +1038,7 @@ fn final_usage(state: &Json, response: &Json) {
 
 fn call_name(call: &Json) -> String {
     let name = j::text(call,"name");
-    let args = if call.has("args") { j::field(call,"args") } else { j::field(call,"rawInput") };
+    let args = call_args(call);
     let title = j::text(call,"title");
     if j::text(&args,"ToolName") == "todo" || name.ends_with("_todo") || title == "todo" || title == "MCP Tool todo" { "todo" } else { name }
 }
@@ -1092,12 +1138,15 @@ fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, 
                         let result = msg.get("result");
                         return result;
                     } else if kind != "" && msg.has("id") {
-                        let reply = permission(&msg,state);
+                        let reply = permission(cfg,root,&msg,state);
                         if !std::process::pipe_write(h,format!("{}\n",j::dump(&reply))) { break; }
                     } else if kind == "session/update" {
                         let p = j::field(&msg,"params");
                         let update = j::field(&p,"update");
+                        let called = if j::text(&update,"sessionUpdate") == "tool_call" { call_name(&update) } else { "" };
+                        if called != "" { read_lists(bridge,state,false); }
                         acp_update(cfg,root,state,base_ui,&update);
+                        if called == "todo" { state.set("todo_calls",j::num(j::int(state,"todo_calls") + 1)); }
                     }
                 }
             }
@@ -1106,6 +1155,19 @@ fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, 
     }
     state.set("failed",j::flag(true));
     j::obj()
+}
+
+// The list as each of its updates left it, in the order of agy's own stream: the bridge has often run a later update than the
+// words being read. A step begins once the calls before it have answered, so their lists count, and no newer one does.
+fn read_lists(bridge: &Json, state: &Json, all: bool) {
+    let lists = j::field(bridge,"lists");
+    if !lists.is_array() { return; }
+    let mut n = j::int(state,"lists_read");
+    while n < (lists.len() as i64) && (all || n < j::int(state,"todo_calls")) {
+        agent::list_result(state,&j::item(&lists,n as usize));
+        n = n + 1;
+    }
+    state.set("lists_read",j::num(n));
 }
 
 fn format_prompt_blocks(msgs: &Json) -> Json {
@@ -1232,13 +1294,20 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
         j::put(&prompt,"sessionId",sid.clone());
         prompt.set("prompt",blocks);
         j::put(state,"refused","");
+        let before = j::text(state,"text").len();
         let response = acp(cfg,root,bridge,base_ui,h,if round == 0 { 3 } else { 1000 + round },"session/prompt",prompt,state);
         let _ = drain_bridge(cfg,root,bridge);
         final_usage(state,&response);
-        if j::text(state,"text") == "" { j::put(state,"text",j::text(&response,"text")); j::put(state,"answer",j::text(&response,"text")); }
+        if j::text(state,"text").len() == before && j::text(&response,"text") != "" {
+            let mut text = j::text(state,"text");
+            text.push_str(j::text(&response,"text"));
+            j::put(state,"text",text);
+            j::put(state,"answer",j::text(&response,"text"));
+        }
         if j::truth(state,"failed") { return false; }
+        // Only words of this round count: what an earlier one said on the way is not an answer.
         let refused = j::text(state,"refused");
-        if j::text(state,"text") != "" && (refused == "" || (j::text(state,"answer").len() as i64) > j::int(state,"refused_at")) { return true; }
+        if j::text(state,"text").len() > before && (refused == "" || j::text(state,"answer").trim() != "") { settle_usage(state); return true; }
         // The turn ended in the middle of the work: agy stops at a refused call, and a model sometimes ends without a word.
         // The session still knows everything, so it is asked to go on instead of losing the work.
         if round >= 2 {
@@ -1247,6 +1316,8 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
             return false;
         }
         round = round + 1;
+        next_round(state);
+        if j::text(state,"text") != "" { let mut text = j::text(state,"text"); text.push_str("\n\n"); j::put(state,"text",text); }
         blocks = j::single(j::block(if refused != "" { format!("The call to {} was refused: it is not available here. Use only the gauss-tools tools ({}); bash reads, searches and edits files. Go on with the task.",refused,TOOL_NAMES) } else { "You ended the turn without an answer. Finish the task and give the answer." }));
     }
     false
@@ -1281,10 +1352,12 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     let bridge = bridge_start(cfg,root,cancel_file);
     if !bridge.has("server") { std::process::pipe_close_stdin(h); usap::finish_pipe(cfg,h,true); std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"agy: cannot start loopback MCP listener"); }
     let state = j::parse_json("{\"order\":[]}");
+    state.set("list_open",j::num(tools::open_count(&j::field(root,"todos"))));
     let ok = acp_session(h,cfg,root,msgs,&bridge,&state,&base_ui);
     std::process::pipe_close_stdin(h);
     usap::finish_pipe(cfg,h,true);
     let _ = bridge_end(&bridge,root,cfg);
+    read_lists(&bridge,&state,true);
     if !ok { scan_transcript(&state); }
     tui_chrome::clear_active_tools(cfg);
     let mut detail = j::text(&state,"error_msg");
@@ -1300,7 +1373,8 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
         // A stopped or failed turn still used its tokens.
         if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
         stream::account(cfg,&build_live_step(&state),total);
-        if tui_chrome::steer_cancelled(cfg) { return j::arr(); }
+        // Nobody is left to read an error of a turn that was stopped, or whose parent is gone.
+        if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
         return stream::provider_error(cfg,format!("agy ACP failed: {}",if detail != "" { detail } else { "agy stopped and gave no reason" }));
     }
     // Restore base_ui right before stream::finish so final authoritative totals are added exactly once.

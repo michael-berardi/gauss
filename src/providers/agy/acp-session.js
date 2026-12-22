@@ -185,7 +185,9 @@ export function isDeclaredBridgeCall(toolCall, declaredTools) {
   const server = typeof args?.ServerName === "string" ? args.ServerName : "";
 
   const byName = wire.exec(name);
-  if (byName) return true; // agy ends the whole turn when a call is refused; the bridge answers unknown names itself
+  // agy ends the whole turn when a call is refused; the bridge answers unknown names itself. With single underscores the
+  // server could be another one whose name only starts like ours, so there the tool has to be a declared one.
+  if (byName) return name.startsWith(`mcp__${MCP_SERVER_NAME}__`) || declaredTools.has(byName[1]);
   if (/^mcp_/i.test(name)) return false; // another MCP server's tool
   if (server && server !== MCP_SERVER_NAME) return false;
   const isMcpCall = name ? /^(?:call_mcp_tool|mcp_tool|mcp)$/i.test(name) : /^MCP Tool\b/.test(title);
@@ -474,6 +476,7 @@ export class AgyAcpSession {
     this.mcpFailed = false;
     this.mcpFailureReason = "";
     this._lastDeliveredTexts = [];
+    this._turnTexts = [];
     this.contextWindow = 0;
     this.lastOccupancy = 0;
     this._transcriptCursor = { offset: 0, seenSteps: new Set() };
@@ -819,12 +822,12 @@ export class AgyAcpSession {
     return this.parked.get(toolUseId)?.deadlineAt || 0;
   }
 
-  _wasDeliveredToolText(detail) {
-    if (!this._lastDeliveredTexts.length) return false;
+  _wasDeliveredToolText(detail, texts = this._lastDeliveredTexts) {
+    if (!texts.length) return false;
     const match = MCP_FAILURE_RE.exec(String(detail || ""));
     if (!match) return false;
     const phrase = match[0].toLowerCase();
-    return this._lastDeliveredTexts.some((t) => t.toLowerCase().includes(phrase));
+    return texts.some((t) => t.toLowerCase().includes(phrase));
   }
 
   _onMcpTransportFailure(reason) {
@@ -947,6 +950,7 @@ export class AgyAcpSession {
     });
     if (delivered > 0) {
       this._lastDeliveredTexts = deliveredTexts;
+      this._turnTexts.push(...deliveredTexts);
       this._touchRequests();
     }
     return delivered;
@@ -992,6 +996,9 @@ export class AgyAcpSession {
     for (const img of normalizeImages(images)) {
       promptBlocks.push({ type: "image", data: img.data, mimeType: img.mimeType });
     }
+
+    // The model may quote what it was just given; that is no sign of a broken bridge.
+    this._turnTexts = promptBlocks.map((block) => block.text).filter((t) => typeof t === "string");
 
     const runPrompt = async () => {
       const delays = [250, 500, 1000, 1500];
@@ -1217,7 +1224,7 @@ export class AgyAcpSession {
         this._applyTranscriptUsage(usage, false);
         return { content, stopReason: "tool_use", usage };
       } else if (ev.kind === "prompt_done" || ev.kind === "end") {
-        if (!this.mcpFailed && MCP_DOWN_ANSWER_RE.test(text.trim()) && !this._wasDeliveredToolText(text)) {
+        if (!this.mcpFailed && MCP_DOWN_ANSWER_RE.test(text.trim()) && !this._wasDeliveredToolText(text, this._turnTexts)) {
           this.mcpFailed = true;
           this.mcpFailureReason = text.trim();
           this.poisoned = true;

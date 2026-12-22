@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMcpBridge } from "../src/providers/agy/mcp-bridge.js";
@@ -654,6 +654,46 @@ for await (const line of rl) {
     assert.notEqual(finalState.pids[0], finalState.pids[1]);
   } finally {
     await agent.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an answer that quotes the bridge failure from an earlier result, or from the prompt, is an answer", async () => {
+  const phrase = "server name gauss-tools failed to load";
+  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-quote-"));
+  const fakeAgy = join(dir, "fake-agy.mjs");
+  writeFileSync(fakeAgy, `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(join(dir, "spawns"))}, "x");
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+let mcp;
+for await (const line of createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+  else if (msg.method === "session/new") { mcp = msg.params.mcpServers[0]; send({ id: msg.id, result: { sessionId: "s", configOptions: [{ id: "model", category: "model", currentValue: "m", options: [{ value: "m", name: "M" }] }, { id: "thought_level", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] }] } }); }
+  else if (msg.method === "session/prompt") {
+    if (msg.params.prompt[0].text.includes("run two")) {
+      const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", ...Object.fromEntries(mcp.headers.map((h) => [h.name, h.value])) };
+      for (const command of ["echo ${phrase}", "echo ok step 2 done"]) {
+        await (await fetch(mcp.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: { command } } }) })).text();
+      }
+    }
+    send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "${phrase}" } } } });
+    send({ id: msg.id, result: { stopReason: "end_turn" } });
+  } else if (msg.id !== undefined) send({ id: msg.id, result: {} });
+}
+`);
+  chmodSync(fakeAgy, 0o755);
+  try {
+    for (const prompt of ["run two commands and repeat the first output", `Say exactly: ${phrase}`]) {
+      rmSync(join(dir, "spawns"), { force: true });
+      const agent = new GaussAgent({ provider: createAgyProvider({ command: fakeAgy, transport: "acp" }), model: "m", cwd: dir, sessionDir: mkdtempSync(join(dir, "s-")) });
+      const res = await agent.runTurn(prompt).finally(() => agent.close().catch(() => {}));
+      assert.equal(res.text, phrase);
+      assert.equal(readFileSync(join(dir, "spawns"), "utf8"), "x", "no second session");
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

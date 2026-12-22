@@ -4,12 +4,18 @@ All notable changes to Gauss are documented in this file.
 
 ## [2.1.21] - 2026-12-21
 
+### Added
+- **`--tool-gate <program>` asks a program before every `bash` command (`clack/src/main.cl`, `clack/src/tools.cl`)**: Gauss runs `<program> tool-gate bash <command> <folder>` and starts the command only if it exits 0. Anything else, including a missing program, stops the command, and what the program printed is what the model reads. It holds for every provider and for workers. The program may take up to 65 minutes, so it can ask a person. The Node.js package does not have the option.
+
 ### Fixed
 - **A picture or a long text sent during a `claude-code` turn arrives (`clack/src/claude_code.cl`)**: Gauss 2.1.20 gave Claude Code its input through a named pipe. Claude Code stops hearing one when a message is larger than the pipe's buffer, so a pasted log or a screenshot stayed on the screen and was never read, and so did every message after it. The input is a plain pipe now. A 1.8 MB screenshot sent in the middle of a turn is answered at the next step.
-- **An `agy` turn no longer ends when the model guesses a tool name (`clack/src/agy.cl`, `src/providers/agy/`)**: models try names such as `read_file`, `view_image` or `list_tools`. Gauss refused the permission, and `agy` ends the whole turn at a refusal, so the work was lost. Such a call now gets the list of real tools as its answer. After a refused native tool, or a turn that ends without a word, the session is asked to go on, at most twice.
+- **An `agy` turn no longer ends when the model guesses a tool name (`clack/src/agy.cl`, `src/providers/agy/`)**: models try names such as `read_file`, `view_image` or `list_tools`. Gauss refused the permission, and `agy` ends the whole turn at a refusal, so the work was lost. Such a call now gets the list of real tools as its answer. After a refused native tool, or a turn that ends without a word, the session is asked to go on, at most twice; the tokens and cost of every round are counted.
+- **A tool request that names another server is refused in every form (`clack/src/agy.cl`)**: a request with an empty `args` field hid the server's name.
+- **A pane of three rows or fewer no longer hangs (`clack/src/tui_chrome.cl`)**: Gauss looked for a box size that fits and never found one.
+- **An `agy` worker whose parent is gone ends quietly, and progress said before a later list update is no longer taken for the answer (`clack/src/agy.cl`)**.
 - **`agy ACP failed` names the cause (`clack/src/agy.cl`)**: it asked you to check three settings whatever had happened. It now says what did: `agy` ended early and what it printed, it stayed silent, it opened no session, the model gave no answer and the stop reason, or which refused tool ended the turn.
 - **The Node.js package recovers when a tool request dies before Gauss sees it (`src/providers/agy/acp-session.js`)**: the sentence `server name gauss-tools failed to load` was returned as the answer.
-- **`todo` accepts `init` with a plain `items` list (`clack/src/tools.cl`)**: it was refused as an ambiguous task.
+- **`todo` accepts a plain `items` list, with or without an `op`, and phases given as `items` (`clack/src/tools.cl`)**: a plain list was refused as an ambiguous task.
 - **`stream transport failed` carries the network error (`clack/src/stream.cl`)**.
 
 ### Changed

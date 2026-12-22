@@ -17,6 +17,7 @@ import struct
 import subprocess
 import tempfile
 import termios
+import threading
 import time
 import unittest
 import uuid
@@ -472,6 +473,74 @@ if n == 1: done()
 else: chunk("here it is"); done()
 ''')
         self.assertEqual((proc.returncode, json.loads(proc.stdout or "{}").get("text")), (0, "here it is"), proc.stderr)
+
+    def test_agy_only_the_last_round_answers(self) -> None:
+        refuse = 'if n == 1: chunk("Let me read the file."); ask(name="run_command", title="Run ls", rawInput={}); done("cancelled")\n'
+        for body, want in (('else: chunk("Real answer 42"); done()', "Real answer 42"),
+                           ('else: send(id=msg["id"], result={"stopReason": "end_turn", "text": "Real answer 42"})', "Real answer 42")):
+            proc = self.agy_mock(refuse + body)
+            self.assertEqual((proc.returncode, json.loads(proc.stdout or "{}").get("text")), (0, want), proc.stderr)
+        proc = self.agy_mock(refuse + "else: done()")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("the model ended the turn without an answer", proc.stderr)
+
+    def test_agy_counts_every_round(self) -> None:
+        proc = self.agy_mock('''
+use = {"inputTokens": 1000, "outputTokens": 200, "costUsd": 0.05} if n == 1 else {"inputTokens": 1500, "outputTokens": 300, "costUsd": 0.07}
+send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": "usage_update", "used": 170 if n == 1 else 1800}})
+if n == 1: ask(name="run_command", title="Run ls", rawInput={})
+else: chunk("ok")
+send(id=msg["id"], result={"stopReason": "end_turn", "usage": use})
+''')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        usage = json.loads(proc.stdout)["usage"]
+        self.assertEqual((usage["input"], usage["output"], round(usage["costUsd"], 4), usage["contextTokens"]), (2500, 500, 0.12, 1800), usage)
+
+    def test_agy_calls_to_other_servers_are_refused(self) -> None:
+        for call in ('name="call_mcp_tool", title="MCP Tool bash", args=None, rawInput={"ServerName": "other-server", "ToolName": "bash"}',
+                     'name="mcp_gauss-tools_other_exec", rawInput={}', 'name="mcp_gauss-tools_", rawInput={}'):
+            proc = self.agy_mock(f"v = ask({call}); chunk(v); done()")
+            self.assertEqual(json.loads(proc.stdout)["text"], "no", call)
+        proc = self.agy_mock('v = ask(name="mcp_gauss-tools_bash", rawInput={}); chunk(v); done()')
+        self.assertEqual(json.loads(proc.stdout)["text"], "yes")
+
+    def test_agy_progress_before_a_later_list_update_is_not_the_answer(self) -> None:
+        proc = self.agy_mock('''
+def call(name, args): send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": "tool_call", "name": "mcp__gauss-tools__" + name}}); post(name, args)
+call("todo", {"op": "add", "task": "a"}); chunk("Premature progress note."); call("todo", {"op": "list"}); call("bash", {"command": "true"})
+post("todo", {"op": "done", "task": "a"}); time.sleep(0.3)
+send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": "tool_call", "name": "mcp__gauss-tools__todo"}}); chunk("Final answer 42."); done()
+''')
+        self.assertEqual(json.loads(proc.stdout)["text"], "Final answer 42.", proc.stderr)
+
+    def test_agy_a_dead_parent_ends_the_turn_quietly(self) -> None:
+        parent = subprocess.Popen(["sleep", "1"])
+        self.extra = {"GAUSS_WORKER": "1", "GAUSS_PARENT_PID": str(parent.pid)}
+        threading.Thread(target=parent.wait, daemon=True).start()
+        proc = self.agy_mock("time.sleep(8); done()")
+        self.assertNotIn("agy ACP failed", proc.stderr)
+
+    def test_a_list_of_titles_needs_no_op(self) -> None:
+        self.client('''
+out = [json.loads(tool("todo", args, ident=i)[0]["result"]["content"][0]["text"]) for i, args in enumerate((
+    {"items": ["a", "b"]}, {"items": ["c"]}, {"op": "init", "items": [{"title": "Phase 1", "items": ["x", "y"]}, {"title": "Phase 2", "items": ["z"]}]}), 1)]
+if not OUT.exists(): OUT.write_text(json.dumps([[(t.get("phase", ""), t["task"]) for t in tasks] for tasks in out]))
+text("ok")
+''')
+        self.run_once()
+        self.assertEqual(self.result(), [[["", "a"], ["", "b"]], [["", "a"], ["", "b"], ["", "c"]], [["Phase 1", "x"], ["Phase 1", "y"], ["Phase 2", "z"]]])
+
+    def test_a_pane_of_three_rows_does_not_hang(self) -> None:
+        for rows in (2, 3, 4):
+            master, proc = self.tui(rows=rows)
+            try:
+                self.pump(master, 1.0)
+                os.write(master, b"/exit\r")
+                self.pump(master, 6.0, until=lambda: proc.poll() is not None)
+                self.assertIsNotNone(proc.poll(), f"{rows} rows")
+            finally:
+                if proc.poll() is None: proc.kill()
+                proc.wait(); os.close(master)
 
     def test_agy_failures_name_their_cause(self) -> None:
         cases = {

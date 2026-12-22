@@ -64,6 +64,7 @@ fn usage() {
     println!("  --max-workers <n>           Concurrent subagents (default 8, cap 32)");
     println!("  --context-window <n>        Override context window size in tokens");
     println!("  --json                      Emit one JSON result per prompt instead of streaming text");
+    println!("  --tool-gate <program>       Ask this program before every Bash command; only exit 0 lets it run");
     println!("  --config-dir <dirs>         Claude config directory (comma-separated for failover)");
     println!("  --rpc                       Newline-delimited JSON-RPC on stdin and stdout");
     println!("  doctor [--json]             Inspect runtime and provider readiness");
@@ -122,6 +123,10 @@ fn option(cfg: &Json, flag: String, value: String) {
         let integer = value.parse_i64();
         if integer.is_err() { agent::fail(format!("{} requires an integer", flag)); }
         cfg.set(flag.slice(2, flag.len()), j::num(integer.unwrap()));
+    } else if flag == "--tool-gate" {
+        // Workers and nested runs read the variable, so none of them starts without the gate.
+        if !value.starts_with("/") || !std::fs::is_file(value.clone()) { agent::fail("--tool-gate requires the absolute path of a program"); }
+        std::env::set_var("GAUSS_TOOL_GATE", value);
     } else if flag == "--provider" || flag == "--api-key" || flag == "--api-key-env" || flag == "--session" || flag == "--config-dir" {
         j::put(cfg, flag.slice(2, flag.len()), value);
     } else {
