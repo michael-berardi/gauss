@@ -100,6 +100,8 @@ fn option(cfg: &Json, flag: String, value: String) {
     if flag == "--prompt" || flag == "-p" || flag == "--print" {
         j::put(cfg, "prompt", value);
     } else if flag == "-m" || flag == "--model" {
+        let named = config::split_provider_model(value.clone());
+        if named[0] != "" { j::put(cfg, "model-provider", named[0].clone()); }
         j::put(cfg, "model-flag", value);
     } else if flag == "--thinking" || flag == "--effort" {
         j::put(cfg, "effort", value);
@@ -248,7 +250,9 @@ fn main() {
     // Only now is it known whether the command line names a provider; one from the environment or config.json is a default.
     if cfg.has("model-flag") {
         let route = config::named_route(if j::truth(&cfg, "provider-flag") { j::text(&cfg, "provider") } else { String::new() }, j::text(&cfg, "model-flag"));
-        if route[0] != "" { j::put(&cfg, "provider", route[0].clone()); }
+        // A wrapper can give -m <provider>/<model>, and its user another -m <model> behind it.
+        let named = if route[0] == "" { j::text(&cfg, "model-provider") } else { route[0].clone() };
+        if named != "" { j::put(&cfg, "provider", named); }
         j::put(&cfg, "model", route[1].clone());
     }
     j::put(&cfg, "ultracompress", compress::discover());
@@ -265,6 +269,7 @@ fn main() {
     let sess_path = j::text(&cfg, "session");
     if sess_path != "" && !std::fs::exists(sess_path.clone()) {
         store::save(sess_path, &root);
+        store::note_saved(&cfg);
     }
     store::write_meta(&cfg, &root, "idle");
     usap::init(&cfg, args[0].clone());

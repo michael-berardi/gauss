@@ -75,21 +75,19 @@ pub fn log_call(cfg: &Json, root: &Json, id: String, name: String, did: String, 
 pub fn recover(cfg: &Json, root: &Json) -> i64 {
     // When another Gauss holds the lock, the next turn looks again.
     if !store::has_steps(cfg) || !store::acquire_turn_lock(cfg) { return -1; }
-    let calls = catch_up(cfg,root);
+    let calls = if store::behind(cfg) { catch_up(cfg,root) } else { -1 };
     store::release_turn_lock(cfg);
     calls
 }
 
 // What the file holds counts, not what was read when Gauss started: another Gauss may have gone on with the conversation, or
-// brought its cut-off turn back. The caller holds the turn lock.
+// brought its cut-off turn back. The caller holds the turn lock and knows that this Gauss is behind.
 fn catch_up(cfg: &Json, root: &Json) -> i64 {
-    let path = j::text(cfg,"session");
-    if !store::behind(cfg) { return -1; }
-    let now = store::load(path);
+    let now = store::load(j::text(cfg,"session"));
     let mut keys = "messages todos turn usage sessionUsage".split(" ");
     let mut k: usize = 0;
     while k < keys.len() {
-        if now.has(keys[k].clone()) { root.set(keys[k].clone(),j::field(&now,keys[k].clone())); }
+        if now.has(keys[k].clone()) { root.set(keys[k].clone(),j::field(&now,keys[k].clone())); } else { root.remove(keys[k].clone()); }
         k = k + 1;
     }
     if !store::has_steps(cfg) { return -1; }
@@ -146,6 +144,7 @@ fn recover_steps(cfg: &Json, root: &Json) -> i64 {
     keep_partial(cfg,&fitted,said,"cut off, because Gauss or the computer stopped,");
     root.set("messages",fitted);
     store::save(j::text(cfg,"session"),root);
+    store::note_saved(cfg);
     calls
 }
 
@@ -449,8 +448,9 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     }
     let path = j::text(cfg,"session");
     j::put(cfg,"last_error","");
-    let was = if store::behind(cfg) { j::dump(root) } else { String::new() };
-    let kept = catch_up(cfg,root);
+    let behind = store::behind(cfg);
+    let was = if behind { j::dump(root) } else { String::new() };
+    let kept = if behind { catch_up(cfg,root) } else { -1 };
     let mut msgs = j::field(root,"messages");
     if was != "" && was != j::dump(root) {
         cfg.set("ui",store::saved_usage(root));

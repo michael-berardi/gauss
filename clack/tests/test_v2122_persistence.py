@@ -185,8 +185,7 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
         self.client(WORK)
         self.crash()
         self.client(ANSWER)
-        both = [subprocess.Popen([v20.BIN, "--provider", "claude-code", "--model", "m", "--cwd", str(self.work), "--resume", "s1", "--json", "-p", "go on"],
-                                 env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        both = [self.start_turn() for _ in range(2)]
         ends = [(p.communicate(timeout=40), p.returncode) for p in both]
         self.assertIn(0, [code for _, code in ends], ends)
         for (_, err), code in ends:
@@ -198,15 +197,67 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
     def test_a_dead_lock_is_taken_by_one_only(self) -> None:
         self.take_dead_locks({})
 
-    def test_a_dead_lock_is_taken_by_one_only_without_file_locks(self) -> None:
-        # Some network drives have no flock.
-        source, lib = self.tmp / "no-flock.c", self.tmp / "no-flock.so"
+    def without_file_locks(self, anywhere: bool) -> dict:
+        """Some network drives have no flock. It still works in /tmp, unless it is to fail anywhere."""
+        source, lib = self.tmp / "no-flock.c", self.tmp / f"no-flock-{anywhere}.so"
         mac = sys.platform == "darwin"
-        source.write_text("#include <errno.h>\n#include <sys/file.h>\n" + ('''static int none(int fd, int op) { errno = ENOTSUP; return -1; }
-__attribute__((used, section("__DATA,__interpose"))) static struct { const void *now, *was; } swap = { none, flock };
-''' if mac else "int flock(int fd, int op) { errno = ENOTSUP; return -1; }\n"))
-        subprocess.run(["cc", "-shared", "-fPIC", "-o", str(lib), str(source)], check=True)
-        self.take_dead_locks({"DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": str(lib)})
+        source.write_text('''#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+static int served(int fd) {
+    struct stat a, b;
+    return !ANYWHERE && !fstat(fd, &a) && !stat("/tmp", &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
+}
+#ifdef __APPLE__
+static int some(int fd, int op) { if (served(fd)) return flock(fd, op); errno = ENOTSUP; return -1; }
+__attribute__((used, section("__DATA,__interpose"))) static struct { const void *now, *was; } swap = { some, flock };
+#else
+int flock(int fd, int op) { if (served(fd)) return ((int (*)(int, int))dlsym(RTLD_NEXT, "flock"))(fd, op); errno = ENOTSUP; return -1; }
+#endif
+''')
+        subprocess.run(["cc", "-shared", "-fPIC", f"-DANYWHERE={int(anywhere)}", "-o", str(lib), str(source)], check=True)
+        return {"DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": str(lib)}
+
+    def test_a_dead_lock_is_taken_by_one_only_without_file_locks(self) -> None:
+        self.take_dead_locks(self.without_file_locks(False))
+
+    def test_a_dead_lock_is_taken_by_one_only_without_file_locks_anywhere(self) -> None:
+        self.take_dead_locks(self.without_file_locks(True))
+
+    def test_one_after_the_other_at_an_empty_dead_lock(self) -> None:
+        # Each looks at an empty lock for a second. They took it from each other then, until the first gave up.
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        for more in ({}, self.without_file_locks(False)):
+            self.extra = more
+            for wait in (0.06, 0.3, 0.7):
+                (self.dir / ".turn.lock").mkdir()
+                start, both = time.time(), []
+                for _ in range(2):
+                    both.append(self.start_turn())
+                    time.sleep(wait)
+                ends = [(p.communicate(timeout=60)[1], p.returncode) for p in both]
+                self.assertIn(0, [code for _, code in ends], (wait, more, ends))
+                self.assertLess(time.time() - start, 20, (wait, more, ends))
+
+    def test_a_drive_without_file_locks_uses_the_guard_of_tmp(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        self.extra = self.without_file_locks(False)
+        guard = os.open("/tmp", os.O_RDONLY)
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        proc = self.start_turn()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            proc.wait(4)
+        self.assertFalse((self.dir / ".turn.lock").exists())
+        os.close(guard)
+        self.assertEqual((proc.communicate(timeout=40), proc.returncode)[1], 0)
+
+    def start_turn(self) -> subprocess.Popen:
+        return subprocess.Popen([v20.BIN, "--provider", "claude-code", "--model", "m", "--cwd", str(self.work), "--resume", "s1", "--json", "-p", "go on"],
+                                env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def test_a_lock_of_an_older_gauss_that_came_first_is_kept(self) -> None:
         # Gauss before 2.1.22 does not ask for the guard: it can put its lock there while this one still looks at the dead one.
@@ -221,8 +272,7 @@ __attribute__((used, section("__DATA,__interpose"))) static struct { const void 
             lock.mkdir()
             (lock / "pid").write_text(str(os.getpid()))
             (lock / "at").write_text(str(int(time.time() * 1000)))
-            proc = subprocess.Popen([v20.BIN, "--provider", "claude-code", "--model", "m", "--cwd", str(self.work), "--resume", "s1", "--json", "-p", "go on"],
-                                    env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = self.start_turn()
             guard, held = os.open(self.dir, os.O_RDONLY), False
             while not held and proc.poll() is None:
                 try:
@@ -242,14 +292,8 @@ __attribute__((used, section("__DATA,__interpose"))) static struct { const void 
                 self.assertEqual((proc.communicate(timeout=40), proc.returncode)[1], 0)
                 shutil.rmtree(lock, ignore_errors=True)
                 continue
-            for name, value in (("pid", holder.pid), ("at", int(time.time() * 1000))):
-                end = time.time() + 1
-                while time.time() < end:
-                    try:
-                        (lock / name).write_text(str(value))
-                        break
-                    except FileNotFoundError:  # moved aside for a moment
-                        pass
+            # It writes its number once and does not look whether that worked.
+            (lock / "pid").write_text(str(holder.pid))
             _, err = proc.communicate(timeout=40)
             self.assertIn("already running", err)
             self.assertEqual((lock / "pid").read_text(), str(holder.pid))
@@ -276,8 +320,7 @@ text("ok")
                 (lock / "pid").write_text(pid)
             if at:
                 (lock / "at").write_text(str(at))
-            four = [subprocess.Popen([v20.BIN, "--provider", "claude-code", "--model", "m", "--cwd", str(self.work), "--resume", "s1", "--json", "-p", "go on"],
-                                     env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
+            four = [self.start_turn() for _ in range(4)]
             ends = [(p.communicate(timeout=60)[1], p.returncode) for p in four]
             self.assertIn(0, [code for _, code in ends], ends)
             for err, code in ends:
@@ -311,6 +354,34 @@ text("ok")
         self.pump(master, 5, lambda: "hello" in self.ui.read_text())
         shown = [r["message"].get("content") for r in self.rows()[1:] if r["message"]["role"] == "user"]
         self.assertEqual(shown, ["fix it", "go on", "hello"])
+
+    def test_a_conversation_at_its_own_path_leaves_another_ones_file(self) -> None:
+        self.client(ANSWER)
+        ui = self.extra
+        for taken in (False, True):
+            path = self.tmp / f"own-{taken}.json"
+            self.extra = ui
+            master, proc = self.tui(flags=("--session", str(path)))
+            self.addCleanup(proc.kill)
+            self.type(master, "first")
+            self.pump(master, 20, lambda: path.exists() and "Done now." in path.read_text())
+            if taken:
+                other = self.launch("--no-persist")
+                self.assertEqual(other.returncode, 0, other.stderr)
+                shown = self.ui.read_text()
+            # Another Gauss goes on with the conversation, outside this terminal.
+            self.extra = {}
+            self.go_on("--session", str(path))
+            self.type(master, "second")
+            self.pump(master, 20, lambda: path.read_text().count("Done now.") >= 3)
+            self.pump(master, 1)
+            if taken:
+                self.assertEqual(self.ui.read_text(), shown, "the other conversation stays")
+            else:
+                said = [r["message"].get("content") for r in self.rows()[1:] if r["message"]["role"] == "user"]
+                self.assertEqual(said, ["first", "go on", "second"])
+            proc.kill()
+            proc.wait()
 
     def test_a_log_that_does_not_fit_is_gone_before_another_conversation_starts(self) -> None:
         self.client(ANSWER)

@@ -184,7 +184,10 @@ for (const [name, cli, skip] of CLIS) {
     assert.equal(one.code, 0, one.err);
     const two = await run(cli, ["--provider", "openai-chat", "-m", "openai/model-x", "--base-url", mock.url, "-p", "hi"], box.env, box.dir);
     assert.equal(two.code, 0, two.err);
-    assert.deepEqual(mock.models(), [ALLOWED, "openai/model-x"]);
+    // A wrapper names provider and model, and its user another model behind it.
+    const three = await run(cli, ["-m", "openai-chat/model-w", "-m", "model-x", "--base-url", mock.url, "-p", "hi"], box.env, box.dir);
+    assert.equal(three.code, 0, three.err);
+    assert.deepEqual(mock.models(), [ALLOWED, "openai/model-x", "model-x"]);
   });
 
   test(`${name}: a wrong shape refuses by name, and an absent key changes nothing`, { skip }, async (t) => {

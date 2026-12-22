@@ -15,7 +15,7 @@ All notable changes to Gauss are documented in this file.
 - **A second Gauss on the same conversation leaves the first one's workers alone (`clack/src/usap.cl`)**: they were cancelled when the second one ended.
 - **Two Gausses never work on one conversation at once (`clack/src/store.cl`)**: when several found the lock of a Gauss that was gone, more than one could take it.
 - **A turn starts from what is saved, not from what was read when Gauss opened (`clack/src/agent.cl`)**: when another Gauss had gone on with the conversation, its turns were overwritten.
-- **A gateway gets the whole name of a model (`clack/src/config.cl`)**: `--provider openai-chat --model anthropic/<model>` lost the part before the slash. Without `--provider`, `-m <provider>/<model>` now wins over the provider in `config.json`, as in the Node.js package.
+- **A gateway gets the whole name of a model (`clack/src/config.cl`)**: `--provider openai-chat --model anthropic/<model>` lost the part before the slash. Without `--provider`, `-m <provider>/<model>` now wins over the provider in `config.json` and `GAUSS_PROVIDER`, as in the Node.js package.
 - **A direct API turn survives a broken tool call (`clack/src/stream.cl`)**: arguments that are not JSON ended the turn. The model now gets an error for that call and goes on.
 - **A reply cut at the output limit goes on (`clack/src/agent.cl`)**: up to three times, and the parts come back as one answer. Anthropic replies may be 16384 tokens long instead of 4096.
 - **Two messages of one speaker in a row go out as one turn (`clack/src/request.cl`)** for Anthropic and Gemini, because some gateways refuse them apart.

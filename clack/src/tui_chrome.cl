@@ -3090,6 +3090,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         cfg.set("live_todos", j::arr());
         start_screen(cfg,true);
         store::save(j::text(cfg, "session"), root);
+        store::note_saved(cfg);
         store::write_meta(cfg, root, "idle");
         ui_transcript::start_over(cfg, &j::arr());
         render_note(cfg, "Conversation cleared.", "muted");
@@ -3111,6 +3112,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         cfg.set("live_todos", j::arr());
         start_screen(cfg,true);
         store::save(j::text(cfg, "session"), root);
+        store::note_saved(cfg);
         store::write_meta(cfg, root, "idle");
         ui_transcript::start_over(cfg, &j::arr());
         render_note(cfg, "Started a new session.", "muted");
@@ -3139,8 +3141,9 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
             render_note(cfg, format!("Session not found: {}", arg), "warning");
             return 1;
         }
-        let loaded = store::load(target.clone());
         j::put(cfg, "session", target.clone());
+        store::note_saved(cfg);
+        let loaded = store::load(target.clone());
         config::export_session(target);
         usap::use_session(cfg);
         root.set("messages", j::field(&loaded, "messages"));
