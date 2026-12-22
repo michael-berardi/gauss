@@ -16,6 +16,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -574,19 +575,24 @@ text("ok")
         return str(path)
 
     def model(self, *commands: str) -> str:
-        """An Anthropic server whose model runs these commands, one a turn, then says it is done. Returns its address."""
+        """An Anthropic server whose model runs these commands, one a turn, then says it is done. A list is one turn with several
+        calls, each a command or a pair of a tool and its input. Returns its address."""
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args) -> None: pass
             def do_POST(handler) -> None:
                 body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
                 turn = sum(m["role"] == "assistant" for m in body["messages"])
                 self.requests.append(body)
-                block, delta = ({"type": "tool_use", "id": f"t{turn}", "name": "bash", "input": {}}, {"type": "input_json_delta", "partial_json": json.dumps({"command": commands[turn]})}) \
-                    if turn < len(commands) else ({"type": "text", "text": ""}, {"type": "text_delta", "text": "done"})
+                blocks = [({"type": "text", "text": ""}, {"type": "text_delta", "text": "done"})]
+                if turn < len(commands):
+                    calls = commands[turn] if isinstance(commands[turn], list) else [commands[turn]]
+                    calls = [("bash", {"command": call}) if isinstance(call, str) else call for call in calls]
+                    blocks = [({"type": "tool_use", "id": f"t{turn}-{i}", "name": name, "input": {}}, {"type": "input_json_delta", "partial_json": json.dumps(args)}) for i, (name, args) in enumerate(calls)]
                 handler.send_response(200); handler.send_header("content-type", "text/event-stream"); handler.end_headers()
                 for event in ({"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}},
-                              {"type": "content_block_start", "index": 0, "content_block": block}, {"type": "content_block_delta", "index": 0, "delta": delta},
-                              {"type": "content_block_stop", "index": 0}, {"type": "message_delta", "delta": {"stop_reason": "tool_use" if turn < len(commands) else "end_turn"}, "usage": {"output_tokens": 1}},
+                              *(event for i, (block, delta) in enumerate(blocks) for event in (
+                                  {"type": "content_block_start", "index": i, "content_block": block}, {"type": "content_block_delta", "index": i, "delta": delta}, {"type": "content_block_stop", "index": i})),
+                              {"type": "message_delta", "delta": {"stop_reason": "tool_use" if turn < len(commands) else "end_turn"}, "usage": {"output_tokens": 1}},
                               {"type": "message_stop"}):
                     handler.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
         self.requests = []
@@ -623,11 +629,26 @@ text("ok")
         said = self.direct("echo hi", gate=self.gate("yes X | tr -d '\\n' | head -c 5000000; exit 1\n"))[0]
         self.assertTrue(said.startswith("Not run: XXXX"), said[:80])
         self.assertLess(len(said), 5000)
+        for text in ("'A' + chr(10) * 200000 + 'B'", "(chr(27) + '[31m') * 50000 + 'no'", "'A' + chr(0x200b) * 100000 + 'B'"):
+            said = self.direct("echo hi", gate=self.gate(f'{sys.executable} -I -c "print({text})"; exit 1\n'))[0]
+            self.assertTrue(said.startswith("Not run: "), said[:80])
+            self.assertLess(len(said.encode()), 5000, text)
+
+    def test_a_command_that_ends_its_own_group_keeps_its_status(self) -> None:
+        self.client('OUT.write_text(json.dumps(tool("bash", {"command": "echo pre; kill -TERM 0"})[0]["result"]["content"][0]["text"])); text("ok")')
+        self.run_once()
+        self.assertRegex(self.result(), r"^pre\s+\[exit 143\]")
+
+    def test_agy_a_refused_list_of_another_server_is_not_ours(self) -> None:
+        for call in ('name="todo", rawInput={}', 'name="call_mcp_tool", rawInput={"ServerName": "other", "ToolName": "todo"}'):
+            proc = self.agy_mock(f'if n == 1: chunk("Let me check."); ask({call}); done("cancelled")\nelse: chunk("Real answer 42"); done()')
+            self.assertEqual(json.loads(proc.stdout)["text"], "Real answer 42", call)
 
     def test_escape_stops_a_waiting_gate(self) -> None:
+        # The gate lets the first command pass and waits for the second; nothing of the turn may run after Escape.
         pid = self.tmp / "pid"
-        url = self.model("echo hi > ran")
-        master, proc = self.tui(flags=("--api-key", "k", "--base-url", url, "--tool-gate", self.gate(f"echo $$ > {pid}; exec sleep 30\n")))
+        url = self.model(["echo hi > first", "echo hi > ran", ("todo", {"op": "add", "task": "leaked"})])
+        master, proc = self.tui(flags=("--api-key", "k", "--base-url", url, "--tool-gate", self.gate(f'case "$3" in *first*) exit 0;; esac; echo $$ > {pid}; exec sleep 30\n')))
         try:
             self.pump(master, 0.6)
             os.write(master, b"go\r")
@@ -636,7 +657,9 @@ text("ok")
             self.pump(master, 6, lambda: self.meta()["turnState"] != "running")
             self.assertEqual(self.meta()["turnState"], "aborted")
             with self.assertRaises(ProcessLookupError): os.kill(int(pid.read_text()), 0)
-            self.assertFalse((self.work / "ran").exists())
+            self.pump(master, 0.5)
+            self.assertEqual([p.name for p in self.work.iterdir() if p.name in ("first", "ran")], [])
+            self.assertEqual(self.meta().get("todos", []), [])
         finally:
             proc.kill(); proc.wait(); os.close(master)
 

@@ -548,8 +548,16 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
         }
     }
     let code = usap::finish_pipe(cfg,h,killed);
+    // A command that signals its own process group takes the shell with it: it did run, and the status says how it ended.
+    if code > 128 { unstarted = String::new(); }
     let mut stdout = String::new();
-    if std::fs::is_file(out_path.clone()) {
+    let first = j::int(job,"first_bytes");
+    if first > 0 && std::fs::file_size(out_path.clone()) > first {
+        let mut args: Vec<String> = Vec::new();
+        args.push("-c"); args.push(format!("{}",first)); args.push(out_path.clone());
+        let head = std::process::run_timeout("/usr/bin/head",args,"/",5000);
+        stdout = sanitize_utf8_lossy(head.stdout);
+    } else if std::fs::is_file(out_path.clone()) {
         let raw_read = std::fs::read_to_string(out_path);
         if raw_read.is_ok() { stdout = sanitize_utf8_lossy(raw_read.unwrap()); }
     }
@@ -641,12 +649,18 @@ fn gate_refusal(cfg: &Json, args: &Json) -> String {
     j::put(&job,"cwd",cwd);
     job.set("timeout_ms",j::num(3900000));
     job.set("keys",j::flag(true));
+    job.set("first_bytes",j::num(16000));
     let out = j::item(&j::parse_json(run_cancellable_job(cfg,&job,j::text(cfg,"bridge_cancel"))),0);
     if j::truth(&out,"ok") && j::int(&out,"exit_code") == 0 { return ""; }
     let mut why = j::text(&out,"stdout").trim();
     if why == "" { why = j::text(&out,"stderr").trim(); }
     if why == "" { why = "the tool gate gave no answer"; }
-    format!("Not run: {}",tui::truncate(why,4000))
+    format!("Not run: {}",store::preview(why,4000))
+}
+
+// Escape in the terminal ends the turn, so nothing the model asked for starts after it.
+fn stopped(cfg: &Json) -> bool {
+    j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode") && tui_chrome::steer_cancelled(cfg)
 }
 
 fn tool_summary(name: String, args: &Json) -> String {
@@ -685,7 +699,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         let args = j::field(&call,"input");
         announce_start(cfg,&call,&args);
         let is_bash = j::text(&call,"name") == "bash" && command(&args) != "";
-        refused.push(if is_bash { gate_refusal(cfg,&args) } else { String::new() });
+        refused.push(if is_bash && !stopped(cfg) { gate_refusal(cfg,&args) } else { String::new() });
         if is_bash && refused[i] == "" {
             let job = j::obj();
             j::put(&job,"cmd",command(&args));
@@ -700,7 +714,8 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         }
         i = i + 1;
     }
-    let count = jobs.len() as i64;
+    let halted = stopped(cfg);
+    let count = if halted { 0 } else { jobs.len() as i64 };
     let mut results = j::arr();
     if count >= 1 {
         let limit = core::parallel(j::int(cfg,"max-parallel"),count);
@@ -726,6 +741,9 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         result.set("is_error",j::flag(false));
         if refused[i] != "" {
             j::put(&result,"content",refused[i].clone());
+            result.set("is_error",j::flag(true));
+        } else if halted || (name != "bash" && stopped(cfg)) {
+            j::put(&result,"content","Not run: the user stopped the turn");
             result.set("is_error",j::flag(true));
         } else if name == "bash" && command(&args) != "" {
             if n < results.len() {

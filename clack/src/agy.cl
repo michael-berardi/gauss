@@ -816,7 +816,8 @@ fn permission(cfg: &Json, root: &Json, bridge: &Json, msg: &Json, state: &Json) 
     if !allow {
         // Like any call it ends the words before it, which are progress. Only what comes after it can be the answer.
         read_lists(bridge,state,false);
-        agent::step_begins(cfg,root,state,call_name(&call));
+        // Not under its name: a refused `todo` of another server is no list of ours.
+        agent::step_begins(cfg,root,state,"");
         j::put(state,"refused",asked_for(&call));
     }
     let options = j::field(&params,"options");

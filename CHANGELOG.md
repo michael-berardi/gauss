@@ -17,6 +17,7 @@ All notable changes to Gauss are documented in this file.
 - **The Node.js package recovers when a tool request dies before Gauss sees it (`src/providers/agy/acp-session.js`)**: the sentence `server name gauss-tools failed to load` was returned as the answer.
 - **`todo` accepts a plain `items` list, with or without an `op`, and phases given as `items` (`clack/src/tools.cl`)**: a plain list was refused as an ambiguous task. Each item may carry its own `status` and `phase`.
 - **A command that cannot start ends at once (`clack/src/tools.cl`)**: with `claude-code`, `agy` and workers, a command longer than the system allows, or one whose folder is gone, kept the turn waiting until the time limit. The model now reads why it did not start.
+- **Escape stops everything the model asked for in that step (`clack/src/tools.cl`)**: with several calls at once, the to-do list was still changed and workers were still started after the commands had been stopped.
 - **`stream transport failed` carries the network error (`clack/src/stream.cl`)**.
 
 ### Changed
