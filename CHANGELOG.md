@@ -11,6 +11,10 @@ All notable changes to Gauss are documented in this file.
 ### Fixed
 - **Runs and locks of a Gauss that is gone are over (`clack/src/usap.cl`, `clack/src/store.cl`)**: after a restart, workers of the lost process stayed `running` for good and kept their files claimed. A process number that another Gauss got after the restart, or a lock file that a power cut emptied, no longer keeps a conversation closed.
 - **A second Gauss on the same conversation leaves the first one's workers alone (`clack/src/usap.cl`)**: they were cancelled when the second one ended.
+- **Two Gausses never work on one conversation at once (`clack/src/store.cl`)**: when several found the lock of a Gauss that was gone, more than one could take it.
+- **A turn starts from what is saved, not from what was read when Gauss opened (`clack/src/agent.cl`)**: when another Gauss had gone on with the conversation, its turns were overwritten.
+- **A direct API turn survives a broken tool call (`clack/src/stream.cl`)**: arguments that are not JSON ended the turn. The model now gets an error for that call and goes on.
+- **A reply cut at the output limit goes on (`clack/src/agent.cl`)**: up to three times, and the parts come back as one answer. Anthropic replies may be 16384 tokens long instead of 4096.
 - **Two messages of one speaker in a row go out as one turn (`clack/src/request.cl`)** for Anthropic and Gemini, because some gateways refuse them apart.
 - **`transcript.json` is replaced whole or not at all (`clack/src/store.cl`)**: it is written beside the old file, flushed to the disk and then renamed.
 - **`todo` takes a list for any operation (`clack/src/tools.cl`)**: `update` with `todos`, or `done` with `list`, was refused.
@@ -18,7 +22,8 @@ All notable changes to Gauss are documented in this file.
 - **Words before a refused tool list are no longer taken for the answer (`clack/src/agy.cl`)**.
 
 ### Changed
-- **Direct API models finish the same work for about 70% less (`clack/src/request.cl`)**: the instructions ask for relative paths, few round trips and a short answer in a one-shot run, and no longer ask for one programming language. On eight ParetoBench tasks with DeepSeek V4.1 Flash, 64 runs, all correct: $0.00070 per run against $0.0022 to $0.0025 for 2.1.21. In a terminal the answer still says what you need to know.
+- **Direct API models finish the same work for about 70% less (`clack/src/request.cl`)**: the instructions ask for relative paths, few round trips and a short answer in a one-shot run, and no longer ask for one programming language. On twelve ParetoBench tasks that were not used to write them, with DeepSeek V4.1 Flash, three runs each and all correct: $0.00032 per run against $0.00100 for 2.1.21, run side by side. In a terminal the answer still says what you need to know.
+- **Anthropic reads the conversation so far from its cache (`clack/src/request.cl`)**, not only the instructions and tools.
 - **A long session costs less per step (`clack/src/ui_transcript.cl`)**: each step rewrote the whole terminal transcript. It is one append now. With a 2 MB transcript a step writes 101 KB instead of 4.4 MB, uses a third of the CPU time, and peak memory is 14 MB instead of 78 MB.
 
 ## [2.1.21] - 2026-12-21
