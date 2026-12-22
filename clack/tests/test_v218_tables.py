@@ -9,6 +9,7 @@
 import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, tempfile, termios, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
 
 BIN = os.environ.get("GAUSS_BIN") or str(Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
 

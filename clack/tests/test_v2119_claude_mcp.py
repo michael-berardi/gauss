@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BIN = ROOT / "clack" / ".clack-out" / "gauss"

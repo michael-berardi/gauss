@@ -12,6 +12,8 @@ import time
 from unittest.mock import patch
 
 os.environ['GAUSS_MAX_RETRIES'] = '0'
+os.environ['GAUSS_CONFIG_DIR'] = '/nonexistent/gauss'  # not the settings of whoever runs the tests
+os.environ['GAUSS_NO_UPDATE_CHECK'] = '1'
 BIN = Path(sys.argv[1] if len(sys.argv) > 1 else 'clack/build/gauss').resolve()
 
 

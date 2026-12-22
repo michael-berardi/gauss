@@ -15,6 +15,7 @@ import tempfile
 import termios
 import threading
 import time
+os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
 
 BIN = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'clack/.clack-out/gauss').resolve())
 
@@ -259,7 +260,7 @@ def main():
         server.turn, server.held = 0, {}
         threading.Thread(target=server.serve_forever,daemon=True).start()
         (home/'config.json').write_text(json.dumps({'rates':dict(i=1e-6, cr=1e-6,cacheWrite=1e-6,output=1e-6)}))
-        env = dict(HOME=scratch,PATH=os.environ['PATH'],LANG='en_US.UTF-8',GAUSS_CONFIG_DIR=scratch,
+        env = dict(GAUSS_NO_UPDATE_CHECK='1',HOME=scratch,PATH=os.environ['PATH'],LANG='en_US.UTF-8',GAUSS_CONFIG_DIR=scratch,
                    GAUSS_AGY_BIN=str(mock),GAUSS_CLAUDE_BIN=str(mock),GAUSS_EFFORT='high',
                    TERM='xterm-256color',COLORTERM='truecolor',GAUSS_BASE_URL=f'http://127.0.0.1:{server.server_port}')
         try:

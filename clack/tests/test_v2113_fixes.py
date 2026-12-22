@@ -19,6 +19,7 @@ import sys
 import tempfile
 import termios
 import time
+os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
 
 BIN = str(Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / ".clack-out/gauss").resolve())
 ANSI_RE = re.compile(r"\x1b\[[?;<=0-9]*[A-Za-z~]")

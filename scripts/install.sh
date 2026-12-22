@@ -4,6 +4,7 @@ set -eu
 REPO="michael-berardi/gauss"
 INSTALL_ROOT="${GAUSS_INSTALL_DIR:-$HOME/.local/share/gauss/app}"
 BIN_DIR="${GAUSS_BIN_DIR:-$HOME/.local/bin}"
+case "$BIN_DIR" in /*) ;; *) BIN_DIR="$PWD/$BIN_DIR" ;; esac
 
 need() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -146,7 +147,7 @@ NODE
 fi
 
 TMPDIR_WORK=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_WORK"' EXIT
+trap 'rm -rf "$TMPDIR_WORK"; rm -f "$BIN_DIR/.gauss.new.$$" "$BIN_DIR/.gauss.old.$$"' EXIT
 
 TAG="${GAUSS_VERSION:-}"
 if [ -z "$TAG" ]; then
@@ -207,9 +208,34 @@ if [ -n "$EXPECTED_NATIVE" ]; then
     echo "gauss install: native archive missing gauss binary" >&2
     exit 1
   fi
+  chmod 755 "$SRC_BIN"
+  GOT=$("$SRC_BIN" --version 2>/dev/null) || GOT=""
+  if [ "$GOT" != "gauss $VER" ]; then
+    echo "gauss install: the downloaded program does not start here as gauss $VER, so nothing was changed" >&2
+    exit 1
+  fi
   TMP_BIN="$BIN_DIR/.gauss.new.$$"
   cp "$SRC_BIN" "$TMP_BIN"
   chmod 755 "$TMP_BIN"
+  # One earlier version stays, for `gauss update --rollback`. The copy is looked at, not the program itself: a `gauss update` at
+  # the same time then changes nothing in what is kept.
+  OLD_COPY="$BIN_DIR/.gauss.old.$$"
+  HAD=""
+  TRIES=0
+  while [ -f "$BIN_DIR/gauss" ]; do
+    rm -f "$OLD_COPY"
+    cp -pP "$BIN_DIR/gauss" "$OLD_COPY"
+    HAD=$("$OLD_COPY" --version 2>/dev/null) || HAD=""
+    if cmp -s "$BIN_DIR/gauss" "$OLD_COPY"; then break; fi
+    TRIES=$((TRIES + 1))
+    if [ "$TRIES" -ge 9 ]; then
+      echo "gauss install: $BIN_DIR/gauss keeps changing" >&2
+      exit 1
+    fi
+  done
+  if [ -n "$HAD" ] && [ "$HAD" != "gauss $VER" ]; then
+    mv -f "$OLD_COPY" "$BIN_DIR/gauss.previous"
+  fi
   mv -f "$TMP_BIN" "$BIN_DIR/gauss"
   ln -sfn "$BIN_DIR/gauss" "$BIN_DIR/gauss-claude"
   ln -sfn "$BIN_DIR/gauss" "$BIN_DIR/gauss-agy"

@@ -8,6 +8,9 @@ extern "C" {
     #[axiom] fn fsync(fd: i32) -> i32;
     #[axiom] fn flock(fd: i32, op: i32) -> i32;
     #[axiom] fn mkdir(path: i64, mode: i32) -> i32;
+    #[axiom] fn creat(path: i64, mode: i32) -> i32;
+    #[axiom] fn access(path: i64, mode: i32) -> i32;
+    #[axiom] fn isatty(fd: i32) -> i32;
     #[axiom] fn writev(fd: i32, from: &String, parts: i32) -> i64;
 }
 // A String starts with the address of its text and its length, as writev(2) takes them.
@@ -44,15 +47,45 @@ pub fn flush_file(path: String) -> bool {
     done
 }
 
-// Replaces a file as a whole. The new text is on disk before it takes the name: a power cut leaves the old file or the new one,
-// never an empty one.
-pub fn replace_file(path: String, body: String) -> bool {
-    let fresh = format!("{}.{}.new",path,current_pid());
-    let _ = std::fs::remove_file(fresh.clone());
+fn fresh_name(path: String) -> String { format!("{}.{}.new",path,current_pid()) }
+
+// Writes the new text beside the file and gives it the name when it is on disk.
+fn fill(path: String, body: String) -> bool {
+    let fresh = fresh_name(path.clone());
     if std::fs::append_str(fresh.clone(),body).is_ok() && flush_file(fresh.clone()) && std::fs::rename(fresh.clone(),path).is_ok() { return true; }
     let _ = std::fs::remove_file(fresh);
     false
 }
+
+// Replaces a file as a whole. The new text is on disk before it takes the name: a power cut leaves the old file or the new one,
+// never an empty one.
+pub fn replace_file(path: String, body: String) -> bool {
+    let _ = std::fs::remove_file(fresh_name(path.clone()));
+    fill(path,body)
+}
+
+// Makes a folder that only its owner may look into, and the ones above it that are missing.
+fn private_folder(dir: String) -> bool {
+    if dir == "" || std::fs::is_dir(dir.clone()) { return true; }
+    let above = std::path::parent(dir.clone());
+    if above != dir && !private_folder(above) { return false; }
+    let made = unsafe { mkdir(address(&dir),448) } == 0;
+    made || std::fs::is_dir(dir)
+}
+
+// The same as `replace_file` for a file that only its owner may read. One that is a link stays a link.
+pub fn replace_private(path: String, body: String) -> bool {
+    let place = if std::fs::exists(path.clone()) { std::fs::canonicalize(path) } else { path };
+    if !private_folder(std::path::parent(place.clone())) { return false; }
+    let fresh = fresh_name(place.clone());
+    let _ = std::fs::remove_file(fresh.clone());
+    let fd = unsafe { creat(address(&fresh),384) } as i64;
+    if fd < 0 { return false; }
+    std::net::close(fd);
+    fill(place,body)
+}
+
+pub fn can_run(path: String) -> bool { std::fs::is_file(path.clone()) && unsafe { access(address(&path),1) } == 0 }
 
 pub fn current_pid() -> i64 {
     let p = unsafe { getpid() };
@@ -274,6 +307,9 @@ fn lock_guard(dir: String) -> i64 {
     }
     -1
 }
+
+/// A person sees what is printed and can answer it.
+pub fn at_a_terminal() -> bool { unsafe { isatty(0) == 1 && isatty(1) == 1 && isatty(2) == 1 } }
 
 fn unguard(fd: i64) {
     if fd < 0 { return; }

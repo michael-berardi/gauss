@@ -47,7 +47,7 @@ fn usage() {
     println!("gauss {} — native coding agent (runs model-provided Bash commands)", j::version());
     println!("Usage: gauss --provider <anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy> --model <id> [options]");
     println!("       gauss ctx stat|prune|compact [path]");
-    println!("       gauss sessions | config | doctor [--json] | update [--check]");
+    println!("       gauss sessions | config | doctor [--json] | update [--check|--skip|--rollback|--auto on|off|status]");
     println!("  -p, --prompt <text>         Run once (alias: --print; reads stdin if omitted)");
     println!("  -m, --model <id>            Model id (or <provider>/<model> shorthand)");
     println!("  --provider <name>           Provider: anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy");
@@ -69,7 +69,9 @@ fn usage() {
     println!("  --config-dir <dirs>         Claude config directory (comma-separated for failover)");
     println!("  --rpc                       Newline-delimited JSON-RPC on stdin and stdout");
     println!("  doctor [--json]             Inspect runtime and provider readiness");
-    println!("  update [--check]            Check for or install the latest native release");
+    println!("  update                      Install the latest release (--check: only look, --skip: do not mention it again)");
+    println!("  update --rollback           Go back to the version before the last update");
+    println!("  update --auto on|off|status Install new releases by itself, off unless you turn it on");
     println!("  sessions                    List saved sessions");
     println!("  -v, --version, -h, --help");
 }
@@ -220,6 +222,13 @@ fn main() {
         if flag == "update" { cfg.set("update", j::flag(true)); continue; }
         if flag == "sessions" { config::print_sessions(); return; }
         if flag == "config" { println!("{}", config::config_path()); return; }
+        if flag == "--rollback" || flag == "--skip" || flag == "--background" { cfg.set(format!("update-{}", flag.slice(2, flag.len())), j::flag(true)); continue; }
+        if flag == "--auto" {
+            let given = i < args.len() && !args[i].starts_with("-");
+            j::put(&cfg, "update-auto", if given { args[i].clone() } else { String::from("status") });
+            if given { i = i + 1; }
+            continue;
+        }
         if flag == "--check" { cfg.set("check", j::flag(true)); continue; }
         if flag == "--rpc" { cfg.set("json", j::flag(true)); cfg.set("rpc", j::flag(true)); continue; }
         if flag == "-c" || flag == "--continue" { cfg.set("continue", j::flag(true)); continue; }
@@ -256,7 +265,10 @@ fn main() {
         j::put(&cfg, "model", route[1].clone());
     }
     j::put(&cfg, "ultracompress", compress::discover());
-    if j::truth(&cfg, "update") { update::run(&cfg, j::truth(&cfg, "check")); return; }
+    if j::truth(&cfg, "update") { update::run(&cfg); return; }
+    if j::truth(&cfg, "check") || j::truth(&cfg, "update-rollback") || j::truth(&cfg, "update-skip") || j::truth(&cfg, "update-background") || cfg.has("update-auto") {
+        agent::fail("--check, --rollback, --skip and --auto belong to `gauss update`");
+    }
     if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }
     setup(&cfg);
     // Looked at before it is read: what changes in between is seen as a change.
@@ -307,6 +319,8 @@ fn interactive(cfg: &Json, root: &Json) {
                 "muted"
             );
         }
+        let news = update::notice(cfg);
+        if news != "" { tui_chrome::render_note(cfg, news, "muted"); }
         if j::int(cfg, "recovered") >= 0 { tui_chrome::render_note(cfg, agent::recovered_note(j::int(cfg, "recovered")), "warning"); }
     }
     while true {

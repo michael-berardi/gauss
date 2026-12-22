@@ -694,10 +694,23 @@ fn worker_loop(channel: i64) -> i64 {
     0
 }
 
+// Where the shell found a program that was started by its name alone. The working folder can hold a file of that name too, and
+// that one must never run in our place.
+fn on_path(name: String) -> String {
+    let dirs = j::env("PATH").split(":");
+    let mut i: usize = 0;
+    while i < dirs.len() {
+        let found = std::path::join(dirs[i].clone(),name.clone());
+        if dirs[i].starts_with("/") && store::can_run(found.clone()) { return found; }
+        i = i + 1;
+    }
+    ""
+}
+
 // A single bounded queue across *all* background runs in this session.
 pub fn init(cfg: &Json, argv0: String) {
     let mut bin = j::env("GAUSS_SELF_BIN");
-    if bin == "" { bin = argv0; }
+    if bin == "" { bin = if argv0.contains("/") { argv0 } else { on_path(argv0) }; }
     if std::fs::is_file(bin.clone()) { bin = std::fs::canonicalize(bin); }
     else if j::env("GAUSS_SELF_BIN") == "" { bin = std::path::join(std::env::home_dir(),".local/bin/gauss"); }
     j::put(cfg,"self",bin);

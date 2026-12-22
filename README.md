@@ -17,7 +17,7 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 - **Zero-LLM-cost deterministic compaction + `gauss ctx`**: Models can prune their own `transcript.json` directly or in one safe shell command (`gauss ctx stat|prune|compact`), and overflow compaction collapses old tool outputs deterministically without an API call.
 - **First-class Claude Code & Antigravity compatibility shims**: Run Gauss on your existing `claude` CLI subscription login (`--provider claude-code` / `gauss-claude`) or `agy` CLI login via ACP loopback MCP bridge (`--provider agy` / `gauss-agy`), plus direct Anthropic, OpenAI Responses, OpenAI-compatible Chat Completions, and Gemini APIs.
 - **Calm, readable TUI**: Markdown replies, collapsed command bursts with exit status and timing, a live status band with context/cache/cost, multi-line composer and slash-command completion, in a muted neutral palette.
-- **Native Clack binary & embeddable SDK**: From `v2.0.0`, `gauss` (`gauss-agy`, `gauss-claude`) compiles directly from [Clack](https://github.com/michael-berardi/clack) into one `1.3 MB` native executable with zero runtime dependencies (`6.0 MB` peak RSS; `358 proved / 0 unproved` contracts), covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`. The `gauss-harness` ESM SDK remains in `src/` as the programmatic compatibility layer powering [Carl](https://github.com/michael-berardi/carl).
+- **Native Clack binary & embeddable SDK**: From `v2.0.0`, `gauss` (`gauss-agy`, `gauss-claude`) compiles directly from [Clack](https://github.com/michael-berardi/clack) into one `1.4 MB` native executable with zero runtime dependencies (`6.0 MB` peak RSS; `359 proved / 0 unproved` contracts), covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`. The `gauss-harness` ESM SDK remains in `src/` as the programmatic compatibility layer powering [Carl](https://github.com/michael-berardi/carl).
 
 ## Benchmarks
 
@@ -118,15 +118,15 @@ Gauss is also an embeddable Node.js ESM engine (`gauss-harness`) with custom mul
 
 From **v2.0.0**, `gauss` is a single native [Clack](https://github.com/michael-berardi/clack) executable (`clack.toml` at the repository root) — no Node.js runtime to install, no separate `gauss-clack` name. Symlinks named `gauss-agy` and `gauss-claude` dispatch directly into `agy` and `claude-code` modes.
 
-It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy` ACP + loopback MCP bridge), parallel `bash`, `todo` + contract-verified finish guard, `usap_subagents` / `usap_hub`, interactive raw-mode TUI (`std::term`), `ultracompress` hook, `gauss ctx stat|prune|compact`, `gauss doctor`, `gauss update [--check]`, and `--rpc` JSON-RPC host mode.
+It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy` ACP + loopback MCP bridge), parallel `bash`, `todo` + contract-verified finish guard, `usap_subagents` / `usap_hub`, interactive raw-mode TUI (`std::term`), `ultracompress` hook, `gauss ctx stat|prune|compact`, `gauss doctor`, `gauss update`, and `--rpc` JSON-RPC host mode.
 
-| Metric (2.1.23) | Node.js SDK CLI | Native binary | Native advantage |
+| Metric (2.1.24) | Node.js SDK CLI | Native binary | Native advantage |
 |---|---:|---:|---:|
-| Size on disk | 998 KB JS + 39.8 MB Node | **1.3 MB** | **30× smaller with its runtime** |
-| Peak RSS (`--version`) | 38.7 MB | **6.0 MB** | **6.4× smaller** |
-| Peak RSS (tool turn) | 54.5 MB | **9.3 MB** | **5.9× smaller** |
+| Size on disk | 998 KB JS + 39.8 MB Node | **1.4 MB** | **28× smaller with its runtime** |
+| Peak RSS (`--version`) | 38.8 MB | **6.0 MB** | **6.4× smaller** |
+| Peak RSS (tool turn) | 54.7 MB | **9.2 MB** | **5.9× smaller** |
 
-Both sides are release 2.1.23 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: the median of four runs of 15 starts and 10 tool turns each. The native binary is the signed release build (`1,401,504` bytes). `clack verify --strict .` reports `358 proved, 1386 runtime checked, 0 unproved`.
+Both sides are release 2.1.24 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: the median of four runs of 15 starts and 10 tool turns each. The native binary is the signed release build (`1,452,736` bytes). `clack verify --strict .` reports `359 proved, 1405 runtime checked, 0 unproved`.
 
 Build from a checkout with [Clack 0.5.1+](https://github.com/michael-berardi/clack):
 
@@ -147,11 +147,11 @@ Gauss runs shell commands directly with your local user permissions and has **no
 
 ## Updates
 
-Run `gauss update` to install the latest release, or `/update` in a session to check for one. `gauss update --check` exits `10` when a newer release exists. The download is checked against the release's `SHA256SUMS`, and open sessions keep the version they started with. The native binary looks for updates only when you ask. Notices, automatic updates and rollback belong to the Node.js package: [docs/updates.md](docs/updates.md).
+Run `gauss update` to install the latest release, or `/update` in a session to check for one. `gauss update --check` exits `10` when a newer release exists. The download is checked against the release's `SHA256SUMS` and started once before it is installed, open sessions keep the version they started with, and `gauss update --rollback` brings the previous one back. A session mentions a newer release at most once a day; `--skip` silences that release, and `--auto on` installs new ones by itself (off unless you turn it on). Details: [docs/updates.md](docs/updates.md).
 
 ## Privacy
 
-Gauss collects zero telemetry, sends no analytics, and runs locally with zero third-party runtime dependencies. Your prompts, files, and command outputs go only to the model provider or local CLI shim (`claude` or `agy`) you explicitly configure. The native binary contacts GitHub only when you run `gauss update` or `/update`; the Node.js package also makes at most one anonymous release check a day (`GAUSS_NO_UPDATE_CHECK=1` turns it off). Full data paths and retention bounds: [PRIVACY.md](PRIVACY.md).
+Gauss collects zero telemetry, sends no analytics, and runs locally with zero third-party runtime dependencies. Your prompts, files, and command outputs go only to the model provider or local CLI shim (`claude` or `agy`) you explicitly configure. Gauss contacts GitHub when you run `gauss update` or `/update`, and for at most one anonymous release check a day from an interactive session (`GAUSS_NO_UPDATE_CHECK=1` turns it off). Full data paths and retention bounds: [PRIVACY.md](PRIVACY.md).
 
 ---
 

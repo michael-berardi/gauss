@@ -34,6 +34,7 @@ All local state stays inside standard user directories with restrictive permissi
 | `~/.cache/gauss/update-check.json` | Single small JSON file caching last release check timestamp | Overwritten atomically |
 | `~/.cache/gauss/context-windows.json` | Provider-reported model context windows (model ID + token count only; no prompts or credentials) | Bounded to 256 most recent entries; written only when changed |
 | `~/.cache/gauss/update.log` | Automatic updates and local cleanup errors | Capped at 256 KB; deleted by `gauss update --auto off` |
+| `~/.local/bin/gauss.previous` | The version before the last update of the native binary, for `gauss update --rollback` | One copy; replaced by the next update |
 | `~/.local/share/gauss/app.previous` | Single rollback copy after a direct update | Retired after the next successful agent session or at session startup after seven days |
 | `~/.local/share/gauss/app.retired-*` | Private local cleanup directory with file paths and filesystem identifiers | Removed after cleanup; interrupted deletions retried on subsequent sessions or updates. Unrecognized files and recovery copies are preserved. |
 | `app.session-*`, `app.updating-*`, `app.pruning-*` beside the direct installation | Empty lock files named with the process ID, start times and a random suffix | Removed on close. Later runs clean up confirmed stale locks; uncertain owners still block conflicting operations. |

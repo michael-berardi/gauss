@@ -1,7 +1,14 @@
 <!-- update-contract: v1 -->
 # Updates
 
-This page describes the Node.js package. The native binary has `gauss update`, `gauss update --check` and `/update`: it checks only when asked, verifies the download against `SHA256SUMS`, and replaces the binary in one step.
+The native binary and the Node.js package share the commands, the settings and the files on this page. Where they differ:
+
+- **When the notice comes**: a native session shows what the last check found and then, once a day, starts the next check as a process of its own. A new release is therefore mentioned from the next session on, for at most one session a day. The Node.js package can show it in the session that is running.
+- **`/update`** in a native session only looks. Install in a terminal with `gauss update`.
+- **What an update replaces**: natively one file, `~/.local/bin/gauss`, in one step. The version before it stays beside it as `gauss.previous` until the next update; one that no longer starts is not kept, so the way back always works. An update never replaces a newer version that was installed meanwhile. A download is started once with `--version` before it is installed, so a program that cannot run on this computer never replaces one that can.
+- **Automatic updates** run right after the daily check, not at the end of a session. Open sessions keep the version they started with.
+
+The sections on folders, session markers and package managers below describe the Node.js package.
 
 Gauss notifies interactive terminal users when a newer stable release is available and makes updating a single step. Automatic updates are opt-in and off by default.
 
@@ -74,4 +81,4 @@ To uninstall Gauss completely, remove:
 - `~/.local/share/gauss/`
 - `~/.config/gauss/`
 - `~/.cache/gauss/`
-- `~/.local/bin/gauss`, `~/.local/bin/gauss-claude`, `~/.local/bin/gauss-agy`
+- `~/.local/bin/gauss`, `~/.local/bin/gauss.previous`, `~/.local/bin/gauss-claude`, `~/.local/bin/gauss-agy`

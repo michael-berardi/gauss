@@ -2,6 +2,22 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.24] - 2026-12-22
+
+### Added
+- **`gauss update --rollback` goes back to the version before the last update (`clack/src/update.cl`, `scripts/install.sh`)**: the native binary kept none. It stays beside the new one as `gauss.previous`, and what was rolled back is not offered again.
+- **A native session says when there is a newer release (`clack/src/update.cl`)**: one note, at most once a day. The check is one anonymous request a day, in a process of its own, so no start waits for it. `gauss update --skip` silences that release; `GAUSS_NO_UPDATE_CHECK=1` or `"updates": {"check": false}` turns the check off, and a run with `-p`, `--json` or `CI` never makes one.
+- **`gauss update --auto on` installs new releases by itself**: off unless you turn it on. An update that fails leaves the installed version and says why in `~/.cache/gauss/update.log`.
+
+### Changed
+- **`gauss update` starts a download once before it installs it (`clack/src/update.cl`)**: a program that cannot run on this computer, like the Mac binary of 2.1.22 before macOS 27, is refused and the installed one stays.
+- **In a terminal `gauss update` shows the notes of the release and asks first**. In a script it installs at once, as before.
+
+### Fixed
+- **A file named `gauss` in the project never runs in place of Gauss (`clack/src/usap.cl`)**: started by its name alone, Gauss took such a file in the working folder for itself and started its workers with it. It now looks where the shell found it.
+- **Without a home folder nothing is installed into the project (`clack/src/update.cl`)**: with an empty `HOME`, `gauss update` put the program into `.local/bin` of the working folder. It now stops and says why.
+- **The installer tries a program before it installs it, like the update does (`scripts/install.sh`)**: a download that does not start here changes nothing, and the replaced version stays beside the new one. A relative `GAUSS_BIN_DIR` no longer leaves broken `gauss-agy` and `gauss-claude` links.
+
 ## [2.1.23] - 2026-12-22
 
 ### Fixed

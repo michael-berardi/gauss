@@ -401,7 +401,9 @@ for await (const line of rl) {
     const t0 = Date.now();
     const res = await agent.runTurn("run long command then follow up");
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 2400, `expected clamped call to finish well before 2.5s MCP deadline, took ${elapsed}ms`);
+    // The fake client gives up on a call after 2.5s and then never says hint=true. The whole turn also starts programs, which takes
+    // longer on a busy computer: it only has to end before the `sleep 10`.
+    assert.ok(elapsed < 9000, `the command was not cut short, the turn took ${elapsed}ms`);
     assert.match(res.text, /^pid=\d+\|hint=true\|next=follow-up-ok$/);
     assert.equal(res.usage.tools, 2);
     const toolMsgs = agent.transcript.messages.filter((m) => m.role === "tool");

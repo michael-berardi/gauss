@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.request
 import uuid
+os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
 
 BIN = str(Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / ".clack-out/gauss").resolve())
 
