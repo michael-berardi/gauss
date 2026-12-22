@@ -94,9 +94,31 @@ fn anthropic_part(b: &Json) -> Json {
     j::copy(b)
 }
 
+// Two turns of one speaker in a row are one turn; some gateways refuse them apart. Gemini counts its function answers per turn,
+// so there those stay a turn of their own.
+fn push_turn(out: &mut Json, role: String, parts: Json, gem: bool) {
+    let key = if gem { "parts" } else { "content" };
+    let n = out.len();
+    if n > 0 {
+        let last: Json = out.at(n - 1);
+        let had = j::field(&last,key);
+        if j::text(&last,"role") == role && !(gem && (j::item(&had,0).has("functionResponse") || j::item(&parts,0).has("functionResponse"))) {
+            let mut i: usize = 0;
+            while i < parts.len() { had.push(j::item(&parts,i)); i = i + 1; }
+            last.set(key,had);
+            out[n - 1] = last;
+            return;
+        }
+    }
+    let row = j::obj();
+    j::put(&row,"role",role);
+    row.set(key,parts);
+    out.push(row);
+}
+
 // Anthropic and Gemini both require one user turn for parallel results.
 fn grouped(msgs: &Json, gem: bool) -> Json {
-    let out = j::arr();
+    let mut out = j::arr();
     let mut i: usize = 0;
     while i < msgs.len() {
         let m = j::item(msgs,i);
@@ -122,15 +144,8 @@ fn grouped(msgs: &Json, gem: bool) -> Json {
                 n = n + 1;
             }
         }
-        if parts.len() > 0 {
-            if gem {
-                if role == "assistant" { role = "model"; }
-                let row = j::obj();
-                j::put(&row,"role",role);
-                row.set("parts",parts);
-                out.push(row);
-            } else { out.push(j::message(role,parts)); }
-        }
+        if gem && role == "assistant" { role = "model"; }
+        if parts.len() > 0 { push_turn(&mut out,role,parts,gem); }
     }
     out
 }
@@ -324,4 +339,19 @@ pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
         }
     }
     body
+}
+
+#[test]
+fn turns_of_one_speaker_in_a_row_are_one() {
+    let log = j::parse_json("[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"bash\",\"input\":{}}]},{\"role\":\"tool\",\"tool_use_id\":\"c\",\"name\":\"bash\",\"content\":\"r\"},{\"role\":\"user\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"c\"}]");
+    let plain = grouped(&log,false);
+    assert_eq!(plain.len(),3);
+    let last = j::field(&j::item(&plain,2),"content");
+    assert_eq!(last.len(),3);
+    assert_eq!(j::text(&j::item(&last,0),"type"),"tool_result");
+    assert_eq!(j::text(&j::item(&last,2),"text"),"c");
+    let gem = grouped(&log,true);
+    assert_eq!(gem.len(),4);
+    assert_eq!(j::field(&j::item(&gem,2),"parts").len(),1);
+    assert_eq!(j::field(&j::item(&gem,3),"parts").len(),2);
 }

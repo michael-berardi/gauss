@@ -113,7 +113,7 @@ class Bridge(unittest.TestCase):
         self.claude.chmod(self.claude.stat().st_mode | stat.S_IEXEC)
 
     def env(self) -> dict:
-        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "GAUSS_CLAUDE_CODE_CONFIG_DIR", "ULTRATERM_ACCOUNT_ROUTER")}
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "GAUSS_CLAUDE_CODE_CONFIG_DIR", "ULTRATERM_ACCOUNT_ROUTER", "GAUSS_WORKER", "GAUSS_WORKER_HALT", "GAUSS_PARENT_PID")}
         env.update(HOME=str(self.tmp), GAUSS_SESSIONS_DIR=str(self.tmp / "sessions"), GAUSS_CLAUDE_BIN=str(self.claude), GAUSS_AGY_BIN=str(self.claude),
                    GAUSS_CLAUDE_ACCOUNT_ROUTER="off", TERM="xterm-256color", **self.extra)
         return env

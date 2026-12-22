@@ -74,16 +74,44 @@ fn is_dedicated_session_transcript(path: String) -> bool {
     config::is_valid_session_id(sid)
 }
 
-// Is this process another Gauss that is still running? After a restart the number may belong to any program.
-pub fn other_gauss(pid: i64) -> bool {
+// Seconds in the elapsed time ps prints: [[days-]hours:]minutes:seconds. -1 when it is something else.
+fn ps_seconds(shown: String) -> i64 {
+    let mut days: i64 = 0;
+    let mut clock = shown;
+    if clock.contains("-") {
+        let parts = clock.split("-");
+        days = parts[0].parse_i64().unwrap_or(-1);
+        clock = parts[1].clone();
+    }
+    let parts = clock.split(":");
+    if days < 0 || days > 100000 || parts.len() < 2 || parts.len() > 3 { return -1; }
+    let mut total = days;
+    let mut i: usize = 0;
+    if parts.len() == 2 { total = total * 24; }
+    while i < parts.len() {
+        let n = parts[i].parse_i64().unwrap_or(-1);
+        if n < 0 || n > 59 { return -1; }
+        total = total * (if i == 0 && parts.len() == 3 { 24 } else { 60 }) + n;
+        i = i + 1;
+    }
+    total
+}
+
+// Is this process another Gauss that is still running, and the one that left its number at that time (0: not known)? After a
+// restart the number may belong to any program, also to the Gauss of another terminal: that one started later.
+pub fn other_gauss(pid: i64, since_ms: i64) -> bool {
     if pid == current_pid() || !pid_alive(pid) { return false; }
     let known = std::fs::read_to_string(format!("/proc/{}/comm",pid));
-    if known.is_ok() { return known.unwrap().contains("gauss"); }
+    if known.is_ok() && !known.unwrap().contains("gauss") { return false; }
     let mut args: Vec<String> = Vec::new();
-    args.push("-o"); args.push("comm="); args.push("-p"); args.push(format!("{}",pid));
+    args.push("-o"); args.push("etime=,comm="); args.push("-p"); args.push(format!("{}",pid));
     let r = std::process::run_timeout("/bin/ps",args,"/",2000);
     if r.code != 0 { return pid_alive(pid); }
-    std::path::file_name(r.stdout.trim()).contains("gauss")
+    let shown = r.stdout.trim();
+    let first = shown.split(" ")[0].clone();
+    if !std::path::file_name(shown.slice(first.len(),shown.len()).trim()).contains("gauss") { return false; }
+    let age = ps_seconds(first);
+    age < 0 || since_ms <= 0 || std::time::unix_ms() - age * 1000 <= since_ms + 5000
 }
 
 fn active_other_owner(meta_path: String, my_pid: i64) -> bool {
@@ -95,7 +123,7 @@ fn active_other_owner(meta_path: String, my_pid: i64) -> bool {
     let existing: Json = parsed.unwrap();
     if j::text(&existing,"turnState") != "running" { return false; }
     let other_pid = j::int(&existing,"pid");
-    other_pid != my_pid && other_gauss(other_pid)
+    other_pid != my_pid && other_gauss(other_pid,j::int(&existing,"updatedAtMs"))
 }
 
 pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: String) {
@@ -156,9 +184,35 @@ fn try_create_lock(lpath: String, my_pid: i64) -> bool {
     args.push(lpath.clone());
     let res = std::process::run_timeout("/bin/mkdir", args, "/", 1000);
     if res.code != 0 { return false; }
-    let pid_file = std::path::join(lpath, "pid");
-    let _ = std::fs::write_atomic(pid_file, format!("{}", my_pid));
+    let _ = std::fs::write_atomic(std::path::join(lpath.clone(), "at"), format!("{}", std::time::unix_ms()));
+    let _ = std::fs::write_atomic(std::path::join(lpath, "pid"), format!("{}", my_pid));
     true
+}
+
+fn number_in(lpath: String, name: String) -> i64 {
+    let raw = std::fs::read_to_string(std::path::join(lpath, name));
+    if raw.is_err() { return 0; }
+    raw.unwrap().trim().parse_i64().unwrap_or(0)
+}
+
+// Who holds the lock: the number of a running Gauss, or 0 when it is free or its holder is gone. A new holder needs a moment to
+// write its number. When none comes, a power cut emptied the file.
+fn lock_holder(lpath: String) -> i64 {
+    let mut waited: i64 = 0;
+    while std::fs::is_dir(lpath.clone()) {
+        let pid = number_in(lpath.clone(), "pid");
+        if pid > 0 { return if other_gauss(pid, number_in(lpath.clone(), "at")) { pid } else { 0 }; }
+        if waited >= 1000 { return 0; }
+        std::time::sleep_ms(25);
+        waited = waited + 25;
+    }
+    0
+}
+
+// Another Gauss works on this conversation right now.
+pub fn busy_elsewhere(session: String) -> bool {
+    let lpath = lock_path_for(session);
+    lpath != "" && lock_holder(lpath) > 0
 }
 
 pub fn acquire_turn_lock(cfg: &Json) -> bool {
@@ -169,25 +223,20 @@ pub fn acquire_turn_lock(cfg: &Json) -> bool {
         j::put(cfg, "turn_lock_path", lpath);
         return true;
     }
-    // Wait briefly if another process just created the dir and is writing its pid file.
-    let pid_file = std::path::join(lpath.clone(), "pid");
-    let mut raw = std::fs::read_to_string(pid_file.clone());
-    if raw.is_err() {
-        std::time::sleep_ms(25);
-        raw = std::fs::read_to_string(pid_file);
+    if j::text(cfg, "turn_lock_path") == lpath || lock_holder(lpath.clone()) > 0 { return false; }
+    // Its holder is gone. Two that see this at once must not both go on: only one can move the old lock away, and one that moved
+    // the new lock of the other puts it back.
+    let seen = number_in(lpath.clone(), "at");
+    let old = format!("{}.{}.old", lpath, my_pid);
+    let _ = std::fs::remove_dir_all(old.clone());
+    if std::fs::rename(lpath.clone(), old.clone()).is_ok() && number_in(old.clone(), "at") != seen {
+        let _ = std::fs::rename(old, lpath);
+        return false;
     }
-    if raw.is_ok() {
-        let holder = raw.unwrap().trim().parse_i64().unwrap_or(0);
-        if holder > 0 && holder != my_pid {
-            if other_gauss(holder) { return false; }
-            let _ = std::fs::remove_dir_all(lpath.clone());
-            if try_create_lock(lpath.clone(), my_pid) {
-                j::put(cfg, "turn_lock_path", lpath);
-                return true;
-            }
-        }
-    }
-    false
+    let _ = std::fs::remove_dir_all(old);
+    if !try_create_lock(lpath.clone(), my_pid) { return false; }
+    j::put(cfg, "turn_lock_path", lpath);
+    true
 }
 
 pub fn release_turn_lock(cfg: &Json) {
@@ -239,14 +288,15 @@ pub fn log_step(cfg: &Json, row: &Json) {
     if std::fs::append_str(path.clone(),line).is_ok() { let _ = flush_file(path); }
 }
 
-// The steps of a turn that never came to its save. The last line may be cut off.
+pub fn has_steps(cfg: &Json) -> bool {
+    let path = steps_path(j::text(cfg,"session"));
+    path != "" && std::fs::is_file(path)
+}
+
+// The steps of a turn that never came to its save. The last line may be cut off. The caller holds the turn lock and ends the log.
 pub fn left_steps(cfg: &Json, root: &Json) -> Json {
     let rows = j::arr();
-    let session = j::text(cfg,"session");
-    let path = steps_path(session.clone());
-    if path == "" || !std::fs::is_file(path.clone()) { return rows; }
-    let holder = std::fs::read_to_string(std::path::join(lock_path_for(session),"pid"));
-    if holder.is_ok() && other_gauss(holder.unwrap().trim().parse_i64().unwrap_or(0)) { return rows; }
+    let path = steps_path(j::text(cfg,"session"));
     let raw = std::fs::read_to_string(path.clone());
     if raw.is_err() { return rows; }
     j::put(cfg,"steps_file",path);
@@ -425,6 +475,16 @@ fn utf8_boundaries() {
     assert_eq!(tail_preview("a😂b",3),"b");
     assert_eq!(tail_preview("a😂b",5),"😂b");
     assert_eq!(char_count("a😂b"),3);
+}
+
+#[test]
+fn the_age_ps_shows() {
+    assert_eq!(ps_seconds("00:07"),7);
+    assert_eq!(ps_seconds("12:07"),727);
+    assert_eq!(ps_seconds("01:02:03"),3723);
+    assert_eq!(ps_seconds("2-01:02:03"),176523);
+    assert_eq!(ps_seconds("gauss"),-1);
+    assert_eq!(ps_seconds(""),-1);
 }
 
 #[test]

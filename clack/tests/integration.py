@@ -250,7 +250,9 @@ def test_limits_and_resume():
     out, _, _ = run('anthropic', anthropic(('todo',dict(op='add',task='pending'))), flags=flags)
     assert json.loads(out)['stopReason'] == 'max_turns'
     out, bodies, _ = run('anthropic', anthropic('last turn'), flags=flags)
-    assert len(bodies[0]['messages']) == 4 and json.loads(out)['text'] == 'last turn'
+    # The result of the last call and the new prompt are one user turn, the result first.
+    assert [m['role'] for m in bodies[0]['messages']] == ['user','assistant','user'] and json.loads(out)['text'] == 'last turn'
+    assert [b['type'] for b in bodies[0]['messages'][-1]['content']] == ['tool_result','text'], bodies[0]['messages'][-1]
     assert json.loads(path.read_text())['todos'][0]['status'] == 'pending'
     os.environ['GAUSS_TRANSCRIPT'] = str(path)
     try:

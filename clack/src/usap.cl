@@ -719,8 +719,9 @@ pub fn use_session(cfg: &Json) {
     end_runs(dir,true);
 }
 
-// Marks runs that nobody works on any more: all of them when Gauss ends, and at the start those a crash or a power cut left as
-// running. Otherwise the model waits for them and their files stay closed to new workers.
+// Marks runs that nobody works on any more: its own when Gauss ends, and at the start those a crash or a power cut left as
+// running. Otherwise the model waits for them and their files stay closed to new workers. Another Gauss with the same
+// conversation keeps its runs.
 fn end_runs(dir: String, orphans: bool) {
     if dir == "" || !std::fs::is_dir(dir.clone()) { return; }
     let entries = std::fs::read_dir(dir.clone());
@@ -731,16 +732,13 @@ fn end_runs(dir: String, orphans: bool) {
         let name = names[i].clone();
         i = i + 1;
         let full = std::path::join(dir.clone(),name.clone());
-        if !name.starts_with("usap-") || !name.ends_with(".json") { continue; }
-        if name.ends_with(".jobs.json") {
-            if !orphans { let _ = std::fs::remove_file(full); }
-            continue;
-        }
+        if !name.starts_with("usap-") || !name.ends_with(".json") || name.ends_with(".jobs.json") { continue; }
         let run = read_state(full.clone());
-        if j::text(&run,"state") != "running" { continue; }
+        let own = j::int(&run,"pid") == store::current_pid();
+        if own && !orphans { let _ = std::fs::remove_file(jobs_file_for(full.clone())); }
+        if j::text(&run,"state") != "running" || own == orphans { continue; }
         if orphans {
-            let owner = j::int(&run,"pid");
-            if owner == store::current_pid() || store::other_gauss(owner) { continue; }
+            if store::other_gauss(j::int(&run,"pid"),j::int(&run,"startedAt")) { continue; }
             j::put(&run,"note","Gauss or the computer stopped while this ran. Check what the workers left behind before starting them again.");
             let _ = std::fs::remove_file(jobs_file_for(full.clone()));
         }
@@ -841,6 +839,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
     j::put(&run,"goal",j::text(args,"goal"));
     j::put(&run,"state","running");
     run.set("pid",j::num(store::current_pid()));
+    run.set("startedAt",j::num(std::time::unix_ms()));
     let ready_jobs = j::arr();
     let deferred_jobs = j::obj();
     let mut has_deferred = false;

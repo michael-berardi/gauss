@@ -48,6 +48,7 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd(), conve
   let fd;
   let lastId = null;
   let broken = false;
+  let ended = true;
   const open = (path, flags) => {
     const opened = openSync(path, constants.O_WRONLY | constants.O_APPEND | (constants.O_NOFOLLOW || 0) | flags, 0o600);
     const st = fstatSync(opened);
@@ -67,17 +68,23 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd(), conve
   const restart = ({ conversationId: chat = "", messages: past = [] } = {}) => {
     const fresh = `${file}.${process.pid}.new`;
     const before = fd;
+    fd = undefined;
     try {
       rmSync(fresh, { force: true });
       fd = open(fresh, constants.O_CREAT | constants.O_EXCL);
       broken = false;
+      ended = true;
       lastId = null;
       write({ type: "session", version: 3, id, cwd, ...(chat ? { conversationId: chat } : {}) });
       for (const m of past) replay(m);
+      // A turn that was cut off is not running any more.
+      if (!ended) ui.end("aborted");
       if (broken) throw new Error("not written");
       renameSync(fresh, file);
     } catch {
       broken = true;
+      if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ }
+      fd = undefined;
       rmSync(fresh, { force: true });
     }
     if (before !== undefined) try { closeSync(before); } catch { /* ignore */ }
@@ -88,6 +95,7 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd(), conve
     const rowId = randomBytes(6).toString("hex");
     write({ type: "message", id: rowId, parentId: lastId, message: { ...msg, timestamp: Date.now() } });
     lastId = rowId;
+    ended = Boolean(msg.stopReason);
   };
 
   const ui = {
@@ -117,7 +125,7 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd(), conve
     },
   };
 
-  /** One saved message as rows. A user message may hold tool results. */
+  /** One saved message as rows. A tool result is a message of its own, or a part of a user message. */
   const replay = (m) => {
     const blocks = Array.isArray(m?.content) ? m.content : m?.content ? [{ type: "text", text: String(m.content) }] : [];
     const text = blocks.filter((b) => b?.type === "text").map((b) => b.text).join("\n");
@@ -126,7 +134,12 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd(), conve
       if (!blocks.some((b) => b?.type === "tool_use")) ui.end("stop");
       return;
     }
-    if (m?.role !== "user") return;
+    if (m?.role === "tool") {
+      ui.toolResult({ id: m.tool_use_id, name: m.name || "bash", text, isError: m.is_error });
+      return;
+    }
+    // Gauss wrote these, not the user.
+    if (m?.role !== "user" || m.interrupted || text.startsWith("[finish guard]")) return;
     for (const b of blocks) {
       if (b?.type !== "tool_result") continue;
       const out = Array.isArray(b.content) ? b.content.map((c) => c?.text ?? "").join("") : String(b.content ?? "");

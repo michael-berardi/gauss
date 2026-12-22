@@ -36,7 +36,16 @@ fn cut_text(s: String) -> String {
 fn append_row(state: &Json, line: String) {
     let file = j::text(state, "file");
     if file == "" || j::truth(state, "broken") { return; }
-    if std::fs::append_str(file, line).is_err() { state.set("broken", j::flag(true)); }
+    // Something else wrote there. When another conversation has the file now, it is not ours to go on in.
+    if std::fs::file_size(file.clone()) != j::int(state, "size") && !headed(state, file.clone()) { state.set("broken", j::flag(true)); return; }
+    if std::fs::append_str(file.clone(), line).is_err() { state.set("broken", j::flag(true)); return; }
+    state.set("size", j::num(std::fs::file_size(file)));
+}
+
+// Does the file still start with the line this Gauss knows?
+fn headed(state: &Json, file: String) -> bool {
+    let raw = std::fs::read_to_string(file);
+    raw.is_ok() && raw.unwrap().starts_with(format!("{}\n", j::text(state, "head")))
 }
 
 pub fn open_log(cfg: &Json, msgs: &Json) {
@@ -94,8 +103,10 @@ fn same_chat(cfg: &Json, file: String) -> bool {
         // Nothing ended the last turn, so it was cut off and is not running any more.
         cut = shown && j::text(&j::field(&row, "message"), "stopReason") == "";
     }
+    j::put(&st, "head", rows[0].clone());
+    st.set("size", j::num(body.len() as i64));
     cfg.set("ui_transcript", st);
-    if cut { emit_end(cfg, "aborted", ""); }
+    if cut && !store::busy_elsewhere(j::text(cfg, "session")) { emit_end(cfg, "aborted", ""); }
     true
 }
 
@@ -112,8 +123,10 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
     if chat != "" { j::put(&head, "conversationId", chat); }
     j::put(&st, "last_id", "");
     st.remove("broken");
+    j::put(&st, "head", j::dump(&head));
     let mut body = format!("{}\n", j::dump(&head));
     let mut i: usize = 0;
+    let mut ended = true;
     while i < msgs.len() {
         let msg = j::item(msgs, i);
         let role = j::text(&msg, "role");
@@ -125,16 +138,21 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
         if role == "assistant" {
             let said = assistant_msg(&blocks);
             if j::field(&said, "content").len() > 0 { body.push_str(message_line(&st, &said, at)); }
-            if !has_call(&blocks) { body.push_str(message_line(&st, &end_msg("stop", ""), at)); }
+            ended = !has_call(&blocks);
+            if ended { body.push_str(message_line(&st, &end_msg("stop", ""), at)); }
         } else if role == "tool" {
+            ended = false;
             body.push_str(message_line(&st, &result_msg(j::text(&msg, "tool_use_id"), j::text(&msg, "name"), j::plain(&blocks), j::truth(&msg, "is_error")), at));
         } else if role == "user" && !j::truth(&msg, "interrupted") {
             let said = j::plain(&blocks);
             // Gauss wrote that one, not the user.
-            if said != "" && !said.starts_with("[finish guard]") { body.push_str(message_line(&st, &user_msg(said), at)); }
+            if said != "" && !said.starts_with("[finish guard]") { body.push_str(message_line(&st, &user_msg(said), at)); ended = false; }
         }
         i = i + 1;
     }
+    // A turn that was cut off is not running any more.
+    if !ended { body.push_str(message_line(&st, &end_msg("aborted", ""), 0)); }
+    st.set("size", j::num(body.len() as i64));
     if !store::replace_file(j::text(&st, "file"), body) { st.set("broken", j::flag(true)); }
     cfg.set("ui_transcript", st);
 }

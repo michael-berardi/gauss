@@ -73,6 +73,22 @@ pub fn log_call(cfg: &Json, root: &Json, id: String, name: String, did: String, 
 // A turn that a crash, a restart or a power cut ended was never saved. Its log holds the finished steps, so the conversation
 // goes on from there, as after a stopped turn. Returns the number of tool calls it knew of. Nothing is run again.
 pub fn recover(cfg: &Json, root: &Json) -> i64 {
+    // Under the lock, and from what the file holds now: another Gauss may have brought the turn back a moment ago.
+    if !store::has_steps(cfg) || !store::acquire_turn_lock(cfg) { return -1; }
+    let now = store::load(j::text(cfg,"session"));
+    let mut keys = "messages todos turn usage sessionUsage".split(" ");
+    let mut k: usize = 0;
+    while k < keys.len() {
+        if now.has(keys[k].clone()) { root.set(keys[k].clone(),j::field(&now,keys[k].clone())); }
+        k = k + 1;
+    }
+    let calls = recover_steps(cfg,root);
+    store::end_steps(cfg);
+    store::release_turn_lock(cfg);
+    calls
+}
+
+fn recover_steps(cfg: &Json, root: &Json) -> i64 {
     let rows = store::left_steps(cfg,root);
     if rows.len() == 0 { return -1; }
     forget_partial(cfg);
@@ -120,7 +136,6 @@ pub fn recover(cfg: &Json, root: &Json) -> i64 {
     keep_partial(cfg,&fitted,said,"cut off, because Gauss or the computer stopped,");
     root.set("messages",fitted);
     store::save(j::text(cfg,"session"),root);
-    store::end_steps(cfg);
     calls
 }
 

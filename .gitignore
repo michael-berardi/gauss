@@ -6,3 +6,5 @@ coverage/
 .gauss-bench/
 *.tgz
 .clack-out/
+__pycache__/
+*.pyc

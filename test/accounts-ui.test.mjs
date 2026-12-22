@@ -160,7 +160,7 @@ test("UI transcript goes on in the same file for the same conversation and is re
   const list = rows().slice(1);
   for (let i = 1; i < list.length; i++) assert.equal(list[i].parentId, list[i - 1].id);
   const past = [{ role: "user", content: "old" }, { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "bash", input: { command: "ls" } }] },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "a.txt" }] }, { role: "assistant", content: [{ type: "text", text: "done" }] }];
+    { role: "tool", tool_use_id: "c1", name: "bash", content: "a.txt", is_error: false }, { role: "assistant", content: [{ type: "text", text: "done" }] }];
   assert.equal(again.restart({ conversationId: "s2", messages: past }), true);
   again.user("next");
   assert.notEqual(statSync(file).ino, inode);
@@ -173,6 +173,10 @@ test("UI transcript goes on in the same file for the same conversation and is re
   writeFileSync(file, `${readFileSync(file, "utf8")}{"type":"mess`);
   const repaired = openUiTranscript({ env, cwd: dir, conversationId: "s2", messages: past });
   assert.equal(rows().length, 6);
+  assert.deepEqual(rows()[3].message, { ...rows()[3].message, role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "a.txt" }] });
+  // A turn that was cut off is closed, and what Gauss itself wrote is not shown as the user's.
+  repaired.restart({ conversationId: "s2", messages: [...past, { role: "user", content: "fix it" }, { role: "user", content: "[interrupted turn] x", interrupted: true }] });
+  assert.deepEqual(rows().slice(6).map((r) => r.message.stopReason ?? r.message.content), ["fix it", "aborted"]);
   repaired.close();
   rmSync(dir, { recursive: true, force: true });
 });

@@ -305,6 +305,9 @@ fn todo_apply_op(tasks: &Json, op: String, id: i64, label: String, new_status: S
 fn todo(root: &Json, args: &Json, result: &Json) {
     let mut op = j::text(args,"op");
     if op == "" { op = j::text(args,"action"); }
+    if op == "" || op == "init" || op == "replace" {
+        if args.get("tasks").is_array() && !args.get("items").is_array() { args.set("items",j::field(args,"tasks")); }
+    }
     if op == "" && (args.get("phases").is_array() || args.get("todos").is_array() || args.get("list").is_array()) { op = "replace"; }
     if args.get("items").is_array() && !args.get("phases").is_array() && !args.get("todos").is_array() && !args.get("list").is_array() {
         // Phases under the wrong name, and titles without an op: they start the list, or go on it when there is one.
@@ -323,7 +326,7 @@ fn todo(root: &Json, args: &Json, result: &Json) {
     // A list for any other op is a batch, whatever it is called.
     let mut other = "todos list tasks".split(" ");
     let mut oi: usize = 0;
-    while oi < other.len() && !args.get("items").is_array() {
+    while oi < other.len() && !args.get("items").is_array() && op != "clear" && op != "list" && op != "view" {
         if args.get(other[oi].clone()).is_array() { args.set("items",j::field(args,other[oi].clone())); }
         oi = oi + 1;
     }

@@ -123,24 +123,37 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
         self.assertEqual(self.saved()[:len(before)], before)
         self.assertFalse(self.steps.exists())
 
+    def other_gauss(self) -> subprocess.Popen:
+        """A live process with the name of a second Gauss."""
+        fake = self.tmp / "gauss"
+        if not fake.exists():
+            source = self.tmp / "stand-in.c"
+            source.write_text("#include <unistd.h>\nint main(void) { sleep(90); return 0; }\n")
+            subprocess.run(["cc", "-o", str(fake), str(source)], check=True)
+        holder = subprocess.Popen([str(fake)])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertIn("gauss", subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(holder.pid)], capture_output=True, text=True).stdout)
+        return holder
+
+    def lock(self, pid: str, age: float) -> None:
+        lock = self.dir / ".turn.lock"
+        lock.mkdir(exist_ok=True)
+        (lock / "pid").write_text(pid)
+        (lock / "at").write_text(str(int((time.time() - age) * 1000)))
+
     def test_a_log_of_a_running_turn_is_left_alone(self) -> None:
         self.client(WORK)
         self.crash()
-        lock = self.dir / ".turn.lock"
-        fake = self.tmp / "gauss"
-        fake.symlink_to("/bin/sleep")
-        holder = subprocess.Popen([str(fake), "60"])
-        self.addCleanup(holder.kill)
-        lock.mkdir(exist_ok=True)
-        (lock / "pid").write_text(str(holder.pid))
-        before = self.steps.read_text()
+        holder = self.other_gauss()
+        self.lock(str(holder.pid), 0)
+        before, shown = self.steps.read_text(), self.ui.read_text()
         self.client(ANSWER)
         proc = subprocess.run([v20.BIN, "--provider", "claude-code", "--model", "m", "--cwd", str(self.work), "--resume", "s1", "--json", "-p", "go on"],
                               env=self.env(), capture_output=True, text=True, timeout=40)
-        if sys.platform == "darwin" and "gauss" not in subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(holder.pid)], capture_output=True, text=True).stdout:
-            self.skipTest("the stand-in does not carry the name")
         self.assertIn("already running", proc.stderr)
         self.assertEqual(self.steps.read_text(), before)
+        self.assertEqual(self.ui.read_text(), shown, "the running turn is not shown as stopped")
         holder.kill()
         holder.wait()
         self.check_recovered()
@@ -152,6 +165,81 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
         self.assertTrue((self.dir / ".turn.lock").is_dir())
         (self.dir / ".turn.lock" / "pid").write_text(str(os.getpid()))
         self.check_recovered()
+
+    def test_a_lock_of_a_gauss_that_started_later_does_not_hold(self) -> None:
+        # After a restart every terminal starts a Gauss, and one of them can get the number in the lock.
+        self.client(WORK)
+        self.crash()
+        self.lock(str(self.other_gauss().pid), 3600)
+        self.check_recovered()
+
+    def test_a_lock_a_power_cut_emptied_does_not_hold(self) -> None:
+        self.client(WORK)
+        self.crash()
+        self.lock("", 3600)
+        self.check_recovered()
+
+    def test_two_that_reopen_a_killed_turn_bring_it_back_once(self) -> None:
+        self.client(WORK)
+        self.crash()
+        self.client(ANSWER)
+        both = [subprocess.Popen([v20.BIN, "--provider", "claude-code", "--model", "m", "--cwd", str(self.work), "--resume", "s1", "--json", "-p", "go on"],
+                                 env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        ends = [(p.communicate(timeout=40), p.returncode) for p in both]
+        self.assertIn(0, [code for _, code in ends], ends)
+        for (_, err), code in ends:
+            if code:
+                self.assertIn("already running", err)
+        self.assertEqual(json.dumps(self.saved()).count("[interrupted turn]"), 1)
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith((".turn", "steps"))], [])
+
+    def test_a_log_that_does_not_fit_is_gone_before_another_conversation_starts(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        self.steps.write_text('{"after":7,"turn":7}\n{"said":"old words"}\n')
+        master, proc = self.tui(flags=("--resume", "s1"))
+        self.addCleanup(proc.kill)
+        self.pump(master, 10, lambda: not self.steps.exists())
+        self.assertFalse(self.steps.exists())
+        self.type(master, "/new")
+        self.pump(master, 10, lambda: self.rows()[0]["conversationId"] != "s1")
+        # Meanwhile another Gauss works on the first conversation.
+        self.steps.write_text("live")
+        self.type(master, "hello")
+        self.pump(master, 20, lambda: self.rows()[-1].get("message", {}).get("stopReason") == "stop")
+        self.assertEqual(self.steps.read_text(), "live")
+
+    def type(self, master: int, text: str) -> None:
+        self.pump(master, 0.5)
+        os.write(master, text.encode())
+        self.pump(master, 0.4)
+        os.write(master, b"\r")
+
+    def test_a_terminal_file_that_another_conversation_took_is_left_alone(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        master, proc = self.tui(flags=("--resume", "s1"))
+        self.addCleanup(proc.kill)
+        self.pump(master, 1.5)
+        taken = json.dumps({"type": "session", "version": 3, "id": UI_ID, "cwd": "/", "conversationId": "s2"}) + "\n"
+        fresh = self.ui.with_suffix(".new")
+        fresh.write_text(taken)
+        fresh.replace(self.ui)
+        before = len(self.saved())
+        self.type(master, "hello")
+        self.pump(master, 20, lambda: len(self.saved()) >= before + 2)
+        self.assertGreaterEqual(len(self.saved()), before + 2)
+        self.assertEqual(self.ui.read_text(), taken)
+
+    def test_a_terminal_file_written_again_closes_the_killed_turn(self) -> None:
+        self.client(WORK.replace('text("I will look at the folder first.")', "").replace('text("Now the slow part.")', ""))
+        self.crash()
+        with open(self.ui, "a") as f:
+            f.write('{"type":"mess')
+        master, proc = self.tui(flags=("--resume", "s1"))
+        self.addCleanup(proc.kill)
+        self.pump(master, 10, lambda: self.ui.read_text().endswith("\n"))
+        self.assertEqual([r["message"].get("stopReason") for r in self.rows()[1:]], [None, "aborted"])
 
     def test_nothing_is_left_after_a_normal_turn(self) -> None:
         self.client(ANSWER)
@@ -245,13 +333,15 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
         self.go_on("--session-id", "s1")
         runs = self.dir / "transcript.json.usap"
         runs.mkdir(exist_ok=True)
+        later = self.other_gauss()
         run = {"runId": "usap-1-1", "goal": "g", "state": "running", "workers": [{"label": "a", "status": "completed", "output": "kept"}, {"label": "b", "status": "running", "ownedPaths": ["x.txt"]}]}
         # The number of a process that is gone, one that belongs to another program now, and none (before 2.1.22).
         gone = subprocess.Popen(["/usr/bin/true"])
         gone.wait()
-        for n, owner in enumerate(({"pid": gone.pid}, {"pid": os.getpid()}, {}), 1):
+        # The last one belongs to a Gauss that started long after the run.
+        for n, owner in enumerate(({"pid": gone.pid}, {"pid": os.getpid()}, {}, {"pid": later.pid, "startedAt": 1700000000000}), 1):
             (runs / f"usap-1-{n}.json").write_text(json.dumps({**run, "runId": f"usap-1-{n}", **owner}))
-        self.client('OUT.write_text(json.dumps([tool("usap_hub", {"action": "status", "runId": f"usap-1-{n}"}, ident=n)[0]["result"]["content"][0]["text"] for n in (1, 2, 3, 4)]))\ntext("ok")\n')
+        self.client('OUT.write_text(json.dumps([tool("usap_hub", {"action": "status", "runId": f"usap-1-{n}"}, ident=n)[0]["result"]["content"][0]["text"] for n in (1, 2, 3, 4, 5)]))\ntext("ok")\n')
         self.go_on()
         *known, unknown = self.result()
         for got in map(json.loads, known):
@@ -259,12 +349,26 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
             self.assertIn("computer stopped", got["note"])
         self.assertIn("action list", unknown)
 
+    def test_a_worker_run_of_another_live_gauss_goes_on(self) -> None:
+        self.client(ANSWER)
+        self.go_on("--session-id", "s1")
+        runs = self.dir / "transcript.json.usap"
+        runs.mkdir(exist_ok=True)
+        run = {"runId": "usap-1-1", "goal": "g", "state": "running", "pid": self.other_gauss().pid, "startedAt": int(time.time() * 1000),
+               "workers": [{"label": "a", "status": "running"}, {"label": "b", "status": "blocked"}]}
+        (runs / "usap-1-1.json").write_text(json.dumps(run))
+        (runs / "usap-1-1.jobs.json").write_text("{}")
+        self.go_on()
+        self.assertEqual(json.loads((runs / "usap-1-1.json").read_text()), run)
+        self.assertTrue((runs / "usap-1-1.jobs.json").exists())
+
     def test_a_list_for_any_todo_op_is_a_batch(self) -> None:
         self.client('''
 def todo(**args): return tool("todo", args, ident=len(got) + 1)[0]["result"]["content"][0]["text"]
 got = []
 for args in ({"op": "init", "items": ["one", "two", "three", "four"]}, {"action": "update", "todos": [{"task": "one", "status": "done"}, {"task": "two", "status": "blocked"}]},
-             {"op": "done", "items": [3]}, {"op": "update", "list": [{"id": 4, "task": "four renamed", "status": "done"}]}, {"op": "clear"}): got.append(todo(**args))
+             {"op": "done", "items": [3]}, {"op": "update", "list": [{"id": 4, "task": "four renamed", "status": "done"}]}, {"op": "clear", "todos": []},
+             {"op": "init", "tasks": ["five", "six"]}, {"op": "clear"}): got.append(todo(**args))
 OUT.write_text(json.dumps(got)); text("ok")
 ''')
         self.go_on("--session-id", "s1")
@@ -272,6 +376,8 @@ OUT.write_text(json.dumps(got)); text("ok")
         self.assertEqual(states[1][:2], [("one", "done"), ("two", "blocked")])
         self.assertEqual(states[2][2], ("three", "done"))
         self.assertEqual(states[3][3], ("four renamed", "done"))
+        self.assertEqual(states[4], [])
+        self.assertEqual([t for t, _ in states[5]], ["five", "six"])
 
     def test_a_worker_on_a_provider_that_does_not_exist_is_refused_before_it_starts(self) -> None:
         self.client('OUT.write_text(json.dumps(tool("usap_subagents", {"goal": "g", "tasks": [{"label": "one", "task": "t", "provider": "claude", "model": "m"}]}, ident=1)[0]["result"]))\ntext("ok")\n')
