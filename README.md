@@ -9,7 +9,7 @@
 
 [Benchmarks](#benchmarks) · [Install](#install) · [Quick start](#quick-start) · [Compatibility shims](#compatibility-shims-claude-code-antigravity) · [SDK](#programmatic-sdk) · [Native binary](#native-clack-binary) · [Privacy](#privacy)
 
-Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** gives the model a descriptive runtime prompt of about 50 words (about 125 in the Node.js SDK), one lean `bash` tool, direct control over its own JSON transcript, and a compact per-turn meter — then fixes the real-world bottlenecks left on the table:
+Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** gives the model a descriptive runtime prompt of about 130 words, one lean `bash` tool, direct control over its own JSON transcript, and a compact per-turn meter — then fixes the real-world bottlenecks left on the table:
 
 - **Zero mandatory tool-description tax**: FreeHand requires a ~180-word `description` parameter on every `bash` call, burning schema input tokens and per-call output tokens. Gauss drops it.
 - **Workspace known from Turn 1**: The prompt names the working directory (zero file reads, byte-for-byte cache-stable); with `--provider claude-code`, Claude Code names it. The Node.js SDK also adds one line with the top-level entries to Turn 1, which saves the first `ls`.
@@ -17,7 +17,7 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 - **Zero-LLM-cost deterministic compaction + `gauss ctx`**: Models can prune their own `transcript.json` directly or in one safe shell command (`gauss ctx stat|prune|compact`), and overflow compaction collapses old tool outputs deterministically without an API call.
 - **First-class Claude Code & Antigravity compatibility shims**: Run Gauss on your existing `claude` CLI subscription login (`--provider claude-code` / `gauss-claude`) or `agy` CLI login via ACP loopback MCP bridge (`--provider agy` / `gauss-agy`), plus direct Anthropic, OpenAI Responses, OpenAI-compatible Chat Completions, and Gemini APIs.
 - **Calm, readable TUI**: Markdown replies, collapsed command bursts with exit status and timing, a live status band with context/cache/cost, multi-line composer and slash-command completion, in a muted neutral palette.
-- **Native Clack binary & embeddable SDK**: From `v2.0.0`, `gauss` (`gauss-agy`, `gauss-claude`) compiles directly from [Clack](https://github.com/michael-berardi/clack) into one `1.2 MB` native executable with zero runtime dependencies (`4.3 ms` startup, `6.0 MB` peak RSS; `324 proved / 0 unproved` contracts), covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`. The `gauss-harness` ESM SDK remains in `src/` as the programmatic compatibility layer powering [Carl](https://github.com/michael-berardi/carl).
+- **Native Clack binary & embeddable SDK**: From `v2.0.0`, `gauss` (`gauss-agy`, `gauss-claude`) compiles directly from [Clack](https://github.com/michael-berardi/clack) into one `1.3 MB` native executable with zero runtime dependencies (`6.0 MB` peak RSS; `358 proved / 0 unproved` contracts), covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`. The `gauss-harness` ESM SDK remains in `src/` as the programmatic compatibility layer powering [Carl](https://github.com/michael-berardi/carl).
 
 ## Benchmarks
 
@@ -120,15 +120,13 @@ From **v2.0.0**, `gauss` is a single native [Clack](https://github.com/michael-b
 
 It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy` ACP + loopback MCP bridge), parallel `bash`, `todo` + contract-verified finish guard, `usap_subagents` / `usap_hub`, interactive raw-mode TUI (`std::term`), `ultracompress` hook, `gauss ctx stat|prune|compact`, `gauss doctor`, `gauss update [--check]`, and `--rpc` JSON-RPC host mode.
 
-| Metric (2.1.20) | Node.js SDK CLI | Native binary | Native advantage |
+| Metric (2.1.22) | Node.js SDK CLI | Native binary | Native advantage |
 |---|---:|---:|---:|
-| Size on disk | 990 KB JS + 39.8 MB Node | **1.2 MB** | **35× smaller with its runtime** |
-| `--version` startup | 57.2 ms | **4.3 ms** | **13.3× faster** |
-| Peak RSS (`--version`) | 38.7 MB | **6.0 MB** | **6.5× smaller** |
-| Mock-SSE tool turn | 108.0 ms | **17.2 ms** | **6.3× faster** |
-| Peak RSS (tool turn) | 54.6 MB | **8.9 MB** | **6.1× smaller** |
+| Size on disk | 998 KB JS + 39.8 MB Node | **1.3 MB** | **30× smaller with its runtime** |
+| Peak RSS (`--version`) | 38.8 MB | **6.0 MB** | **6.4× smaller** |
+| Peak RSS (tool turn) | 54.6 MB | **9.2 MB** | **5.9× smaller** |
 
-Both sides are release 2.1.20 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: the median of four runs of 15 starts and 10 tool turns each. The native binary is the signed release build (`1,210,480` bytes). `clack verify --strict .` reports `324 proved, 1212 runtime checked, 0 unproved`.
+Both sides are release 2.1.22 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: the median of four runs of 15 starts and 10 tool turns each. The native binary is the signed release build (`1,401,504` bytes). `clack verify --strict .` reports `358 proved, 1386 runtime checked, 0 unproved`.
 
 Build from a checkout with [Clack 0.5.1+](https://github.com/michael-berardi/clack):
 
