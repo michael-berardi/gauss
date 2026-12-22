@@ -270,6 +270,74 @@ def test_limits_and_resume():
 
 
 
+def stopped(events, reason):
+    """The same Anthropic reply, ended for another reason."""
+    return events[:-2] + [dict(type='message_delta', delta=dict(stop_reason=reason), usage=dict(output_tokens=4)), events[-1]]
+
+
+def chat(text='', calls=(), end='stop'):
+    delta = dict(content=text, tool_calls=[dict(index=i,id=f'c{i}',type='function',function=dict(name='bash',arguments=raw)) for i, raw in enumerate(calls)])
+    return [dict(choices=[dict(index=0,delta=delta,finish_reason=None)]), dict(choices=[dict(index=0,delta={},finish_reason=end)]), '[DONE]']
+
+
+def test_bad_arguments_do_not_end_the_turn():
+    # A call that is not valid JSON is answered with an error; the call beside it runs.
+    good = json.dumps(dict(command='echo ran'))
+    out, bodies, _ = run('openai-chat', chat(calls=('{"command": "echo hal', good), end='tool_calls'), chat('fine'), flags=['--json','--no-persist'])
+    first, second = [m['content'] for m in bodies[1]['messages'] if m['role'] == 'tool']
+    assert first.startswith('Not run: the arguments') and second.startswith('ran\n') and json.loads(out)['text'] == 'fine', (first, second)
+    sent = [c['function']['arguments'] for m in bodies[1]['messages'] for c in m.get('tool_calls') or []]
+    assert [json.loads(raw) for raw in sent] == [{}, dict(command='echo ran')], sent
+    # No arguments at all is a call without arguments, unless the limit cut them off.
+    out, bodies, _ = run('openai-chat', chat(calls=('',), end='tool_calls'), chat('fine'), flags=['--json','--no-persist'])
+    assert 'missing command' in bodies[1]['messages'][-1]['content']
+    out, bodies, _ = run('openai-chat', chat(calls=('{"command": "cat > f <<E',), end='length'), chat('fine'), flags=['--json','--no-persist'])
+    assert 'output limit in the middle of this call' in bodies[1]['messages'][-1]['content'] and json.loads(out)['text'] == 'fine'
+    print('PASS a call with broken or cut-off arguments gets an error result and the turn goes on')
+
+
+def test_a_reply_cut_at_the_output_limit_goes_on():
+    whole = lambda text, reason: dict(candidates=[dict(content=dict(parts=[dict(text=text)]),finishReason=reason)])
+    responses = lambda text, kind, **more: [dict(type='response.output_text.delta',delta=text),dict(type=kind,response=dict(usage=dict(input_tokens=1,output_tokens=1),**more))]
+    for provider, first, second in (
+            ('anthropic', stopped(anthropic('one, tw'),'max_tokens'), anthropic('o, three')),
+            ('openai-chat', chat('one, tw',end='length'), chat('o, three')),
+            ('openai', responses('one, tw','response.incomplete',incomplete_details=dict(reason='max_output_tokens')), responses('o, three','response.completed')),
+            ('gemini', [whole('one, tw','MAX_TOKENS')], [whole('o, three','STOP')])):
+        out, bodies, _ = run(provider,first,second,flags=['--json','--no-persist'])
+        got = json.loads(out)
+        assert (got['text'], got['stopReason'], len(bodies)) == ('one, two, three','end_turn',2), (provider, got)
+        assert '[output limit]' in json.dumps(bodies[1]) and 'one, tw' in json.dumps(bodies[1])
+    # It ends after three more pieces, or with the last turn, and says so.
+    cut = lambda text: chat(text,end='length')
+    out, bodies, _ = run('openai-chat',cut('a'),cut('b'),cut('c'),cut('d'),flags=['--json','--no-persist'])
+    assert (json.loads(out)['text'], json.loads(out)['stopReason']) == ('abcd','max_tokens')
+    out, _, _ = run('openai-chat',cut('a'),flags=['--json','--no-persist','--max-turns','1'])
+    assert (json.loads(out)['text'], json.loads(out)['stopReason']) == ('a','max_tokens')
+    # What came before a tool call is not part of the answer.
+    out, _, _ = run('openai-chat',cut('a'),chat('b',calls=(json.dumps(dict(command='true')),),end='tool_calls'),chat('c'),flags=['--json','--no-persist'])
+    assert json.loads(out)['text'] == 'c'
+    err, _, _ = run('openai-chat',cut(''),flags=['--no-persist'],ok=False)
+    assert 'reached the output limit' in err, err
+    err, _, _ = run('openai',responses('x','response.incomplete',incomplete_details=dict(reason='content_filter')),flags=['--no-persist'],ok=False)
+    assert 'content_filter' in err, err
+    print('PASS a reply cut at the output limit goes on in one piece, at most three times')
+
+
+def test_anthropic_conversation_cache():
+    steps = [anthropic(('bash',dict(command=f'echo {n}'))) for n in range(3)]
+    _, bodies, _ = run('anthropic',*steps,anthropic('done'),flags=['--no-persist'])
+    for n, body in enumerate(bodies):
+        marks = [i for i, m in enumerate(body['messages']) for b in m['content'] if 'cache_control' in b]
+        users = [i for i, m in enumerate(body['messages']) if m['role'] == 'user']
+        assert marks == users[-2:] and json.dumps(body).count('cache_control') <= 4, (n, marks)
+        assert all('cache_control' in body['messages'][i]['content'][-1] for i in marks)
+    plain = lambda ms: json.dumps(ms).replace(', "cache_control": {"type": "ephemeral"}','')
+    assert plain(bodies[3]['messages']).startswith(plain(bodies[2]['messages'])[:-1]), 'the start of the conversation stays the same'
+    assert bodies[0]['max_tokens'] == 16384
+    print('PASS Anthropic reads the conversation from its cache')
+
+
 def fixture_bin(name, source):
     file = work / name
     file.write_text('#!/usr/bin/env python3\n' + source)
@@ -396,6 +464,9 @@ if __name__ == '__main__':
             test_retries()
             test_resuming_an_interrupted_turn()
             test_limits_and_resume()
+            test_bad_arguments_do_not_end_the_turn()
+            test_a_reply_cut_at_the_output_limit_goes_on()
+            test_anthropic_conversation_cache()
             test_codex_rpc()
             test_claude()
             test_acp()

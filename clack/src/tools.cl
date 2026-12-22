@@ -719,7 +719,8 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         let args = j::field(&call,"input");
         announce_start(cfg,&call,&args);
         let is_bash = j::text(&call,"name") == "bash" && command(&args) != "";
-        refused.push(if is_bash && !stopped(cfg) { gate_refusal(cfg,&args) } else { String::new() });
+        let bad = j::text(&j::field(cfg,"bad_calls"),j::text(&call,"id"));
+        refused.push(if bad != "" { bad } else if is_bash && !stopped(cfg) { gate_refusal(cfg,&args) } else { String::new() });
         if is_bash && refused[i] == "" {
             let job = j::obj();
             j::put(&job,"cmd",command(&args));

@@ -143,7 +143,7 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
         } else if role == "user" && !j::truth(&msg, "interrupted") {
             let said = j::plain(&blocks);
             // Gauss wrote that one, not the user.
-            if said != "" && !said.starts_with("[finish guard]") { body.push_str(message_line(&st, &user_msg(said), at)); ended = false; }
+            if said != "" && !said.starts_with("[finish guard]") && !said.starts_with("[output limit]") { body.push_str(message_line(&st, &user_msg(said), at)); ended = false; }
         }
         i = i + 1;
     }

@@ -150,6 +150,29 @@ fn grouped(msgs: &Json, gem: bool) -> Json {
     out
 }
 
+// The next step reads the conversation up to here from the cache. The newest two user turns are marked: with the tools and the
+// system text that makes the four marks Anthropic allows.
+fn pinned(turns: Json) -> Json {
+    let mut out = turns;
+    let mut left = 2;
+    let mut i = out.len();
+    while i > 0 && left > 0 {
+        i = i - 1;
+        let turn: Json = out.at(i);
+        let mut parts = j::field(&turn,"content");
+        let n = parts.len();
+        if j::text(&turn,"role") != "user" || n == 0 { continue; }
+        let last: Json = parts.at(n - 1);
+        if j::text(&last,"type") == "text" && j::text(&last,"text") == "" { continue; }
+        last.set("cache_control",ephemeral());
+        parts[n - 1] = last;
+        turn.set("content",parts);
+        out[i] = turn;
+        left = left - 1;
+    }
+    out
+}
+
 fn openai_call(b: &Json, chat: bool) -> Json {
     let fun = j::obj();
     j::put(&fun,"name",j::text(b,"name"));
@@ -322,8 +345,8 @@ pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
         let header = j::block(system);
         header.set("cache_control",ephemeral());
         body.set("system",j::single(header));
-        body.set("max_tokens",j::num(4096));
-        body.set("messages",grouped(msgs,false));
+        body.set("max_tokens",j::num(16384));
+        body.set("messages",pinned(grouped(msgs,false)));
     } else if provider == "openai-chat" {
         if stream { body.set("stream_options",j::parse_json("{\"include_usage\":true}")); }
         body.set("messages",openai_messages(msgs,true,system));

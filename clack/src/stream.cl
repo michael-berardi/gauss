@@ -66,6 +66,11 @@ pub fn block_start(state: &Json, b: &Json, idx: i64) -> String {
     j::text(b,"text")
 }
 
+// The reply ended because the model may not write more, not because it was finished.
+fn note_limit(state: &Json, reason: String) {
+    if reason == "max_tokens" || reason == "length" || reason == "MAX_TOKENS" || reason == "max_output_tokens" { state.set("limit",j::flag(true)); }
+}
+
 fn anthropic(state: &Json, ev: &Json) -> String {
     let kind = j::text(ev,"type");
     let idx = j::int(ev,"index");
@@ -81,10 +86,14 @@ fn anthropic(state: &Json, ev: &Json) -> String {
         if j::text(&d,"type") == "input_json_delta" {
             fragment(state,idx,"","",j::text(&d,"partial_json"),false);
         } else { text.push_str(j::text(&d,"text")); }
-    } else if kind == "message_delta" { anthropic_usage(state,ev); }
+    } else if kind == "message_delta" {
+        anthropic_usage(state,ev);
+        note_limit(state,j::text(&j::field(ev,"delta"),"stop_reason"));
+    }
     else if kind == "message_stop" { state.set("done",j::flag(true)); }
     else if ev.has("content") {
         anthropic_usage(state,ev);
+        note_limit(state,j::text(ev,"stop_reason"));
         let parts = j::field(ev,"content");
         let mut i: usize = 0;
         while i < parts.len() {
@@ -104,6 +113,7 @@ fn chat_delta(state: &Json, ev: &Json) -> String {
     let mut d = j::field(&choice,"delta");
     if choice.has("message") { d = j::field(&choice,"message"); }
     if j::text(&choice,"finish_reason") != "" { state.set("done",j::flag(true)); }
+    note_limit(state,j::text(&choice,"finish_reason"));
     let calls = j::field(&d,"tool_calls");
     let mut i: usize = 0;
     while i < calls.len() {
@@ -139,9 +149,10 @@ fn responses(state: &Json, ev: &Json) -> String {
         fragment(state,idx,j::text(ev,"call_id"),j::text(ev,"name"),j::text(ev,"delta"),false);
     } else if kind == "response.function_call_arguments.done" {
         fragment(state,idx,j::text(ev,"call_id"),j::text(ev,"name"),j::text(ev,"arguments"),true);
-    } else if kind == "response.completed" || ev.has("output") {
+    } else if kind == "response.completed" || kind == "response.incomplete" || ev.has("output") {
         let mut response = j::field(ev,"response");
         if ev.has("output") { response = j::copy(ev); }
+        note_limit(state,j::text(&j::field(&response,"incomplete_details"),"reason"));
         openai_usage(state,&response,false);
         let output = j::field(&response,"output");
         let mut i: usize = 0;
@@ -186,6 +197,7 @@ fn gemini(state: &Json, ev: &Json) -> String {
         }
         i = i + 1;
     }
+    note_limit(state,j::text(&first,"finishReason"));
     if first.has("finishReason") || parts.len() > 0 { state.set("done",j::flag(true)); }
     text
 }
@@ -283,7 +295,8 @@ fn note_failure(cfg: &Json, state: &Json, ev: &Json) {
 fn decode(provider: String, state: &Json, ev: &Json) -> String {
     reported_cost(state,ev);
     let kind = j::text(ev,"type");
-    if ev.get("error").is_object() || kind == "error" || kind == "response.failed" || kind == "response.incomplete" {
+    let limit = j::text(&j::field(&j::field(ev,"response"),"incomplete_details"),"reason") == "max_output_tokens";
+    if ev.get("error").is_object() || kind == "error" || kind == "response.failed" || (kind == "response.incomplete" && !limit) {
         state.set("failed",j::flag(true));
         return "";
     }
@@ -297,19 +310,26 @@ fn canonical(cfg: &Json, state: Json, text: String, turn: i64) -> Json {
     let blocks = j::arr();
     if text != "" { blocks.push(j::block(text)); }
     let order = j::field(&state,"order");
+    let limit = j::truth(&state,"limit");
+    let bad = j::obj();
     let mut i: usize = 0;
     while i < order.len() {
         let call = j::field(&state,order.at(i).as_str());
         let mut id = j::text(&call,"id");
         if id == "" { id = format!("call_{}_{}",turn,i); }
         let b = j::parse_json("{\"type\":\"tool_use\"}");
-        j::put(&b,"id",id);
+        j::put(&b,"id",id.clone());
         j::put(&b,"name",j::text(&call,"name"));
         let mut input = j::field(&call,"input");
         if call.has("arguments") {
-            let parsed = std::json::parse(j::text(&call,"arguments"));
-            if parsed.is_err() { return provider_error(cfg,"invalid streamed tool arguments; no commands executed"); }
-            input = parsed.unwrap();
+            let raw = j::text(&call,"arguments").trim();
+            let parsed = std::json::parse(raw.clone());
+            if parsed.is_ok() { input = parsed.unwrap(); }
+            // The model gets this as the result of the call and can send it again. The other calls of the step run.
+            if !input.is_object() && (raw != "" || limit) {
+                j::put(&bad,id.clone(),if limit { "Not run: the reply reached the output limit in the middle of this call. Send a shorter one; write a long file in parts." }
+                    else { "Not run: the arguments of this call are not a JSON object. Send the call again." });
+            }
         }
         if !input.is_object() { input = j::obj(); }
         b.set("input",input);
@@ -317,7 +337,9 @@ fn canonical(cfg: &Json, state: Json, text: String, turn: i64) -> Json {
         blocks.push(b);
         i = i + 1;
     }
-    if blocks.len() == 0 { return provider_error(cfg,"provider returned an empty response"); }
+    if blocks.len() == 0 { return provider_error(cfg,if limit { "the reply reached the output limit before it said anything" } else { "provider returned an empty response" }); }
+    cfg.set("bad_calls",bad);
+    cfg.set("at_limit",j::flag(limit));
     blocks
 }
 

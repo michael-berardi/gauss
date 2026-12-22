@@ -139,7 +139,7 @@ export function openUiTranscript({ env = process.env, cwd = process.cwd(), conve
       return;
     }
     // Gauss wrote these, not the user.
-    if (m?.role !== "user" || m.interrupted || text.startsWith("[finish guard]")) return;
+    if (m?.role !== "user" || m.interrupted || /^\[(finish guard|output limit)\]/.test(text)) return;
     for (const b of blocks) {
       if (b?.type !== "tool_result") continue;
       const out = Array.isArray(b.content) ? b.content.map((c) => c?.text ?? "").join("") : String(b.content ?? "");

@@ -468,6 +468,9 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     let usage = j::obj();
     let max = core::turns(j::int(cfg,"max-turns"));
     let mut turn: i64 = 0;
+    // What a reply said before the output limit cut it off, and how often it went on since.
+    let mut earlier = String::new();
+    let mut pieces: i64 = 0;
     while turn < max {
         if !usap::parent_alive() {
             finalize_turn(cfg,root,path,msgs,"aborted","");
@@ -514,7 +517,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         fitted.push(reply_message(cfg,blocks,j::text(cfg,"notes"),if calls.len() == 0 { work_log(cfg,step_room(cfg)) } else { String::new() }));
         root.set("turn",j::num(serial));
         root.set("usage",j::copy(&usage));
+        let limit = j::truth(cfg,"at_limit");
+        cfg.remove("at_limit");
         if calls.len() > 0 {
+            earlier = "";
+            pieces = 0;
             if !usap::parent_alive() {
                 finalize_turn(cfg,root,path,fitted,"aborted","");
                 return;
@@ -522,6 +529,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             tui_chrome::working(cfg,root,"running");
             if text.trim() != "" { log_text(cfg,"said",text.clone()); }
             tools::execute(root,&calls,&fitted,cfg,serial);
+            cfg.remove("bad_calls");
             if tui_chrome::steer_cancelled(cfg) {
                 ui_transcript::emit_end(cfg,"aborted","");
                 finalize_turn(cfg,root,path,fitted,"aborted","");
@@ -532,12 +540,24 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             if turn < max { let _ = inject_steering(cfg,&fitted); }
         } else {
             if turn < max && inject_steering(cfg,&fitted) {
+                earlier = "";
+                pieces = 0;
                 root.set("messages",fitted.clone());
                 store::save(path.clone(),root);
                 store::write_meta(cfg,root,"running");
                 msgs = fitted;
                 continue;
             }
+            let said = format!("{}{}",earlier,text);
+            if limit && turn < max && pieces < 3 {
+                earlier = said;
+                pieces = pieces + 1;
+                fitted.push(j::message("user",j::single(j::block("[output limit] Your reply was cut off there. Go on with the next character; repeat nothing."))));
+                msgs = fitted;
+                continue;
+            }
+            earlier = "";
+            pieces = 0;
             let tasks = j::field(root,"todos");
             if guard(tools::open_count(&tasks),max - turn) {
                 let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",j::dump(&tasks));
@@ -545,7 +565,8 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             } else {
                 ui_transcript::emit_end(cfg,"stop","");
                 finalize_turn(cfg,root,path,fitted,"idle","");
-                answer(cfg,text,&usage,turn,"end_turn");
+                answer(cfg,said,&usage,turn,if limit { "max_tokens" } else { "end_turn" });
+                if limit { note_cut(cfg); }
                 return;
             }
         }
@@ -557,6 +578,12 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     answer(cfg,"",&usage,turn,"max_turns");
     if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,"Turn limit reached.","warning"); }
     else if !j::truth(cfg,"json") { std::io::eprintln("gauss: turn limit reached"); }
+}
+
+fn note_cut(cfg: &Json) {
+    let note = "The reply was cut off at the output limit of the model.";
+    if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,note,"warning"); }
+    else if !j::truth(cfg,"json") { std::io::eprintln(format!("gauss: {}",note)); }
 }
 
 pub fn display(cfg: &Json, text: String) {
