@@ -18,12 +18,13 @@ All notable changes to Gauss are documented in this file.
 - **A reply cut at the output limit goes on (`clack/src/agent.cl`)**: up to three times, and the parts come back as one answer. Anthropic replies may be 16384 tokens long instead of 4096.
 - **Two messages of one speaker in a row go out as one turn (`clack/src/request.cl`)** for Anthropic and Gemini, because some gateways refuse them apart.
 - **`transcript.json` is replaced whole or not at all (`clack/src/store.cl`)**: it is written beside the old file, flushed to the disk and then renamed.
-- **`todo` takes a list for any operation (`clack/src/tools.cl`)**: `update` with `todos`, or `done` with `list`, was refused.
+- **`todo` takes a list for any operation (`clack/src/tools.cl`)**: `update` with `todos`, or `done` with `list`, was refused. A list of ids may hold them as text.
 - **A worker on a provider that does not exist is refused before it starts (`clack/src/usap.cl`)**, with the names that do exist. An unknown `runId` says where to find the right one.
 - **Words before a refused tool list are no longer taken for the answer (`clack/src/agy.cl`)**.
 
 ### Changed
 - **Direct API models finish the same work for about 70% less (`clack/src/request.cl`)**: the instructions ask for relative paths, few round trips and a short answer in a one-shot run, and no longer ask for one programming language. On twelve ParetoBench tasks that were not used to write them, with DeepSeek V4.1 Flash, three runs each and all correct: $0.00032 per run against $0.00100 for 2.1.21, run side by side. In a terminal the answer still says what you need to know.
+- **A conversation over a megabyte is sent at once (`clack/src/stream.cl`)**: curl first asked the server whether it may send, and waited a second when none answered, as many local servers and gateways do.
 - **Anthropic reads the conversation so far from its cache (`clack/src/request.cl`)**, not only the instructions and tools.
 - **A long session costs less per step (`clack/src/ui_transcript.cl`)**: each step rewrote the whole terminal transcript. It is one append now. With a 2 MB transcript a step writes 101 KB instead of 4.4 MB, uses a third of the CPU time, and peak memory is 14 MB instead of 78 MB.
 

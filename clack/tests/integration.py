@@ -85,6 +85,15 @@ def run(provider, *fixtures, flags=(), stdin='', ok=True, key='local'):
     return out, [r[2] for r in server.requests], elapsed
 
 
+def test_a_long_conversation_is_sent_at_once():
+    past = [dict(role='user', content=[dict(type='text', text='x' * 1_200_000)]), dict(role='assistant', content=[dict(type='text', text='ok')])]
+    (work/'long.json').write_text(json.dumps(dict(version=1, todos=[], messages=past)))
+    for provider, reply in (('anthropic', anthropic('Got it.')), ('openai-chat', chat('Got it.'))):
+        run(provider, reply, flags=['--session', str(work/'long.json'), '--context-window', '9000000'])
+        assert 'expect' not in {k.lower() for k in server.requests[0][1]}, 'curl waits up to a second for the answer to Expect'
+    print('PASS a request over a megabyte does not wait for the server first')
+
+
 def test_parallel():
     # Each command waits until all three run, so one after the other they would never end well.
     meet = work/'meet'
@@ -459,6 +468,7 @@ if __name__ == '__main__':
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             test_parallel()
+            test_a_long_conversation_is_sent_at_once()
             test_todos_and_store()
             test_openai()
             test_gemini()

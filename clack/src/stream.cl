@@ -370,6 +370,9 @@ fn endpoint(cfg: &Json, stream: bool) -> String {
 fn headers(cfg: &Json, stream: bool) -> String {
     let h = j::obj();
     j::put(&h,"Content-Type","application/json");
+    // Otherwise curl asks before it sends more than a megabyte, and waits a second for servers that never answer that.
+    // A blank value (not an empty one) means: leave this header out.
+    j::put(&h,"Expect"," ");
     if stream { j::put(&h,"Accept","text/event-stream"); }
     let provider = j::text(cfg,"provider");
     let key = j::text(cfg,"api-key");
