@@ -42,6 +42,14 @@ def strip_ansi(s):
     return ANSI_RE.sub("", s).replace("\r", "")
 
 
+def read_until(fd, text, limit=60):
+    """The screen output up to the moment the text is on it, however busy the machine is."""
+    got, end = "", time.time() + limit
+    while text not in strip_ansi(got) and time.time() < end:
+        got += read_pty(fd, 0.1)
+    return got
+
+
 def read_pty(fd, secs):
     end = time.monotonic() + secs
     out = bytearray()
@@ -127,8 +135,8 @@ for line in sys.stdin:
         prompt_blocks = req["params"]["prompt"]
         # 1. Run todo add -> live TODO box should appear mid-turn!
         r_todo = call_mcp(mcp_url, mcp_auth, "todo", {"op": "add", "task": "Verify live AGY tools"})
-        # 2. Run read-only explore bash (sleep 0.6 so user can type steering mid-tool!)
-        r_exp = call_mcp(mcp_url, mcp_auth, "bash", {"command": "sleep 0.7 && echo ok"})
+        # 2. A command that ends only after the user has typed
+        r_exp = call_mcp(mcp_url, mcp_auth, "bash", {"command": "while [ ! -f typed ]; do sleep 0.05; done; echo ok"})
         # 3. Run failing bash command
         r_fail = call_mcp(mcp_url, mcp_auth, "bash", {"command": "echo boom_err >&2; exit 2"})
         # 4. Complete todo
@@ -191,9 +199,11 @@ for line in sys.stdin:
             paste = f"\x1b[200~'{img_path}'  check ultrabot\x1b[201~\r".encode("utf-8")
             os.write(master, paste)
             # Wait until live todo add / Running bash appears on screen, THEN type mid-turn steering!
-            pre = read_pty(master, 0.7)
+            pre = read_until(master, "Running while")
             os.write(master, b"also check logs\r")
-            out = pre + read_pty(master, 2.5)
+            pre += read_until(master, "also check logs") + read_pty(master, 0.5)
+            (Path(tmp) / "typed").touch()
+            out = pre + read_until(master, "nested_code verified") + read_pty(master, 1.0)
             plain = strip_ansi(out)
             os.write(master, b"\x0f")
             ctrl_o_out = read_pty(master, 0.6)

@@ -86,10 +86,12 @@ def run(provider, *fixtures, flags=(), stdin='', ok=True, key='local'):
 
 
 def test_parallel():
-    calls = [('bash', {'command': f'sleep 0.15 && echo {i}'}) for i in (1, 2, 3)]
+    # Each command waits until all three run, so one after the other they would never end well.
+    meet = work/'meet'
+    meet.mkdir()
+    calls = [('bash', {'command': f'touch {meet}/{i}; n=0; while [ "$(ls {meet} | wc -l)" -lt 3 ]; do n=$((n+1)); [ $n -gt 200 ] && exit 9; sleep 0.05; done; echo {i}'}) for i in (1, 2, 3)]
     out, bodies, elapsed = run('anthropic', anthropic(*calls), anthropic('Finished!'),
                                flags=['--max-parallel', '3', '--session', str(work/'parallel.json')])
-    assert elapsed < .450, elapsed
     assert out == 'Finished!\n', out
     assert server.requests[0][0] == '/v1/messages'
     assert server.requests[0][1]['x-api-key'] == 'local'

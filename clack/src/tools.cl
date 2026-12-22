@@ -358,6 +358,9 @@ fn todo(root: &Json, args: &Json, result: &Json) {
             let cur_snap = j::copy(&cur);
             let mut iid = if it.is_int() { it.as_i64() } else { j::int(&it,"id") };
             if iid == 0 { iid = j::text(&it,"id").parse_i64().unwrap_or(0); }
+            // "3" means task 3 when there is one.
+            let named = if it.is_str() && is_mut_op(op.clone()) { lbl.trim().parse_i64().unwrap_or(0) } else { 0 };
+            if named > 0 && resolve_task_idx(&cur,named,"") >= 0 { iid = named; lbl = ""; }
             let step = todo_apply_op(&cur_snap,op.clone(),iid,lbl,if own_status != "" { own_status } else { new_status.clone() },if own_phase != "" { own_phase } else { ph.clone() },if own_reason != "" { own_reason } else { reason.clone() },bi == 0);
             if !j::truth(&step,"ok") { all_ok = false; break; }
             let step_next = j::field(&step,"next");

@@ -450,7 +450,7 @@ os.execv(sys.argv[2], sys.argv[2:])"""
 def todo(**args): return tool("todo", args, ident=len(got) + 1)[0]["result"]["content"][0]["text"]
 got = []
 for args in ({"op": "init", "items": ["one", "two", "three", "four"]}, {"action": "update", "todos": [{"task": "one", "status": "done"}, {"task": "two", "status": "blocked"}]},
-             {"op": "done", "items": [3]}, {"op": "update", "list": [{"id": 4, "task": "four renamed", "status": "done"}]}, {"op": "clear", "todos": []},
+             {"op": "done", "items": ["3"]}, {"op": "update", "list": [{"id": 4, "task": "four renamed", "status": "done"}]}, {"op": "clear", "todos": []},
              {"op": "init", "tasks": ["five", "six"]}, {"op": "list", "items": []}, {"op": "clear", "items": []}): got.append(todo(**args))
 OUT.write_text(json.dumps(got)); text("ok")
 ''')
