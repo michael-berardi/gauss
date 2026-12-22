@@ -158,9 +158,9 @@ fn setup(cfg: &Json) {
         if provider == "anthropic" { var = "ANTHROPIC_API_KEY"; }
         else if provider == "gemini" { var = "GEMINI_API_KEY"; }
         else if provider == "openai" || provider == "openai-chat" { var = "OPENAI_API_KEY"; }
-        else { agent::fail("specify --provider anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy"); }
+        else { agent::fail(format!("specify --provider {}",config::providers())); }
     } else if provider != "anthropic" && provider != "gemini" && provider != "openai" && provider != "openai-chat" {
-        agent::fail("specify --provider anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy");
+        agent::fail(format!("specify --provider {}",config::providers()));
     }
     if j::text(cfg, "model") == "" { agent::fail("specify --model <id>"); }
     if !cfg.has("api-key") { j::put(cfg, "api-key", j::env(var.clone())); }

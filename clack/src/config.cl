@@ -71,6 +71,16 @@ pub fn apply_file_defaults(cfg: &Json) {
     if mt > 0 { cfg.set("max-turns", j::num(mt)); }
 }
 
+pub fn providers() -> String { String::from("anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy") }
+
+pub fn known_provider(name: String) -> bool {
+    if name == "antigravity" { return true; } // the other name of agy
+    let mut all = providers().split("|");
+    let mut i: usize = 0;
+    while i < all.len() { if all[i] == name { return true; } i = i + 1; }
+    false
+}
+
 #[total]
 pub fn default_context_window(model: String) -> i64
     ensures { result >= 128000 && result <= 2000000 }

@@ -864,6 +864,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
 
         let job = j::obj();
         let provider = inherit(&task,cfg,"provider");
+        if !config::known_provider(provider.clone()) { error(result,format!("worker {}: {}; use one of {}",label,if provider == "" { String::from("no provider named") } else { format!("there is no provider {}",provider) },config::providers().replace("|",", "))); return; }
         let mut t_base = j::text(&task,"baseUrl");
         if t_base == "" { t_base = j::text(&task,"base-url"); }
         let mut t_cdir = j::text(&task,"configDir");

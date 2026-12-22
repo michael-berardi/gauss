@@ -273,6 +273,14 @@ OUT.write_text(json.dumps(got)); text("ok")
         self.assertEqual(states[2][2], ("three", "done"))
         self.assertEqual(states[3][3], ("four renamed", "done"))
 
+    def test_a_worker_on_a_provider_that_does_not_exist_is_refused_before_it_starts(self) -> None:
+        self.client('OUT.write_text(json.dumps(tool("usap_subagents", {"goal": "g", "tasks": [{"label": "one", "task": "t", "provider": "claude", "model": "m"}]}, ident=1)[0]["result"]))\ntext("ok")\n')
+        self.go_on("--session-id", "s1")
+        got = self.result()
+        self.assertTrue(got["isError"])
+        self.assertIn("worker one: there is no provider claude; use one of anthropic, openai, ", got["content"][0]["text"])
+        self.assertEqual(list(self.dir.glob("transcript.json.usap/usap-*")), [])
+
     def test_a_new_session_and_a_cleared_one_start_a_new_terminal_file(self) -> None:
         self.client(ANSWER)
         self.go_on("--session-id", "s1")
