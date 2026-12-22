@@ -628,19 +628,27 @@ test("a damaged ChatGPT sign-in is reported, never replaced by the Codex sign-in
 test("a caller that finds its token already being renewed shares that renewal instead of queueing on the lock", async () => {
   const dir = agentDir({ "openai-codex": { type: "oauth", access: jwt("old"), refresh: "r-join", expires: 0 } });
   try {
+    // Nothing here depends on how fast the machine is: the renewal ends only after the second caller has looked at the store,
+    // and a shared renewal gives both callers the very same answer, where the lock gives the second one read again.
     let posts = 0;
-    const slow = async () => {
+    let started;
+    let release;
+    const running = new Promise((r) => { started = r; });
+    const gate = new Promise((r) => { release = r; });
+    const held = async () => {
       posts += 1;
-      await new Promise((r) => setTimeout(r, 300));
+      started();
+      await gate;
       return new Response(JSON.stringify({ access_token: jwt("joined"), refresh_token: "r-join-2", expires_in: 3600 }), { status: 200 });
     };
-    const first = codexAccess({ env: baseEnv(dir), fetchImpl: slow });
-    await new Promise((r) => setTimeout(r, 50));
-    const t0 = Date.now();
-    const second = await codexAccess({ env: baseEnv(dir), fetchImpl: slow });
-    assert.ok(Date.now() - t0 < 1500);
-    assert.equal((await first).accountId, "joined");
-    assert.equal(second.accountId, "joined");
+    const first = codexAccess({ env: baseEnv(dir), fetchImpl: held });
+    await running;
+    let timer;
+    const looked = () => { clearTimeout(timer); timer = setTimeout(release, 50); return Date.now(); };
+    const second = codexAccess({ env: baseEnv(dir), fetchImpl: held, now: looked });
+    const answer = await first;
+    assert.equal(answer.accountId, "joined");
+    assert.equal(await second, answer);
     assert.equal(posts, 1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
