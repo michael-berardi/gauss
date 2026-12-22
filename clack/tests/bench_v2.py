@@ -10,7 +10,7 @@ Measures, with local fixtures only (no provider is contacted, HOME is a temp dir
 
 Usage:
     bench_v2.py [--bin PATH] [--node-bin PATH] [--reps-startup 15] [--reps-turn 10]
-                [--skip-node] [--json OUT.json]
+                [--fastest] [--skip-node] [--json OUT.json]
 
 Exit status: 0 measured, 1 the native tool turn failed, 2 the native binary is missing.
 A Node measurement that cannot run is reported as n/a with the reason, never guessed.
@@ -168,8 +168,8 @@ def fmt_bytes(n):
     return f'{n} B'
 
 
-def fmt_ms(row):
-    return f'{row["median_ms"]:.1f} ms' if row and 'median_ms' in row else 'n/a'
+def fmt_ms(row, key='median_ms'):
+    return f'{row[key]:.1f} ms' if row and key in row else 'n/a'
 
 
 def node_runtime_bytes(node_exe):
@@ -195,6 +195,8 @@ def main():
     ap.add_argument('--node-bin', default=DEFAULT_NODE_BIN, help=f'Node gauss entry script (default {DEFAULT_NODE_BIN})')
     ap.add_argument('--reps-startup', type=int, default=15)
     ap.add_argument('--reps-turn', type=int, default=10)
+    ap.add_argument('--fastest', action='store_true',
+                    help='show the fastest run of each side instead of the median, for a computer that is doing other work')
     ap.add_argument('--skip-node', action='store_true', help='measure the native binary only')
     ap.add_argument('--json', dest='json_out', help='also write the results to this JSON file')
     opts = ap.parse_args()
@@ -271,10 +273,12 @@ def main():
     n, d = results['native'], results['node']
     have_node = 'skipped' not in d
 
+    stat, word = ('min_ms', 'fastest') if opts.fastest else ('median_ms', 'median')
+
     def speed(key):
         a, b = n.get(key, {}), d.get(key, {}) if have_node else {}
-        if 'median_ms' in a and 'median_ms' in b and a['median_ms'] > 0:
-            return f'{b["median_ms"] / a["median_ms"]:.1f}x faster'
+        if stat in a and stat in b and a[stat] > 0:
+            return f'{b[stat] / a[stat]:.1f}x faster'
         return ''
 
     def smaller(a, b):
@@ -284,7 +288,7 @@ def main():
     with_runtime = (d.get('size_bytes') or 0) + (d.get('runtime_bytes') or 0) if have_node else None
     rows = [('size, runtime included', fmt_bytes(n['size_bytes']), fmt_bytes(with_runtime), smaller(n['size_bytes'], with_runtime))]
     for key, label, reps in (('startup', 'startup', opts.reps_startup), ('turn', 'tool turn', opts.reps_turn)):
-        rows.append((f'{label} (median of {reps})', fmt_ms(n[key]), fmt_ms(d.get(key)) if have_node else 'n/a', speed(key)))
+        rows.append((f'{label} ({word} of {reps})', fmt_ms(n[key], stat), fmt_ms(d.get(key), stat) if have_node else 'n/a', speed(key)))
     for key, label in (('rss_version_bytes', 'peak memory, startup'), ('rss_turn_bytes', 'peak memory, tool turn')):
         a, b = both(key)
         rows.append((label, fmt_bytes(a), fmt_bytes(b), smaller(a, b)))
