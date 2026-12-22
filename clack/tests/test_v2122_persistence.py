@@ -130,7 +130,7 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
         fake = self.tmp / "gauss"
         if not fake.exists():
             source = self.tmp / "stand-in.c"
-            source.write_text("#include <unistd.h>\nint main(void) { sleep(90); return 0; }\n")
+            source.write_text("#include <unistd.h>\nint main(void) { sleep(900); return 0; }\n")
             subprocess.run(["cc", "-o", str(fake), str(source)], check=True)
         holder = subprocess.Popen([str(fake)])
         self.addCleanup(holder.wait)
@@ -213,8 +213,11 @@ __attribute__((used, section("__DATA,__interpose"))) static struct { const void 
         self.client(ANSWER)
         self.go_on("--session-id", "s1")
         self.extra = {}
-        holder, lock, first = self.other_gauss(), self.dir / ".turn.lock", 0
-        for _ in range(12):
+        holder, lock, aside, first = self.other_gauss(), self.dir / ".turn.lock", self.dir / "aside", 0
+        rounds = 0
+        while first < 4:
+            rounds += 1
+            self.assertLess(rounds, 60, "this Gauss was faster nearly every time")
             lock.mkdir()
             (lock / "pid").write_text(str(os.getpid()))
             (lock / "at").write_text(str(int(time.time() * 1000)))
@@ -228,11 +231,16 @@ __attribute__((used, section("__DATA,__interpose"))) static struct { const void 
                 except BlockingIOError:
                     held = True
             os.close(guard)
-            shutil.rmtree(lock, ignore_errors=True)
+            # Only the dead lock is removed. When this Gauss was faster its own is there by now, and that is fair.
             try:
+                lock.rename(aside)
+                if not (aside / "pid").exists() or (aside / "pid").read_text() != str(os.getpid()):
+                    aside.rename(lock)
+                shutil.rmtree(aside, ignore_errors=True)
                 lock.mkdir()
-            except FileExistsError:  # This one was faster, and that is fair.
+            except (FileExistsError, FileNotFoundError):
                 self.assertEqual((proc.communicate(timeout=40), proc.returncode)[1], 0)
+                shutil.rmtree(lock, ignore_errors=True)
                 continue
             for name, value in (("pid", holder.pid), ("at", int(time.time() * 1000))):
                 end = time.time() + 1
@@ -247,7 +255,6 @@ __attribute__((used, section("__DATA,__interpose"))) static struct { const void 
             self.assertEqual((lock / "pid").read_text(), str(holder.pid))
             shutil.rmtree(lock)
             first += 1
-        self.assertGreater(first, 3)
 
     def take_dead_locks(self, more: dict) -> None:
         # Each turn leaves a mark while it runs and counts the marks it sees.

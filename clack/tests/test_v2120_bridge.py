@@ -233,7 +233,7 @@ for _ in range(3):
     threads = [threading.Thread(target=go, args=(i, out)) for i in range(2)]
     [th.start() for th in threads]; [th.join() for th in threads]
     rounds.append([out[0]["isError"], out[1]["isError"]])
-    time.sleep(4)
+    tool("usap_hub", {"action": "wait", "timeoutSeconds": 60}, ident=9)
 OUT.write_text(json.dumps(rounds))
 text("ok")
 ''')
