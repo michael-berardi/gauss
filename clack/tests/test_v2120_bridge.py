@@ -196,7 +196,7 @@ text("ok")
 OUT.write_text(tool("todo", {"action": "init", "items": ["one", "two"]})[0]["result"]["content"][0]["text"])
 text("ok"); emit({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
 ''')
-        self.run_once()
+        self.run_once("--max-turns", "1")  # the tasks stay open, so Gauss would ask to go on until the limit
         self.assertEqual([(t["task"], t["status"]) for t in self.result()], [("one", "in_progress"), ("two", "pending")])
 
     def test_no_tool_claims_to_be_read_only(self) -> None:
@@ -329,7 +329,7 @@ time.sleep(0.5)
 ''', agy=True)
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: (self.work / "ready").exists())
             os.write(master, b"use the blue one\r")
@@ -375,7 +375,7 @@ time.sleep(0.5)
 ''', agy=True)
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: (self.work / "ready").exists())
             os.write(master, b"make it blue\r")
@@ -565,7 +565,7 @@ out = [json.loads(tool("todo", args, ident=i)[0]["result"]["content"][0]["text"]
 if not OUT.exists(): OUT.write_text(json.dumps([[t.get("phase", ""), t["task"], t["status"]] for t in out[1]]))
 text("ok")
 ''')
-        self.run_once()
+        self.run_once("--max-turns", "1")  # the tasks stay open, so Gauss would ask to go on until the limit
         self.assertEqual(self.result(), [["", "first", "in_progress"], ["", "second", "pending"], ["P2", "third", "done"]])
 
     def gate(self, script: str) -> str:
@@ -660,7 +660,7 @@ else: post("todo", {{"op": "clear"}}); chunk("Real answer 42"); done()
         url = self.model(["echo hi > first", "echo hi > ran", ("todo", {"op": "add", "task": "leaked"})])
         master, proc = self.tui(flags=("--api-key", "k", "--base-url", url, "--tool-gate", self.gate(f'case "$3" in *first*) exit 0;; esac; echo $$ > {pid}; exec sleep 30\n')))
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: pid.exists() and pid.read_text().strip() != "")
             os.write(master, b"\x1b")
@@ -677,7 +677,7 @@ else: post("todo", {{"op": "clear"}}); chunk("Real answer 42"); done()
         for rows in (2, 3, 4):
             master, proc = self.tui(rows=rows)
             try:
-                self.pump(master, 1.0)
+                self.opened(master)
                 os.write(master, b"/exit\r")
                 self.pump(master, 6.0, until=lambda: proc.poll() is not None)
                 self.assertIsNotNone(proc.poll(), f"{rows} rows")
@@ -750,6 +750,13 @@ emit({"type": "result", "subtype": "success", "is_error": False, "result": "thre
                 except OSError: break
         return out
 
+    def opened(self, master: int) -> bytes:
+        """What Gauss shows until its input row is there. Keys pressed before that are lost."""
+        out, end = b"", time.time() + 20
+        while "╰─".encode() not in out and time.time() < end:
+            out += self.pump(master, 0.1)
+        return out + self.pump(master, 0.3)
+
     def test_a_session_saved_with_a_summed_context_opens_with_its_real_size(self) -> None:
         # What 2.1.19 left behind: the tokens of 60 model calls as the context of a conversation of two lines.
         self.client("")
@@ -775,7 +782,7 @@ emit({"type": "result", "subtype": "success", "is_error": False, "result": "thre
         self.client(self.USAGE + "Path('sent').write_text('1')\ntime.sleep(60)\n")
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: (self.work / "sent").exists())
             self.pump(master, 0.8)
@@ -833,7 +840,7 @@ text("ok")
 ''', agy=True)
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: (self.work / "ready").exists())
             os.write(master, b"read this\r")
@@ -871,7 +878,7 @@ time.sleep(3)
                 shutil.rmtree(self.tmp / "sessions", ignore_errors=True)
                 master, proc = self.tui(cols, rows)
                 try:
-                    self.pump(master, 0.6)
+                    self.opened(master)
                     os.write(master, b"go\r")
                     self.pump(master, 8, lambda: (self.work / "ready").exists())
                     self.pump(master, 0.5)
@@ -912,7 +919,7 @@ OUT.write_text(json.dumps({"msg": msg, "rest": rest}))
 ''')
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: (self.work / "ready").exists())
             os.write(master, b"use blue\r")
@@ -950,7 +957,7 @@ OUT.write_text(json.dumps({"named": named, "kinds": [b["type"] for b in msg["mes
 ''')
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: (self.work / "ready").exists())
             os.write(master, f"look at {picture}\r".encode())
@@ -990,7 +997,7 @@ sys.exit(3)
 ''')
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: (self.work / "ready").exists())
             os.write(master, b"do not lose me\r")
@@ -1073,7 +1080,7 @@ def another(): Path("more").write_text("1"); return next_input()
                 self.extra = {"TMPDIR": str(self.tmp), "ULTRATERM_UI_SESSION_ID": ident, "ULTRATERM_UI_TRANSCRIPT_FILE": str(ui)}
                 master, proc = self.tui(flags=flags)
                 try:
-                    self.pump(master, 0.5)
+                    self.opened(master)
                     os.write(master, b"go\r")
                     self.pump(master, 8, lambda: (self.work / "ready").exists())
                     os.write(master, b"sky blue\r")
@@ -1102,7 +1109,7 @@ def another(): Path("more").write_text("1"); return next_input()
         self.provider = "anthropic"
         master, proc = self.tui(flags=("--api-key", "k", "--base-url", f"http://127.0.0.1:{server.getsockname()[1]}"))
         try:
-            self.pump(master, 0.5)
+            self.opened(master)
             os.write(master, b"go\r")
             server.settimeout(8)
             conn, _ = server.accept()
@@ -1223,7 +1230,7 @@ tool("bash", {"command": "echo unfinished; sleep 60"}, ident=3)
 ''')
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, b"go\r")
             self.pump(master, 8, lambda: (self.work / "sent").exists())
             self.pump(master, 0.8)
@@ -1292,7 +1299,7 @@ print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", 
         (self.work / "wait").write_text("1")
         master, proc = self.tui()
         try:
-            self.pump(master, 0.6)
+            self.opened(master)
             os.write(master, f"look at {picture}\r".encode())
             self.pump(master, 8, lambda: (self.work / "started").exists())
             os.write(master, b"\x1b")
@@ -1393,7 +1400,7 @@ text("ok")
             try: master, proc = self.tui()
             finally: del os.environ["GAUSS_UPDATE_URL"]
             try:
-                self.pump(master, 0.6)
+                self.opened(master)
                 os.write(master, b"/update\r")
                 out = self.pump(master, 2).decode(errors="replace")
                 self.assertIsNone(proc.poll(), "the session ended")
@@ -1412,7 +1419,7 @@ text("A reply that is longer than any of these panes, so it has to wrap.")
             (self.work / "ready").unlink(missing_ok=True)
             master, proc = self.tui(cols)
             try:
-                raw = self.pump(master, 0.8)
+                raw = self.opened(master)
                 os.write(master, b"/")
                 raw += self.pump(master, 0.4)
                 os.write(master, b"\x7fgo\r")

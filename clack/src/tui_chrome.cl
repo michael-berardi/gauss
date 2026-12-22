@@ -1120,11 +1120,14 @@ fn metric_row(m: &Json, pct: i64, density: i64, width: i64, color: bool) -> Stri
 
 pub fn status_band_text(model: String, effort: String, phase: String, elapsed_ms: i64, metrics: &Json, width: i64, color: bool) -> String {
     let w = clamp_cols(width);
+    // One row or two holds for the whole turn: the words and the time in it change all the while, and all above would move.
+    let working = phase == "thinking" || phase == "responding" || phase == "running";
+    let longest = if working { tui::width_of(identity(model.clone(),effort.clone(),"responding",3599000,w,false)) } else { 0 };
     let left = identity(model,effort,phase,elapsed_ms,w,color);
     let pct = clamp_pct(j::int(metrics,"ctx_tokens"),j::int(metrics,"ctx_window"));
     let mut right = metric_row(metrics,pct,0,w,color);
     let spare = w - tui::width_of(left.clone()) - tui::width_of(right.clone());
-    if spare > 0 { return format!("{}{}{}",left,meter_fill_text(spare,pct,true,color),right); }
+    if spare > 0 && longest + tui::width_of(right.clone()) < w { return format!("{}{}{}",left,meter_fill_text(spare,pct,true,color),right); }
     if tui::width_of(right.clone()) > w { right = metric_row(metrics,pct,1,w,color); }
     if tui::width_of(right.clone()) > w { right = metric_row(metrics,pct,2,w,color); }
     let room = w - tui::width_of(right.clone());
@@ -3354,6 +3357,13 @@ fn chrome_status_band_and_meter() {
     assert!(b.contains("95% cache"));
     assert_eq!(tui::width_of(b), 100);
 
+    let mut cols: i64 = 20;
+    while cols < 120 {
+        let first = status_band_text("claude-opus-5-6", "high", "running", 0, &m, cols, false).split("\n").len();
+        assert_eq!(status_band_text("claude-opus-5-6", "high", "thinking", 11000, &m, cols, false).split("\n").len(), first);
+        assert_eq!(status_band_text("claude-opus-5-6", "high", "responding", 3599000, &m, cols, false).split("\n").len(), first);
+        cols = cols + 1;
+    }
     let narrow = status_band_text("very-long-model-identifier-v9", "high", "thinking", 4000, &m, 36, false);
     let rows = narrow.split("\n");
     assert!(rows[0].contains("◆ thinking 4s"));

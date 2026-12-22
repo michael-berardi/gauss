@@ -24,6 +24,7 @@ All notable changes to Gauss are documented in this file.
 - **A worker on a provider that does not exist is refused before it starts (`clack/src/usap.cl`)**, with the names that do exist. An unknown `runId` says where to find the right one.
 - **A long worker answer is kept whole (`clack/src/usap.cl`)**: everything after 16 KB was dropped without a word. The run now shows the start and the end and names the file with the whole answer.
 - **Words before a refused tool list are no longer taken for the answer (`clack/src/agy.cl`)**.
+- **The boxes hold still in a narrow pane (`clack/src/tui_chrome.cl`)**: ten seconds into a turn the status row became two rows and one again whenever `running` changed to `thinking`, and everything above it moved.
 
 ### Changed
 - **Direct API models finish the same work for about 70% less (`clack/src/request.cl`)**: the instructions ask for relative paths, few round trips and a short answer in a one-shot run, and no longer ask for one programming language. On twelve ParetoBench tasks that were not used to write them, with DeepSeek V4.1 Flash, three runs each and all correct: $0.00032 per run against $0.00100 for 2.1.21, run side by side. In a terminal the answer still says what you need to know.
