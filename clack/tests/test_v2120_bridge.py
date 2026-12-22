@@ -188,6 +188,14 @@ text("ok")
         self.assertEqual([(t["task"], t["status"]) for t in meta["todos"]], [("Added while commands run", "done")],
                          "a finished command must not restore an old list")
 
+    def test_todo_init_takes_a_plain_list(self) -> None:
+        self.client('''
+OUT.write_text(tool("todo", {"action": "init", "items": ["one", "two"]})[0]["result"]["content"][0]["text"])
+text("ok"); emit({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
+''')
+        self.run_once()
+        self.assertEqual([(t["task"], t["status"]) for t in self.result()], [("one", "in_progress"), ("two", "pending")])
+
     def test_no_tool_claims_to_be_read_only(self) -> None:
         # Claude Code sends calls marked readOnlyHint in parallel, but it also runs them in plan mode. bash can write anything.
         self.client('''
@@ -413,6 +421,71 @@ text("two", id="m1", usage=use(20000, 5))
 text("three", id="m2", usage=use(30000, 7))
 text("one again", id="m1", usage=use(20000, 5))
 '''
+
+    def agy_mock(self, body: str) -> subprocess.CompletedProcess:
+        """A mock `agy acp`: `body` handles each session/prompt as `msg`, with the number of prompts so far in `n`."""
+        self.claude.write_text(AGY_CLIENT[:AGY_CLIENT.index("send(id=request")] + '''
+n = 0
+def chunk(value): send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": value}}})
+def done(reason="end_turn"): send(id=msg["id"], result={"stopReason": reason})
+def ask(**call):
+    send(id="p", method="session/request_permission", params={"sessionId": "s", "toolCall": call, "options": [{"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]})
+    return json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"]
+def post(name, args):
+    body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": args}}).encode()
+    head = {server["headers"][0]["name"]: server["headers"][0]["value"], "content-type": "application/json"}
+    return json.load(urllib.request.urlopen(urllib.request.Request(server["url"], body, head)))
+for line in sys.stdin:
+    msg = json.loads(line); method = msg.get("method")
+    if method == "initialize": send(id=msg["id"], result={"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new": server = msg["params"]["mcpServers"][0]; send(id=msg["id"], result={"sessionId": "s", "configOptions": []})
+    elif method == "session/prompt":
+        n += 1; said = msg["params"]["prompt"][0]["text"]
+''' + "".join("        " + row + "\n" for row in body.strip().splitlines()))
+        self.claude.chmod(0o755)
+        self.provider = "agy"
+        return subprocess.run([str(BIN), "--provider", "agy", "--model", "m", "--cwd", str(self.work), "--json", "-p", "go"],
+                              env=self.env(), capture_output=True, text=True, timeout=40)
+
+    def test_agy_a_guessed_tool_name_is_answered(self) -> None:
+        proc = self.agy_mock('''
+verdict = ask(name="call_mcp_tool", rawInput={"ServerName": "gauss-tools", "ToolName": "read_file", "Arguments": {}})
+res = post("read_file", {"path": "x"})["result"]
+chunk(json.dumps([verdict, res["isError"], res["content"][0]["text"]])); done()
+''')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict, is_error, text = json.loads(json.loads(proc.stdout)["text"])
+        self.assertEqual((verdict, is_error), ("yes", True))
+        self.assertIn("no tool named read_file. The gauss-tools tools are: bash, todo, usap_subagents, usap_hub", text)
+
+    def test_agy_goes_on_after_a_refused_call(self) -> None:
+        proc = self.agy_mock('''
+if n == 1: chunk("I will look. "); ask(name="run_command", title="Run ls", rawInput={}); done()
+else: chunk("answer after: " + said); done()
+''')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("answer after: The call to run_command was refused", json.loads(proc.stdout)["text"])
+
+    def test_agy_an_empty_turn_is_asked_again(self) -> None:
+        proc = self.agy_mock('''
+if n == 1: done()
+else: chunk("here it is"); done()
+''')
+        self.assertEqual((proc.returncode, json.loads(proc.stdout or "{}").get("text")), (0, "here it is"), proc.stderr)
+
+    def test_agy_failures_name_their_cause(self) -> None:
+        cases = {
+            "done('refusal')": "the model ended the turn without an answer (stop reason: refusal)",
+            "ask(name='call_mcp_tool', rawInput={'ServerName': 'other', 'ToolName': 'x'}); done()": "agy ended the turn after the model asked for x of the MCP server other, which Gauss does not offer",
+            "print('Error: quota exhausted', file=sys.stderr, flush=True); os._exit(3)": "agy ended before it finished the turn: Error: quota exhausted",
+            "send(id=msg['id'], error={'code': -32000, 'message': 'not signed in'})": "not signed in (code -32000)",
+            "time.sleep(20)": "agy sent nothing for 1 seconds",
+        }
+        self.extra = {"GAUSS_AGY_QUIET_MS": "1500"}
+        for body, why in cases.items():
+            proc = self.agy_mock(body)
+            self.assertEqual(proc.returncode, 1, body)
+            self.assertIn("agy ACP failed: " + why, proc.stderr, body)
 
     def test_context_is_the_last_prompt_and_totals_are_the_run(self) -> None:
         self.client(self.USAGE + '''
@@ -646,6 +719,52 @@ OUT.write_text(json.dumps({"msg": msg, "rest": rest}))
         for words in ("Progress words.", "Yes, blue it is.", "More progress."): self.assertIn(words, before[2]["notes"])
         later = (self.work / "out.json").read_text()
         for words in ("[finished run]", "step-output", "More progress.", "All done, in blue."): self.assertIn(words, later)
+
+    def test_a_large_message_reaches_a_running_claude(self) -> None:
+        # Claude Code stops hearing a named pipe when a message is larger than its buffer, so its input must be a plain pipe.
+        picture = self.tmp / "shot.png"
+        picture.write_bytes(b"\x89PNG\r\n\x1a\n" + os.urandom(300_000))
+        self.client('''
+import fcntl
+try: named = fcntl.fcntl(0, 50, bytes(1024)).rstrip(b"\\0").decode() if sys.platform == "darwin" else os.readlink("/proc/self/fd/0")
+except OSError: named = ""
+Path("ready").write_text("1")
+msg = next_input()
+emit({**msg, "isReplay": True})
+text("Seen.")
+emit({"type": "result", "subtype": "success", "is_error": False, "result": "Seen."})
+sys.stdin.read()
+OUT.write_text(json.dumps({"named": named, "kinds": [b["type"] for b in msg["message"]["content"]], "size": len(json.dumps(msg))}))
+''')
+        master, proc = self.tui()
+        try:
+            self.pump(master, 0.6)
+            os.write(master, b"go\r")
+            self.pump(master, 8, lambda: (self.work / "ready").exists())
+            os.write(master, f"look at {picture}\r".encode())
+            self.pump(master, 10, lambda: (self.work / "out.json").exists() and (self.work / "out.json").stat().st_size > 0)
+        finally:
+            proc.kill(); proc.wait(); os.close(master)
+        got = self.result()
+        self.assertFalse(got["named"].startswith("/"), got)
+        self.assertEqual(got["kinds"], ["text", "text", "image"])  # what was typed, the file name, the picture
+        self.assertGreater(got["size"], 400_000)
+
+    def test_workers_have_their_own_limit(self) -> None:
+        for flags, limit in (((), 6), (("--max-parallel", "1"), 6), (("--max-workers", "2"), 2)):
+            with self.subTest(flags=flags):
+                self.client('''
+if os.environ.get("GAUSS_WORKER") == "1":
+    time.sleep(1.5); text("done"); emit({"type": "result", "subtype": "success", "is_error": False, "result": "done"}); sys.exit(0)
+run = json.loads(tool("usap_subagents", {"goal": "g", "background": True, "tasks": [{"label": f"w{i}", "task": "t"} for i in range(6)]})[0]["result"]["content"][0]["text"])["runId"]
+time.sleep(0.9)
+state = json.loads(tool("usap_hub", {"action": "status", "runId": run}, ident=2)[0]["result"]["content"][0]["text"])
+OUT.write_text(json.dumps(sum(w["status"] == "running" for w in state["workers"])))
+tool("usap_hub", {"action": "cancel", "runId": run}, ident=3)
+text("ok"); emit({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
+''')
+                self.run_once(*flags)
+                self.assertEqual(self.result(), limit)
 
     def test_a_message_the_model_never_took_starts_the_next_turn(self) -> None:
         self.client('''

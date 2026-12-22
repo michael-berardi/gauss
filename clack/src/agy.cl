@@ -65,6 +65,13 @@ fn bridge_allowed(name: String) -> bool {
     declared(name.clone()) || name == "load_tools"
 }
 
+const TOOL_NAMES: String = "bash, todo, usap_subagents, usap_hub";
+
+// Models guess names such as read_file or list_tools. The answer says what there is, so the next call can be right.
+fn unknown_tool(name: String) -> String {
+    format!("There is no tool named {}. The gauss-tools tools are: {}. Use bash to read, list, search or edit files.",tui::truncate(tui_chrome::clean_single(name),80),TOOL_NAMES)
+}
+
 fn summarize_call(name: String, args: &Json) -> String {
     if name == "bash" {
         let mut cmd = j::text(args,"command");
@@ -94,12 +101,14 @@ fn mcp(msg: &Json) -> String {
         if params.has("protocolVersion") { result.set("protocolVersion",j::field(&params,"protocolVersion")); }
     } else if method == "tools/list" { result.set("tools",request::declarations("mcp")); }
     else if method == "tools/call" {
-        if j::text(&params,"name") != "load_tools" {
-            rpc_error(&reply,-32602,"undeclared tool or invalid arguments");
+        let name = j::text(&params,"name");
+        if declared(name.clone()) {
+            rpc_error(&reply,-32602,format!("{} needs its arguments as a JSON object",name));
             return j::dump(&reply);
         }
-        result.set("content",j::single(j::block("All gauss-tools tools (bash, todo, usap_subagents, usap_hub) are already loaded and ready to call directly; load_tools is retired.")));
-        result.set("isError",j::flag(false));
+        let known = name == "load_tools";
+        result.set("content",j::single(j::block(if known { format!("All gauss-tools tools ({}) are already loaded and ready to call directly; load_tools is retired.",TOOL_NAMES) } else { unknown_tool(name) })));
+        result.set("isError",j::flag(!known));
     } else if method != "ping" {
         rpc_error(&reply,-32601,"method not found");
         return j::dump(&reply);
@@ -769,22 +778,23 @@ pub fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) -> bool {
     saw_tool
 }
 
+// agy ends the whole turn when a call is refused, so every call to gauss-tools goes through: the bridge runs only its own
+// tools and answers any other name with the list of them. Other servers and agy's native tools stay refused.
 fn bridge_call(call: &Json) -> bool {
     let name = j::text(call,"name");
     let mut args = j::field(call,"rawInput");
     if call.has("args") { args = j::field(call,"args"); }
     let server = j::text(&args,"ServerName");
     if server != "" && server != "gauss-tools" { return false; }
-    if name.starts_with("mcp__gauss-tools__") { return bridge_allowed(name.slice(18,name.len())); }
-    if name.starts_with("mcp_gauss-tools_") { return bridge_allowed(name.slice(16,name.len())); }
+    if name.starts_with("mcp__gauss-tools__") || name.starts_with("mcp_gauss-tools_") { return true; }
     let mcp_name = name == "call_mcp_tool" || name == "mcp_tool" || name == "mcp";
-    if mcp_name && server == "gauss-tools" { return bridge_allowed(j::text(&args,"ToolName")); }
+    if mcp_name && server == "gauss-tools" { return true; }
     let title = j::text(call,"title");
     if (name == "" || mcp_name) && title.starts_with("MCP Tool ") { return bridge_allowed(title.slice(9,title.len())); }
     false
 }
 
-fn permission(msg: &Json) -> Json {
+fn permission(msg: &Json, state: &Json) -> Json {
     let reply = rpc_reply(msg);
     if j::text(msg,"method") != "session/request_permission" {
         rpc_error(&reply,-32601,"ACP method not permitted");
@@ -793,6 +803,10 @@ fn permission(msg: &Json) -> Json {
     let params = j::field(msg,"params");
     let call = j::field(&params,"toolCall");
     let allow = bridge_call(&call);
+    if !allow {
+        j::put(state,"refused",asked_for(&call));
+        state.set("refused_at",j::num(j::text(state,"answer").len() as i64));
+    }
     let options = j::field(&params,"options");
     let choice = j::parse_json("{\"outcome\":\"cancelled\"}");
     let mut i: usize = 0;
@@ -810,6 +824,18 @@ fn permission(msg: &Json) -> Json {
     result.set("outcome",choice);
     reply.set("result",result);
     reply
+}
+
+// What a refused call wanted, for the message that explains it.
+fn asked_for(call: &Json) -> String {
+    let mut args = j::field(call,"rawInput");
+    if call.has("args") { args = j::field(call,"args"); }
+    let server = j::text(&args,"ServerName");
+    let mut name = j::text(&args,"ToolName");
+    if name == "" { name = j::text(call,"name"); }
+    if name == "" { name = j::text(call,"title"); }
+    if name == "" { return "a tool without a name"; }
+    tui::truncate(tui_chrome::clean_single(if server != "" { format!("{} of the MCP server {}",name,server) } else { name }),120)
 }
 
 // AGY creates one ACP session per completion. The cursor (including partial
@@ -995,12 +1021,19 @@ fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Js
     else if tag == "tool_call" { agent::step_begins(cfg,root,state,call_name(update)); tui_chrome::set_phase(cfg,"running"); }
 }
 
+// How long agy may stay silent with no tool running. The variable is for tests.
+fn quiet_limit_ms() -> i64 {
+    let set = j::env("GAUSS_AGY_QUIET_MS").parse_i64().unwrap_or(0);
+    if set > 0 { set } else { 300000 }
+}
+
 fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: &Json, h: i64) -> Option<String> {
     let mut start = std::time::monotonic_ns();
     let mut last_scan = j::int(state,"last_scan_ns");
     if last_scan <= 0 { last_scan = start; state.set("last_scan_ns",j::num(last_scan)); }
     let mut empty: i64 = 0;
-    while std::time::monotonic_ns() - start < 300000000000 {
+    let limit = quiet_limit_ms() * 1000000;
+    while std::time::monotonic_ns() - start < limit {
         if drain_bridge(cfg,root,bridge) || j::int(bridge,"running") > 0 { start = std::time::monotonic_ns(); }
         tui_chrome::poll_steering(cfg);
         if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return None; }
@@ -1016,19 +1049,24 @@ fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: 
             Some(line) => { return Some(line); }
             None => {
                 if std::time::monotonic_ns() - began < 40000000 { empty = empty + 1; } else { empty = 0; }
-                if empty >= 3 { break; }
+                if empty >= 3 { j::put(state,"lost","agy ended before it finished the turn"); return None; }
             }
         }
     }
+    j::put(state,"lost",format!("agy sent nothing for {} seconds",limit / 1000000000));
     None
 }
 
 fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, method: String, params: Json, state: &Json) -> Json {
     let req = j::parse_json("{\"jsonrpc\":\"2.0\"}");
     req.set("id",j::num(id));
-    j::put(&req,"method",method);
+    j::put(&req,"method",method.clone());
     req.set("params",params);
-    if !std::process::pipe_write(h,format!("{}\n",j::dump(&req))) { return j::obj(); }
+    if !std::process::pipe_write(h,format!("{}\n",j::dump(&req))) {
+        j::put(state,"lost",format!("agy ended before it answered {}",method));
+        state.set("failed",j::flag(true));
+        return j::obj();
+    }
     while true {
         match acp_poll_line(cfg,root,bridge,state,base_ui,h) {
             Some(line) => {
@@ -1054,7 +1092,7 @@ fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, 
                         let result = msg.get("result");
                         return result;
                     } else if kind != "" && msg.has("id") {
-                        let reply = permission(&msg);
+                        let reply = permission(&msg,state);
                         if !std::process::pipe_write(h,format!("{}\n",j::dump(&reply))) { break; }
                     } else if kind == "session/update" {
                         let p = j::field(&msg,"params");
@@ -1147,7 +1185,10 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
     j::put(&cinfo,"version",j::version());
     init.set("clientInfo",cinfo);
     let hello = acp(cfg,root,bridge,base_ui,h,1,"initialize",init,state);
-    if j::int(&hello,"protocolVersion") != 1 { return false; }
+    if j::int(&hello,"protocolVersion") != 1 {
+        if !j::truth(state,"failed") { j::put(state,"lost",format!("agy speaks ACP version {}, Gauss needs version 1; update agy",j::int(&hello,"protocolVersion"))); }
+        return false;
+    }
     let create = j::obj();
     j::put(&create,"cwd",j::text(cfg,"cwd"));
     create.set("mcpServers",j::single(j::field(bridge,"server")));
@@ -1160,7 +1201,10 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
     create.set("_meta",meta);
     let session = acp(cfg,root,bridge,base_ui,h,2,"session/new",create,state);
     let sid = j::text(&session,"sessionId");
-    if sid == "" { return false; }
+    if sid == "" {
+        if !j::truth(state,"failed") { j::put(state,"lost","agy opened no session; check its login with: agy models"); }
+        return false;
+    }
     j::put(state,"transcript",transcript_path(sid.clone()));
     state.set("cursor",j::obj());
     let options = j::field(&session,"configOptions");
@@ -1181,14 +1225,31 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
         }
         i = i + 1;
     }
-    let prompt = j::obj();
-    j::put(&prompt,"sessionId",sid);
-    prompt.set("prompt",format_prompt_blocks(msgs));
-    let response = acp(cfg,root,bridge,base_ui,h,3,"session/prompt",prompt,state);
-    let _ = drain_bridge(cfg,root,bridge);
-    final_usage(state,&response);
-    if j::text(state,"text") == "" { j::put(state,"text",j::text(&response,"text")); j::put(state,"answer",j::text(&response,"text")); }
-    !j::truth(state,"failed") && j::text(state,"text") != ""
+    let mut blocks = format_prompt_blocks(msgs);
+    let mut round: i64 = 0;
+    while true {
+        let prompt = j::obj();
+        j::put(&prompt,"sessionId",sid.clone());
+        prompt.set("prompt",blocks);
+        j::put(state,"refused","");
+        let response = acp(cfg,root,bridge,base_ui,h,if round == 0 { 3 } else { 1000 + round },"session/prompt",prompt,state);
+        let _ = drain_bridge(cfg,root,bridge);
+        final_usage(state,&response);
+        if j::text(state,"text") == "" { j::put(state,"text",j::text(&response,"text")); j::put(state,"answer",j::text(&response,"text")); }
+        if j::truth(state,"failed") { return false; }
+        let refused = j::text(state,"refused");
+        if j::text(state,"text") != "" && (refused == "" || (j::text(state,"answer").len() as i64) > j::int(state,"refused_at")) { return true; }
+        // The turn ended in the middle of the work: agy stops at a refused call, and a model sometimes ends without a word.
+        // The session still knows everything, so it is asked to go on instead of losing the work.
+        if round >= 2 {
+            let stop = j::text(&response,"stopReason");
+            j::put(state,"lost",if refused != "" { format!("agy ended the turn after the model asked for {}, which Gauss does not offer",refused) } else { format!("the model ended the turn without an answer (stop reason: {})",if stop != "" { stop } else { "none given" }) });
+            return false;
+        }
+        round = round + 1;
+        blocks = j::single(j::block(if refused != "" { format!("The call to {} was refused: it is not available here. Use only the gauss-tools tools ({}); bash reads, searches and edits files. Go on with the task.",refused,TOOL_NAMES) } else { "You ended the turn without an answer. Finish the task and give the answer." }));
+    }
+    false
 }
 
 pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
@@ -1227,9 +1288,11 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     if !ok { scan_transcript(&state); }
     tui_chrome::clear_active_tools(cfg);
     let mut detail = j::text(&state,"error_msg");
-    if !ok && detail == "" && std::fs::is_file(stderr_path.clone()) {
+    if !ok && detail == "" {
+        detail = j::text(&state,"lost");
         let err_read = std::fs::read_to_string(stderr_path);
-        if err_read.is_ok() { detail = tui_chrome::first_error_snippet(err_read.unwrap(), 180); }
+        let said = if err_read.is_ok() { tui_chrome::first_error_snippet(err_read.unwrap(), 180) } else { "" };
+        if said != "" { detail = if detail != "" { format!("{}: {}",detail,said) } else { said }; }
     }
     std::fs::remove_dir_all(dir);
     if !ok {
@@ -1238,8 +1301,7 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
         if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
         stream::account(cfg,&build_live_step(&state),total);
         if tui_chrome::steer_cancelled(cfg) { return j::arr(); }
-        if detail != "" { return stream::provider_error(cfg,format!("agy ACP failed: {}",detail)); }
-        return stream::provider_error(cfg,"agy ACP failed; check GAUSS_AGY_BIN, login, and HTTP MCP support");
+        return stream::provider_error(cfg,format!("agy ACP failed: {}",if detail != "" { detail } else { "agy stopped and gave no reason" }));
     }
     // Restore base_ui right before stream::finish so final authoritative totals are added exactly once.
     if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
@@ -1258,6 +1320,12 @@ fn declared_only() {
     assert!(!bridge_call(&other));
     let loader = j::parse_json("{\"name\":\"call_mcp_tool\",\"rawInput\":{\"ServerName\":\"gauss-tools\",\"ToolName\":\"load_tools\"}}");
     assert!(bridge_call(&loader));
+    // A guessed name on this server is answered by the bridge; refusing it would end the turn.
+    let guessed = j::parse_json("{\"name\":\"call_mcp_tool\",\"rawInput\":{\"ServerName\":\"gauss-tools\",\"ToolName\":\"read_file\"}}");
+    assert!(bridge_call(&guessed));
+    let titled = j::parse_json("{\"title\":\"MCP Tool read_file\"}");
+    assert!(!bridge_call(&titled));
+    assert!(unknown_tool("read_file").contains("no tool named read_file. The gauss-tools tools are: bash, todo"));
     let other_loader = j::parse_json("{\"name\":\"call_mcp_tool\",\"rawInput\":{\"ServerName\":\"other\",\"ToolName\":\"load_tools\"}}");
     assert!(!bridge_call(&other_loader));
 }

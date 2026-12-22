@@ -415,7 +415,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     if status <= 0 { state.set("retry",j::flag(true)); return format!("{}: no reply from the server",provider); }
     let failed = check_status(provider.clone(),status);
     if failed != "" { state.set("retry",j::flag(status >= 500)); return failed; }
-    if error != "" { state.set("retry",j::flag(true)); return format!("{}: stream transport failed",provider); }
+    if error != "" { state.set("retry",j::flag(true)); return format!("{}: stream transport failed: {}",provider,hide_keys(tui::truncate(error.trim(),160))); }
     if cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some() {
         j::put(state,"cancelled","1");
         return "";

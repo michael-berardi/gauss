@@ -2,6 +2,20 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.21] - 2026-12-21
+
+### Fixed
+- **A picture or a long text sent during a `claude-code` turn arrives (`clack/src/claude_code.cl`)**: Gauss 2.1.20 gave Claude Code its input through a named pipe. Claude Code stops hearing one when a message is larger than the pipe's buffer, so a pasted log or a screenshot stayed on the screen and was never read, and so did every message after it. The input is a plain pipe now. A 1.8 MB screenshot sent in the middle of a turn is answered at the next step.
+- **An `agy` turn no longer ends when the model guesses a tool name (`clack/src/agy.cl`, `src/providers/agy/`)**: models try names such as `read_file`, `view_image` or `list_tools`. Gauss refused the permission, and `agy` ends the whole turn at a refusal, so the work was lost. Such a call now gets the list of real tools as its answer. After a refused native tool, or a turn that ends without a word, the session is asked to go on, at most twice.
+- **`agy ACP failed` names the cause (`clack/src/agy.cl`)**: it asked you to check three settings whatever had happened. It now says what did: `agy` ended early and what it printed, it stayed silent, it opened no session, the model gave no answer and the stop reason, or which refused tool ended the turn.
+- **The Node.js package recovers when a tool request dies before Gauss sees it (`src/providers/agy/acp-session.js`)**: the sentence `server name gauss-tools failed to load` was returned as the answer.
+- **`todo` accepts `init` with a plain `items` list (`clack/src/tools.cl`)**: it was refused as an ambiguous task.
+- **`stream transport failed` carries the network error (`clack/src/stream.cl`)**.
+
+### Changed
+- **The to-do box opens to the whole list (`clack/src/tui_chrome.cl`)**: a click or `Ctrl+T` used to hide the list. Closed, the box now shows the six tasks around the current one; expanded, it shows all of them, or as many as the pane has rows for. A finished list closes to its header.
+- **Workers have their own limit (`clack/src/usap.cl`)**: `--max-workers`, 8 by default. They shared the limit of 4 for `bash` commands, so the fifth worker waited however little the others did.
+
 ## [2.1.20] - 2026-12-21
 
 ### Fixed

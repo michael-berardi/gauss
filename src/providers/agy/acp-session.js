@@ -94,6 +94,10 @@ export function isMcpTransportErrorText(text) {
   return typeof text === "string" && MCP_FAILURE_RE.test(text);
 }
 
+// The model's whole answer is that the bridge is down. The bridge may never have seen the request that failed (the client
+// gave up while connecting), so this sentence can be the only sign of it.
+const MCP_DOWN_ANSWER_RE = new RegExp(`^\\W*(?:error:?\\s*)?server name\\s+${MCP_SERVER_NAME}\\s+failed to load\\W*$`, "i");
+
 const STALE_SESSION_RE = /requested entity was not found|\bNOT_FOUND\b[^.\n]*(?:404|entity)|can't add this prompt/i;
 
 export function isStaleSessionErrorText(text) {
@@ -168,8 +172,9 @@ function killGroup(child) {
  * True only when an ACP permission request is for one of the tools Gauss itself serves over its loopback MCP bridge.
  *
  * A tool name alone proves nothing: agy's native tools may share one ("bash", "edit"), and titles and arguments carry text
- * the model wrote ("run: echo gauss-tools"). Accepted are the bridge's full wire name, agy's own whole "MCP Tool <name>"
- * title, or an MCP call naming this server; each with a tool that was declared to the session.
+ * the model wrote ("run: echo gauss-tools"). Accepted are the bridge's full wire name, an MCP call naming this server, or
+ * agy's own whole "MCP Tool <name>" title with a declared tool. With the server named, any tool name passes: the bridge runs
+ * only declared tools and answers other names with the list, while a refusal makes agy end the whole turn.
  */
 export function isDeclaredBridgeCall(toolCall, declaredTools) {
   if (!toolCall || !declaredTools?.size) return false;
@@ -180,11 +185,11 @@ export function isDeclaredBridgeCall(toolCall, declaredTools) {
   const server = typeof args?.ServerName === "string" ? args.ServerName : "";
 
   const byName = wire.exec(name);
-  if (byName) return declaredTools.has(byName[1]);
+  if (byName) return true; // agy ends the whole turn when a call is refused; the bridge answers unknown names itself
   if (/^mcp_/i.test(name)) return false; // another MCP server's tool
   if (server && server !== MCP_SERVER_NAME) return false;
   const isMcpCall = name ? /^(?:call_mcp_tool|mcp_tool|mcp)$/i.test(name) : /^MCP Tool\b/.test(title);
-  if (server && isMcpCall && typeof args.ToolName === "string") return declaredTools.has(args.ToolName);
+  if (server && isMcpCall && typeof args.ToolName === "string") return true; // our server: same reason
   // agy titles an MCP call "MCP Tool <name>"; only the whole title counts, and never for a differently named tool.
   if (name && !isMcpCall && !declaredTools.has(name)) return false;
   const byTitle = /^MCP Tool\s+([A-Za-z0-9_.-]+)$/.exec(title);
@@ -1212,6 +1217,11 @@ export class AgyAcpSession {
         this._applyTranscriptUsage(usage, false);
         return { content, stopReason: "tool_use", usage };
       } else if (ev.kind === "prompt_done" || ev.kind === "end") {
+        if (!this.mcpFailed && MCP_DOWN_ANSWER_RE.test(text.trim()) && !this._wasDeliveredToolText(text)) {
+          this.mcpFailed = true;
+          this.mcpFailureReason = text.trim();
+          this.poisoned = true;
+        }
         if (this.mcpFailed) {
           const err = new Error(`agy MCP transport failure: ${this.mcpFailureReason}`);
           err.mcpTransportFailure = true;

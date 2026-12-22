@@ -94,7 +94,7 @@ for raw in sys.stdin:
 
         mcp(url, token, "tools/call", {"name": "todo", "arguments": {
             "action": "init",
-            "phases": [{"title": "Phase 1", "items": [{"text": "Step Alpha", "status": "in_progress"}, {"text": "Step Beta"}, {"text": "Step Gamma"}]}],
+            "phases": [{"title": "Phase 1", "items": [{"text": "Step Alpha", "status": "in_progress"}, *[{"text": f"Step {n}"} for n in ("Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Omega")]]}],
         }})
         mcp(url, token, "tools/call", {"name": "bash", "arguments": {"command": "echo first-step-ok"}})
         mcp(url, token, "tools/call", {"name": "bash", "arguments": {"command": "sleep 1.4 && echo second-step-ok"}})
@@ -144,7 +144,7 @@ for raw in sys.stdin:
                 proc.kill()
             os.close(master)
 
-        # Part B: Real tmux session testing live thinking click-to-expand, committed burst click-to-expand, and TODO click-to-collapse/expand
+        # Part B: Real tmux session testing live thinking click-to-expand, committed burst click-to-expand, and TODO click-to-expand/close
         sess = f"gauss-v2113-click-{os.getpid()}"
         cmd = f"TERM=tmux-256color COLORTERM=truecolor GAUSS_AGY_BIN={agy_bin} {BIN} --provider agy --model gemini-4-neon --effort high --no-persist --max-turns 1 --cwd {tmp}"
         sp.run(["tmux", "new-session", "-d", "-s", sess, "-x", "100", "-y", "30", cmd], check=True)
@@ -198,23 +198,23 @@ for raw in sys.stdin:
             assert "▾" in reexpanded_burst and "echo first-step-ok" in reexpanded_burst, f"Click did not re-expand committed burst!\n{reexpanded_burst}"
 
             lines3 = reexpanded_burst.splitlines()
-            todo_row = next((i for i, l in enumerate(lines3, 1) if "TODO 0/3 done" in l), None)
+            todo_row = next((i for i, l in enumerate(lines3, 1) if "TODO 0/10 done" in l), None)
             assert todo_row is not None, f"Expected TODO box row:\n{reexpanded_burst}"
-            assert "Step Alpha" in reexpanded_burst, f"Expected TODO items visible initially:\n{reexpanded_burst}"
+            assert "Step Alpha" in reexpanded_burst and "more tasks" in reexpanded_burst and "to expand" in reexpanded_burst, f"Expected the closed TODO box:\n{reexpanded_burst}"
 
             sp.run(["tmux", "send-keys", "-t", sess, "-l", f"\x1b[<0;15;{todo_row}M\x1b[<0;15;{todo_row}m"], check=True)
             time.sleep(0.25)
-            todo_collapsed = sp.check_output(["tmux", "capture-pane", "-p", "-t", sess], text=True)
-            assert "Step Alpha" not in todo_collapsed and "to expand" in todo_collapsed, f"Click did not collapse TODO box!\n{todo_collapsed}"
+            todo_expanded = sp.check_output(["tmux", "capture-pane", "-p", "-t", sess], text=True)
+            assert "Step Alpha" in todo_expanded and "Step Omega" in todo_expanded and "to collapse" in todo_expanded, f"Click did not show the whole list!\n{todo_expanded}"
 
-            lines4 = todo_collapsed.splitlines()
-            todo_row2 = next((i for i, l in enumerate(lines4, 1) if "TODO 0/3 done" in l), None)
-            assert todo_row2 is not None, f"Expected collapsed TODO header row:\n{todo_collapsed}"
+            lines4 = todo_expanded.splitlines()
+            todo_row2 = next((i for i, l in enumerate(lines4, 1) if "TODO 0/10 done" in l), None)
+            assert todo_row2 is not None, f"Expected expanded TODO header row:\n{todo_expanded}"
             sp.run(["tmux", "send-keys", "-t", sess, "-l", f"\x1b[<0;15;{todo_row2}M\x1b[<0;15;{todo_row2}m"], check=True)
             time.sleep(0.25)
-            todo_expanded = sp.check_output(["tmux", "capture-pane", "-p", "-t", sess], text=True)
-            assert "Step Alpha" in todo_expanded and "to collapse" in todo_expanded, f"Click did not re-expand TODO box!\n{todo_expanded}"
-            assert "╰─   Message" in todo_expanded, f"Clicks leaked characters into composer!\n{todo_expanded}"
+            todo_closed = sp.check_output(["tmux", "capture-pane", "-p", "-t", sess], text=True)
+            assert "Step Alpha" in todo_closed and "Step Omega" not in todo_closed and "to expand" in todo_closed, f"Click did not close the TODO box!\n{todo_closed}"
+            assert "╰─   Message" in todo_closed, f"Clicks leaked characters into composer!\n{todo_closed}"
         finally:
             sp.run(["tmux", "kill-session", "-t", sess], stderr=sp.DEVNULL)
     print("PASS 1/4: click-to-expand (live thinking, committed burst, TODO) + DECSET 1004 focus hiding + AGY load_tools & stderr isolation")

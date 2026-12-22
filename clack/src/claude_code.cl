@@ -196,12 +196,15 @@ fn launch(cfg: &Json, dir: String, stderr_path: String, input_path: String, mcp_
 // In a session at a terminal the CLI's input stays open, so a message typed during the run reaches the model as a real user
 // message at its next step. Gauss writes each input to a file and names it here, so it never waits for a CLI that is slow to
 // read. The feeder stops when told to, or when Gauss is gone: a command Gauss started may hold this pipe open much longer.
+// It is a plain pipe, never a named one: Claude Code stops hearing a named pipe once a message is larger than its buffer, so a
+// pasted log or a picture sent during a turn never arrived.
 fn feeder() -> String {
-    let mut s = String::from("exec 2>\"$0\" 4<&0; d=$1; shift; /usr/bin/mkfifo -m 600 \"$d/feed\" || exit 1; ");
-    s.push_str("( while :; do if IFS= read -r -t 5 f <&4; then [ \"$f\" = end ] && break; ");
+    let mut s = String::from("exec 2>\"$0\" 4<&0; d=$1; shift; { /bin/sh -c 'echo $PPID' >\"$d/feeder\"; ");
+    s.push_str("while :; do if IFS= read -r -t 5 f <&4; then [ \"$f\" = end ] && break; ");
     s.push_str("exec 5<\"$f\"; /bin/rm -f \"$f\"; /bin/cat <&5; exec 5<&-; ");
-    s.push_str("else kill -0 $PPID 2>/dev/null || break; /bin/sleep 0.1; fi; done ) </dev/null >\"$d/feed\" & w=$!; ");
-    s.push_str("/usr/bin/env \"$@\" <\"$d/feed\" 4<&-; code=$?; kill $w 2>/dev/null; exit $code");
+    s.push_str("else kill -0 $PPID 2>/dev/null || break; /bin/sleep 0.1; fi; done; } </dev/null | ");
+    s.push_str("{ until [ -s \"$d/feeder\" ]; do /bin/sleep 0.01; done; /usr/bin/env \"$@\" 4<&-; code=$?; ");
+    s.push_str("kill \"$(/bin/cat \"$d/feeder\")\" 2>/dev/null; exit $code; }");
     s
 }
 

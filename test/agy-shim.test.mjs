@@ -423,7 +423,8 @@ test("Antigravity ACP recovers session in the same turn after HTTP MCP transport
   writeFileSync(stateFile, JSON.stringify({ spawns: 0, pids: [], prompts: [] }));
 
   writeFileSync(fakeAgy, `#!/usr/bin/env node
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 const stateFile = ${JSON.stringify(stateFile)};
 const state = JSON.parse(readFileSync(stateFile, "utf8"));
@@ -459,16 +460,17 @@ for await (const line of rl) {
     const headers = { "content-type": "application/json", [mcp.headers[0].name]: mcp.headers[0].value };
     if (spawnNum === 1) {
       // Simulate agy HTTP MCP client timing out mid-bash and wedging gauss-tools on this ACP process
-      try {
-        await fetch(mcp.url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: { command: "sleep 0.4 && echo slow-step-done" } } }),
-          signal: AbortSignal.timeout(120),
-        });
-      } catch {
-        wedged = true;
-      }
+      const gaveUp = new AbortController();
+      const call = fetch(mcp.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bash", arguments: { command: "touch started; sleep 0.4 && echo slow-step-done" } } }),
+        signal: gaveUp.signal,
+      }).then((r) => r.text()).catch(() => { wedged = true; });
+      // The client gives up once the command runs, however busy the machine is
+      while (!existsSync(join(process.cwd(), "started")) && !existsSync(${JSON.stringify(join(dir, "started"))})) await new Promise((r) => setTimeout(r, 5));
+      gaveUp.abort();
+      await call;
       // On the wedged process, agy would see "server name gauss-tools failed to load" and stop
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-rec-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: wedged ? "server name gauss-tools failed to load" : "unexpected" } } } });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
@@ -509,6 +511,40 @@ for await (const line of rl) {
     assert.equal(finalState.spawns, 2, "must reopen a fresh ACP session after MCP transport drop");
     assert.notEqual(finalState.pids[0], finalState.pids[1]);
     assert.ok(notices.some((n) => /MCP transport failed/i.test(n)), "should emit recovery notice");
+  } finally {
+    await agent.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity ACP recovers when the MCP request died before the bridge saw it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gauss-agy-mcp-unseen-"));
+  const fakeAgy = join(dir, "fake-agy-unseen");
+  const spawnsFile = join(dir, "spawns");
+  writeFileSync(spawnsFile, "0");
+  writeFileSync(fakeAgy, `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const spawnNum = Number(readFileSync(${JSON.stringify(spawnsFile)}, "utf8")) + 1;
+writeFileSync(${JSON.stringify(spawnsFile)}, String(spawnNum));
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+  else if (msg.method === "session/new") send({ id: msg.id, result: { sessionId: "sess-" + spawnNum, configOptions: [] } });
+  else if (msg.method === "session/prompt") {
+    const text = spawnNum === 1 ? "server name gauss-tools failed to load" : "worked the second time";
+    send({ method: "session/update", params: { sessionId: "sess-" + spawnNum, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+    send({ id: msg.id, result: { stopReason: "end_turn" } });
+  } else if (msg.id !== undefined) send({ id: msg.id, result: {} });
+}
+`);
+  chmodSync(fakeAgy, 0o755);
+  const agent = new GaussAgent({ provider: createAgyProvider({ command: fakeAgy, transport: "acp" }), cwd: dir, sessionDir: join(dir, "s1") });
+  try {
+    const res = await agent.runTurn("go");
+    assert.equal(res.text, "worked the second time");
   } finally {
     await agent.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -929,9 +965,10 @@ test("agy MCP bridge handles client notifications, prompts/list, resources/read,
     assert.deepEqual(list2.result.tools.map((t) => t.name), ["bash", "todo"]);
     assert.equal(bridge.hasPendingToolListChange(), false);
 
-    // Non-loader unknown tool still fails with -32602
+    // An unknown tool is answered with the list of tools, so the model can go on
     const bad = await (await rpc("tools/call", { name: "run_command", arguments: {} }, 5)).json();
-    assert.equal(bad.error?.code, -32602);
+    assert.equal(bad.result?.isError, true);
+    assert.equal(bad.result.content[0].text, "There is no tool named run_command. The gauss-tools tools are: bash, todo.");
   } finally {
     await bridge.close();
   }

@@ -699,7 +699,7 @@ pub fn init(cfg: &Json, argv0: String) {
     cfg.set("queue",j::num(queue));
     let threads = j::arr();
     if j::env("GAUSS_WORKER") != "1" {
-        let limit = core::parallel(j::int(cfg,"max-parallel"),32);
+        let limit = core::parallel(j::int(cfg,"max-workers"),32);
         let mut i: i64 = 0;
         while i < limit {
             let t = std::thread::spawn(worker_loop,queue);

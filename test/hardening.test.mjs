@@ -560,7 +560,7 @@ test("Claude Code: settings that would change the request stay out of the CLI's 
 
 // ---------------------------------------------------------------- Antigravity
 
-test("agy: only Gauss's own declared bridge tools are granted", () => {
+test("agy: only calls to Gauss's own bridge are granted", () => {
   const declared = new Set(["bash", "edit", "memory_read"]);
   const granted = (tc) => isDeclaredBridgeCall(tc, declared);
   assert.ok(granted({ name: "mcp_gauss-tools_bash" }));
@@ -568,6 +568,9 @@ test("agy: only Gauss's own declared bridge tools are granted", () => {
   assert.ok(granted({ title: "MCP Tool bash" }));
   assert.ok(granted({ title: "MCP Tool mcp_gauss-tools_edit" }));
   assert.ok(granted({ name: "call_mcp_tool", args: { ServerName: "gauss-tools", ToolName: "bash" } }));
+  // A guessed name on our own server: the bridge answers it with the list of tools. A refusal would end agy's whole turn.
+  assert.ok(granted({ name: "mcp_gauss-tools_undeclared" }));
+  assert.ok(granted({ name: "call_mcp_tool", args: { ServerName: "gauss-tools", ToolName: "read_file" } }));
 
   for (const tc of [
     { name: "bash" }, { name: "edit", title: "Edit file" }, // native tools that share a declared name
@@ -576,7 +579,7 @@ test("agy: only Gauss's own declared bridge tools are granted", () => {
     { name: "run_command", args: { ServerName: "gauss-tools", ToolName: "bash" } }, // model-written arguments
     { name: "run_command", title: "MCP Tool bash" },
     { name: "mcp_other_bash", title: "MCP Tool bash" }, { name: "call_mcp_tool", args: { ServerName: "other", ToolName: "bash" } },
-    { name: "mcp_gauss-tools_undeclared" }, { name: "call_mcp_tool", args: { ServerName: "gauss-tools", ToolName: "undeclared" } },
+    { title: "MCP Tool undeclared" }, // no server named
     {}, undefined,
   ]) assert.equal(granted(tc), false, JSON.stringify(tc));
   assert.equal(isDeclaredBridgeCall({ name: "mcp_gauss-tools_bash" }, new Set()), false);

@@ -61,6 +61,7 @@ fn usage() {
     println!("  -C, --cwd <dir>             Working directory for commands");
     println!("  --max-turns <n>             1–1000 (default 48)");
     println!("  --max-parallel <n>          Concurrent Bash commands (default 4, cap 32)");
+    println!("  --max-workers <n>           Concurrent subagents (default 8, cap 32)");
     println!("  --context-window <n>        Override context window size in tokens");
     println!("  --json                      Emit one JSON result per prompt instead of streaming text");
     println!("  --config-dir <dirs>         Claude config directory (comma-separated for failover)");
@@ -72,7 +73,7 @@ fn usage() {
 }
 
 fn defaults() -> Json {
-    let cfg = j::parse_json("{\"max-turns\":48,\"max-parallel\":4}");
+    let cfg = j::parse_json("{\"max-turns\":48,\"max-parallel\":4,\"max-workers\":8}");
     j::put(&cfg, "cwd", std::env::current_dir());
     j::put(&cfg, "session", "");
     j::put(&cfg, "provider", j::env("GAUSS_PROVIDER"));
@@ -117,7 +118,7 @@ fn option(cfg: &Json, flag: String, value: String) {
         let integer = value.parse_i64();
         if integer.is_err() || integer.unwrap() <= 0 { agent::fail("--context-window requires a positive integer"); }
         cfg.set("context", j::num(integer.unwrap()));
-    } else if flag == "--max-turns" || flag == "--max-parallel" {
+    } else if flag == "--max-turns" || flag == "--max-parallel" || flag == "--max-workers" {
         let integer = value.parse_i64();
         if integer.is_err() { agent::fail(format!("{} requires an integer", flag)); }
         cfg.set(flag.slice(2, flag.len()), j::num(integer.unwrap()));

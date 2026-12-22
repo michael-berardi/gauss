@@ -306,6 +306,10 @@ fn todo(root: &Json, args: &Json, result: &Json) {
     let mut op = j::text(args,"op");
     if op == "" { op = j::text(args,"action"); }
     if op == "" && (args.get("phases").is_array() || args.get("todos").is_array() || args.get("list").is_array()) { op = "replace"; }
+    // A plain list of titles starts a list too.
+    if (op == "replace" || op == "init") && args.get("items").is_array() && !args.get("phases").is_array() && !args.get("todos").is_array() && !args.get("list").is_array() {
+        args.set("todos",j::field(args,"items"));
+    }
     if (op == "replace" || op == "init") && (args.get("phases").is_array() || args.get("todos").is_array() || args.get("list").is_array()) {
         todo_replace(root,args,op == "init",result);
         return;

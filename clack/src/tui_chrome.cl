@@ -115,7 +115,7 @@ fn rep(unit: String, count: i64) -> String {
     out
 }
 
-fn clean_single(s: String) -> String {
+pub fn clean_single(s: String) -> String {
     let clean = tui::sanitize(s.replace("\n", " ").replace("\r", " ").replace("\t", " "));
     let parts = clean.split(" ");
     let mut out = String::new();
@@ -930,12 +930,13 @@ pub fn todo_box_text(tasks: &Json, width: i64, color: bool) -> String {
     todo_box_text_opt(tasks, width, color, false)
 }
 
-fn todo_box_header(done: i64, total: i64, blocked: i64, show_body: bool, inner: i64, color: bool) -> String {
+// `next` is what a click does: "expand", "collapse", or nothing when every task is already in view.
+fn todo_box_header(done: i64, total: i64, blocked: i64, next: String, inner: i64, color: bool) -> String {
     let all_done = done == total;
     let counts = format!(" {}/{} done", done, total);
     let blk = if blocked > 0 { format!(" · {} blocked", blocked) } else { String::new() };
-    let click_hint = if show_body { " · click or Ctrl+T to collapse" } else { " · click or Ctrl+T to expand" };
-    let short_hint = if show_body { " · Ctrl+T to collapse" } else { " · Ctrl+T to expand" };
+    let click_hint = if next != "" { format!(" · click or Ctrl+T to {}", next) } else { String::new() };
+    let short_hint = if next != "" { format!(" · Ctrl+T to {}", next) } else { String::new() };
     let mut head = format!(
         "{}{}{}",
         p_style("TODO", if all_done { "success" } else { "accent" }, true, color),
@@ -950,11 +951,15 @@ fn todo_box_header(done: i64, total: i64, blocked: i64, show_body: bool, inner: 
     head
 }
 
-pub fn todo_box_text_opt(tasks: &Json, width: i64, color: bool, toggled: bool) -> String {
-    todo_box_fit(tasks, width, color, toggled, 6)
+pub fn todo_box_text_opt(tasks: &Json, width: i64, color: bool, expanded: bool) -> String {
+    todo_box_fit(tasks, width, color, expanded, if expanded { tasks.len() as i64 } else { TODO_PREVIEW })
 }
 
-fn todo_box_fit(tasks: &Json, width: i64, color: bool, toggled: bool, cap: i64) -> String {
+// The tasks a closed box shows: the ones around the current step. Expanded, it shows the whole list, as far as the pane goes.
+// A finished list closes to its header.
+const TODO_PREVIEW: i64 = 6;
+
+fn todo_box_fit(tasks: &Json, width: i64, color: bool, expanded: bool, cap: i64) -> String {
     if width < 24 || !tasks.is_array() || tasks.len() == 0 { return String::new(); }
     let w = clamp_cols(width);
     if w < 24 { return String::new(); }
@@ -966,17 +971,17 @@ fn todo_box_fit(tasks: &Json, width: i64, color: bool, toggled: bool, cap: i64) 
     let anchor = j::int(&st, "anchor");
     if total == 0 { return String::new(); }
 
-    let show_body = if done == total { toggled } else { !toggled };
+    let n = tasks.len() as i64;
     let horiz = rep("─", w - 2);
-    let head = todo_box_header(done, total, blocked, show_body, inner, color);
-    let show_body = show_body && cap > 0;
+    let next = if expanded && (done == total || n > TODO_PREVIEW) { "collapse" } else if !expanded && (done == total || n > cap) { "expand" } else { "" };
+    let head = todo_box_header(done, total, blocked, next, inner, color);
+    let show_body = (expanded || done != total) && cap > 0;
     let mut out = format!("{}\n{}", p_style(format!("╭{}╮", horiz), "dim", false, color), box_frame_row(head, inner, color));
     if !show_body {
         out.push_str(format!("\n{}", p_style(format!("╰{}╯", horiz), "dim", false, color)));
         return out;
     }
 
-    let n = tasks.len() as i64;
     let lead: i64 = if cap > 3 { 2 } else if cap > 1 { 1 } else { 0 };
     let mut from: i64 = 0;
     if n > cap && anchor > lead {
@@ -1357,7 +1362,7 @@ pub fn start_screen(cfg: &Json, reset: bool) {
     cfg.set("stream_fence",j::flag(false));
     cfg.set("stream_log_idx",j::num(-1));
     cfg.set("streamed_any",j::flag(false));
-    cfg.set("todo_collapsed",j::flag(false));
+    cfg.set("todo_expanded",j::flag(false));
     cfg.set("live_burst_expanded",j::flag(false));
     cfg.set("unfocused",j::flag(false));
     cfg.set("viewport_scroll_top",j::num(0));
@@ -1949,18 +1954,24 @@ fn append_panel_box(out: &Json, box_txt: String) {
 
 // The two boxes in the rows they may use. Their size follows only from what they list and from the pane, never from the tool
 // rows above them, which come and go many times a minute: a box that does not fit shows fewer rows, and stays that size.
-fn fit_panels(runs: &Json, todos: &Json, cols: i64, color: bool, expanded: bool, toggled: bool, room: i64) -> Json {
+// An expanded to-do list gets the rows before the workers do.
+fn fit_panels(runs: &Json, todos: &Json, cols: i64, color: bool, workers_open: bool, todo_open: bool, room: i64) -> Json {
     let mut workers: i64 = 10;
-    let mut tasks: i64 = 6;
-    let mut ubox = usap_box_fit(runs,cols,color,expanded,workers);
-    let mut tbox = todo_box_fit(todos,cols,color,toggled,tasks);
+    let mut tasks: i64 = TODO_PREVIEW;
+    if todo_open && todos.is_array() {
+        tasks = todos.len() as i64;
+        if tasks > room { tasks = if room > 0 { room } else { 0 }; }
+    }
+    let mut ubox = usap_box_fit(runs,cols,color,workers_open,workers);
+    let mut tbox = todo_box_fit(todos,cols,color,todo_open,tasks);
     while true {
         let u = box_rows(ubox.clone());
         let t = box_rows(tbox.clone());
         let need = u + t + (if u > 0 { 1 } else { 0 }) + (if t > 0 { 1 } else { 0 });
         if need <= room { break; }
-        if tasks > 3 || (workers <= 3 && tasks > 0) { tasks = tasks - 1; tbox = todo_box_fit(todos,cols,color,toggled,tasks); }
-        else if workers > 0 { workers = workers - 1; ubox = usap_box_fit(runs,cols,color,expanded,workers); }
+        let shrink_tasks = if todo_open { workers <= 3 && tasks > 0 } else { tasks > 3 || (workers <= 3 && tasks > 0) };
+        if shrink_tasks { tasks = tasks - 1; tbox = todo_box_fit(todos,cols,color,todo_open,tasks); }
+        else if workers > 0 { workers = workers - 1; ubox = usap_box_fit(runs,cols,color,workers_open,workers); }
         else if t > 0 && u > 0 { ubox = ""; }
         else { ubox = ""; tbox = ""; }
     }
@@ -2017,11 +2028,12 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     out.set("todo_len",j::num(0));
     // The band takes a second row in some phases, so the boxes leave room for it in all of them.
     let usable = height - (if band_count > 2 { band_count } else { 2 }) - 2;
-    let kept: i64 = if usable / 3 < 7 { usable / 3 } else { 7 };
+    let most: i64 = if j::truth(cfg,"todo_expanded") { 3 } else { 7 };
+    let kept: i64 = if usable / 3 < most { usable / 3 } else { most };
     let usap_runs = usap::active_runs_snapshot(cfg);
     j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
     let todos = j::field(cfg,"live_todos");
-    let panels = fit_panels(&usap_runs,&todos,cols,color,j::truth(cfg,"usap_expanded"),j::truth(cfg,"todo_collapsed"),usable - kept);
+    let panels = fit_panels(&usap_runs,&todos,cols,color,j::truth(cfg,"usap_expanded"),j::truth(cfg,"todo_expanded"),usable - kept);
     let ubox = j::text(&panels,"usap");
     let tbox = j::text(&panels,"todo");
     let u_len = box_rows(ubox.clone());
@@ -2415,7 +2427,7 @@ pub fn handle_mouse_click(cfg: &Json, _col: i64, row: i64) -> bool {
     }
     let todo_sp = j::field(&hits, "todo");
     if span_contains(&todo_sp, row) {
-        cfg.set("todo_collapsed", j::flag(!j::truth(cfg, "todo_collapsed")));
+        cfg.set("todo_expanded", j::flag(!j::truth(cfg, "todo_expanded")));
         cfg.set("dirty", j::flag(true));
         return true;
     }
@@ -2593,7 +2605,7 @@ fn handle_midturn_shortcut(cfg: &Json, key: String) -> bool {
         return true;
     }
     if code == 20 {
-        cfg.set("todo_collapsed", j::flag(!j::truth(cfg, "todo_collapsed")));
+        cfg.set("todo_expanded", j::flag(!j::truth(cfg, "todo_expanded")));
         cfg.set("dirty", j::flag(true));
         return true;
     }
@@ -2889,7 +2901,7 @@ fn handle_composer_shortcut(cfg: &Json, st: &Json, key: String, hint: String) ->
         return true;
     }
     if code == 20 {
-        cfg.set("todo_collapsed", j::flag(!j::truth(cfg, "todo_collapsed")));
+        cfg.set("todo_expanded", j::flag(!j::truth(cfg, "todo_expanded")));
         render_composer_block(cfg, st, hint);
         return true;
     }
@@ -3339,6 +3351,26 @@ fn chrome_todo_box_and_slash_menu() {
     assert!(rows[3].contains("[>] test PTY"));
     assert!(rows[4].contains("[ ] ship release"));
     assert!(rows[5].starts_with("╰") && rows[5].ends_with("╯"));
+    assert!(!box_txt.contains("Ctrl+T"));
+
+    // Closed, a long list shows the tasks around the current one; expanded, all of them, or as many as the pane has rows for.
+    let long = j::arr();
+    let mut i: i64 = 1;
+    while i <= 20 {
+        let t = j::obj();
+        j::put(&t, "task", format!("step {};", i));
+        j::put(&t, "status", if i < 4 { "done" } else { "pending" });
+        long.push(t);
+        i = i + 1;
+    }
+    let closed = todo_box_text_opt(&long, 60, false, false);
+    assert!(closed.contains("Ctrl+T to expand") && closed.contains("step 4;") && closed.contains("more tasks") && !closed.contains("step 20;"));
+    let open = todo_box_text_opt(&long, 60, false, true);
+    assert!(open.contains("Ctrl+T to collapse") && open.contains("step 1;") && open.contains("step 20;") && !open.contains("more tasks"));
+    assert_eq!(open.split("\n").len(), 23);
+    let none = j::arr();
+    let tight = j::text(&fit_panels(&none, &long, 60, false, false, true, 15), "todo");
+    assert!(box_rows(tight.clone()) <= 14 && box_rows(tight.clone()) >= 12 && tight.contains("more tasks"));
 
     assert_eq!(slash_complete("/mo"), "/model");
     assert_eq!(slash_complete("/thinking h"), "/thinking high");
@@ -3388,7 +3420,7 @@ fn chrome_empty_composer_matches_coordinator_contract() {
 fn chrome_mouse_click_and_focus_controls() {
     let cfg = j::obj();
     cfg.set("tui", j::flag(false));
-    cfg.set("todo_collapsed", j::flag(false));
+    cfg.set("todo_expanded", j::flag(false));
     cfg.set("usap_expanded", j::flag(false));
     cfg.set("live_burst_expanded", j::flag(false));
     cfg.set("unfocused", j::flag(false));
@@ -3402,12 +3434,12 @@ fn chrome_mouse_click_and_focus_controls() {
     let hist = j::arr();
     let st = tui::editor_state(&hist);
 
-    // Split SGR mouse click on TODO row toggles todo_collapsed with ZERO leaked text
+    // Split SGR mouse click on TODO row toggles todo_expanded with ZERO leaked text
     assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;12;"), "");
     assert_eq!(process_input_controls(&cfg, &st, "11M\x1b[<0;12;11m"), "");
-    assert!(j::truth(&cfg, "todo_collapsed"));
+    assert!(j::truth(&cfg, "todo_expanded"));
     assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;12;10M"), "");
-    assert!(!j::truth(&cfg, "todo_collapsed"));
+    assert!(!j::truth(&cfg, "todo_expanded"));
 
     // Click on live thinking burst toggles live_burst_expanded
     assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;5;5M"), "");
@@ -3433,7 +3465,7 @@ fn chrome_mouse_click_and_focus_controls() {
     // Split right after bare ESC: SGR click, FocusOut, and Arrow key all reassemble cleanly
     assert_eq!(process_input_controls(&cfg, &st, "\x1b"), "");
     assert_eq!(process_input_controls(&cfg, &st, "[<0;12;11M"), "");
-    assert!(j::truth(&cfg, "todo_collapsed"));
+    assert!(j::truth(&cfg, "todo_expanded"));
     assert_eq!(process_input_controls(&cfg, &st, "\x1b"), "");
     assert_eq!(process_input_controls(&cfg, &st, "[O"), "");
     assert!(j::truth(&cfg, "unfocused"));

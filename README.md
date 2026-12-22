@@ -75,7 +75,7 @@ On a light terminal background set `GAUSS_THEME=light` (detected by itself where
 
 ### Parallel workers
 
-`usap_subagents` starts workers and `usap_hub` lists, inspects, waits for or cancels a run. Give each editor its own nonempty `ownedPaths` array: Gauss refuses a run whose paths overlap those of a run in progress and tells each worker to stay inside its own. That is guidance to the worker, not a sandbox. `background: true` returns a run ID as soon as the run is accepted, and `usap_hub({action: "wait", runId, timeout_s: 60})` waits without cancelling the run.
+`usap_subagents` starts workers and `usap_hub` lists, inspects, waits for or cancels a run. Give each editor its own nonempty `ownedPaths` array: Gauss refuses a run whose paths overlap those of a run in progress and tells each worker to stay inside its own. That is guidance to the worker, not a sandbox. `background: true` returns a run ID as soon as the run is accepted, and `usap_hub({action: "wait", runId, timeout_s: 60})` waits without cancelling the run. Up to 8 workers run at once (`--max-workers`); the rest wait their turn.
 
 ### Finish guard
 

@@ -130,7 +130,13 @@ export function createMcpBridge({ tools = [], onCall, onTransportFailure } = {})
         const isKnown = advertised.some((t) => t.name === name);
         const isRetiredLoader = !isKnown && name === "load_tools" && everAdvertised.has("load_tools");
         if (!isKnown && !isRetiredLoader) {
-          sendError(res, id, -32602, `Unknown Gauss tool "${String(name)}"`);
+          // Models guess names such as read_file or list_tools; the answer says what there is.
+          const known = advertised.map((t) => t.name).join(", ");
+          const guess = String(name).replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 80);
+          sendJson(res, id, {
+            content: [{ type: "text", text: `There is no tool named ${guess}. The ${MCP_SERVER_NAME} tools are: ${known}.` }],
+            isError: true,
+          });
           return;
         }
         if (isRetiredLoader) {
