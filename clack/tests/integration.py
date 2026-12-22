@@ -94,6 +94,9 @@ def test_parallel():
     assert server.requests[0][0] == '/v1/messages'
     assert server.requests[0][1]['x-api-key'] == 'local'
     assert bodies[0]['system'][0]['cache_control']['type'] == 'ephemeral'
+    system = bodies[0]['system'][0]['text']
+    assert 'Every bash call starts in ' + str(work) in system and 'Prefer Clack' not in system
+    assert 'reply with just the result, in one sentence unless more is asked for' in system, 'a one-shot run'
     assert [t['name'] for t in bodies[0]['tools']] == ['bash', 'todo', 'usap_subagents', 'usap_hub']
     results = bodies[1]['messages'][-1]['content']
     assert [r['tool_use_id'] for r in results] == ['tool-0', 'tool-1', 'tool-2']
