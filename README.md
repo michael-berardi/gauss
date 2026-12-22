@@ -133,10 +133,12 @@ It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `op
 | Metric (2.1.24) | Node.js SDK CLI | Native binary | Native advantage |
 |---|---:|---:|---:|
 | Size on disk | 998 KB JS + 39.8 MB Node | **1.4 MB** | **28× smaller with its runtime** |
+| `--version` startup, fastest of 1,350 | 51.5 ms | **3.6 ms** | **14× faster** |
+| Tool turn, fastest of 360 | 108.1 ms | **14.2 ms** | **7.6× faster** |
 | Peak RSS (`--version`) | 38.8 MB | **6.0 MB** | **6.4× smaller** |
 | Peak RSS (tool turn) | 54.7 MB | **9.2 MB** | **5.9× smaller** |
 
-Both sides are release 2.1.24 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: the median of four runs of 15 starts and 10 tool turns each. The native binary is the signed release build (`1,452,736` bytes). `clack verify --strict .` reports `359 proved, 1405 runtime checked, 0 unproved`.
+Both sides are release 2.1.24 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: memory is the median of four runs of 15 starts and 10 tool turns each. The Mac was doing other work, so the times are the fastest runs, not medians: nine rounds of 150 starts and 40 tool turns, the best four rounds within 10% of each other. The native binary is the signed release build (`1,452,736` bytes). `clack verify --strict .` reports `359 proved, 1405 runtime checked, 0 unproved`.
 
 Build from a checkout with [Clack 0.5.1+](https://github.com/michael-berardi/clack):
 
