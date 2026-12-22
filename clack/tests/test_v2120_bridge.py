@@ -770,7 +770,7 @@ emit({"type": "result", "subtype": "success", "is_error": False, "result": "thre
                     {"role": "user", "content": [{"type": "text", "text": "go"}]},
                     {"role": "assistant", "content": [{"type": "text", "text": "done"}], "provider": provider, "model": "m"}]}))
                 master, proc = self.tui(flags=("--session", str(folder / "transcript.json")))
-                try: shown = self.pump(master, 1).decode(errors="replace")
+                try: shown = self.opened(master).decode(errors="replace")
                 finally: proc.kill(); proc.wait(); os.close(master)
                 meta = json.loads((folder / "meta.json").read_text())
                 self.assertEqual(meta["usage"]["cacheRead"], usage["cacheRead"], "the totals stay")
