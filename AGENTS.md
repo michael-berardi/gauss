@@ -38,3 +38,7 @@ Carl imports Gauss programmatically through `src/index.js` (`package.json` `"mai
 2. When `../carl` is present on disk (or elsewhere: set `CARL_DIR`), run `npm run verify:carl` (`node scripts/verify-carl.mjs`) to verify Carl's typecheck and test suite against this Gauss checkout before committing or cutting a Gauss release.
 3. **Always update Carl simultaneously**: Whenever a new Gauss release (`vX.Y.Z`) is tagged/published, immediately bump `gauss-harness` in `../carl/package.json` and `../carl/package-lock.json` to that exact tag, run Carl's `npm run verify`, and release/update Carl so Carl never runs on an outdated Gauss version.
 4. Keep Gauss **zero runtime dependencies** and **strictly provider-neutral** (zero built-in default models, fallbacks, or personal/client names).
+
+## Release files
+
+Build them with `scripts/build-release.sh <folder>` only, never by hand: it sets the oldest supported macOS, keeps paths of the build machine out of the binary, signs, and writes `SHA256SUMS`.

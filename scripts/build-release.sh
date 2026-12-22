@@ -1,0 +1,54 @@
+#!/bin/sh
+# Builds the files of a release from the committed tree into <folder>; publishes nothing.
+#   GAUSS_SIGN_IDENTITY="Developer ID Application: ..." scripts/build-release.sh <folder>
+#   scripts/build-release.sh --check <binary>     only the checks a Mac binary has to pass
+# 2.1.22 was built by hand without the target below, and started on macOS 27 only.
+set -eu
+MIN_MACOS=14.0
+fail() { echo "build-release: $*" >&2; exit 1; }
+
+check() {
+  min=$(vtool -show-build "$1" 2>/dev/null | awk '$1 == "minos" { print $2; exit }')
+  [ "$min" = "$MIN_MACOS" ] || fail "$1 needs macOS ${min:-unknown}, a release must start on $MIN_MACOS"
+  if LC_ALL=C grep -aqE '/(Users|home)/[A-Za-z0-9._-]+/' "$1"; then fail "$1 holds a path of the home folder it was built in"; fi
+}
+
+[ $# -ge 1 ] || fail "usage: build-release.sh <folder> | --check <binary>"
+if [ "$1" = --check ]; then
+  [ $# -eq 2 ] && [ -f "$2" ] || fail "--check needs a binary"
+  check "$2"
+  echo "$2 can be released"
+  exit 0
+fi
+
+[ -n "${GAUSS_SIGN_IDENTITY:-}" ] || fail "set GAUSS_SIGN_IDENTITY to the signing identity"
+[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || fail "run this on a Mac with Apple silicon"
+mkdir -p "$1"
+OUT=$(cd "$1" && pwd)
+cd "$(dirname "$0")/.."
+[ -z "$(git status --porcelain)" ] || fail "commit your changes first"
+VERSION=$(sed -n 's/^ *"version": "\(.*\)",*$/\1/p' package.json)
+for f in clack.toml clack/clack.toml clack/src/j.cl; do
+  grep -qF "\"$VERSION\"" "$f" || fail "$f is not at $VERSION"
+done
+grep -qF "## [$VERSION]" CHANGELOG.md || fail "CHANGELOG.md has no entry for $VERSION"
+
+# A folder without a user name in its path: the compiler writes paths into the binary.
+WORK=$(mktemp -d /tmp/gauss-release.XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+SOURCE="gauss-v$VERSION.tar.gz"
+BINARY="gauss-$VERSION-macos-arm64.tar.gz"
+git archive --format=tar --prefix=gauss/ HEAD | gzip -n > "$OUT/$SOURCE"
+tar -xzf "$OUT/$SOURCE" -C "$WORK"
+MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS CLACK_CACHE_DIR="$WORK/cache" clack build --release -o "$WORK/bin" "$WORK/gauss"
+mv "$WORK/bin" "$WORK/gauss.signed"
+codesign --force --options runtime --timestamp --identifier gauss --sign "$GAUSS_SIGN_IDENTITY" "$WORK/gauss.signed"
+codesign --verify --strict "$WORK/gauss.signed"
+check "$WORK/gauss.signed"
+[ "$("$WORK/gauss.signed" --version)" = "gauss $VERSION" ] || fail "the binary is not $VERSION"
+mkdir "$WORK/pack"
+mv "$WORK/gauss.signed" "$WORK/pack/gauss"
+COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "$WORK/pack" -czf "$OUT/$BINARY" gauss
+cp scripts/install.sh scripts/install.ps1 "$OUT/"
+(cd "$OUT" && shasum -a 256 "$BINARY" "$SOURCE" install.sh install.ps1 > SHA256SUMS)
+echo "gauss $VERSION from $(git rev-parse --short HEAD) is in $OUT"

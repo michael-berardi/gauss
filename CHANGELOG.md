@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.23] - 2026-12-22
+
+### Fixed
+- **The Mac binary starts on macOS 14 and later again (`scripts/build-release.sh`)**: the one of 2.1.22 asked for macOS 27. It is otherwise the same program. The release files now come from a script that refuses a binary for a newer macOS, one that holds a path of the computer it was built on, and one of another version.
+
 ## [2.1.22] - 2026-12-22
 
 ### Added

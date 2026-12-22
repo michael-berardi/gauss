@@ -585,7 +585,7 @@ text("ok")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         self.provider = "openai-chat"
-        flags = ("--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--api-key", "test-key-123456")
+        flags = ("--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--api-key", "none")
         (self.work / "ready").write_text("1")
         self.crash(*flags)
         self.assertEqual(self.go_on("--resume", "s1", *flags)["text"], "Done now.")

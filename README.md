@@ -120,13 +120,13 @@ From **v2.0.0**, `gauss` is a single native [Clack](https://github.com/michael-b
 
 It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy` ACP + loopback MCP bridge), parallel `bash`, `todo` + contract-verified finish guard, `usap_subagents` / `usap_hub`, interactive raw-mode TUI (`std::term`), `ultracompress` hook, `gauss ctx stat|prune|compact`, `gauss doctor`, `gauss update [--check]`, and `--rpc` JSON-RPC host mode.
 
-| Metric (2.1.22) | Node.js SDK CLI | Native binary | Native advantage |
+| Metric (2.1.23) | Node.js SDK CLI | Native binary | Native advantage |
 |---|---:|---:|---:|
 | Size on disk | 998 KB JS + 39.8 MB Node | **1.3 MB** | **30× smaller with its runtime** |
-| Peak RSS (`--version`) | 38.8 MB | **6.0 MB** | **6.4× smaller** |
-| Peak RSS (tool turn) | 54.6 MB | **9.2 MB** | **5.9× smaller** |
+| Peak RSS (`--version`) | 38.7 MB | **6.0 MB** | **6.4× smaller** |
+| Peak RSS (tool turn) | 54.5 MB | **9.3 MB** | **5.9× smaller** |
 
-Both sides are release 2.1.22 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: the median of four runs of 15 starts and 10 tool turns each. The native binary is the signed release build (`1,401,504` bytes). `clack verify --strict .` reports `358 proved, 1386 runtime checked, 0 unproved`.
+Both sides are release 2.1.23 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: the median of four runs of 15 starts and 10 tool turns each. The native binary is the signed release build (`1,401,504` bytes). `clack verify --strict .` reports `358 proved, 1386 runtime checked, 0 unproved`.
 
 Build from a checkout with [Clack 0.5.1+](https://github.com/michael-berardi/clack):
 
