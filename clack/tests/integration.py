@@ -334,7 +334,9 @@ for line in sys.stdin:
         assert call('initialize')['result']['serverInfo']['name'] == 'gauss-tools'
         names = [t['name'] for t in call('tools/list')['result']['tools']]
         assert names == ['bash','todo','usap_subagents','usap_hub']
-        assert 'error' in call('tools/call',name='edit',arguments={})
+        guessed = call('tools/call',name='edit',arguments={})['result']
+        assert guessed['isError'] is True and 'no tool named edit' in guessed['content'][0]['text'] and 'bash, todo' in guessed['content'][0]['text'], guessed
+        assert 'error' in call('tools/call',name='bash',arguments='x')
         assert 'hello' in call('tools/call',name='bash',arguments=dict(command='echo hello'))['result']['content'][0]['text']
         for name,expected in [('bash','no'),('mcp__gauss-tools__todo','yes')]:
             send(method='session/request_permission',id=9,params=dict(toolCall=dict(name=name),options=[dict(optionId='yes',kind='allow_once'),dict(optionId='no',kind='reject_once')]))
