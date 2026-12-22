@@ -45,9 +45,10 @@ pub fn is_interactive() -> bool {
 
 #[total]
 pub fn clamp_width(cols: i64) -> i64
-    ensures { result >= 40 && result <= 240 }
+    ensures { result >= 20 && result <= 240 }
 {
-    if cols < 40 { 40 } else if cols > 240 { 240 } else { cols }
+    // 0 is "size unknown". A real narrow pane gets its real width, or every row wraps and repaints leave copies behind.
+    if cols < 1 { 40 } else if cols < 20 { 20 } else if cols > 240 { 240 } else { cols }
 }
 
 pub fn term_width() -> i64 { clamp_width(std::term::cols()) }
@@ -616,6 +617,52 @@ pub fn visible_width_ansi(s: String) -> i64 {
     }
     if n > start { plain.push_str(s.slice(start, n)); }
     width_of(plain)
+}
+
+/// Cut every row of a styled block to `cols` columns and keep its styling. Row layouts have minimum sizes that a very
+/// narrow pane cannot hold, and one wrapped row leaves copies of the live area behind. Wider panes need no cut.
+pub fn fit_rows(block: String, cols: i64) -> String {
+    if cols >= 60 { return block; }
+    let lines = block.split("\n");
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if i > 0 { out.push_str("\n"); }
+        let line = lines[i].clone();
+        out.push_str(if visible_width_ansi(line.clone()) <= cols { line } else { clip_ansi(line,cols) });
+        i = i + 1;
+    }
+    out
+}
+
+fn clip_ansi(s: String, cols: i64) -> String {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut out = String::new();
+    let mut room = cols;
+    let mut i: usize = 0;
+    let mut start: usize = 0;
+    while i <= n {
+        let esc = i + 1 < n && (b[i] as i64) == 27 && (b[i + 1] as i64) == 91;
+        if i == n || esc {
+            if i > start && room > 0 {
+                let run = head_fit(s.slice(start,i),room);
+                room = room - width_of(run.clone());
+                // A wide character that did not fit ends the row; a later narrow one must not slip into its place.
+                if run.len() < i - start { room = 0; }
+                out.push_str(run);
+            }
+            if i == n { break; }
+            let from = i;
+            i = i + 2;
+            while i < n && (b[i] as i64) != 109 { i = i + 1; }
+            if i < n { i = i + 1; }
+            out.push_str(s.slice(from,i));
+            start = i;
+        } else { i = i + 1; }
+    }
+    if s.ends_with("\r") { out.push_str("\r"); }
+    out
 }
 
 /// Split a Markdown pipe-table row into trimmed cells. Handles optional leading/trailing `|`
@@ -2124,6 +2171,10 @@ fn emoji_table_width_and_alignment() {
 #[test]
 fn widths_and_truncation() {
     assert_eq!(clamp_width(0), 40);
+    assert_eq!(clamp_width(24), 24);
+    assert_eq!(clamp_width(3), 20);
+    assert_eq!(fit_rows("\x1b[2mabcdef\x1b[0mgh\r\nab",5), "\x1b[2mabcde\x1b[0m\r\nab");
+    assert_eq!(fit_rows("abcdefgh",60), "abcdefgh");
     assert_eq!(clamp_width(500), 240);
     assert_eq!(clamp_width(120), 120);
     assert_eq!(width_of("abc"), 3);

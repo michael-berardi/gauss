@@ -165,6 +165,20 @@ pub fn write_meta(cfg: &Json, root: &Json, turn_state: String) {
     write_meta_state(cfg,root,turn_state,"");
 }
 
+// The usage a loaded session starts with. Until 2.1.19 Gauss saved the tokens of a whole claude-code run as its context
+// size, so a small conversation came back as 100% full; such a number gives way to the size of the conversation itself.
+pub fn saved_usage(root: &Json) -> Json {
+    let msgs = j::field(root,"messages");
+    let last = j::field(root,"usage");
+    let ui = if root.get("sessionUsage").is_object() { j::copy(&j::field(root,"sessionUsage")) } else if last.is_object() { j::copy(&last) } else { j::obj() };
+    let mut by = String::new();
+    let mut i = msgs.len();
+    while i > 0 && by == "" { i = i - 1; by = j::text(&j::item(&msgs,i),"provider"); }
+    let summed = by == "claude-code" && !j::truth(&ui,"contextIsPrompt");
+    if msgs.len() > 0 && (summed || j::int(&ui,"contextTokens") <= 0) { ui.set("contextTokens",j::field(&stats(&msgs),"tokens")); }
+    ui
+}
+
 pub fn estimate(chars: i64) -> i64 {
     if chars >= 0 && chars <= 1000000000000 { return core::tokens(chars); }
     250000000000
@@ -247,6 +261,19 @@ fn role_at(msgs: &Json, n: usize) -> String {
     j::text(&m,"role")
 }
 
+fn cut_short(msgs: &Json, n: usize) -> bool { j::truth(&j::item(msgs,n),"interrupted") }
+
+// What an interrupted turn left behind is worthless without the request it was working on, so a cut inside such a turn moves
+// back to that request and the messages sent along with it.
+pub fn turn_start(msgs: &Json, from: usize, head: usize) -> usize {
+    let mut cut = from;
+    while cut < msgs.len() && role_at(msgs,cut) == "user" && !cut_short(msgs,cut) { cut = cut + 1; }
+    if cut >= msgs.len() || !cut_short(msgs,cut) { return from; }
+    while cut > head && cut_short(msgs,cut) { cut = cut - 1; }
+    while cut > head && role_at(msgs,cut - 1) == "user" && !cut_short(msgs,cut - 1) { cut = cut - 1; }
+    cut
+}
+
 pub fn compact(msgs: &Json) -> Json {
     let n = msgs.len();
     let mut head: usize = 0;
@@ -257,6 +284,7 @@ pub fn compact(msgs: &Json) -> Json {
     let cleaned = prune(msgs);
     let mut cut = n - 3;
     while cut > head && role_at(msgs,cut) == "tool" { cut = cut - 1; }
+    cut = turn_start(msgs,cut,head);
     let kept = j::arr();
     let mut i: usize = 0;
     while i < n {
@@ -323,4 +351,17 @@ fn save_writes_version_one_and_meta() {
     let bogus = std::path::join(dir.clone(), "meta.json");
     assert!(!is_dedicated_session_transcript(bogus));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_cut_never_parts_an_interrupted_turn_from_its_request() {
+    // 0-1 an older turn, 2 the request, 3 a message sent meanwhile, 4-5 what the stopped turn left, 6 the next message
+    let log = j::parse_json("[{\"role\":\"user\"},{\"role\":\"assistant\"},{\"role\":\"user\"},{\"role\":\"user\"},{\"role\":\"assistant\",\"interrupted\":true},{\"role\":\"user\",\"interrupted\":true},{\"role\":\"user\"}]");
+    assert_eq!(turn_start(&log,2,0),2);
+    assert_eq!(turn_start(&log,3,0),2);
+    assert_eq!(turn_start(&log,4,0),2);
+    assert_eq!(turn_start(&log,5,0),2);
+    assert_eq!(turn_start(&log,1,0),1);
+    assert_eq!(turn_start(&log,6,0),6);
+    assert_eq!(turn_start(&log,4,3),3);
 }

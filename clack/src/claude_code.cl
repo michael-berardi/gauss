@@ -149,17 +149,31 @@ fn build_mcp_config(bridge: &Json) -> Json {
 // Per-child configuration avoids racing setenv with a running USAP pool,
 // captures stderr to a private temp file so child warnings never corrupt the live TUI,
 // and attaches Gauss's loopback HTTP MCP bridge so Claude Code has Gauss's tools.
-fn launch(cfg: &Json, dir: String, stderr_path: String, mcp_path: String, sys_path: String) -> i64 {
+fn launch(cfg: &Json, dir: String, stderr_path: String, input_path: String, mcp_path: String, sys_path: String, live: bool) -> i64 {
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
-    argv.push("exec /usr/bin/env \"$@\" 2>\"$0\"");
+    if live {
+        argv.push(feeder());
+        argv.push(stderr_path);
+        argv.push(std::path::parent(input_path));
+    } else {
+    // The shell stays as the parent and keeps stdout open, so the end of the stream means the CLI has exited. finish_pipe
+    // waits under the shared pipe lock, and a CLI that closed stdout while its tool still ran would never let go of it.
+    // The input is a file, not a pipe: writing a long conversation or a picture to a CLI that is not reading yet would block
+    // Gauss, and with it the stop key. It is unlinked before the CLI starts, so a killed worker leaves no copy of the prompt.
+    argv.push("exec 2>\"$0\" <\"$1\" || exit 1; /bin/rm -f \"$1\"; shift; /usr/bin/env \"$@\"; exit $?");
     argv.push(stderr_path);
+    argv.push(input_path);
+    }
     if dir != "" { argv.push(format!("CLAUDE_CONFIG_DIR={}",dir)); }
     argv.push(binary());
     argv.push("-p");
     argv.push("--output-format");
     argv.push("stream-json");
     argv.push("--verbose");
+    argv.push("--input-format");
+    argv.push("stream-json");
+    if live { argv.push("--replay-user-messages"); }
     argv.push("--tools");
     argv.push("");
     argv.push("--strict-mcp-config");
@@ -176,19 +190,230 @@ fn launch(cfg: &Json, dir: String, stderr_path: String, mcp_path: String, sys_pa
         argv.push("--system-prompt-file");
         argv.push(sys_path);
     }
-    usap::spawn_pipe(cfg,"/bin/sh",argv,j::text(cfg,"cwd"))
+    usap::spawn_pipe(cfg,if live { "/bin/bash" } else { "/bin/sh" },argv,j::text(cfg,"cwd"))
 }
 
+// In a session at a terminal the CLI's input stays open, so a message typed during the run reaches the model as a real user
+// message at its next step. Gauss writes each input to a file and names it here, so it never waits for a CLI that is slow to
+// read. The feeder stops when told to, or when Gauss is gone: a command Gauss started may hold this pipe open much longer.
+fn feeder() -> String {
+    let mut s = String::from("exec 2>\"$0\" 4<&0; d=$1; shift; /usr/bin/mkfifo -m 600 \"$d/feed\" || exit 1; ");
+    s.push_str("( while :; do if IFS= read -r -t 5 f <&4; then [ \"$f\" = end ] && break; ");
+    s.push_str("exec 5<\"$f\"; /bin/rm -f \"$f\"; /bin/cat <&5; exec 5<&-; ");
+    s.push_str("else kill -0 $PPID 2>/dev/null || break; /bin/sleep 0.1; fi; done ) </dev/null >\"$d/feed\" & w=$!; ");
+    s.push_str("/usr/bin/env \"$@\" <\"$d/feed\" 4<&-; code=$?; kill $w 2>/dev/null; exit $code");
+    s
+}
+
+// One line of the CLI's JSON input. The CLI repeats the id when the model has the message.
+fn user_line(content: Json, id: String) -> String {
+    let line = j::obj();
+    j::put(&line,"type","user");
+    if id != "" { j::put(&line,"uuid",id); }
+    line.set("message",j::message("user",content));
+    format!("{}\n",j::dump(&line))
+}
+
+// The conversation, one message per line. A text block ends wherever a request can end, after a user message or the results of
+// a step, so the blocks of the last request come back unchanged and the prompt cache serves them. One block for everything
+// would be written again in full on every turn.
+// No block ends with a line break: at the end of a request it joins with what follows, and the next turn misses the cache.
+// The newest 20 pictures follow the message they belong to; in the text they are only a file name. System messages are in the
+// system prompt.
+fn cli_input(all: &Json) -> String {
+    let msgs = j::arr();
+    let mut older: usize = 0;
+    let mut i: usize = 0;
+    while i < all.len() {
+        let msg = j::item(all,i);
+        i = i + 1;
+        if j::text(&msg,"role") == "system" { continue; }
+        older = older + images::count(&msg);
+        msgs.push(msg);
+    }
+    older = if older > 20 { older - 20 } else { 0 };
+    let content = j::arr();
+    let mut text = String::from("Transcript:");
+    i = 0;
+    while i < msgs.len() {
+        let msg = j::item(&msgs,i);
+        text.push_str("\n");
+        text.push_str(j::dump(&images::names_only(&msg)));
+        i = i + 1;
+        let has = images::count(&msg);
+        let skip = if has < older { has } else { older };
+        older = older - skip;
+        let role = j::text(&msg,"role");
+        let ends = i == msgs.len() || role == "user" || (role == "tool" && j::text(&j::item(&msgs,i),"role") != "tool");
+        if !ends && has == skip { continue; }
+        content.push(j::block(text));
+        text = String::new();
+        let pictures = images::conversation_images(&j::single(msg),has - skip);
+        let mut n: usize = 0;
+        while n < pictures.len() { content.push(j::item(&pictures,n)); n = n + 1; }
+    }
+    user_line(content,"")
+}
+
+fn hand_over(h: i64, state: &Json, line: String) -> bool {
+    let n = j::int(state,"files") + 1;
+    state.set("files",j::num(n));
+    let file = std::path::join(j::text(state,"dir"),format!("input-{}",n));
+    std::fs::write_atomic(file.clone(),line).is_ok() && std::process::pipe_write(h,format!("{}\n",file))
+}
+
+// Send what was typed since the last look. "sent" holds what the model has not taken yet, so nothing is lost with the run.
+fn send_typed(cfg: &Json, h: i64, state: &Json) {
+    if !j::truth(state,"open") { return; }
+    let typed = tui_chrome::pop_steering(cfg);
+    let sent = j::field(state,"sent");
+    let mut i: usize = 0;
+    while i < typed.len() {
+        let text = typed[i].clone();
+        let id = agy::uuid();
+        let row = j::obj();
+        j::put(&row,"id",id.clone());
+        j::put(&row,"text",text.clone());
+        sent.push(row);
+        let content = j::single(j::block(text.clone()));
+        let pictures = images::conversation_images(&j::single(j::message("user",images::user_content_blocks(text))),20);
+        let mut n: usize = 0;
+        while n < pictures.len() { content.push(j::item(&pictures,n)); n = n + 1; }
+        let _ = hand_over(h,state,user_line(content,id));
+        i = i + 1;
+    }
+    state.set("sent",sent);
+}
+
+// The CLI repeats a message at the moment it goes to the model, which then has its usual time to answer.
+fn taken(cfg: &Json, root: &Json, state: &Json, id: String) {
+    let sent = j::field(state,"sent");
+    let rest = j::arr();
+    let mut i: usize = 0;
+    while i < sent.len() {
+        let row = j::item(&sent,i);
+        if j::text(&row,"id") == id {
+            let have = j::field(state,"taken");
+            let before = agent::answer_before(cfg,root,state);
+            if before.has("text") { have.push(before); }
+            j::put(state,"echo",j::text(state,"latest"));
+            j::put(state,"latest","");
+            j::put(&row,"role","user");
+            have.push(row);
+            state.set("taken",have);
+            cfg.set("reply_due",j::flag(true));
+            state.set("done_ms",j::num(0));
+        } else { rest.push(row); }
+        i = i + 1;
+    }
+    state.set("sent",rest);
+}
+
+// The model spoke or called a tool, so it has read every message it took, and the run is not over yet.
+fn goes_on(cfg: &Json, state: &Json) {
+    state.set("done_ms",j::num(0));
+    j::put(state,"echo","");
+    let have = j::field(state,"taken");
+    let rows = j::arr();
+    let mut i: usize = 0;
+    while i < have.len() {
+        let row = j::item(&have,i);
+        if unread(&row) { ui_transcript::emit_user(cfg,j::text(&row,"text")); }
+        row.set("read",j::flag(true));
+        rows.push(row);
+        i = i + 1;
+    }
+    state.set("taken",rows);
+}
+
+fn unread(row: &Json) -> bool { j::text(row,"role") == "user" && !j::truth(row,"read") }
+
+fn owes_answer(state: &Json) -> bool {
+    let have = j::field(state,"taken");
+    !j::truth(state,"failed") && have.len() > 0 && unread(&j::item(&have,have.len() - 1))
+}
+
+fn say(state: &Json, piece: String) {
+    j::put(state,"said",if j::text(state,"said") == "" { piece.clone() } else { format!("{}\n\n{}",j::text(state,"said"),piece) });
+    j::put(state,"fresh",if j::text(state,"fresh") == "" { piece.clone() } else { format!("{}\n\n{}",j::text(state,"fresh"),piece) });
+    j::put(state,"latest",piece.trim());
+}
+
+fn add_answer(state: &Json, piece: String) {
+    let mut text = j::text(state,"answer");
+    if text != "" {
+        if !text.ends_with("\n") { text.push_str("\n\n"); }
+        else if !text.ends_with("\n\n") { text.push_str("\n"); }
+    }
+    text.push_str(piece);
+    j::put(state,"answer",text);
+}
+
+fn close_input(h: i64, state: &Json) {
+    if !j::truth(state,"open") { return; }
+    state.set("open",j::flag(false));
+    let _ = std::process::pipe_write(h,"end\n");
+}
+
+// What the model read stays in the conversation. A message it never took, or took without any reaction, goes back in line;
+// after the stop key a message it took stays with the stopped run.
+fn settle_messages(cfg: &Json, state: &Json) {
+    let stay = j::arr();
+    let back = j::arr();
+    let have = j::field(state,"taken");
+    let mut i: usize = 0;
+    while i < have.len() {
+        let row = j::item(&have,i);
+        if !unread(&row) { stay.push(row); }
+        else if tui_chrome::steer_cancelled(cfg) { ui_transcript::emit_user(cfg,j::text(&row,"text")); stay.push(row); }
+        else { back.push(j::strval(j::text(&row,"text"))); }
+        i = i + 1;
+    }
+    let sent = j::field(state,"sent");
+    i = 0;
+    while i < sent.len() { back.push(j::strval(j::text(&j::item(&sent,i),"text"))); i = i + 1; }
+    state.set("taken",j::arr());
+    state.set("sent",j::arr());
+    cfg.set("delivered",stay);
+    tui_chrome::requeue(cfg,&back);
+}
+
+// The run may end right after an answer it was to go on from. Then that answer is the answer of the run.
+fn last_answer(cfg: &Json) -> String {
+    let rows = j::field(cfg,"delivered");
+    let n = rows.len();
+    if n == 0 || j::text(&j::item(&rows,n - 1),"role") != "assistant" || j::field(cfg,"work").len() > 0 { return ""; }
+    let keep = j::arr();
+    let mut i: usize = 0;
+    while i + 1 < n { keep.push(j::item(&rows,i)); i = i + 1; }
+    cfg.set("delivered",keep);
+    agent::take_back(cfg,&j::item(&rows,n - 1))
+}
+
+// The CLI prints nothing while the model thinks or a tool runs, and its own request timeout is ten minutes with retries.
+// Only a longer silence with no tool running means the process is stuck.
+fn silence_ms() -> i64 { 900000 }
+
 fn claude_line(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json) -> Option<String> {
-    let start = std::time::monotonic_ns();
+    let mut start = std::time::monotonic_ns() / 1000000;
     let mut empty: i64 = 0;
-    while std::time::monotonic_ns() - start < 180000000000 {
-        if agy::drain_bridge(cfg,root,bridge) { state.set("mcp_called",j::flag(true)); }
+    while std::time::monotonic_ns() / 1000000 - start < silence_ms() {
+        if agy::drain_bridge(cfg,root,bridge) { state.set("mcp_called",j::flag(true)); start = std::time::monotonic_ns() / 1000000; }
+        if j::int(bridge,"running") > 0 { start = std::time::monotonic_ns() / 1000000; }
         tui_chrome::poll_steering(cfg);
         if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
             let cancel_file = j::text(bridge,"cancel_file");
             if cancel_file != "" { let _ = std::fs::write_atomic(cancel_file,"1"); }
             return None;
+        }
+        send_typed(cfg,h,state);
+        // The run has answered. A CLI that does not take up the next message in time is told to end, and one that does not end
+        // has nothing more to say. The next turn gets the message.
+        let done = j::int(state,"done_ms");
+        if done > 0 && std::time::monotonic_ns() / 1000000 - done > 10000 && !owes_answer(state) {
+            if !j::truth(state,"open") { state.set("lingers",j::flag(true)); return None; }
+            state.set("done_ms",j::num(std::time::monotonic_ns() / 1000000));
+            close_input(h,state);
         }
         let began = std::time::monotonic_ns();
         match std::process::pipe_read_line(h,80) {
@@ -198,22 +423,76 @@ fn claude_line(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json) -> 
             }
             None => {
                 if std::time::monotonic_ns() - began < 40000000 { empty = empty + 1; } else { empty = 0; }
-                if empty >= 3 { break; }
+                if empty >= 3 { return None; }
             }
         }
     }
+    state.set("silent",j::flag(true));
     None
 }
 
-fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pending: &Json) -> String {
-    let mut text = String::new();
-    let mut fallback = String::new();
-    let mut text_count: i64 = 0;
-    let mut started = std::time::unix_ms();
+// One Claude Code run is many model calls. Sum them for the session totals and keep the last prompt as the context size.
+// The CLI repeats a message once per content block, sometimes with newer counts, so each id adds only what it has gained.
+fn note_usage(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, msg: &Json) {
+    let u = j::field(msg,"usage");
+    // A cost on a message stands only until the result event reports the cost of the run.
+    stream::reported_cost(state,&u);
+    stream::reported_cost(state,msg);
+    let id = j::text(msg,"id");
+    let ids = if state.has("usage_ids") { j::field(state,"usage_ids") } else { j::obj() };
+    let known = id != "" && ids.has(id.clone());
+    let before = if known { j::field(&ids,id.clone()) } else { j::obj() };
+    let counts = j::obj();
+    let from = "input_tokens cache_read_input_tokens cache_creation_input_tokens output_tokens".split(" ");
+    let to = "input cacheRead cacheWrite output".split(" ");
+    let mut gained = false;
+    let mut i: usize = 0;
+    while i < from.len() {
+        let was = j::int(&before,from[i].clone());
+        let n = j::int(&u,from[i].clone());
+        if n > was {
+            gained = true;
+            state.set(to[i].clone(),j::num(j::int(state,to[i].clone()) + n - was));
+        }
+        counts.set(from[i].clone(),j::num(if n > was { n } else { was }));
+        i = i + 1;
+    }
+    if !gained { return; }
+    let prompt = j::int(&counts,"input_tokens") + j::int(&counts,"cache_read_input_tokens") + j::int(&counts,"cache_creation_input_tokens");
+    if prompt > 0 && (!known || j::text(state,"usage_last") == id) { state.set("contextTokens",j::num(prompt)); }
+    if id != "" { ids.set(id.clone(),counts); state.set("usage_ids",ids); }
+    if !known { j::put(state,"usage_last",id); }
+    if j::truth(cfg,"tui") {
+        tui_chrome::sync_live_usage(cfg,base_ui,state);
+        store::write_meta(cfg,root,"running");
+    }
+}
+
+// The result event reports the tokens of everything since the last result, so it replaces the live sums from there on, zeros
+// included. Some errors report nothing but zeros after a run that did use tokens; those keep the sums. The cost is the total.
+fn run_totals(state: &Json, event: &Json) {
+    let u = j::field(event,"usage");
+    stream::reported_cost(state,&u);
+    stream::reported_cost(state,event);
+    let from = "input_tokens output_tokens cache_read_input_tokens cache_creation_input_tokens".split(" ");
+    let to = "input output cacheRead cacheWrite".split(" ");
+    let mut sum: i64 = 0;
+    let mut i: usize = 0;
+    while i < from.len() { sum = sum + j::int(&u,from[i].clone()); i = i + 1; }
+    if sum <= 0 { return; }
+    let before = j::field(state,"before");
+    i = 0;
+    while i < from.len() {
+        let n = j::int(&u,from[i].clone());
+        if u.has(from[i].clone()) && n >= 0 && n <= 1000000000 { state.set(to[i].clone(),j::num(j::int(&before,to[i].clone()) + n)); }
+        i = i + 1;
+    }
+}
+
+fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pending: &Json, base_ui: &Json) -> String {
     while true {
         match claude_line(cfg,root,bridge,h,state) {
             Some(line) => {
-                started = std::time::unix_ms();
                 let parsed = std::json::parse(line);
                 if parsed.is_ok() {
                     let event: Json = parsed.unwrap();
@@ -222,8 +501,9 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                         tui_chrome::set_phase(cfg,"responding");
                         let msg = j::field(&event,"message");
                         let synthetic = j::text(&msg,"model") == "<synthetic>";
-                        stream::anthropic_usage(state,&msg);
+                        note_usage(cfg,root,state,base_ui,&msg);
                         let parts = j::blocks(&msg);
+                        if !synthetic && parts.len() > 0 { goes_on(cfg,state); }
                         let mut i: usize = 0;
                         while i < parts.len() {
                             let b = j::item(&parts,i);
@@ -233,21 +513,22 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                             if name.starts_with("mcp__gauss__") { j::put(&b,"name",name.slice(12,name.len())); }
                             let btype = j::text(&b,"type");
                             if btype == "tool_use" {
+                                agent::step_begins(cfg,root,state,j::text(&b,"name"));
+                                if j::text(&b,"name") == "todo" { state.set(format!("todo-{}",j::text(&b,"id")),j::flag(true)); }
                                 pending.push(b);
                             } else if btype == "text" {
                                 let piece = j::text(&b,"text");
                                 if synthetic && piece.trim() != "" { j::put(state,"error_msg",piece.trim()); }
                                 if piece != "" {
-                                    if text != "" {
-                                        if !text.ends_with("\n") { text.push_str("\n\n"); }
-                                        else if !text.ends_with("\n\n") { text.push_str("\n"); }
-                                    }
-                                    text.push_str(piece);
-                                    text_count = text_count + 1;
+                                    add_answer(state,piece.clone());
+                                    // What the model said, without the CLI's own error messages.
+                                    if !synthetic { say(state,piece); }
                                 }
                             }
                             i = i + 1;
                         }
+                    } else if kind == "user" && j::truth(&event,"isReplay") {
+                        taken(cfg,root,state,j::text(&event,"uuid"));
                     } else if kind == "user" {
                         let msg = j::field(&event,"message");
                         let parts = j::blocks(&msg);
@@ -256,15 +537,42 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                             let b = j::item(&parts,i);
                             if j::text(&b,"type") == "tool_result" {
                                 state.set("mcp_called",j::flag(true));
+                                if j::truth(state,format!("todo-{}",j::text(&b,"tool_use_id"))) && !j::truth(&b,"is_error") { agent::list_result(state,&j::field(&b,"content")); }
                             }
                             i = i + 1;
                         }
                     } else if kind == "result" {
-                        stream::anthropic_usage(state,&event);
-                        fallback = j::text(&event,"result");
+                        run_totals(state,&event);
+                        let text = j::text(&event,"result").trim();
                         if j::truth(&event,"is_error") || j::text(&event,"subtype").starts_with("error") || j::text(&event,"terminal_reason") == "api_error" {
                             state.set("failed",j::flag(true));
-                            if fallback.trim() != "" { j::put(state,"error_msg",fallback.trim()); }
+                            if text != "" { j::put(state,"error_msg",text.clone()); }
+                        }
+                        let before = j::obj();
+                        let kinds = "input output cacheRead cacheWrite".split(" ");
+                        let mut k: usize = 0;
+                        while k < kinds.len() { before.set(kinds[k].clone(),j::num(j::int(state,kinds[k].clone()))); k = k + 1; }
+                        state.set("before",before);
+                        // An answer may come in the result alone. The result of an answer that is already here only repeats it.
+                        let old = j::text(state,"echo");
+                        j::put(state,"echo","");
+                        if !j::truth(state,"failed") && text != "" && j::text(state,"answer").trim() == "" && text != old && text != j::text(state,"latest") {
+                            goes_on(cfg,state);
+                            add_answer(state,text.clone());
+                            say(state,text);
+                        }
+                        state.set("done_ms",j::num(std::time::monotonic_ns() / 1000000));
+                        // A message that came in at the very end is answered by the same run, which still knows everything.
+                        if !j::truth(state,"failed") { send_typed(cfg,h,state); }
+                        if j::truth(state,"failed") || j::field(state,"sent").len() == 0 { close_input(h,state); }
+                        else {
+                            let row = agent::answer_and_go_on(cfg,root,state);
+                            if row.has("text") {
+                                let have = j::field(state,"taken");
+                                have.push(row);
+                                state.set("taken",have);
+                            }
+                            j::put(state,"latest","");
                         }
                     } else if kind == "error" {
                         state.set("failed",j::flag(true));
@@ -277,12 +585,15 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
             None => { break; }
         }
     }
-    let timeout = std::time::unix_ms() - started >= 179000 || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive();
+    let lingers = j::truth(state,"lingers");
+    let timeout = lingers || j::truth(state,"silent") || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive();
     let code = usap::finish_pipe(cfg,h,timeout);
-    if code != 0 { state.set("failed",j::flag(true)); }
-    j::put(state,"fallback_text",fallback.clone());
-    if text_count == 0 && pending.len() == 0 { text = fallback; }
-    text
+    if code != 0 && !lingers { state.set("failed",j::flag(true)); }
+    if j::truth(state,"silent") && j::text(state,"error_msg") == "" { j::put(state,"error_msg","claude printed nothing for 15 minutes and was stopped"); }
+    let text = agent::run_answer(cfg,root,state);
+    settle_messages(cfg,state);
+    if text != "" || j::truth(state,"failed") { return text; }
+    last_answer(cfg)
 }
 
 fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64, dir: String) -> Json {
@@ -306,14 +617,17 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
     }
     let mcp_json = build_mcp_config(&bridge);
     let sys_text = request::instructions(cfg,msgs);
-    if std::fs::write_atomic(mcp_path.clone(),j::dump(&mcp_json)).is_err() || std::fs::write_atomic(sys_path.clone(),sys_text).is_err() {
+    let input_path = std::path::join(tmp_dir.clone(),"input");
+    let live = cfg.has("steer") && j::truth(&j::field(cfg,"steer"),"raw");
+    if std::fs::write_atomic(mcp_path.clone(),j::dump(&mcp_json)).is_err() || std::fs::write_atomic(sys_path.clone(),sys_text).is_err()
+        || std::fs::write_atomic(input_path.clone(),cli_input(msgs)).is_err() {
         let _ = agy::bridge_end(&bridge,root,cfg);
         std::fs::remove_dir_all(tmp_dir);
         out.set("ok", j::flag(false));
-        j::put(&out, "error", "cannot write claude-code MCP or system prompt config");
+        j::put(&out, "error", "cannot write the claude-code input files");
         return out;
     }
-    let h = launch(cfg,dir,stderr_path.clone(),mcp_path,sys_path);
+    let h = launch(cfg,dir,stderr_path.clone(),input_path.clone(),mcp_path,sys_path,live);
     if h <= 0 {
         let _ = agy::bridge_end(&bridge,root,cfg);
         std::fs::remove_dir_all(tmp_dir);
@@ -321,47 +635,52 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
         j::put(&out, "error", "");
         return out;
     }
-    let state = j::parse_json("{\"order\":[]}");
+    let state = j::parse_json("{\"order\":[],\"sent\":[],\"taken\":[]}");
+    state.set("list_open",j::num(tools::open_count(&j::field(root,"todos"))));
     let pending = j::arr();
-    let prompt = format!("Transcript:\n{}\n",j::dump(msgs));
-    let sent = std::process::pipe_write(h,prompt);
-    std::process::pipe_close_stdin(h);
+    if live {
+        j::put(&state,"dir",tmp_dir.clone());
+        state.set("open",j::flag(true));
+        bridge.set("own_messages",j::flag(true));
+        let _ = std::process::pipe_write(h,format!("{}\n",input_path));
+    } else { std::process::pipe_close_stdin(h); }
     let mut err_msg = String::new();
     let mut partial_text = String::new();
     let mut mcp_called = false;
-    if !sent {
-        usap::finish_pipe(cfg,h,true);
-        mcp_called = agy::bridge_end(&bridge,root,cfg);
-        tui_chrome::clear_active_tools(cfg);
-    } else {
-        let mut text = read_events(cfg,root,&bridge,h,&state,&pending);
-        let bridge_called = agy::bridge_end(&bridge,root,cfg);
-        tui_chrome::clear_active_tools(cfg);
-        mcp_called = bridge_called || j::truth(&state,"mcp_called");
-        if mcp_called && text == "" {
-            let fb = j::text(&state,"fallback_text");
-            if fb != "" { text = fb; }
+    let base_ui = j::copy(&j::field(cfg,"ui"));
+    let mut text = read_events(cfg,root,&bridge,h,&state,&pending,&base_ui);
+    let bridge_called = agy::bridge_end(&bridge,root,cfg);
+    tui_chrome::clear_active_tools(cfg);
+    mcp_called = bridge_called || j::truth(&state,"mcp_called");
+    if text == "" && pending.len() == 0 && !mcp_called { state.set("failed",j::flag(true)); }
+    if !mcp_called && pending.len() > 0 {
+        // Gauss runs these calls itself, so this is one ordinary model step and everything said belongs to it.
+        text = j::text(&state,"said");
+        j::put(cfg,"unshown",j::text(&state,"fresh"));
+        j::put(cfg,"notes","");
+        let mut ci: usize = 0;
+        while ci < pending.len() {
+            let cb = j::item(&pending,ci);
+            let _ = stream::block_start(&state,&cb,ci as i64);
+            ci = ci + 1;
         }
-        if !mcp_called && pending.len() > 0 {
-            let mut ci: usize = 0;
-            while ci < pending.len() {
-                let cb = j::item(&pending,ci);
-                let _ = stream::block_start(&state,&cb,ci as i64);
-                ci = ci + 1;
-            }
-        }
-        if text == "" && pending.len() == 0 && !mcp_called { state.set("failed",j::flag(true)); }
-        if !j::truth(&state,"failed") {
-            std::fs::remove_dir_all(tmp_dir);
-            if !j::truth(cfg,"json") && text != "" { agent::display(cfg,text.clone()); }
-            out.set("ok", j::flag(true));
-            out.set("reply", stream::finish(cfg,state,text,total,turn));
-            return out;
-        }
-        let em = j::text(&state,"error_msg");
-        if em != "" { err_msg = em; }
-        partial_text = text;
     }
+    if !j::truth(&state,"failed") {
+        std::fs::remove_dir_all(tmp_dir);
+        agent::show_answer(cfg);
+        out.set("ok", j::flag(true));
+        // stream::finish adds the run's totals once, so drop the live copy first.
+        if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
+        out.set("reply", stream::finish(cfg,state,text,total,turn));
+        return out;
+    }
+    // A stopped or failed run still used its tokens.
+    if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
+    stream::account(cfg,&state,total);
+    let em = j::text(&state,"error_msg");
+    if em != "" { err_msg = em; }
+    j::put(cfg,"partial",j::text(&state,"said"));
+    partial_text = text;
     if err_msg == "" && std::fs::is_file(stderr_path.clone()) {
         let er = std::fs::read_to_string(stderr_path.clone());
         if er.is_ok() { err_msg = tui_chrome::first_error_snippet(er.unwrap(), 180); }
@@ -372,8 +691,15 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
     std::fs::remove_dir_all(tmp_dir);
     out.set("ok", j::flag(false));
     out.set("mcp_called", j::flag(mcp_called));
+    // Another account would start the request over, without the message this run has already dealt with.
+    out.set("final", j::flag(mcp_called || j::field(cfg,"delivered").len() > 0));
     j::put(&out, "error", err_msg);
     out
+}
+
+fn failed_for_good(cfg: &Json, res: &Json, why: String) -> Json {
+    let what = if j::truth(res,"mcp_called") { "claude-code failed after executing a tool" } else { "claude-code failed" };
+    stream::provider_error(cfg,if why != "" { format!("{}: {}",what,why) } else { what })
 }
 
 pub fn claude_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
@@ -392,10 +718,7 @@ pub fn claude_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn:
             let em = j::text(&res,"error");
             if em != "" { last_err = em; }
             if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
-            if j::truth(&res,"mcp_called") {
-                if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed after executing a tool: {}",last_err)); }
-                return stream::provider_error(cfg,"claude-code failed after executing a tool");
-            }
+            if j::truth(&res,"final") { return failed_for_good(cfg,&res,last_err); }
             n = n + 1;
         }
         if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
@@ -432,10 +755,7 @@ pub fn claude_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn:
             if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
             let em = j::text(&res,"error");
             if em != "" { last_err = em.clone(); }
-            if j::truth(&res,"mcp_called") {
-                if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed after executing a tool: {}",last_err)); }
-                return stream::provider_error(cfg,"claude-code failed after executing a tool");
-            }
+            if j::truth(&res,"final") { return failed_for_good(cfg,&res,last_err); }
             if !is_auth_error(em) {
                 if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
                 return stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");

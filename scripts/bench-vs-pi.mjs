@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const GAUSS_BIN = join(ROOT, "bin", "gauss");
+const NODE_GAUSS_BIN = join(ROOT, "bin", "gauss");
 
 function parseBenchArgs(argv) {
   const opts = {
@@ -22,6 +22,7 @@ function parseBenchArgs(argv) {
     arms: ["gauss", "pi"],
     tasks: [],
     claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || "",
+    gaussBin: process.env.PB_GAUSS_BIN || NODE_GAUSS_BIN,
     piBin: process.env.PB_PI_BIN || "pi",
     piAgentDir: process.env.PB_PI_AGENT_DIR || join(homedir(), ".pi", "agent"),
     rates: { i: 2e-6, cr: 1e-7, cw: 2.5e-6, o: 1e-5 },
@@ -37,6 +38,7 @@ function parseBenchArgs(argv) {
     else if (a === "--arms") opts.arms = next().split(",").filter(Boolean);
     else if (a === "--tasks") opts.tasks = next().split(",").filter(Boolean);
     else if (a === "--claude-config-dir") opts.claudeConfigDir = resolve(next());
+    else if (a === "--gauss-bin") opts.gaussBin = resolve(next());
     else if (a === "--pi-bin") opts.piBin = next();
     else if (a === "--rates") opts.rates = JSON.parse(next());
     else if (a === "--timeout-ms") opts.timeoutMs = Number(next());
@@ -45,7 +47,7 @@ function parseBenchArgs(argv) {
   if (!opts.tasksDir || !opts.model) {
     process.stderr.write(
       "Usage: node scripts/bench-vs-pi.mjs --tasks-dir <dir> --model <id> [--effort medium] "
-      + "[--arms gauss,pi] [--tasks t1,t2] [--claude-config-dir <dir>] [--rates '{\"i\":...}'] [--out results.json]\n",
+      + "[--arms gauss,pi] [--tasks t1,t2] [--claude-config-dir <dir>] [--gauss-bin <native binary>] [--rates '{\"i\":...}'] [--out results.json]\n",
     );
     process.exit(2);
   }
@@ -106,6 +108,17 @@ function parsePiJson(stdout) {
     if (t) text = t;
   }
   return { usage, text };
+}
+
+// The native binary prints one JSON object with the totals of the run. Claude Code runs the model loop, so model turns are not reported.
+function parseNativeJson(stdout) {
+  try {
+    const { usage: u, text, error } = JSON.parse(stdout.trim());
+    if (error || !u) return { error: error || "no usage in the result" };
+    return { usage: { i: u.input || 0, cr: u.cacheRead || 0, cw: u.cacheWrite || 0, o: u.output || 0, turns: 0, tools: 0 }, text: text || "" };
+  } catch (err) {
+    return { error: err.message };
+  }
 }
 
 function parseClaudeJson(stdout) {
@@ -173,8 +186,14 @@ async function runArm(arm, taskId, prompt, workDir, opts, piAgentDir) {
 
   let res;
   let parsed;
-  if (arm === "gauss") {
-    res = await runCmd(GAUSS_BIN, [
+  if (arm === "gauss" && opts.gaussBin !== NODE_GAUSS_BIN) {
+    res = await runCmd(opts.gaussBin, [
+      "--provider", "claude-code", "--model", opts.model, "--effort", opts.effort,
+      "--json", "--no-persist", "--cwd", fixtureDir, "-p", prompt,
+    ], { cwd: fixtureDir, env: baseEnv, timeoutMs: opts.timeoutMs });
+    parsed = parseNativeJson(res.stdout);
+  } else if (arm === "gauss") {
+    res = await runCmd(opts.gaussBin, [
       "--provider", "claude-code",
       "--model", opts.model,
       "--effort", opts.effort,
@@ -279,7 +298,9 @@ async function main() {
   const meta = {
     model: opts.model, effort: opts.effort, arms: opts.arms, tasks: taskIds,
     rates: opts.rates, timeoutMs: opts.timeoutMs, startedAt: new Date().toISOString(),
-    gaussVersion: JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version,
+    gaussVersion: opts.gaussBin === NODE_GAUSS_BIN
+      ? JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version
+      : execFileSync(opts.gaussBin, ["--version"], { encoding: "utf8" }).trim(),
   };
   // Keep full-precision evidence even if a later arm is interrupted. Reserve a fresh path before any calls.
   const journal = opts.outFile && opts.outFile + ".jsonl";

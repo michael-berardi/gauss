@@ -226,7 +226,8 @@ for line in sys.stdin:
         # 3. Verify TUI rendered image badge, live & collapsed tool bursts, Ctrl+O expand, unified truecolor Markdown (ZERO 36m cyan), and reply!
         assert "[image: Screenshot 2026-12-20 at 10.36.43" in plain, f"Missing image badge:\n{plain}"
         assert "Running todo add" in plain, f"Missing live AGY todo add indicator:\n{plain}"
-        assert "2 steps · 1 failed · 1 command" in plain, f"Missing collapsed burst summary:\n{plain}"
+        # The message sent meanwhile is on screen at once, so the steps after it form their own group.
+        assert "3 steps · 1 failed · 2 commands" in plain and "Steering" not in plain, f"Missing collapsed burst summary:\n{plain}"
         assert "boom_err" in plain, f"Missing failed command error snippet:\n{plain}"
         assert "Saw your image and completed all steps:" in plain, f"Missing final reply:\n{plain}"
         assert "Nested bullet with nested_code verified." in plain, f"Missing streamed nested bullet:\n{plain}"

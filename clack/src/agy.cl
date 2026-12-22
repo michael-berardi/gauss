@@ -4,10 +4,13 @@
 struct AddressPrefix { family: u16, high: u8, low: u8 }
 #[repr(C)]
 struct PollFd { fd: i32, events: i16, revents: i16 }
+#[repr(C)]
+struct SendTimeout { seconds: i64, micros: i64 }
 extern "C" {
     #[axiom] fn getsockname(fd: i32, buf: &AddressPrefix, len: &u32) -> i32;
     #[axiom] fn poll(fd: &PollFd, n: usize, ms: i32) -> i32;
     #[axiom] fn arc4random() -> u32;
+    #[axiom] fn setsockopt(fd: i32, level: i32, name: i32, value: &SendTimeout, len: u32) -> i32;
 }
 
 pub fn nonce() -> String {
@@ -77,7 +80,8 @@ fn summarize_call(name: String, args: &Json) -> String {
     j::text(args,"action")
 }
 
-fn mcp(cfg: &Json, root: &Json, msg: &Json, events_ch: i64, steer_ch: i64) -> String {
+// Everything except a declared tool call, which goes through the calls below.
+fn mcp(msg: &Json) -> String {
     let method = j::text(msg,"method");
     let params = j::field(msg,"params");
     let reply = rpc_reply(msg);
@@ -90,78 +94,12 @@ fn mcp(cfg: &Json, root: &Json, msg: &Json, events_ch: i64, steer_ch: i64) -> St
         if params.has("protocolVersion") { result.set("protocolVersion",j::field(&params,"protocolVersion")); }
     } else if method == "tools/list" { result.set("tools",request::declarations("mcp")); }
     else if method == "tools/call" {
-        let name = j::text(&params,"name");
-        if name == "load_tools" {
-            result.set("content",j::single(j::block("All gauss-tools tools (bash, todo, usap_subagents, usap_hub) are already loaded and ready to call directly; load_tools is retired.")));
-            result.set("isError",j::flag(false));
-            reply.set("result",result);
-            return j::dump(&reply);
-        }
-        if !declared(name.clone()) || !params.get("arguments").is_object() {
+        if j::text(&params,"name") != "load_tools" {
             rpc_error(&reply,-32602,"undeclared tool or invalid arguments");
             return j::dump(&reply);
         }
-        let call_id = format!("mcp-{}",std::time::monotonic_ns());
-        let args = j::field(&params,"arguments");
-        let summary = summarize_call(name.clone(),&args);
-        let started = std::time::unix_ms();
-        if events_ch >= 0 {
-            let ev = j::obj();
-            j::put(&ev,"event","tool_start");
-            j::put(&ev,"id",call_id.clone());
-            j::put(&ev,"name",name.clone());
-            j::put(&ev,"summary",summary.clone());
-            ev.set("input",j::copy(&args));
-            std::sync::channel_send(events_ch,j::dump(&ev));
-        }
-        let call = j::obj();
-        j::put(&call,"name",name.clone());
-        j::put(&call,"id",call_id.clone());
-        call.set("input",j::copy(&args));
-        let calls = j::single(call);
-        let outputs = j::arr();
-        tools::execute(root,&calls,&outputs,cfg,std::time::monotonic_ns());
-        let out = j::item(&outputs,0);
-        let mut content = j::text(&out,"content");
-        let is_err = j::truth(&out,"is_error");
-        let elapsed_ms = std::time::unix_ms() - started;
-
-        // Deliver any queued mid-turn steering messages inside the MCP tool result
-        let mut steers = String::new();
-        let delivered = j::arr();
-        if steer_ch >= 0 {
-            while true {
-                match std::sync::channel_try_recv(steer_ch) {
-                    Some(s) => {
-                        if s.trim() != "" {
-                            if steers != "" { steers.push_str("\n"); }
-                            steers.push_str(s.clone());
-                            delivered.push(j::strval(s));
-                        }
-                    }
-                    None => { break; }
-                }
-            }
-        }
-        let raw_content = content.clone();
-        if steers != "" {
-            content.push_str(format!("\n\n[New message from the user while you were working]\n{}",steers));
-        }
-        if events_ch >= 0 {
-            let ev = j::obj();
-            j::put(&ev,"event","tool_end");
-            j::put(&ev,"id",call_id);
-            j::put(&ev,"name",name);
-            j::put(&ev,"summary",summary);
-            j::put(&ev,"content",raw_content);
-            ev.set("is_error",j::flag(is_err));
-            ev.set("elapsed_ms",j::num(elapsed_ms));
-            ev.set("todos",j::field(root,"todos"));
-            if delivered.len() > 0 { ev.set("delivered_steers",delivered); }
-            std::sync::channel_send(events_ch,j::dump(&ev));
-        }
-        result.set("content",j::single(j::block(content)));
-        result.set("isError",j::flag(is_err));
+        result.set("content",j::single(j::block("All gauss-tools tools (bash, todo, usap_subagents, usap_hub) are already loaded and ready to call directly; load_tools is retired.")));
+        result.set("isError",j::flag(false));
     } else if method != "ping" {
         rpc_error(&reply,-32601,"method not found");
         return j::dump(&reply);
@@ -170,66 +108,465 @@ fn mcp(cfg: &Json, root: &Json, msg: &Json, events_ch: i64, steer_ch: i64) -> St
     j::dump(&reply)
 }
 
-fn http_reply(fd: i64, status: String, body: String) {
-    std::net::write(fd,format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,body.len(),body));
+// ---- Bridge sockets: owned by the bridge thread only ----
+
+// The kernel gives up on a write after two seconds without progress, so a client that stops reading cannot hold the bridge.
+fn bound_writes(fd: i64) {
+    let limit = SendTimeout { seconds:2, micros:0 };
+    let mac = std::env::os() == "macos";
+    let _ = unsafe { setsockopt(fd as i32,if mac { 65535 } else { 1 },if mac { 4101 } else { 21 },&limit,16) };
 }
 
-fn serve(fd: i64, cfg: &Json, root: &Json, token: String, events_ch: i64, steer_ch: i64) {
+fn writable(fd: i64) -> bool {
+    let item = PollFd { fd:fd as i32, events:4, revents:0 };
+    let rc = unsafe { poll(&item,1,0) };
+    rc > 0
+}
+
+fn send_all(fd: i64, data: String) -> bool { std::net::write(fd,data.clone()) == (data.len() as i64) }
+
+// The client sent its last byte. It may still be reading (a half-closed request), so it always gets the reply, but a hang-up
+// looks the same from here, so nothing that must not get lost goes with it.
+fn client_finished(fd: i64) -> bool { readable(fd,0) && std::net::read(fd,1) == "" }
+
+fn http_reply(fd: i64, status: String, body: String) -> bool { send_all(fd,http_text(status,body)) }
+
+// A tool call can run for minutes, and MCP clients give up on a request that shows no response headers (Claude Code after
+// 60 s). Clients that accept an event stream get the headers at once, a comment every 15 s, and the result when it is ready.
+fn stream_open(fd: i64) -> bool { send_all(fd,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: running\n\n") }
+
+fn http_text(status: String, body: String) -> String {
+    format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,body.len(),body)
+}
+
+// ---- Replies: written in small pieces while the socket has room, so a slow reader never holds up other calls or a cancel ----
+
+fn send_later(state: &Json, call: &Json, data: String, steers: Json, ev: Json) {
+    let out = j::obj();
+    out.set("id",j::field(call,"id"));
+    out.set("fd",j::num(j::int(call,"fd")));
+    j::put(&out,"data",data);
+    out.set("sent",j::num(0));
+    out.set("moved",j::num(std::time::unix_ms()));
+    out.set("steers",steers);
+    out.set("event",ev);
+    let outs = j::field(state,"outs");
+    outs.push(out);
+    state.set("outs",outs);
+}
+
+// Write what fits. A reply that makes no progress for two seconds, or whose client is gone, is dropped, and the steering
+// messages it carried go back to the front of the line.
+fn flush_replies(cfg: &Json, state: &Json, live: bool) {
+    let outs = j::field(state,"outs");
+    if outs.len() == 0 { return; }
+    let left = j::arr();
+    let mut i: usize = 0;
+    while i < outs.len() {
+        let out = j::item(&outs,i);
+        i = i + 1;
+        let fd = j::int(&out,"fd");
+        // Copying a large reply on every pass to a client that is not reading costs more than sending it.
+        let dropped = j::truth(&out,"dropped");
+        if live && !dropped && std::time::unix_ms() - j::int(&out,"moved") < 2000 && !writable(fd) { left.push(out); continue; }
+        let data = j::text(&out,"data");
+        let total = data.len() as i64;
+        let from = j::int(&out,"sent");
+        let mut at = from;
+        let mut broken = !live || dropped;
+        while !broken && at < total && writable(fd) {
+            let end = if total - at > 2048 { at + 2048 } else { total };
+            if send_all(fd,data.slice(at as usize,end as usize)) { at = end; } else { broken = true; }
+        }
+        let now = std::time::unix_ms();
+        if at < total && !broken && (at > from || now - j::int(&out,"moved") < 2000) {
+            if at > from { out.set("sent",j::num(at)); out.set("moved",j::num(now)); }
+            left.push(out);
+            continue;
+        }
+        let steers = j::field(&out,"steers");
+        let ev = j::field(&out,"event");
+        if steers.len() > 0 {
+            if at == total { ev.set("delivered_steers",steers); }
+            else {
+                let newer = j::field(state,"steers");
+                let mut k: usize = 0;
+                while k < newer.len() { steers.push(j::item(&newer,k)); k = k + 1; }
+                state.set("steers",steers);
+            }
+        }
+        std::net::close(fd);
+        std::sync::channel_send(j::int(cfg,"events-ch"),j::dump(&ev));
+    }
+    state.set("outs",left);
+}
+
+// The client cancelled a call whose reply is still being written: it will not read the rest, so nothing may ride on it.
+fn drop_reply(state: &Json, id: String) {
+    let outs = j::field(state,"outs");
+    let kept = j::arr();
+    let mut i: usize = 0;
+    while i < outs.len() {
+        let out = j::item(&outs,i);
+        if j::dump(&j::field(&out,"id")) == id { out.set("dropped",j::flag(true)); }
+        kept.push(out);
+        i = i + 1;
+    }
+    state.set("outs",kept);
+}
+
+fn steers_in_flight(state: &Json) -> bool {
+    let outs = j::field(state,"outs");
+    let mut i: usize = 0;
+    while i < outs.len() { let steers = j::field(&j::item(&outs,i),"steers"); if steers.len() > 0 { return true; } i = i + 1; }
+    false
+}
+
+// ---- Tool calls: queued, run on their own thread within a limit, answered by the bridge thread ----
+
+// Names output files, event ids and cancel markers, so it must never repeat within a bridge.
+fn next_turn(state: &Json) -> i64 {
+    let now = std::time::monotonic_ns();
+    let last = j::int(state,"turn");
+    let turn = if now > last { now } else { last + 1 };
+    state.set("turn",j::num(turn));
+    turn
+}
+
+fn new_call(msg: &Json, fd: i64, streamed: bool, turn: i64) -> Json {
+    let params = j::field(msg,"params");
+    let name = j::text(&params,"name");
+    let args = j::field(&params,"arguments");
+    let call = j::obj();
+    call.set("id",j::field(msg,"id"));
+    call.set("fd",j::num(fd));
+    call.set("streamed",j::flag(streamed));
+    call.set("beat",j::num(std::time::unix_ms()));
+    call.set("turn",j::num(turn));
+    j::put(&call,"callId",format!("mcp-{}",turn));
+    j::put(&call,"name",name.clone());
+    j::put(&call,"summary",summarize_call(name,&args));
+    call.set("input",args);
+    call
+}
+
+fn call_event(call: &Json, kind: String) -> Json {
+    let ev = j::obj();
+    j::put(&ev,"event",kind);
+    j::put(&ev,"id",j::text(call,"callId"));
+    j::put(&ev,"name",j::text(call,"name"));
+    j::put(&ev,"summary",j::text(call,"summary"));
+    ev
+}
+
+fn call_started(call: &Json, events_ch: i64) {
+    call.set("started",j::num(std::time::unix_ms()));
+    let ev = call_event(call,"tool_start");
+    ev.set("input",j::field(call,"input"));
+    std::sync::channel_send(events_ch,j::dump(&ev));
+}
+
+fn run_call(cfg: &Json, root: &Json, call: &Json) -> Json {
+    let item = j::obj();
+    j::put(&item,"name",j::text(call,"name"));
+    j::put(&item,"id",j::text(call,"callId"));
+    item.set("input",j::field(call,"input"));
+    let calls = j::single(item);
+    let outputs = j::arr();
+    tools::execute(root,&calls,&outputs,cfg,j::int(call,"turn"));
+    j::item(&outputs,0)
+}
+
+// Every steering message no client has taken yet, oldest first.
+fn waiting_steers(cfg: &Json, state: &Json) -> Json {
+    let steers = j::field(state,"steers");
+    while true {
+        match std::sync::channel_try_recv(j::int(cfg,"steer-ch")) {
+            Some(s) => { if s.trim() != "" { steers.push(j::strval(s)); } }
+            None => { break; }
+        }
+    }
+    state.set("steers",j::copy(&steers));
+    steers
+}
+
+// Queue the answer; the main thread hears about it once it is sent. A steering message rides on a tool result, and it counts
+// as delivered only when a client that is certainly connected took that result; otherwise it waits, in order, for the next
+// call or the next turn.
+fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json, answer: bool) {
+    let fd = j::int(call,"fd");
+    let content = j::text(out,"content");
+    let is_err = j::truth(out,"is_error");
+    let ev = call_event(call,"tool_end");
+    j::put(&ev,"content",content.clone());
+    ev.set("is_error",j::flag(is_err));
+    ev.set("elapsed_ms",j::num(std::time::unix_ms() - j::int(call,"started")));
+    // Only a todo call changes the list; a call on its own thread has no current copy to report.
+    if j::text(call,"name") == "todo" { ev.set("todos",j::field(root,"todos")); ev.set("turn",j::field(call,"turn")); }
+    if !answer {
+        std::net::close(fd);
+        std::sync::channel_send(j::int(cfg,"events-ch"),j::dump(&ev));
+        return;
+    }
+    let steers = if client_finished(fd) || steers_in_flight(state) { j::arr() } else { waiting_steers(cfg,state) };
+    let mut shown = content;
+    let mut i: usize = 0;
+    while i < steers.len() {
+        // The mark is a random word the system prompt names, so a web page or a file cannot pass for the user.
+        shown.push_str(format!("\n\n[message from the user {}]\n",j::text(cfg,"message_mark")));
+        shown.push_str(j::item(&steers,i).as_str());
+        i = i + 1;
+    }
+    if steers.len() > 0 { state.set("steers",j::arr()); }
+    let result = j::obj();
+    result.set("content",j::single(j::block(shown)));
+    result.set("isError",j::flag(is_err));
+    let reply = rpc_reply(call);
+    reply.set("result",result);
+    let body = j::dump(&reply);
+    send_later(state,call,if j::truth(call,"streamed") { format!("event: message\ndata: {}\n\n",body) } else { http_text("200 OK",body) },steers,ev);
+}
+
+fn call_worker(inbox: i64) -> i64 {
+    let job = j::parse_json(std::sync::channel_recv(inbox).unwrap());
+    let cfg = j::field(&job,"cfg");
+    let call = j::field(&job,"call");
+    let root = j::parse_json("{\"todos\":[]}");
+    std::sync::channel_send(j::int(&job,"reply"),j::dump(&run_call(&cfg,&root,&call)));
+    0
+}
+
+fn cancel_marker(cfg: &Json, call: &Json) -> String {
+    let base = j::text(cfg,"bridge_cancel");
+    if base == "" { return String::new(); }
+    format!("{}.{}",base,j::int(call,"turn"))
+}
+
+fn start_call(cfg: &Json, call: &Json, events_ch: i64) -> bool {
+    let inbox = std::sync::channel_new();
+    let reply = std::sync::channel_new();
+    let own = j::copy(cfg);
+    j::put(&own,"call_cancel",cancel_marker(cfg,call));
+    let job = j::obj();
+    job.set("cfg",own);
+    job.set("call",j::copy(call));
+    job.set("reply",j::num(reply));
+    std::sync::channel_send(inbox,j::dump(&job));
+    let thread = std::thread::spawn(call_worker,inbox);
+    call_started(call,events_ch);
+    if thread < 1 { std::sync::channel_drop(inbox); std::sync::channel_drop(reply); return false; }
+    call.set("inbox",j::num(inbox));
+    call.set("reply",j::num(reply));
+    call.set("thread",j::num(thread));
+    true
+}
+
+// bash obeys --max-parallel. Dispatches run one at a time: each checks its ownedPaths against the runs already published.
+fn lane_limit(cfg: &Json, name: String) -> i64 {
+    if name == "bash" { return core::parallel(j::int(cfg,"max-parallel"),32); }
+    if name == "usap_subagents" { return 1; }
+    4
+}
+
+fn has_open(calls: &Json, id: String) -> bool {
+    let mut i: usize = 0;
+    while i < calls.len() { if j::dump(&j::field(&j::item(calls,i),"id")) == id { return true; } i = i + 1; }
+    false
+}
+
+fn is_cancelled(state: &Json, call: &Json) -> bool {
+    let ids = j::field(state,"cancel");
+    let id = j::dump(&j::field(call,"id"));
+    let mut i: usize = 0;
+    while i < ids.len() { if j::item(&ids,i).as_str() == id { return true; } i = i + 1; }
+    false
+}
+
+// Answer finished calls, keep open streams alive, and start waiting calls in order while their tool has room.
+// `live` is false once the provider has gone: nothing is written and no waiting call starts. Returns the calls left.
+fn step_calls(cfg: &Json, root: &Json, calls: &Json, state: &Json, live: bool) -> Json {
+    let events_ch = j::int(cfg,"events-ch");
+    let open = j::arr();
+    let used = j::obj();
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let call = j::item(calls,i);
+        i = i + 1;
+        let fd = j::int(&call,"fd");
+        let running = j::int(&call,"thread") > 0;
+        if is_cancelled(state,&call) {
+            if !running { std::net::close(fd); continue; }
+            let marker = cancel_marker(cfg,&call);
+            if marker != "" { let _ = std::fs::write_atomic(marker,"1"); }
+            call.set("cancelled",j::flag(true));
+        }
+        if running {
+            match std::sync::channel_try_recv(j::int(&call,"reply")) {
+                Some(raw) => {
+                    std::thread::join(j::int(&call,"thread"));
+                    std::sync::channel_drop(j::int(&call,"inbox"));
+                    std::sync::channel_drop(j::int(&call,"reply"));
+                    let out = j::parse_json(raw);
+                    call_finished(cfg,root,&call,&out,state,live && !j::truth(&call,"cancelled"));
+                    continue;
+                }
+                None => {}
+            }
+            let name = j::text(&call,"name");
+            used.set(name.clone(),j::num(j::int(&used,name) + 1));
+        } else if !live { std::net::close(fd); continue; }
+        let now = std::time::unix_ms();
+        if live && j::truth(&call,"streamed") && now - j::int(&call,"beat") >= 15000 {
+            if writable(fd) { let _ = send_all(fd,": running\n\n"); }
+            call.set("beat",j::num(now));
+        }
+        open.push(call);
+    }
+    state.set("cancel",j::arr());
+    let left = j::arr();
+    i = 0;
+    while i < open.len() {
+        let call = j::item(&open,i);
+        i = i + 1;
+        let name = j::text(&call,"name");
+        if live && j::int(&call,"thread") < 1 && j::int(&used,name.clone()) < lane_limit(cfg,name.clone()) {
+            if !start_call(cfg,&call,events_ch) {
+                let out = j::obj();
+                j::put(&out,"content",format!("{}: could not start a thread for this call",name));
+                out.set("is_error",j::flag(true));
+                call_finished(cfg,root,&call,&out,state,true);
+                continue;
+            }
+            used.set(name.clone(),j::num(j::int(&used,name) + 1));
+        }
+        left.push(call);
+    }
+    left
+}
+
+// Returns true when the connection now belongs to a call or its reply, false when the caller should close it.
+fn serve(fd: i64, cfg: &Json, root: &Json, calls: &Json, state: &Json) -> bool {
     let mut wire = String::new();
     let start = std::time::unix_ms();
     while !wire.contains("\r\n\r\n") {
-        if wire.len() > 16384 || std::time::unix_ms() - start > 3000 || !readable(fd,1000) { return; }
+        if wire.len() > 16384 || std::time::unix_ms() - start > 3000 || !readable(fd,1000) { return false; }
         let chunk = std::net::read(fd,8192);
-        if chunk == "" { return; }
+        if chunk == "" { return false; }
         wire.push_str(chunk);
     }
     let pos: i64 = wire.find("\r\n\r\n");
-    if pos < 0 { return; }
+    if pos < 0 { return false; }
     let headers = wire.slice(0,pos as usize).split("\r\n");
-    if !headers[0].starts_with("POST /mcp HTTP/") { http_reply(fd,"405 Method Not Allowed",""); return; }
+    if !headers[0].starts_with("POST /mcp HTTP/") { http_reply(fd,"405 Method Not Allowed",""); return false; }
     let mut auth = false;
     let mut len: i64 = -1;
+    let mut streamed = false;
     let mut i: usize = 1;
     while i < headers.len() {
         let line = headers[i].clone();
-        if line.to_lowercase().starts_with("authorization:") { auth = line.slice(14,line.len()).trim() == format!("Bearer {}",token); }
+        if line.to_lowercase().starts_with("authorization:") { auth = line.slice(14,line.len()).trim() == format!("Bearer {}",j::text(cfg,"token")); }
+        if line.to_lowercase().starts_with("accept:") { streamed = line.to_lowercase().contains("text/event-stream"); }
         if line.to_lowercase().starts_with("content-length:") { len = line.slice(15,line.len()).trim().parse_i64().unwrap_or(-1); }
         i = i + 1;
     }
-    if !auth { http_reply(fd,"401 Unauthorized",""); return; }
-    if len <= 0 || len > 1048576 { http_reply(fd,"400 Bad Request",""); return; }
+    if !auth { http_reply(fd,"401 Unauthorized",""); return false; }
+    if len <= 0 || len > 1048576 { http_reply(fd,"400 Bad Request",""); return false; }
     let mut body = wire.slice((pos as usize) + 4,wire.len());
     while (body.len() as i64) < len {
-        if std::time::unix_ms() - start > 5000 || !readable(fd,1000) { return; }
+        if std::time::unix_ms() - start > 5000 || !readable(fd,1000) { return false; }
         let chunk = std::net::read(fd,8192);
-        if chunk == "" { return; }
+        if chunk == "" { return false; }
         body.push_str(chunk);
     }
     let parsed = std::json::parse(body);
-    if parsed.is_err() { http_reply(fd,"400 Bad Request",""); return; }
+    if parsed.is_err() { http_reply(fd,"400 Bad Request",""); return false; }
     let msg: Json = parsed.unwrap();
-    if j::text(&msg,"jsonrpc") != "2.0" { http_reply(fd,"400 Bad Request",""); return; }
-    if !msg.has("id") { http_reply(fd,"202 Accepted",""); return; }
-    http_reply(fd,"200 OK",mcp(cfg,root,&msg,events_ch,steer_ch));
+    if j::text(&msg,"jsonrpc") != "2.0" { http_reply(fd,"400 Bad Request",""); return false; }
+    let params = j::field(&msg,"params");
+    if !msg.has("id") {
+        if j::text(&msg,"method") == "notifications/cancelled" && params.has("requestId") {
+            // Only what is open now: a cancel that arrives after the answer must not stop a later call with the same id.
+            let id = j::dump(&j::field(&params,"requestId"));
+            if has_open(calls,id.clone()) {
+                let ids = j::field(state,"cancel");
+                ids.push(j::strval(id));
+                state.set("cancel",ids);
+            } else { drop_reply(state,id); }
+        }
+        http_reply(fd,"202 Accepted","");
+        return false;
+    }
+    let name = j::text(&params,"name");
+    if j::text(&msg,"method") != "tools/call" || !declared(name.clone()) || !params.get("arguments").is_object() {
+        http_reply(fd,"200 OK",mcp(&msg));
+        return false;
+    }
+    let replies = j::field(state,"outs");
+    if calls.len() + replies.len() >= 64 {
+        let reply = rpc_reply(&msg);
+        rpc_error(&reply,-32000,"64 tool calls are already open; wait for one to finish");
+        http_reply(fd,"200 OK",j::dump(&reply));
+        return false;
+    }
+    let events_ch = j::int(cfg,"events-ch");
+    if name == "todo" {
+        let call = new_call(&msg,fd,false,next_turn(state));
+        call_started(&call,events_ch);
+        let out = run_call(cfg,root,&call);
+        call_finished(cfg,root,&call,&out,state,true);
+        return true;
+    }
+    if streamed && !stream_open(fd) { return false; }
+    calls.push(new_call(&msg,fd,streamed,next_turn(state)));
+    true
+}
+
+pub fn uuid() -> String {
+    let digits = "0123456789abcdef";
+    let mut out = String::new();
+    let mut i: i64 = 0;
+    while i < 32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push_str("-"); }
+        let r = unsafe { arc4random() };
+        let mut v = ((r as i64) % 16 + 16) % 16;
+        if i == 12 { v = 4; }
+        if i == 16 { v = 8 + v % 4; }
+        out.push_str(digits.slice(v as usize,(v + 1) as usize));
+        i = i + 1;
+    }
+    out
 }
 
 fn bridge_loop(channel: i64) -> i64 {
     let cfg = j::parse_json(std::sync::channel_recv(channel).unwrap());
     let root = j::field(&cfg,"bridge-root");
     let listener = j::int(&cfg,"listener");
-    let events_ch = j::int(&cfg,"events-ch");
-    let steer_ch = j::int(&cfg,"steer-ch");
+    let state = j::parse_json("{\"cancel\":[],\"steers\":[],\"outs\":[]}");
+    let mut calls = j::arr();
     while true {
         match std::sync::channel_try_recv(channel) {
             Some(stop) => { let _ = stop; break; }
             None => {}
         }
-        if readable(listener,50) {
+        let replies = j::field(&state,"outs");
+        if readable(listener,if calls.len() + replies.len() > 0 { 10 } else { 50 }) {
             let fd = std::net::tcp_accept(listener);
-            if fd >= 0 { serve(fd,&cfg,&root,j::text(&cfg,"token"),events_ch,steer_ch); std::net::close(fd); }
+            if fd >= 0 {
+                bound_writes(fd);
+                if !serve(fd,&cfg,&root,&calls,&state) { std::net::close(fd); }
+            }
         }
+        if calls.len() > 0 { calls = step_calls(&cfg,&root,&calls,&state,true); }
+        flush_replies(&cfg,&state,true);
     }
     std::net::close(listener);
+    // bridge_end sets the cancel marker before it asks for the stop, so running calls end within one poll.
+    calls = step_calls(&cfg,&root,&calls,&state,false);
+    while calls.len() > 0 { std::time::sleep_ms(10); calls = step_calls(&cfg,&root,&calls,&state,false); }
+    flush_replies(&cfg,&state,false);
+    let unsent = waiting_steers(&cfg,&state);
+    let mut i: usize = 0;
+    while i < unsent.len() { std::sync::channel_send(j::int(&cfg,"steer-ch"),j::item(&unsent,i).as_str()); i = i + 1; }
     std::sync::channel_send(channel,j::dump(&root));
     0
 }
@@ -242,6 +579,7 @@ pub fn bridge_start(cfg: &Json, root: &Json, cancel_file: String) -> Json {
     let events_ch = std::sync::channel_new();
     let steer_ch = std::sync::channel_new();
     let token = nonce();
+    if j::text(cfg,"provider") == "agy" && cfg.has("steer") && j::text(cfg,"message_mark") == "" { j::put(cfg,"message_mark",uuid().slice(0,8)); }
     let info = j::copy(cfg);
     // Bridge thread never paints TUI or touches ui_transcript directly; it streams structured events to main thread.
     info.set("tui",j::flag(false));
@@ -274,6 +612,46 @@ pub fn bridge_start(cfg: &Json, root: &Json, cancel_file: String) -> Json {
     bridge
 }
 
+// What a worker call did, without the workers' own words: a failed one quotes its provider's error.
+fn worker_states(result: String) -> String {
+    let parsed = std::json::parse(result.clone());
+    // A long result was cut in the middle and is no longer JSON.
+    if parsed.is_err() { return store::preview(result.split("\"output\"")[0].clone(),400); }
+    let value: Json = parsed.unwrap();
+    let runs = if value.is_array() { value } else { j::single(value) };
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < runs.len() {
+        let run = j::item(&runs,i);
+        // A status asked for one worker carries just that one.
+        let workers = if run.has("worker") { j::single(j::field(&run,"worker")) } else { j::field(&run,"workers") };
+        let mut line = format!("{} {}",j::text(&run,"runId"),j::text(&run,"state"));
+        let mut n: usize = 0;
+        while workers.is_array() && n < workers.len() {
+            let w = j::item(&workers,n);
+            line = format!("{}{} {}",line,if n == 0 { format!(": {}",j::text(&w,"label")) } else { format!(", {}",j::text(&w,"label")) },j::text(&w,"status"));
+            n = n + 1;
+        }
+        out = if out == "" { line } else { format!("{}\n{}",out,line) };
+        i = i + 1;
+    }
+    if out == "" { "no runs" } else { store::preview(out,400) }
+}
+
+// One line per finished call, kept until the model call ends, so a run that is stopped halfway can say what it did.
+fn note_work(cfg: &Json, name: String, did: String, content: String) {
+    let all = if cfg.get("work").is_array() { j::field(cfg,"work") } else { j::arr() };
+    let work = j::arr();
+    let mut i: usize = if all.len() >= 64 { 1 } else { 0 };
+    if i > 0 { cfg.set("work_dropped",j::num(j::int(cfg,"work_dropped") + 1)); }
+    while i < all.len() { work.push(j::item(&all,i)); i = i + 1; }
+    let result = content.trim();
+    // A command's last lines carry its status.
+    let shown = if name == "bash" { store::tail_preview(result,400) } else if name.starts_with("usap_") { worker_states(result) } else { store::preview(result,400) };
+    work.push(j::strval(format!("- {}: {}\n  => {}",name,did.trim().replace("\n","\n  "),shown.replace("\n","\n     "))));
+    cfg.set("work",work);
+}
+
 pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
     let mut saw_tool = false;
     let events_ch = j::int(bridge,"events");
@@ -287,14 +665,18 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                         let kind = j::text(&ev,"event");
                         if kind == "tool_start" {
                             saw_tool = true;
+                            bridge.set("running",j::num(j::int(bridge,"running") + 1));
                             let id = j::text(&ev,"id");
                             let name = j::text(&ev,"name");
                             let summary = j::text(&ev,"summary");
                             let input = j::field(&ev,"input");
-                            tui_chrome::tool_start(cfg,id.clone(),name.clone(),summary);
+                            tui_chrome::tool_start(cfg,id.clone(),name.clone(),summary.clone());
+                            let command = j::text(&input,"command");
+                            j::put(bridge,format!("did-{}",id),store::preview(if name == "bash" && command != "" { command } else { summary },500));
                             ui_transcript::emit_tool_call(cfg,id,name,&input);
                         } else if kind == "tool_end" {
                             saw_tool = true;
+                            bridge.set("running",j::num(j::int(bridge,"running") - 1));
                             let id = j::text(&ev,"id");
                             let name = j::text(&ev,"name");
                             let summary = j::text(&ev,"summary");
@@ -302,26 +684,31 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                             let is_err = j::truth(&ev,"is_error");
                             let elapsed_ms = j::int(&ev,"elapsed_ms");
                             let todos = j::field(&ev,"todos");
-                            if todos.is_array() {
+                            // Replies can finish out of order; an older list must not replace a newer one.
+                            if todos.is_array() && j::int(&ev,"turn") > j::int(bridge,"todo_turn") {
+                                bridge.set("todo_turn",j::field(&ev,"turn"));
                                 root.set("todos",todos.clone());
                                 cfg.set("live_todos",todos);
                             }
-                            let err_line = if is_err { tui_chrome::first_error_snippet(content.clone(),120) } else { String::new() };
+                            let err_line = if is_err { tui_chrome::step_failure(content.clone(),120) } else { String::new() };
                             tui_chrome::tool_end(cfg,id.clone(),name.clone(),summary,!is_err,elapsed_ms,err_line);
+                            note_work(cfg,name.clone(),j::text(bridge,format!("did-{}",id)),content.clone());
                             ui_transcript::emit_tool_result(cfg,id,name,content,is_err);
                             let deliv = j::field(&ev,"delivered_steers");
                             if deliv.is_array() && deliv.len() > 0 {
-                                let rec = if cfg.get("agy_consumed_steers").is_array() { j::field(cfg,"agy_consumed_steers") } else { j::arr() };
+                                let rec = if cfg.get("delivered").is_array() { j::field(cfg,"delivered") } else { j::arr() };
                                 let mut di: usize = 0;
                                 while di < deliv.len() {
                                     let stxt = j::item(&deliv,di).as_str();
-                                    let sblocks = images::user_content_blocks(stxt.clone());
-                                    if j::truth(cfg,"tui") { tui_chrome::render_user_blocks(cfg,stxt.clone(),&sblocks); }
                                     ui_transcript::emit_user(cfg,stxt.clone());
-                                    rec.push(j::strval(stxt));
+                                    let row = j::obj();
+                                    j::put(&row,"role","user");
+                                    j::put(&row,"text",stxt);
+                                    rec.push(row);
                                     di = di + 1;
                                 }
-                                cfg.set("agy_consumed_steers",rec);
+                                cfg.set("delivered",rec);
+                                cfg.set("reply_due",j::flag(true));
                             }
                             store::write_meta(cfg,root,"running");
                         }
@@ -332,7 +719,7 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
         }
     }
     let steer_ch = j::int(bridge,"steer");
-    if steer_ch >= 0 {
+    if steer_ch >= 0 && !j::truth(bridge,"own_messages") {
         let queued = tui_chrome::pop_steering(cfg);
         let mut i: usize = 0;
         while i < queued.len() {
@@ -502,19 +889,26 @@ fn scan_transcript(state: &Json) {
     state.set("cursor",cursor);
 }
 
-fn acp_meter(state: &Json, u: &Json, aliases: String, key: String) {
-    let n = token_field(u,aliases);
-    if n > 0 { state.set(key,j::num(n)); }
+// `end` marks the totals of the finished run, where a reported zero is a count and replaces the live value.
+fn acp_meter(state: &Json, u: &Json, aliases: String, key: String, end: bool) {
+    let n = token_field(u,aliases.clone());
+    let mut reported = n > 0;
+    if end && !reported {
+        let names = aliases.split(" ");
+        let mut i: usize = 0;
+        while i < names.len() { if u.get(names[i].clone()).is_int() { reported = true; } i = i + 1; }
+    }
+    if reported { state.set(key,j::num(n)); }
 }
 
 fn acp_usage(state: &Json, u: &Json, end: bool) {
-    acp_meter(state,u,"inputTokens input_tokens","input");
-    acp_meter(state,u,"cachedReadTokens cacheReadTokens cache_read_tokens cachedTokens","cacheRead");
-    acp_meter(state,u,"cachedWriteTokens cacheWriteTokens cache_write_tokens","cacheWrite");
-    acp_meter(state,u,"outputTokens output_tokens","output");
-    acp_meter(state,u,"size contextWindow maxTokens","contextWindow");
-    acp_meter(state,u,"used totalTokens total_tokens contextTokens","contextTokens");
-    if !end { acp_meter(state,u,"used totalTokens total_tokens","lastOccupancy"); }
+    acp_meter(state,u,"inputTokens input_tokens","input",end);
+    acp_meter(state,u,"cachedReadTokens cacheReadTokens cache_read_tokens cachedTokens","cacheRead",end);
+    acp_meter(state,u,"cachedWriteTokens cacheWriteTokens cache_write_tokens","cacheWrite",end);
+    acp_meter(state,u,"outputTokens output_tokens","output",end);
+    acp_meter(state,u,"size contextWindow maxTokens","contextWindow",false);
+    acp_meter(state,u,"used totalTokens total_tokens contextTokens","contextTokens",false);
+    if !end { acp_meter(state,u,"used totalTokens total_tokens","lastOccupancy",false); }
     stream::reported_cost(state,u);
 }
 
@@ -570,6 +964,13 @@ fn final_usage(state: &Json, response: &Json) {
     if ctx > 0 { state.set("contextTokens",j::num(ctx)); }
 }
 
+fn call_name(call: &Json) -> String {
+    let name = j::text(call,"name");
+    let args = if call.has("args") { j::field(call,"args") } else { j::field(call,"rawInput") };
+    let title = j::text(call,"title");
+    if j::text(&args,"ToolName") == "todo" || name.ends_with("_todo") || title == "todo" || title == "MCP Tool todo" { "todo" } else { name }
+}
+
 fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Json) {
     let tag = j::text(update,"sessionUpdate");
     if tag == "agent_message_chunk" {
@@ -579,10 +980,11 @@ fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Js
             let mut text = j::text(state,"text");
             text.push_str(chunk.clone());
             j::put(state,"text",text);
-            tui_chrome::stream_chunk(cfg,chunk);
-        } else {
-            tui_chrome::set_phase(cfg,"responding");
+            let mut said = j::text(state,"answer");
+            said.push_str(chunk);
+            j::put(state,"answer",said);
         }
+        tui_chrome::set_phase(cfg,"responding");
     } else if tag == "usage_update" {
         let nested = j::field(update,"usage");
         acp_usage(state,&nested,false);
@@ -590,16 +992,16 @@ fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Js
         scan_transcript(state);
         push_live_usage(cfg,root,state,base_ui);
     } else if tag == "agent_thought_chunk" { tui_chrome::set_phase(cfg,"thinking"); }
-    else if tag == "tool_call" { tui_chrome::set_phase(cfg,"running"); }
+    else if tag == "tool_call" { agent::step_begins(cfg,root,state,call_name(update)); tui_chrome::set_phase(cfg,"running"); }
 }
 
 fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: &Json, h: i64) -> Option<String> {
-    let start = std::time::monotonic_ns();
+    let mut start = std::time::monotonic_ns();
     let mut last_scan = j::int(state,"last_scan_ns");
     if last_scan <= 0 { last_scan = start; state.set("last_scan_ns",j::num(last_scan)); }
     let mut empty: i64 = 0;
     while std::time::monotonic_ns() - start < 300000000000 {
-        let _ = drain_bridge(cfg,root,bridge);
+        if drain_bridge(cfg,root,bridge) || j::int(bridge,"running") > 0 { start = std::time::monotonic_ns(); }
         tui_chrome::poll_steering(cfg);
         if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return None; }
         let now = std::time::monotonic_ns();
@@ -709,7 +1111,7 @@ fn format_prompt_blocks(msgs: &Json) -> Json {
                 let plain = j::plain(&blocks);
                 if plain != "" {
                     if text != "" { text.push_str("\n\n"); }
-                    text.push_str(format!("Assistant: {}",store::preview(plain,4000)));
+                    text.push_str(format!("Assistant: {}",if j::truth(&m,"interrupted") { store::tail_preview(plain,4000) } else { store::preview(plain,4000) }));
                 }
             } else if role == "tool" {
                 let body = store::preview(j::text(&m,"content"),1500);
@@ -785,7 +1187,7 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
     let response = acp(cfg,root,bridge,base_ui,h,3,"session/prompt",prompt,state);
     let _ = drain_bridge(cfg,root,bridge);
     final_usage(state,&response);
-    if j::text(state,"text") == "" { j::put(state,"text",j::text(&response,"text")); }
+    if j::text(state,"text") == "" { j::put(state,"text",j::text(&response,"text")); j::put(state,"answer",j::text(&response,"text")); }
     !j::truth(state,"failed") && j::text(state,"text") != ""
 }
 
@@ -822,6 +1224,7 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     std::process::pipe_close_stdin(h);
     usap::finish_pipe(cfg,h,true);
     let _ = bridge_end(&bridge,root,cfg);
+    if !ok { scan_transcript(&state); }
     tui_chrome::clear_active_tools(cfg);
     let mut detail = j::text(&state,"error_msg");
     if !ok && detail == "" && std::fs::is_file(stderr_path.clone()) {
@@ -829,17 +1232,20 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
         if err_read.is_ok() { detail = tui_chrome::first_error_snippet(err_read.unwrap(), 180); }
     }
     std::fs::remove_dir_all(dir);
-    // Restore base_ui right before stream::finish so final authoritative totals are added exactly once.
-    if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
     if !ok {
+        j::put(cfg,"partial",j::text(&state,"text"));
+        // A stopped or failed turn still used its tokens.
+        if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
+        stream::account(cfg,&build_live_step(&state),total);
         if tui_chrome::steer_cancelled(cfg) { return j::arr(); }
         if detail != "" { return stream::provider_error(cfg,format!("agy ACP failed: {}",detail)); }
         return stream::provider_error(cfg,"agy ACP failed; check GAUSS_AGY_BIN, login, and HTTP MCP support");
     }
-    let text = j::text(&state,"text");
-    let blocks = stream::finish(cfg,state,text.clone(),total,turn);
-    if !j::truth(cfg,"json") { agent::display(cfg,text); }
-    blocks
+    // Restore base_ui right before stream::finish so final authoritative totals are added exactly once.
+    if j::truth(cfg,"tui") { cfg.set("ui",base_ui); }
+    let text = agent::run_answer(cfg,root,&state);
+    agent::show_answer(cfg);
+    stream::finish(cfg,state,text,total,turn)
 }
 
 #[test]

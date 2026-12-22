@@ -346,23 +346,60 @@ fn is_snippet_noise_line(t: String) -> bool {
         || t.starts_with("cargo:rerun-if-changed=") || t.starts_with("cargo:rerun-if-env-changed=")
 }
 
-pub fn first_error_snippet(content: String, max_cols: i64) -> String {
-    let lim = if max_cols < 12 { 12 } else { max_cols };
-    let lines = content.lines();
-    let mut first = String::new();
+// A Python traceback starts with a line that says nothing; the exception is its first line that is not indented.
+fn traceback_reason(lines: &Vec<String>, from: usize) -> String {
+    let mut i = from + 1;
+    while i < lines.len() {
+        let raw = lines[i].clone();
+        let t = clean_single(raw.clone());
+        if !raw.starts_with(" ") && !is_snippet_noise_line(t.clone()) { return t; }
+        i = i + 1;
+    }
+    clean_single(lines[from].clone())
+}
+
+fn error_line(content: String) -> String {
+    let lines: Vec<String> = content.lines();
     let mut i: usize = 0;
     while i < lines.len() {
         let t = clean_single(lines[i].clone());
-        if !is_snippet_noise_line(t.clone()) {
-            if first == "" { first = t.clone(); }
-            if is_error_like_line(t.clone()) {
-                return tui::truncate(t, lim);
-            }
+        if !is_snippet_noise_line(t.clone()) && is_error_like_line(t.clone()) {
+            if t.starts_with("Traceback (most recent call last)") { return traceback_reason(&lines,i); }
+            return t;
         }
         i = i + 1;
     }
-    if first != "" { return tui::truncate(first, lim); }
     ""
+}
+
+fn first_plain_line(content: String) -> String {
+    let lines = content.lines();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let t = clean_single(lines[i].clone());
+        if !is_snippet_noise_line(t.clone()) { return t; }
+        i = i + 1;
+    }
+    ""
+}
+
+/// The line that explains a failure, or the first line when none looks like an error.
+pub fn first_error_snippet(content: String, max_cols: i64) -> String {
+    let lim = if max_cols < 12 { 12 } else { max_cols };
+    let hit = error_line(content.clone());
+    tui::truncate(if hit != "" { hit } else { first_plain_line(content) }, lim)
+}
+
+/// Why a step failed. Output that names no error is not shown as one; the exit status is. Empty when there was no output.
+pub fn step_failure(content: String, max_cols: i64) -> String {
+    let lim = if max_cols < 12 { 12 } else { max_cols };
+    let hit = error_line(content.clone());
+    if hit != "" { return tui::truncate(hit, lim); }
+    let first = first_plain_line(content.clone());
+    let lines: Vec<String> = content.trim().lines();
+    let last = if lines.len() > 0 { lines[lines.len() - 1].trim() } else { "" };
+    if first == "" || !last.starts_with("[exit ") || !last.ends_with("]") { return tui::truncate(first, lim); }
+    format!("exit {}", last.slice(6, last.len() - 1))
 }
 
 pub fn tool_burst_row(name: String, summary: String, ok: bool, elapsed_ms: i64, width: i64, color: bool) -> String {
@@ -756,6 +793,10 @@ fn append_usap_rows(out: &mut String, rows: &Json, cap: usize, inner: i64, now_m
 }
 
 pub fn usap_box_text_opt(runs: &Json, width: i64, color: bool, expanded: bool) -> String {
+    usap_box_fit(runs, width, color, expanded, 10)
+}
+
+fn usap_box_fit(runs: &Json, width: i64, color: bool, expanded: bool, max_rows: i64) -> String {
     if width < 24 || !runs.is_array() || runs.len() == 0 { return String::new(); }
     let w = clamp_cols(width);
     if w < 24 { return String::new(); }
@@ -775,10 +816,10 @@ pub fn usap_box_text_opt(runs: &Json, width: i64, color: bool, expanded: bool) -
         let rid = clean_single(j::text(&r0, "runId"));
         if goal != "" { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(goal, inner), "muted", false, color), inner, color))); }
         if rid != "" { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(rid, inner), "dim", false, color), inner, color))); }
-        append_usap_rows(&mut out, &all_rows, 10, inner, now_ms, "more workers", color);
+        append_usap_rows(&mut out, &all_rows, max_rows as usize, inner, now_ms, "more workers", color);
     } else {
-        let cap: usize = if w < 70 { 3 } else { 6 };
-        append_usap_rows(&mut out, &active_rows, cap, inner, now_ms, "more · Ctrl+U to expand", color);
+        let cap: i64 = if w < 70 { 3 } else { 6 };
+        append_usap_rows(&mut out, &active_rows, (if max_rows < cap { max_rows } else { cap }) as usize, inner, now_ms, "more · Ctrl+U to expand", color);
     }
     out.push_str(format!("\n{}", p_style(format!("╰{}╯", horiz), "dim", false, color)));
     out
@@ -910,6 +951,10 @@ fn todo_box_header(done: i64, total: i64, blocked: i64, show_body: bool, inner: 
 }
 
 pub fn todo_box_text_opt(tasks: &Json, width: i64, color: bool, toggled: bool) -> String {
+    todo_box_fit(tasks, width, color, toggled, 6)
+}
+
+fn todo_box_fit(tasks: &Json, width: i64, color: bool, toggled: bool, cap: i64) -> String {
     if width < 24 || !tasks.is_array() || tasks.len() == 0 { return String::new(); }
     let w = clamp_cols(width);
     if w < 24 { return String::new(); }
@@ -924,6 +969,7 @@ pub fn todo_box_text_opt(tasks: &Json, width: i64, color: bool, toggled: bool) -
     let show_body = if done == total { toggled } else { !toggled };
     let horiz = rep("─", w - 2);
     let head = todo_box_header(done, total, blocked, show_body, inner, color);
+    let show_body = show_body && cap > 0;
     let mut out = format!("{}\n{}", p_style(format!("╭{}╮", horiz), "dim", false, color), box_frame_row(head, inner, color));
     if !show_body {
         out.push_str(format!("\n{}", p_style(format!("╰{}╯", horiz), "dim", false, color)));
@@ -931,10 +977,10 @@ pub fn todo_box_text_opt(tasks: &Json, width: i64, color: bool, toggled: bool) -
     }
 
     let n = tasks.len() as i64;
-    let cap: i64 = 6;
+    let lead: i64 = if cap > 3 { 2 } else if cap > 1 { 1 } else { 0 };
     let mut from: i64 = 0;
-    if n > cap && anchor > 2 {
-        from = anchor - 2;
+    if n > cap && anchor > lead {
+        from = anchor - lead;
         if from > n - cap { from = n - cap; }
     }
     let to = if n - from > cap { from + cap } else { n };
@@ -1085,7 +1131,7 @@ pub fn status_band_text(model: String, effort: String, phase: String, elapsed_ms
 // ---- 8. Slash command catalog, live menu & Tab completion ----
 
 fn slash_catalog() -> Json {
-    j::parse_json("[[\"/help\",\"show commands and keys\"],[\"/new\",\"start a new session\"],[\"/resume\",\"resume a saved session: /resume [id]\"],[\"/model\",\"show or switch: /model [<provider>] <model> [effort]\"],[\"/thinking\",\"set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]\"],[\"/session\",\"show session info, usage and transcript path\"],[\"/context\",\"context, cache, account and transcript path\"],[\"/compact\",\"deterministic compaction now (no model call)\"],[\"/copy\",\"copy the last assistant reply to the clipboard\"],[\"/export\",\"export the conversation to Markdown\"],[\"/update\",\"check for or install a Gauss update\"],[\"/clear\",\"clear the current conversation\"],[\"/quit\",\"exit\"]]")
+    j::parse_json("[[\"/help\",\"show commands and keys\"],[\"/new\",\"start a new session\"],[\"/resume\",\"resume a saved session: /resume [id]\"],[\"/model\",\"show or switch: /model [<provider>] <model> [effort]\"],[\"/thinking\",\"set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]\"],[\"/session\",\"show session info, usage and transcript path\"],[\"/context\",\"context, cache, account and transcript path\"],[\"/compact\",\"deterministic compaction now (no model call)\"],[\"/copy\",\"copy the last assistant reply to the clipboard\"],[\"/export\",\"export the conversation to Markdown\"],[\"/update\",\"check for a newer Gauss release\"],[\"/clear\",\"clear the current conversation\"],[\"/quit\",\"exit\"]]")
 }
 
 fn thinking_levels() -> Vec<String> {
@@ -1205,7 +1251,9 @@ pub fn slash_menu_rows(buf: String, current_effort: String, hint: String, width:
 
 // The transcript log contains semantic entries, never physical terminal rows.
 // Resize reflows it at the new width. The header and live UI are not entries.
-fn entry_rows(entry: &Json, cols: i64, color: bool) -> String {
+fn entry_rows(entry: &Json, cols: i64, color: bool) -> String { tui::fit_rows(entry_layout(entry,cols,color),cols) }
+
+fn entry_layout(entry: &Json, cols: i64, color: bool) -> String {
     let kind = j::text(entry,"kind");
     let text = j::text(entry,"text");
     if kind == "user" { return format!("{}\n",user_band_text(text,cols,color)); }
@@ -1888,17 +1936,38 @@ pub fn empty_composer_line(color: bool) -> String {
     format!("{}  {}", p_style("╰─ ","accent",false,color), p_style("Message","dim",false,color))
 }
 
-fn append_panel_box(out: &Json, box_txt: String, band_count: i64, height: i64) {
+fn box_rows(box_txt: String) -> i64 { if box_txt == "" { 0 } else { box_txt.split("\n").len() as i64 } }
+
+fn append_panel_box(out: &Json, box_txt: String) {
     if box_txt == "" { return; }
-    let n = box_txt.split("\n").len() as i64;
-    let above = j::int(out,"rows");
-    if above + n + band_count + 1 < height {
-        let mut body = j::text(out,"body");
-        body.push_str(box_txt.replace("\n","\r\n"));
-        body.push_str("\r\n");
-        j::put(out,"body",body);
-        out.set("rows",j::num(above + n));
+    let mut body = j::text(out,"body");
+    body.push_str(box_txt.replace("\n","\r\n"));
+    body.push_str("\r\n");
+    j::put(out,"body",body);
+    out.set("rows",j::num(j::int(out,"rows") + box_rows(box_txt)));
+}
+
+// The two boxes in the rows they may use. Their size follows only from what they list and from the pane, never from the tool
+// rows above them, which come and go many times a minute: a box that does not fit shows fewer rows, and stays that size.
+fn fit_panels(runs: &Json, todos: &Json, cols: i64, color: bool, expanded: bool, toggled: bool, room: i64) -> Json {
+    let mut workers: i64 = 10;
+    let mut tasks: i64 = 6;
+    let mut ubox = usap_box_fit(runs,cols,color,expanded,workers);
+    let mut tbox = todo_box_fit(todos,cols,color,toggled,tasks);
+    while true {
+        let u = box_rows(ubox.clone());
+        let t = box_rows(tbox.clone());
+        let need = u + t + (if u > 0 { 1 } else { 0 }) + (if t > 0 { 1 } else { 0 });
+        if need <= room { break; }
+        if tasks > 3 || (workers <= 3 && tasks > 0) { tasks = tasks - 1; tbox = todo_box_fit(todos,cols,color,toggled,tasks); }
+        else if workers > 0 { workers = workers - 1; ubox = usap_box_fit(runs,cols,color,expanded,workers); }
+        else if t > 0 && u > 0 { ubox = ""; }
+        else { ubox = ""; tbox = ""; }
     }
+    let out = j::obj();
+    j::put(&out,"usap",ubox);
+    j::put(&out,"todo",tbox);
+    out
 }
 
 fn append_live_lines(out: &Json, lines: Vec<String>, band_count: i64, height: i64) {
@@ -1946,48 +2015,57 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     out.set("usap_len",j::num(0));
     out.set("todo_start",j::num(-1));
     out.set("todo_len",j::num(0));
+    // The band takes a second row in some phases, so the boxes leave room for it in all of them.
+    let usable = height - (if band_count > 2 { band_count } else { 2 }) - 2;
+    let kept: i64 = if usable / 3 < 7 { usable / 3 } else { 7 };
+    let usap_runs = usap::active_runs_snapshot(cfg);
+    j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
+    let todos = j::field(cfg,"live_todos");
+    let panels = fit_panels(&usap_runs,&todos,cols,color,j::truth(cfg,"usap_expanded"),j::truth(cfg,"todo_collapsed"),usable - kept);
+    let ubox = j::text(&panels,"usap");
+    let tbox = j::text(&panels,"todo");
+    let u_len = box_rows(ubox.clone());
+    let t_len = box_rows(tbox.clone());
+    let live_height = height - u_len - t_len - (if u_len > 0 { 1 } else { 0 }) - (if t_len > 0 { 1 } else { 0 });
     let phase = j::text(cfg,"phase");
     if phase == "thinking" || phase == "running" || phase == "responding" {
         let srows = live_stream_rows(cfg,cols,color);
-        let trows = active_tool_rows(cfg,cols,height,color);
+        let trows = active_tool_rows(cfg,cols,live_height,color);
         let has_s = srows.len() > 0;
         let has_t = trows.len() > 0;
-        if has_s { append_live_lines(&out,srows,band_count,height); }
-        if has_s && has_t { append_blank_row(&out,band_count,height); }
+        if has_s { append_live_lines(&out,srows,band_count,live_height); }
+        if has_s && has_t { append_blank_row(&out,band_count,live_height); }
         if has_t {
             let lb_start = j::int(&out,"rows");
-            append_live_lines(&out,trows,band_count,height);
+            append_live_lines(&out,trows,band_count,live_height);
             let lb_len = j::int(&out,"rows") - lb_start;
             if lb_len > 0 {
                 out.set("live_burst_start",j::num(lb_start));
                 out.set("live_burst_len",j::num(lb_len));
             }
         }
-        if j::int(&out,"rows") > 0 { append_blank_row(&out,band_count,height); }
+        if j::int(&out,"rows") > 0 { append_blank_row(&out,band_count,live_height); }
+        // The boxes keep their place while steps start and end; the rows are given up when the steps move to the log.
+        if u_len + t_len > 0 {
+            let rev = j::int(cfg,"log_rev");
+            let held = if j::int(cfg,"held_rev") == rev { j::int(cfg,"held_rows") } else { 0 };
+            while j::int(&out,"rows") < held && j::int(&out,"rows") + band_count + 2 < live_height { append_blank_row(&out,band_count,live_height); }
+            cfg.set("held_rows",j::num(j::int(&out,"rows")));
+            cfg.set("held_rev",j::num(rev));
+        }
     }
-    let before_panels = j::int(&out,"rows");
-    let usap_runs = usap::active_runs_snapshot(cfg);
-    let ubox = usap_box_text_opt(&usap_runs,cols,color,j::truth(cfg,"usap_expanded"));
-    j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
-    let has_u = ubox != "";
-    let u_start = j::int(&out,"rows");
-    append_panel_box(&out,ubox,band_count,height);
-    let u_len = j::int(&out,"rows") - u_start;
     if u_len > 0 {
-        out.set("usap_start",j::num(u_start));
+        out.set("usap_start",j::num(j::int(&out,"rows")));
         out.set("usap_len",j::num(u_len));
+        append_panel_box(&out,ubox);
+        append_blank_row(&out,band_count,height);
     }
-    let todos = j::field(cfg,"live_todos");
-    let tbox = todo_box_text_opt(&todos,cols,color,j::truth(cfg,"todo_collapsed"));
-    if has_u && tbox != "" { append_blank_row(&out,band_count,height); }
-    let t_start = j::int(&out,"rows");
-    append_panel_box(&out,tbox,band_count,height);
-    let t_len = j::int(&out,"rows") - t_start;
     if t_len > 0 {
-        out.set("todo_start",j::num(t_start));
+        out.set("todo_start",j::num(j::int(&out,"rows")));
         out.set("todo_len",j::num(t_len));
+        append_panel_box(&out,tbox);
+        append_blank_row(&out,band_count,height);
     }
-    if j::int(&out,"rows") > before_panels { append_blank_row(&out,band_count,height); }
     let above = j::int(&out,"rows");
     if above + band_count < height {
         let mut body = j::text(&out,"body");
@@ -2200,7 +2278,7 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let band = status_band_text(j::text(cfg,"model"),j::text(cfg,"effort"),j::text(cfg,"phase"),j::int(cfg,"elapsed"),&metrics,cols,color);
     let band_count: i64 = if band.contains("\n") { 2 } else { 1 };
     let top = composer_above(cfg,cols,height,band,band_count,color);
-    frame.push_str(j::text(&top,"body"));
+    frame.push_str(tui::fit_rows(j::text(&top,"body"),cols));
     let above = j::int(&top,"rows");
     let mut comp_rows: i64 = 1;
     let mut cur_row: i64 = 0;
@@ -2219,7 +2297,7 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let suggestions = slash_menu_rows(buf,j::text(cfg,"effort"),hint,cols,color);
     let mut below: i64 = 0;
     while below < (suggestions.len() as i64) && above + comp_rows + below < height {
-        frame.push_str(format!("\r\n{}",suggestions[below as usize]));
+        frame.push_str(format!("\r\n{}",tui::fit_rows(suggestions[below as usize].clone(),cols)));
         below = below + 1;
     }
     let live_phys = above + comp_rows + below;
@@ -2286,6 +2364,9 @@ pub fn begin_turn_steering(cfg: &Json) {
     let steer = tui::editor_state(&empty_hist);
     steer.set("queue", prev_queue);
     steer.set("cancel", j::flag(false));
+    // A message waiting in the queue starts this turn at once; what was being typed meanwhile must not be lost.
+    restore_pending_draft(cfg, &steer);
+    cfg.set("reply_due", j::flag(false));
     let pending_in = j::text(cfg, "pending_input");
     if pending_in != "" {
         steer.set("carry", j::strval(pending_in));
@@ -2526,6 +2607,47 @@ fn handle_midturn_shortcut(cfg: &Json, key: String) -> bool {
     false
 }
 
+fn is_command(line: String) -> bool {
+    let word = line.split(" ")[0].to_lower();
+    if word == "/exit" || word == "/q" || word == "/?" { return true; }
+    let known = slash_catalog();
+    let mut i: usize = 0;
+    while i < known.len() { if j::item(&j::item(&known,i),0).as_str() == word { return true; } i = i + 1; }
+    false
+}
+
+// A message sent while Gauss works looks like any other message. A command waits for the end of the turn.
+fn submit_midturn(cfg: &Json, steer: &Json) {
+    let msg = tui::editor_submit_text(steer).trim();
+    tui::editor_clear_input(steer);
+    steer.set("done", j::num(0));
+    if msg == "" { return; }
+    let q = j::field(steer, "queue");
+    q.push(j::strval(msg.clone()));
+    steer.set("queue", q);
+    if is_command(msg.clone()) { render_note(cfg,format!("{} runs when this turn ends.",msg),"muted"); return; }
+    // Finished lines of a streaming reply stay above the message; the rest follows it as a new entry.
+    if j::int(cfg,"stream_log_idx") >= 0 && !j::truth(cfg,"stream_fence") && j::field(cfg,"stream_table").len() == 0 {
+        commit_raw_row(cfg, String::new());
+        cfg.set("stream_log_idx",j::num(-1));
+    }
+    render_user_blocks(cfg,msg.clone(),&images::user_content_blocks(msg));
+}
+
+// Give back messages the model never took, ahead of anything typed since.
+pub fn requeue(cfg: &Json, texts: &Json) {
+    if texts.len() == 0 || !cfg.has("steer") { return; }
+    let steer = j::field(cfg, "steer");
+    let old = j::field(&steer, "queue");
+    let q = j::arr();
+    let mut i: usize = 0;
+    while i < texts.len() { q.push(j::item(texts,i)); i = i + 1; }
+    i = 0;
+    while old.is_array() && i < old.len() { q.push(j::item(&old,i)); i = i + 1; }
+    steer.set("queue", q);
+    cfg.set("steer", steer);
+}
+
 pub fn poll_steering(cfg: &Json) {
     if !j::truth(cfg, "tui") || !cfg.has("steer") { return; }
     let steer = j::field(cfg, "steer");
@@ -2549,15 +2671,7 @@ pub fn poll_steering(cfg: &Json) {
         tui::editor_feed(&steer, &empty_hist, key);
         let done = j::int(&steer, "done");
         if done == 1 {
-            let msg = tui::editor_submit_text(&steer).trim();
-            tui::editor_clear_input(&steer);
-            steer.set("done", j::num(0));
-            if msg != "" {
-                let q = j::field(&steer, "queue");
-                q.push(j::strval(msg.clone()));
-                steer.set("queue", q);
-                render_note(cfg,format!("Steering queued: {}",msg),"accent");
-            }
+            submit_midturn(cfg,&steer);
         } else if done == 2 {
             tui::editor_clear_input(&steer);
             steer.set("done", j::num(0));
@@ -2578,15 +2692,7 @@ pub fn poll_steering(cfg: &Json) {
                     tui::editor_feed(&steer, &empty_hist, cleaned);
                     let done = j::int(&steer, "done");
                     if done == 1 {
-                        let msg = tui::editor_submit_text(&steer).trim();
-                        tui::editor_clear_input(&steer);
-                        steer.set("done", j::num(0));
-                        if msg != "" {
-                            let q = j::field(&steer, "queue");
-                            q.push(j::strval(msg.clone()));
-                            steer.set("queue", q);
-                            render_note(cfg,format!("Steering queued: {}",msg),"accent");
-                        }
+                        submit_midturn(cfg,&steer);
                     } else if done == 2 {
                         tui::editor_clear_input(&steer);
                         steer.set("done", j::num(0));
@@ -2653,13 +2759,15 @@ pub fn pop_steering(cfg: &Json) -> Vec<String> {
     let steer = j::field(cfg, "steer");
     let q = j::field(&steer, "queue");
     if q.is_array() && q.len() > 0 {
+        let later = j::arr();
         let mut i: usize = 0;
         while i < q.len() {
             let s = j::item(&q, i).as_str();
-            if s.trim() != "" { out.push(s); }
+            if is_command(s.clone()) { later.push(j::strval(s)); }
+            else if s.trim() != "" { out.push(s); }
             i = i + 1;
         }
-        steer.set("queue", j::arr());
+        steer.set("queue", later);
         cfg.set("steer", steer);
     }
     out
@@ -2811,7 +2919,7 @@ fn restore_pending_draft(cfg: &Json, st: &Json) {
 
 pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String> {
     let queued = take_queued_steer(cfg, history);
-    if queued != "" { return Some(queued); }
+    if queued != "" { cfg.set("on_screen", j::flag(true)); return Some(queued); }
     if !std::io::is_tty() { return std::io::read_line(); }
     if !tui::is_interactive() { return std::io::read_line(); }
     if !j::truth(cfg, "session_raw") && !std::term::raw_enter() {
@@ -2978,7 +3086,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         let new_path = format!("{}/{}-{}/transcript.json", config::sessions_root(), std::time::unix_ms(), std::time::monotonic_ns());
         if !j::truth(cfg, "no-persist") {
             j::put(cfg, "session", new_path.clone());
-            std::env::set_var("GAUSS_TRANSCRIPT", new_path);
+            config::export_session(new_path);
         }
         root.set("messages", j::arr());
         root.set("todos", j::arr());
@@ -3017,7 +3125,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         }
         let loaded = store::load(target.clone());
         j::put(cfg, "session", target.clone());
-        std::env::set_var("GAUSS_TRANSCRIPT", target);
+        config::export_session(target);
         root.set("messages", j::field(&loaded, "messages"));
         root.set("todos", j::field(&loaded, "todos"));
         root.set("turn", j::num(j::int(&loaded, "turn")));
@@ -3026,9 +3134,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         root.set("usage",j::field(&loaded,"usage"));
         root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
         cfg.set("live_todos", j::field(root, "todos"));
-        if root.get("sessionUsage").is_object() { cfg.set("ui",j::field(root,"sessionUsage")); }
-        else if root.get("usage").is_object() { cfg.set("ui",j::field(root,"usage")); }
-        else { set_context(cfg,j::int(&st,"tokens")); }
+        cfg.set("ui", store::saved_usage(root));
         store::write_meta(cfg, root, "idle");
         render_note(cfg, format!("Resumed {} ({} messages, ~{} tok).", arg, j::int(&st, "messages"), fmt_tokens(j::int(&st, "tokens"))), "accent");
         return 1;
@@ -3174,7 +3280,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
     }
 
     if low == "/update" {
-        update::run(cfg, true);
+        render_note(cfg, update::check_note(), "muted");
         return 1;
     }
 
@@ -3334,7 +3440,12 @@ fn chrome_mouse_click_and_focus_controls() {
     assert_eq!(process_input_controls(&cfg, &st, "\x1b"), "");
     assert_eq!(process_input_controls(&cfg, &st, "[A"), "\x1b[A");
     assert!(!j::truth(&cfg, "unfocused"));
-    assert_eq!(first_error_snippet("=== HEADER ===\nline 2\nTraceback (most recent call last):\nSyntaxError: bad", 80), "Traceback (most recent call last):");
+    assert_eq!(first_error_snippet("=== HEADER ===\nline 2\nTraceback (most recent call last):\nSyntaxError: bad", 80), "SyntaxError: bad");
+    assert_eq!(first_error_snippet("Traceback (most recent call last):\n  File \"x.py\", line 1\n    w=api()\nKeyError: 'parse'\n[exit 1]", 80), "KeyError: 'parse'");
+    assert_eq!(step_failure("persian-letters 171 845003\nraw\n\n[exit 1]", 80), "exit 1");
+    assert_eq!(step_failure("wc: AGENTS.md: open: No such file or directory\n\n[exit 1]", 80), "wc: AGENTS.md: open: No such file or directory");
+    assert_eq!(step_failure("\n[exit 1]", 80), "");
+    assert_eq!(step_failure("invalid arguments for todo", 80), "invalid arguments for todo");
     assert_eq!(first_error_snippet("cargo:rerun-if-changed=../src/errors.js\nwarning: unused\nprocess timeout exceeded\n[exit -1]", 80), "process timeout exceeded");
 
     // Recovered failures show as recovered (not failed) once a later matching call passes

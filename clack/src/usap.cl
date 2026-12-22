@@ -561,6 +561,8 @@ fn active(job: &Json) -> bool {
 
 pub fn parent_alive() -> bool {
     if j::env("GAUSS_WORKER") != "1" { return true; }
+    let halt = j::env("GAUSS_WORKER_HALT");
+    if halt != "" && std::fs::exists(halt) { return false; }
     let ppid_s = j::env("GAUSS_PARENT_PID").trim();
     if ppid_s == "" { return true; }
     let ppid = ppid_s.parse_i64().unwrap_or(0);
@@ -592,8 +594,9 @@ fn run_worker(job: &Json) {
     let parent_pid = store::current_pid();
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
-    argv.push(format!("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION_ID GAUSS_WORKER=1 GAUSS_PARENT_PID={} \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", parent_pid));
-    argv.push("gauss-worker");
+    argv.push(format!("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", parent_pid));
+    let halt = format!("{}.halt-{}",j::text(job,"file"),j::int(job,"index"));
+    argv.push(halt.clone());
     argv.push(j::text(job,"bin"));
     argv.push("--json");
     argv.push("--no-persist");
@@ -626,7 +629,8 @@ fn run_worker(job: &Json) {
                         update_worker(job,"failed",format_empty_exit_error(stop_reason, json_turns));
                     } else {
                         let err_out = if raw_output != "" { raw_output } else { json_output };
-                        update_worker(job,"failed",if err_out != "" { format!("{} {}",line,err_out) } else { line });
+                        let hint = if j::truth(job,"provider-assumed") { format!(" (the task named model {} but no provider, so it ran on this session's provider, {})",j::text(job,"model"),j::text(job,"provider")) } else { String::new() };
+                        update_worker(job,"failed",format!("{}{}{}",line,if err_out != "" { format!(" {}",err_out) } else { String::new() },hint));
                     }
                     return;
                 }
@@ -652,7 +656,19 @@ fn run_worker(job: &Json) {
             None => { std::time::sleep_ms(10); }
         }
     }
-    finish_pipe(job,h,true);
+    // The worker ends its own CLI and removes its files when it is told to stop. Killing it outright would leave both behind.
+    // One that does not listen is killed soon enough that quitting Gauss does not seem to hang.
+    let _ = std::fs::write_atomic(halt.clone(),"");
+    let asked = std::time::unix_ms();
+    let mut ended = false;
+    while !ended && std::time::unix_ms() - asked < 2500 {
+        match std::process::pipe_read_line(h,100) {
+            Some(line) => { ended = line.starts_with("GAUSS_EXIT:"); }
+            None => { std::time::sleep_ms(10); }
+        }
+    }
+    finish_pipe(job,h,!ended);
+    std::fs::remove_file(halt);
     update_worker(job,"failed","worker interrupted or timed out");
 }
 
@@ -744,8 +760,10 @@ fn wait_run(cfg: &Json, path: String, seconds: i64) -> Json {
     let mut run = read_state(path.clone());
     let poll_ui = j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode");
     let cancel_file = j::text(cfg,"bridge_cancel");
+    let own_cancel = j::text(cfg,"call_cancel");
     while j::text(&run,"state") == "running" && std::time::unix_ms() - start < seconds * 1000 {
         if cancel_file != "" && std::fs::exists(cancel_file.clone()) { break; }
+        if own_cancel != "" && std::fs::exists(own_cancel.clone()) { break; }
         if !parent_alive() { break; }
         if poll_ui {
             tui_chrome::poll_steering(cfg);
@@ -836,6 +854,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         }
         if t_base != "" { j::put(&job,"base-url",t_base); }
         if t_cdir != "" { j::put(&job,"config-dir",t_cdir); }
+        if j::text(&task,"provider") == "" && j::text(&task,"model") != "" && j::text(&task,"model") != j::text(cfg,"model") { job.set("provider-assumed",j::flag(true)); }
         j::put(&job,"provider",provider);
         j::put(&job,"model",inherit(&task,cfg,"model"));
         j::put(&job,"effort",inherit(&task,cfg,"effort"));

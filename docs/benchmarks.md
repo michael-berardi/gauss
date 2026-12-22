@@ -1,5 +1,7 @@
 # Benchmarks
 
+No run has been published for the native 2.x binary yet. The run below used 0.11.3, the Node.js version, which kept your own Claude Code settings out of each call. The native binary does not, so these costs do not apply to it.
+
 ## Gauss 0.11.3 · verified 20-task Sonnet 5.5 run (2026-12-14)
 
 Paired, interleaved A/B comparison across all 20 ParetoBench tasks (`t1`–`t8`, `h1`–`h12`) on fresh fixtures, alternating arm order per task to cancel temporal drift. Every answer was verified by ParetoBench's deterministic `checks/check.py` requiring exit status `0` and JSON literal `true`.
@@ -102,4 +104,4 @@ The archived run directory belonged to the Gauss `v0.6.0` worktree (`3a2a32d`) w
 
 ## Collecting new evidence
 
-Use released, stock tools and record the exact versions, model, working directory, port and credential setup without recording credentials. Document any required changes to defaults. Run the whole paired suite and retain each checker verdict. With a fresh `--out` path, `scripts/bench-vs-pi.mjs` journals each result to `<out>.jsonl` and writes the summary only at completion. Only a successful checker printing JSON `true` counts as a pass.
+Use released, stock tools and record the exact versions, model, working directory, port and credential setup without recording credentials. Document any required changes to defaults. Run the whole paired suite and retain each checker verdict. Pass the native binary with `--gauss-bin`; without it the runner tests the Node.js version. For a stock comparison, use a Claude Code login folder without personal settings. With a fresh `--out` path, `scripts/bench-vs-pi.mjs` journals each result to `<out>.jsonl` and writes the summary only at completion. Only a successful checker printing JSON `true` counts as a pass.

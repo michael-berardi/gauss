@@ -190,6 +190,96 @@ fn gemini(state: &Json, ev: &Json) -> String {
     text
 }
 
+fn letter_or_digit(text: String, at: i64) -> bool {
+    if at < 0 || at >= (text.len() as i64) { return false; }
+    let c = text.as_bytes()[at as usize] as i64;
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// Hide the key in use wherever it stands. A key of a few letters can also be part of a word, so that one must stand alone.
+fn hide_own_key(said: String, key: String) -> String {
+    if key == "" { return said; }
+    if key.len() >= 6 { return said.replace(key,"[hidden]"); }
+    let mut out = String::new();
+    let mut from: usize = 0;
+    let mut look: usize = 0;
+    while true {
+        let next = said.slice(look,said.len()).find(key.clone());
+        if next < 0 { break; }
+        let at = look + (next as usize);
+        let end = at + key.len();
+        if letter_or_digit(said.clone(),(at as i64) - 1) || letter_or_digit(said.clone(),end as i64) { look = at + 1; continue; }
+        out.push_str(said.slice(from,at));
+        out.push_str("[hidden]");
+        from = end;
+        look = end;
+    }
+    out.push_str(said.slice(from,said.len()));
+    out
+}
+
+// A provider message can quote a key; hide anything that could be one before it is shown or saved.
+fn hide_keys(said: String) -> String {
+    let words = said.replace("\n"," ").replace("\r"," ").replace("\t"," ").split(" ");
+    let mut out = String::new();
+    let mut after = false;
+    let mut i: usize = 0;
+    while i < words.len() {
+        let w = words[i].clone();
+        i = i + 1;
+        if w == "" { continue; }
+        let low = w.to_lower();
+        let hide = after || w.len() >= 32 || low.contains("sk-") || low.contains("key=") || low.contains("token=") || w.starts_with("AIza") || w.starts_with("eyJ");
+        after = low.ends_with("bearer");
+        if out != "" { out.push_str(" "); }
+        out.push_str(if hide { "[hidden]" } else { w });
+    }
+    store::preview(out,240)
+}
+
+// An error code such as unsupported_country_region_territory is long too, but it is only small letters and underscores.
+fn is_name(code: String) -> bool {
+    let mut run = 0;
+    let mut i: usize = 0;
+    while i < code.len() {
+        let c = code.slice(i,i + 1);
+        run = if c == "_" { 0 } else { run + 1 };
+        if run > 16 || !"abcdefghijklmnopqrstuvwxyz_".contains(c) { return false; }
+        i = i + 1;
+    }
+    code.contains("_") && code.len() < 48
+}
+
+fn temporary(code: String) -> bool {
+    code.contains("server_error") || code.contains("api_error") || code.contains("overloaded") || code.contains("unavailable") || code.contains("internal") || code.contains("timeout")
+}
+
+// Keep what the provider said about a failed stream, and whether the same request can succeed a moment later.
+fn note_failure(cfg: &Json, state: &Json, ev: &Json) {
+    let response = j::field(ev,"response");
+    let mut e = j::field(ev,"error");
+    if !e.is_object() { e = j::field(&response,"error"); }
+    if !e.is_object() { e = j::field(&response,"incomplete_details"); }
+    if !e.is_object() { e = j::copy(ev); }
+    let number = j::int(&e,"code");
+    let mut code = j::text(&e,"code");
+    if code == "" { code = j::text(&e,"status"); }
+    if code == "" && number > 0 { code = format!("{}",number); }
+    if code == "" { code = j::text(&e,"type"); }
+    if code == "" { code = j::text(&e,"reason"); }
+    if code == "error" { code = ""; }
+    // Only a failure without any code is judged by its sentence, so a named refusal or rate limit always ends the turn.
+    let words = j::text(&e,"message").to_lower();
+    let sounds = code == "" && !words.contains("limit") && !words.contains("not retry")
+        && (words.contains("overloaded") || words.contains("retry your request") || words.contains("temporarily unavailable"));
+    if number >= 500 || temporary(code.to_lower()) || sounds { state.set("retry",j::flag(true)); }
+    let key = j::text(cfg,"api-key");
+    code = hide_own_key(code,key.clone());
+    if !is_name(code.clone()) { code = hide_keys(code); }
+    let said = hide_keys(hide_own_key(j::text(&e,"message"),key));
+    j::put(state,"reason",if code != "" && said != "" { format!("{}: {}",code,said) } else { format!("{}{}",code,said) });
+}
+
 fn decode(provider: String, state: &Json, ev: &Json) -> String {
     reported_cost(state,ev);
     let kind = j::text(ev,"type");
@@ -281,10 +371,11 @@ fn check_status(provider: String, status: i64) -> String {
 // TUI requests run all blocking HTTP operations (including opening the stream
 // and the non-SSE fallback) off the terminal thread. Only strings cross threads.
 fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: i64) -> String {
+    if j::truth(cfg,"unstreamed") { return unstreamed(cfg,msgs,state); }
     let provider = j::text(cfg,"provider");
     let body = request::payload(cfg,msgs,true);
     let sse = std::http::sse_open("POST",endpoint(cfg,true),headers(cfg,true),j::dump(&body),180000);
-    if sse <= 0 { return "could not open HTTP stream"; }
+    if sse <= 0 { state.set("retry",j::flag(true)); return "could not open HTTP stream"; }
     let mut text = String::new();
     let mut seen = false;
     let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui");
@@ -306,6 +397,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
                     let event: Json = parsed.unwrap();
                     if !event.has("type") && envelope.has("event") { j::put(&event,"type",j::text(&envelope,"event")); }
                     let delta = decode(provider.clone(),state,&event);
+                    if j::truth(state,"failed") && !state.has("reason") { note_failure(cfg,state,&event); }
                     if emit && delta != "" { std::io::print(delta.clone()); std::io::flush(); }
                     if delta != "" {
                         if events >= 0 { std::sync::channel_send(events,format!("delta:{}",delta)); }
@@ -320,28 +412,48 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     let status = std::http::sse_status(sse);
     let error = std::http::sse_error(sse);
     std::http::sse_close(sse);
+    if status <= 0 { state.set("retry",j::flag(true)); return format!("{}: no reply from the server",provider); }
     let failed = check_status(provider.clone(),status);
-    if failed != "" { return failed; }
-    if error != "" { return format!("{}: stream transport failed",provider); }
+    if failed != "" { state.set("retry",j::flag(status >= 500)); return failed; }
+    if error != "" { state.set("retry",j::flag(true)); return format!("{}: stream transport failed",provider); }
     if cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some() {
         j::put(state,"cancelled","1");
         return "";
     }
-    if !seen {
-        let fallback = request::payload(cfg,msgs,false);
-        let response = std::http::post_json(endpoint(cfg,false),headers(cfg,false),j::dump(&fallback));
-        if !response.ok { return "HTTP transport failure"; }
-        let problem = check_status(provider.clone(),response.status);
-        if problem != "" { return problem; }
-        let parsed = std::json::parse(response.body);
-        if parsed.is_err() { return "invalid JSON response"; }
-        let event: Json = parsed.unwrap();
-        text = decode(provider.clone(),state,&event);
-        if emit { std::io::print(text.clone()); }
-    }
-    if j::truth(state,"failed") { return format!("{} stream error",provider); }
-    if !j::truth(state,"done") { return format!("{} incomplete response",provider); }
+    if !seen { return unstreamed(cfg,msgs,state); }
+    let problem = settle(provider,state);
+    if problem != "" { return problem; }
     if emit && text != "" { println!(""); }
+    j::put(state,"text",text);
+    ""
+}
+
+fn settle(provider: String, state: &Json) -> String {
+    if j::truth(state,"failed") {
+        let reason = j::text(state,"reason");
+        return if reason != "" { format!("{} stream error: {}",provider,reason) } else { format!("{} stream error",provider) };
+    }
+    if !j::truth(state,"done") { state.set("retry",j::flag(true)); return format!("{} incomplete response",provider); }
+    ""
+}
+
+// A server that answers without streaming gets the same request as a plain one; another try starts here, not at the stream.
+fn unstreamed(cfg: &Json, msgs: &Json, state: &Json) -> String {
+    let provider = j::text(cfg,"provider");
+    state.set("unstreamed",j::flag(true));
+    let body = request::payload(cfg,msgs,false);
+    let response = std::http::post_json(endpoint(cfg,false),headers(cfg,false),j::dump(&body));
+    if !response.ok { state.set("retry",j::flag(true)); return "HTTP transport failure"; }
+    let refused = check_status(provider.clone(),response.status);
+    if refused != "" { state.set("retry",j::flag(response.status >= 500)); return refused; }
+    let parsed = std::json::parse(response.body);
+    if parsed.is_err() { return "invalid JSON response"; }
+    let event: Json = parsed.unwrap();
+    let text = decode(provider.clone(),state,&event);
+    if j::truth(state,"failed") { note_failure(cfg,state,&event); }
+    let problem = settle(provider,state);
+    if problem != "" { return problem; }
+    if !j::truth(cfg,"json") && !j::truth(cfg,"tui") && text != "" { println!("{}",text); }
     j::put(state,"text",text);
     ""
 }
@@ -365,12 +477,16 @@ pub fn wait_worker_cancel(cfg: &Json, inbox: i64, events: i64, thread: i64, canc
     }
     let mut result = String::new();
     let mut sent_cancel = false;
+    let mut since: i64 = 0;
     while true {
         tui_chrome::poll_steering(cfg);
         if !sent_cancel && cancel_ch >= 0 && tui_chrome::steer_cancelled(cfg) {
             std::sync::channel_send(cancel_ch, "1");
             sent_cancel = true;
+            since = std::time::unix_ms();
         }
+        // A request waiting for a silent server sees the cancel only when that ends. It runs no tools, so leave it behind.
+        if sent_cancel && std::time::unix_ms() - since > 1000 { return "{\"cancelled\":\"1\"}"; }
         match std::sync::channel_try_recv(events) {
             Some(msg) => {
                 if msg == "responding" {
@@ -419,22 +535,45 @@ pub fn provider_error(cfg: &Json, message: String) -> Json {
     j::arr()
 }
 
+// Wait before sending a request again; false when the user or the parent stopped it meanwhile.
+fn pause(cfg: &Json, ms: i64) -> bool {
+    let until = std::time::unix_ms() + ms;
+    while std::time::unix_ms() < until {
+        tui_chrome::poll_steering(cfg);
+        if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return false; }
+        std::time::sleep_ms(50);
+    }
+    true
+}
+
 pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
     let provider = j::text(cfg,"provider");
     if provider == "agy" { return agy::agy_complete(cfg,root,msgs,total,turn); }
     if provider == "claude-code" { return claude_code::claude_complete(cfg,root,msgs,total,turn); }
-    let mut state = j::parse_json("{\"order\":[]}");
-    if j::truth(cfg,"tui") { state = interactive_http(cfg,msgs); }
-    else {
-        let problem = http_response(cfg,msgs,&state,-1,-1);
-        j::put(&state,"problem",problem);
+    let retries = j::env("GAUSS_MAX_RETRIES").trim().parse_i64().unwrap_or(2);
+    let mut state = j::obj();
+    let mut tried: i64 = 0;
+    cfg.set("unstreamed",j::flag(false));
+    while true {
+        state = j::parse_json("{\"order\":[]}");
+        if j::truth(cfg,"tui") { state = interactive_http(cfg,msgs); }
+        else {
+            let problem = http_response(cfg,msgs,&state,-1,-1);
+            j::put(&state,"problem",problem);
+        }
+        let error = j::text(&state,"problem");
+        // Tools run only after a complete reply, so a failed request can be sent again, unless its text is already on screen.
+        let shown = j::truth(&state,"text_seen") && (j::truth(cfg,"tui") || !j::truth(cfg,"json"));
+        let again = error != "" && j::truth(&state,"retry") && !shown && tried < retries;
+        if j::text(&state,"cancelled") != "" || (again && !pause(cfg,if tried == 0 { 1500 } else { 5000 })) || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
+            j::put(cfg,"phase","stopped");
+            return j::arr();
+        }
+        if error == "" { break; }
+        if !again { return provider_error(cfg,if tried > 0 { format!("{} (tried {} times)",error,tried + 1) } else { error }); }
+        tried = tried + 1;
+        cfg.set("unstreamed",j::field(&state,"unstreamed"));
     }
-    if j::text(&state,"cancelled") != "" || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
-        j::put(cfg,"phase","stopped");
-        return j::arr();
-    }
-    let error = j::text(&state,"problem");
-    if error != "" { return provider_error(cfg,error); }
     let text = j::text(&state,"text");
     if j::truth(cfg,"tui") && text != "" { agent::display(cfg,text.clone()); }
     finish(cfg,state,text,total,turn)
@@ -479,26 +618,32 @@ fn add_usage(total: &Json, state: &Json) {
 }
 
 pub fn finish(cfg: &Json, state: Json, text: String, total: &Json, turn: i64) -> Json {
+    account(cfg,&state,total);
+    canonical(cfg,state,text,turn)
+}
+
+// Add one model step to the run and session totals. Call it once per step, whether the step succeeded or not.
+pub fn account(cfg: &Json, state: &Json, total: &Json) {
     // OpenAI and Gemini include cached tokens in their prompt counts.
     let provider = j::text(cfg,"provider");
     if provider == "openai" || provider == "openai-chat" || provider == "openai-codex" || provider == "gemini" {
-        let prompt = j::int(&state,"input");
-        let cached = j::int(&state,"cacheRead");
+        let prompt = j::int(state,"input");
+        let cached = j::int(state,"cacheRead");
         if cached > 0 && cached <= prompt { state.set("input",j::num(prompt - cached)); }
     }
     let rates = j::field(cfg,"rates");
-    let cost = priced(&state,&rates);
+    let cost = priced(state,&rates);
     state.set("costUsd",std::Json::float(cost));
-    add_usage(total,&state);
+    add_usage(total,state);
     // Always update session usage totals (both TUI and non-TUI) so meta.json stays accurate.
     let ui = if cfg.get("ui").is_object() { j::field(cfg,"ui") } else { j::obj() };
-    add_usage(&ui,&state);
-    let prompt = j::int(&state,"input") + j::int(&state,"cacheRead") + j::int(&state,"cacheWrite");
-    let ctx = j::int(&state,"contextTokens");
+    add_usage(&ui,state);
+    let prompt = j::int(state,"input") + j::int(state,"cacheRead") + j::int(state,"cacheWrite");
+    let ctx = j::int(state,"contextTokens");
     if ctx <= 0 && prompt > 0 { ui.set("contextTokens",j::num(prompt)); }
+    ui.set("contextIsPrompt",j::flag(true));
     if prompt == 0 && ctx > j::int(&ui,"occupancyFallback") { ui.set("occupancyFallback",j::num(ctx)); }
     cfg.set("ui",ui);
-    canonical(cfg,state,text,turn)
 }
 
 // Clack returns None both on timeout and EOF. A timeout consumes the

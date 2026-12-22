@@ -226,6 +226,67 @@ pub fn resolve_image_block(part: &Json) -> Json {
     out
 }
 
+/// The message without picture data: in a text it is only noise.
+pub fn names_only(msg: &Json) -> Json {
+    let out = j::copy(msg);
+    if count(msg) == 0 { return out; }
+    let blocks = j::blocks(msg);
+    let kept = j::arr();
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        let b = j::copy(&j::item(&blocks, i));
+        if j::text(&b, "type") == "image" { b.remove("data"); b.remove("source"); }
+        kept.push(b);
+        i = i + 1;
+    }
+    out.set("content", kept);
+    out
+}
+
+pub fn count(msg: &Json) -> usize {
+    let blocks = j::blocks(msg);
+    let mut found: usize = 0;
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        if j::text(&j::item(&blocks, i), "type") == "image" { found = found + 1; }
+        i = i + 1;
+    }
+    found
+}
+
+/// The newest attached images of a conversation, oldest first, each after a line naming its file, as Anthropic content blocks.
+pub fn conversation_images(msgs: &Json, limit: usize) -> Json {
+    let found = j::arr();
+    let mut i = msgs.len();
+    while i > 0 && found.len() < limit {
+        i = i - 1;
+        let blocks = j::blocks(&j::item(msgs, i));
+        let mut n = blocks.len();
+        while n > 0 && found.len() < limit {
+            n = n - 1;
+            let b = j::item(&blocks, n);
+            if j::text(&b, "type") == "image" { found.push(b); }
+        }
+    }
+    let out = j::arr();
+    let mut k = found.len();
+    while k > 0 {
+        k = k - 1;
+        let img = resolve_image_block(&j::item(&found, k));
+        if j::text(&img, "type") != "image" { out.push(img); continue; }
+        let src = j::obj();
+        j::put(&src, "type", "base64");
+        j::put(&src, "media_type", j::text(&img, "mime"));
+        j::put(&src, "data", j::text(&img, "data"));
+        let part = j::obj();
+        j::put(&part, "type", "image");
+        part.set("source", src);
+        out.push(j::block(format!("Image {}:", j::text(&img, "path"))));
+        out.push(part);
+    }
+    out
+}
+
 /// Compact display badge for any attached image blocks, e.g. "[image: shot.png]".
 pub fn badges_for_blocks(blocks: &Json) -> String {
     let mut out = String::new();

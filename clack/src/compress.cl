@@ -48,7 +48,8 @@ fn external(cfg: &Json, msgs: &Json) -> Json {
     let response: Json = parsed.unwrap();
     let stats = j::field(&response,"stats");
     let summary = j::text(&response,"summary");
-    let cut = j::int(&stats,"summarized_messages");
+    let asked = j::int(&stats,"summarized_messages");
+    let cut = if asked > 0 && asked < (msgs.len() as i64) { store::turn_start(msgs,asked as usize,0) as i64 } else { asked };
     if summary != "" && cut > 0 && cut < (msgs.len() as i64) {
         let retained = j::item(msgs,cut as usize);
         if j::text(&retained,"role") != "user" { return j::arr(); }
@@ -94,7 +95,7 @@ pub fn fit_context(cfg: &Json, msgs: &Json, force: bool) -> Json {
 pub fn doctor(cfg: &Json) {
     let info = j::obj();
     j::put(&info,"version",format!("gauss {}",j::version()));
-    j::put(&info,"runtime","clack 0.4.1");
+    j::put(&info,"runtime",format!("clack {}",j::clack_version()));
     j::put(&info,"ultracompress",j::text(cfg,"ultracompress"));
     let auth = codex_auth::read_auth();
     let providers = j::obj();
@@ -107,7 +108,7 @@ pub fn doctor(cfg: &Json) {
     providers.set("agy",j::flag(resolve(agy::agy_bin()) != ""));
     info.set("providers",j::copy(&providers));
     if j::truth(cfg,"json") { println!("{}",j::dump(&info)); return; }
-    println!("gauss {} · clack 0.4.1",j::version());
+    println!("gauss {} · clack {}",j::version(),j::clack_version());
     println!("Provider credentials / CLI availability:");
     let names = "anthropic openai openai-chat gemini openai-codex claude-code agy".split(" ");
     let mut i: usize = 0;

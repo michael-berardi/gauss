@@ -1,6 +1,8 @@
 <!-- update-contract: v1 -->
 # Updates
 
+This page describes the Node.js package. The native binary has `gauss update`, `gauss update --check` and `/update`: it checks only when asked, verifies the download against `SHA256SUMS`, and replaces the binary in one step.
+
 Gauss notifies interactive terminal users when a newer stable release is available and makes updating a single step. Automatic updates are opt-in and off by default.
 
 ## How update checks work

@@ -18,7 +18,29 @@ mod stream;
 mod agent;
 
 extern "C" {
-    #[axiom] fn sigignore(sig: i32) -> i32;
+    #[axiom] fn dlsym(image: i64, name: &CName) -> i64;
+    #[axiom] fn sigaction(sig: i32, next: &SigAction, last: &SigAction) -> i32;
+}
+
+struct CName { bytes: i64 }
+// The handler and zeroes: no mask and no flags, whatever order the platform keeps them in (152 bytes on Linux, 16 on macOS).
+struct SigAction { handler: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64, k: i64, l: i64, m: i64, n: i64, o: i64, p: i64, q: i64, r: i64, s: i64 }
+
+fn sig_action(handler: i64) -> SigAction {
+    SigAction { handler:handler, a:0, b:0, c:0, d:0, e:0, f:0, g:0, h:0, i:0, j:0, k:0, l:0, m:0, n:0, o:0, p:0, q:0, r:0, s:0 }
+}
+
+// Writing to a program that has gone must not end Gauss. Ignoring SIGPIPE would do that, but an ignored signal stays ignored
+// in every command Gauss starts, and then `ls | head` fails with "Broken pipe". A handler is reset when a command starts.
+// getpid does nothing as a handler and is safe to call from one.
+fn survive_broken_pipes() {
+    let name = CName { bytes:110404021020007 }; // "getpid" and its end, as the bytes C reads
+    let image: i64 = if std::env::os() == "macos" { -2 } else { 0 };
+    let handler = unsafe { dlsym(image,&name) };
+    if handler == 0 { return; }
+    let next = sig_action(handler);
+    let last = sig_action(0);
+    let _ = unsafe { sigaction(13,&next,&last) };
 }
 
 fn usage() {
@@ -34,7 +56,7 @@ fn usage() {
     println!("  --api-key <key>             Explicit API key (or --api-key-env <VAR>)");
     println!("  -c, --continue              Resume the most recent saved session");
     println!("  -r, --resume <id>           Resume a saved session by id or transcript path");
-    println!("  --session <path>            Transcript JSON file (defaults to GAUSS_TRANSCRIPT or a new session)");
+    println!("  --session <path>            Transcript JSON file (default: a new session)");
     println!("  --no-persist, --no-session  In-memory only; no saved outputs");
     println!("  -C, --cwd <dir>             Working directory for commands");
     println!("  --max-turns <n>             1–1000 (default 48)");
@@ -107,7 +129,7 @@ fn option(cfg: &Json, flag: String, value: String) {
 }
 
 fn setup(cfg: &Json) {
-    let _ = unsafe { sigignore(13) };
+    survive_broken_pipes();
     let provider = j::text(cfg, "provider");
     workspace(cfg);
     ui_transcript::open_log(cfg);
@@ -164,7 +186,7 @@ fn workspace(cfg: &Json) {
     if !path.starts_with("/") { path = std::path::join(std::env::current_dir(), path); }
     if j::truth(cfg, "no-persist") { path = ""; }
     j::put(cfg, "session", path.clone());
-    std::env::set_var("GAUSS_TRANSCRIPT", path);
+    config::export_session(path);
 }
 
 fn main() {
@@ -215,8 +237,7 @@ fn main() {
     if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }
     setup(&cfg);
     let root = store::load(j::text(&cfg, "session"));
-    if root.get("sessionUsage").is_object() { cfg.set("ui", j::field(&root, "sessionUsage")); }
-    else if root.get("usage").is_object() { cfg.set("ui", j::field(&root, "usage")); }
+    cfg.set("ui", store::saved_usage(&root));
     let sess_path = j::text(&cfg, "session");
     if sess_path != "" && !std::fs::exists(sess_path.clone()) {
         store::save(sess_path, &root);
@@ -252,9 +273,6 @@ fn interactive(cfg: &Json, root: &Json) {
         tui_chrome::start_screen(cfg,false);
         if init_msgs.len() > 0 {
             let st = store::stats(&init_msgs);
-            if root.get("sessionUsage").is_object() { cfg.set("ui",j::field(root,"sessionUsage")); }
-            else if root.get("usage").is_object() { cfg.set("ui",j::field(root,"usage")); }
-            else { tui_chrome::set_context(cfg,j::int(&st,"tokens")); }
             tui_chrome::render_note(cfg,
                 format!("Resumed session ({} messages, ~{} tok).", j::int(&st, "messages"), tui_chrome::fmt_tokens(j::int(&st, "tokens"))),
                 "muted"
@@ -270,13 +288,15 @@ fn interactive(cfg: &Json, root: &Json) {
         match line_opt {
             Some(line) => {
                 let trimmed = line.trim();
+                // A message sent during the last turn was shown when it was sent.
+                let on_screen = j::truth(cfg, "on_screen");
+                cfg.set("on_screen", j::flag(false));
                 if trimmed == "" { continue; }
                 if tty_tui {
                     let action = tui_chrome::handle_slash(cfg, root, trimmed.clone());
                     if action == 2 { break; }
                     if action == 1 { continue; }
-                    let preview_blocks = images::user_content_blocks(line.clone());
-                    tui_chrome::render_user_blocks(cfg,trimmed.clone(),&preview_blocks);
+                    if !on_screen { tui_chrome::render_user_blocks(cfg,trimmed.clone(),&images::user_content_blocks(line.clone())); }
                 } else if trimmed == "/exit" || trimmed == "/quit" {
                     break;
                 }

@@ -82,12 +82,23 @@ fn emit_result(as_json: bool, current: String, latest: String, up_to_date: bool,
     }
 }
 
+fn latest_tag() -> String {
+    let url = j::env("GAUSS_UPDATE_URL");
+    fetch_latest_tag(if url != "" { url } else { "https://api.github.com/repos/michael-berardi/gauss/releases/latest" })
+}
+
+/// The answer to /update. `run` ends the process when it has a result, which inside a session would close the session.
+pub fn check_note() -> String {
+    let latest = strip_v(latest_tag());
+    if latest == "" { return "Could not check for updates: GitHub did not answer with a release."; }
+    if compare_versions(j::version(), latest.clone()) >= 0 { return format!("Gauss {} is up to date.", j::version()); }
+    format!("Gauss {} is available (you have {}). Run `gauss update` in a terminal; this session keeps its version.", latest, j::version())
+}
+
 pub fn run(cfg: &Json, check_only: bool) {
     let as_json = j::truth(cfg, "json");
     let current = j::version();
-    let mut api_url = j::env("GAUSS_UPDATE_URL");
-    if api_url == "" { api_url = "https://api.github.com/repos/michael-berardi/gauss/releases/latest"; }
-    let raw_tag = fetch_latest_tag(api_url);
+    let raw_tag = latest_tag();
     if raw_tag == "" {
         j::fatal("update: could not resolve latest release");
     }

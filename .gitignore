@@ -5,3 +5,4 @@ dist/
 coverage/
 .gauss-bench/
 *.tgz
+.clack-out/

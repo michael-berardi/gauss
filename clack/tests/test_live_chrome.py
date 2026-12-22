@@ -59,7 +59,7 @@ import sys, json, time, os
 from pathlib import Path
 def send(**payload): print(json.dumps(payload), flush=True)
 if 'acp' not in sys.argv:
-    sys.stdin.read()
+    sys.stdin.readline()
     time.sleep(1.6)
     send(type='result',result='Claude reply',total_cost_usd=1.234,usage={'input_tokens':40000,'output_tokens':3000})
     sys.exit()

@@ -21,6 +21,12 @@ pub fn sessions_root() -> String {
     std::path::join(std::path::join(std::path::join(std::env::home_dir(), ".local"), "share"), "gauss/sessions")
 }
 
+/// Commands find the running session here, never one inherited from the program that started Gauss.
+pub fn export_session(path: String) {
+    std::env::set_var("GAUSS_TRANSCRIPT", path.clone());
+    std::env::set_var("GAUSS_SESSION", if path == "" { "" } else { std::path::parent(path) });
+}
+
 pub fn load_file() -> Json {
     let p = config_path();
     if !std::fs::is_file(p.clone()) { return j::obj(); }

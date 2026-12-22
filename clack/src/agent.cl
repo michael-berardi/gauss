@@ -23,18 +23,30 @@ fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
     }
 }
 
-fn persist_agy_consumed_steers(cfg: &Json, fitted: &Json) {
-    if !cfg.get("agy_consumed_steers").is_array() { return; }
-    let list = j::field(cfg,"agy_consumed_steers");
+fn reply_message(cfg: &Json, content: Json, notes: String, steps: String) -> Json {
+    let msg = j::message("assistant",content);
+    j::put(&msg,"model",j::text(cfg,"model"));
+    j::put(&msg,"provider",j::text(cfg,"provider"));
+    msg.set("timestamp",j::num(std::time::unix_ms()));
+    if notes != "" { j::put(&msg,"notes",notes); }
+    // Without its tool calls the next turn would take the reply for a claim about work that never ran.
+    if steps != "" { j::put(&msg,"steps",steps); }
+    msg
+}
+
+// What passed between the user and the model inside one run, in order: messages sent meanwhile, and answers it went on from.
+fn keep_delivered(cfg: &Json, fitted: &Json) {
+    let list = j::field(cfg,"delivered");
     let mut i: usize = 0;
-    while i < list.len() {
-        let txt = j::item(&list,i).as_str();
-        if txt.trim() != "" {
-            fitted.push(j::message("user",images::user_content_blocks(txt)));
-        }
+    while list.is_array() && i < list.len() {
+        let row = j::item(&list,i);
+        let text = j::text(&row,"text");
+        if j::text(&row,"role") == "assistant" {
+            fitted.push(reply_message(cfg,j::single(j::block(text)),j::text(&row,"notes"),work_log(&row,step_room(cfg))));
+        } else if text.trim() != "" { fitted.push(j::message("user",images::user_content_blocks(text))); }
         i = i + 1;
     }
-    cfg.set("agy_consumed_steers",j::arr());
+    cfg.set("delivered",j::arr());
 }
 
 fn inject_steering(cfg: &Json, fitted: &Json) -> bool {
@@ -43,15 +55,269 @@ fn inject_steering(cfg: &Json, fitted: &Json) -> bool {
     let mut i: usize = 0;
     while i < queued.len() {
         let text = queued[i].clone();
-        let blocks = images::user_content_blocks(text.clone());
-        if j::truth(cfg,"tui") {
-            tui_chrome::render_user_blocks(cfg,text.clone(),&blocks);
-        }
-        ui_transcript::emit_user(cfg,text);
-        fitted.push(j::message("user",blocks));
+        ui_transcript::emit_user(cfg,text.clone());
+        fitted.push(j::message("user",images::user_content_blocks(text)));
         i = i + 1;
     }
     true
+}
+
+// A claude-code or agy run is many model steps in one call. What the model says before another tool call is progress, not
+// the answer: it stays off the screen, and the history keeps it as a note, because it is all the next turn has of the work.
+// "answer" holds what it said since its last tool call, "listed" what it said before updating the list in that same step,
+// "last" what it said before its last tool call, "closing" its words at the end of a finished list, "reply" its reply to a
+// message sent meanwhile, which is on screen already, and "notes" everything older.
+fn joined(first: String, second: String) -> String {
+    if first == "" { return second; }
+    if second == "" { return first; }
+    format!("{}\n\n{}",first,second)
+}
+
+fn add_note(state: &Json, key: String) {
+    j::put(state,"notes",joined(j::text(state,"notes"),j::text(state,key.clone())));
+    j::put(state,key,"");
+}
+
+fn list_done(root: &Json) -> bool { tools::open_count(&j::field(root,"todos")) == 0 }
+
+// Has an update finished the list since the words that stood before it? Claude Code repeats each result in its own stream, so
+// that one is in order with the words. The list itself may be newer than the event being read.
+fn closed(root: &Json, state: &Json) -> bool {
+    if state.has("list_open") { return j::truth(state,"list_closed"); }
+    list_done(root)
+}
+
+pub fn list_result(state: &Json, content: &Json) {
+    let list = std::json::parse(if content.is_array() { j::plain(content) } else { content.as_str() });
+    if list.is_err() { return; }
+    let tasks: Json = list.unwrap();
+    if !tasks.is_array() { return; }
+    let open = tools::open_count(&tasks);
+    if open == 0 && j::int(state,"list_open") > 0 { state.set("list_closed",j::flag(true)); }
+    state.set("list_open",j::num(open));
+}
+
+// Words before a list update end the work only if that update finished the list. It has run by the time of the next step.
+fn look_at_list(root: &Json, state: &Json) {
+    if j::truth(state,"last_listed") && closed(root,state) {
+        add_note(state,"closing");
+        j::put(state,"closing",j::text(state,"last"));
+        j::put(state,"last","");
+    }
+    state.set("last_listed",j::flag(false));
+}
+
+pub fn step_begins(cfg: &Json, root: &Json, state: &Json, tool: String) {
+    look_at_list(root,state);
+    let said = j::text(state,"answer").trim();
+    if said != "" && j::truth(cfg,"reply_due") {
+        // The first words after a message from the user are the reply to it.
+        cfg.set("reply_due",j::flag(false));
+        add_note(state,"last");
+        add_note(state,"listed");
+        add_note(state,"reply");
+        j::put(state,"reply",said.clone());
+        j::put(state,"answer","");
+        j::put(state,"fresh","");
+        ui_transcript::emit_assistant(cfg,&j::single(j::block(said.clone())),"tool_use");
+        display(cfg,said);
+        return;
+    }
+    let text = joined(j::text(state,"listed"),said);
+    if text == "" { return; }
+    j::put(state,"answer","");
+    // Updating the list is not a step of the work: the answer often stands before it, with only "Done." after.
+    if tool == "todo" {
+        if j::text(state,"listed") == "" { state.set("list_closed",j::flag(false)); }
+        j::put(state,"listed",text);
+        return;
+    }
+    add_note(state,"last");
+    state.set("last_listed",j::flag(j::text(state,"listed") != ""));
+    j::put(state,"listed","");
+    j::put(state,"last",text);
+}
+
+// The answer of a finished run. "unshown" is the part of it that is not on screen yet.
+pub fn run_answer(cfg: &Json, root: &Json, state: &Json) -> String {
+    cfg.set("reply_due",j::flag(false));
+    look_at_list(root,state);
+    let mut said = joined(j::text(state,"listed"),j::text(state,"answer").trim());
+    j::put(state,"listed","");
+    j::put(state,"answer","");
+    let mut from = "last closing reply".split(" ");
+    let mut i: usize = 0;
+    while said == "" && i < from.len() {
+        said = j::text(state,from[i].clone());
+        j::put(state,from[i].clone(),"");
+        i = i + 1;
+    }
+    let shown = i == 3;
+    if !shown && said.len() < 160 {
+        // A full report or the end of the list, one more check, then "All good.": the report is the answer.
+        let last = j::text(state,"last");
+        if last.len() >= 400 {
+            said = joined(last,said);
+            j::put(state,"last","");
+        }
+        said = joined(j::text(state,"closing"),said);
+        j::put(state,"closing","");
+    }
+    add_note(state,"reply");
+    add_note(state,"closing");
+    add_note(state,"last");
+    j::put(cfg,"unshown",if shown { String::new() } else { said.clone() });
+    j::put(cfg,"notes",store::tail_preview(j::text(state,"notes"),8000));
+    j::put(state,"notes","");
+    said
+}
+
+// The run answered and goes on with the next message. Returns the finished answer for the history.
+pub fn answer_and_go_on(cfg: &Json, root: &Json, state: &Json) -> Json {
+    let row = j::obj();
+    let said = run_answer(cfg,root,state);
+    if said == "" { return row; }
+    let fresh = j::text(cfg,"unshown");
+    if fresh != "" {
+        display(cfg,fresh.clone());
+        ui_transcript::emit_assistant(cfg,&j::single(j::block(fresh)),"tool_use");
+    }
+    j::put(&row,"role","assistant");
+    j::put(&row,"text",said);
+    j::put(&row,"notes",j::text(cfg,"notes"));
+    row.set("work",j::field(cfg,"work"));
+    row.set("work_dropped",j::num(j::int(cfg,"work_dropped")));
+    forget_partial(cfg);
+    j::put(state,"said","");
+    j::put(state,"fresh","");
+    row
+}
+
+// The model takes a message. What it said until now answers the one before, unless it was only progress.
+pub fn answer_before(cfg: &Json, root: &Json, state: &Json) -> Json {
+    look_at_list(root,state);
+    if j::text(state,"answer").trim() == "" {
+        if j::text(state,"listed") != "" && !closed(root,state) {
+            add_note(state,"last");
+            j::put(state,"last",j::text(state,"listed"));
+            j::put(state,"listed","");
+        }
+        if j::text(state,"listed") == "" {
+            if j::text(state,"closing") == "" && j::text(state,"reply") == "" { return j::obj(); }
+            add_note(state,"last");
+        }
+    }
+    answer_and_go_on(cfg,root,state)
+}
+
+pub fn show_answer(cfg: &Json) {
+    if !j::truth(cfg,"json") && j::text(cfg,"unshown") != "" { display(cfg,j::text(cfg,"unshown")); }
+}
+
+// The reply for the transcript UltraTerm reads, without the words that are in it already.
+fn unpublished(cfg: &Json, blocks: &Json) -> Json {
+    if !cfg.has("unshown") { return j::copy(blocks); }
+    let out = j::arr();
+    if j::text(cfg,"unshown") != "" { out.push(j::block(j::text(cfg,"unshown"))); }
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        if j::text(&j::item(blocks,i),"type") != "text" { out.push(j::item(blocks,i)); }
+        i = i + 1;
+    }
+    out
+}
+
+// Nothing followed that answer after all, so it is the answer of the run.
+pub fn take_back(cfg: &Json, row: &Json) -> String {
+    j::put(cfg,"notes",j::text(row,"notes"));
+    cfg.set("work",j::field(row,"work"));
+    cfg.set("work_dropped",j::num(j::int(row,"work_dropped")));
+    j::put(cfg,"unshown","");
+    j::text(row,"text")
+}
+
+// The messages as the model reads them: progress notes come before the answer they led to, the tool calls of that run before
+// the user's next words. A message of its own would read as if the user had sent it.
+fn with_notes(msgs: &Json) -> Json {
+    let out = j::arr();
+    let mut log = String::new();
+    let mut i: usize = 0;
+    while i < msgs.len() {
+        let m = j::copy(&j::item(msgs,i));
+        i = i + 1;
+        let notes = j::text(&m,"notes");
+        let steps = j::text(&m,"steps");
+        let before = if notes != "" { format!("{}\n\n",notes) } else if j::text(&m,"role") == "user" { log.clone() } else { String::new() };
+        if before != "" {
+            let content = j::single(j::block(before));
+            let blocks = j::blocks(&m);
+            let mut n: usize = 0;
+            while n < blocks.len() { content.push(j::item(&blocks,n)); n = n + 1; }
+            m.set("content",content);
+        }
+        if j::text(&m,"role") == "user" { log = ""; }
+        m.remove("notes");
+        m.remove("steps");
+        out.push(m);
+        if steps != "" { log = format!("[finished run] Gauss ran these tool calls for the reply above, in the order they finished:{}\n\nNext message:\n",steps); }
+    }
+    out
+}
+
+fn step_room(cfg: &Json) -> usize {
+    let part = core::window(j::int(cfg,"context")) / 8;
+    (if part < 6000 { part } else { 6000 }) as usize
+}
+
+// The newest finished tool calls of a claude-code or agy run that fit the room, oldest first.
+fn work_log(cfg: &Json, room: usize) -> String {
+    let work = j::field(cfg,"work");
+    if work.len() == 0 { return ""; }
+    let mut log = String::new();
+    let mut i = work.len();
+    while i > 0 {
+        let line = j::item(&work,i - 1).as_str();
+        if log.len() + line.len() > room { break; }
+        log = if log == "" { line } else { format!("{}\n{}",line,log) };
+        i = i - 1;
+    }
+    let left_out = (i as i64) + j::int(cfg,"work_dropped");
+    format!("{}\n{}",if left_out > 0 { format!(" {} earlier calls are left out.",left_out) } else { String::new() },log)
+}
+
+fn forget_partial(cfg: &Json) {
+    j::put(cfg,"partial","");
+    j::put(cfg,"notes","");
+    cfg.remove("unshown");
+    cfg.set("work",j::arr());
+    cfg.set("work_dropped",j::num(0));
+}
+
+// A claude-code or agy run is one long model call with its tools inside. When it is stopped or fails, the conversation keeps
+// what it said and its newest tool calls; otherwise the next message meets a model that knows nothing of the work.
+fn keep_partial(cfg: &Json, fitted: &Json, text: String, cancelled: bool) {
+    let said = text.trim();
+    // A small context window must still hold both parts and the next message.
+    let half = core::window(j::int(cfg,"context")) / 2;
+    let room = (if half < 16000 { half } else { 16000 }) as usize;
+    if said != "" {
+        let msg = j::message("assistant",j::single(j::block(store::tail_preview(said,room))));
+        msg.set("interrupted",j::flag(true));
+        j::put(&msg,"model",j::text(cfg,"model"));
+        j::put(&msg,"provider",j::text(cfg,"provider"));
+        msg.set("timestamp",j::num(std::time::unix_ms()));
+        fitted.push(msg);
+    }
+    let log = work_log(cfg,room);
+    if log != "" {
+        // The error itself stays out: a provider message can quote a credential, and this goes back to the model.
+        let why = if cancelled { "stopped" } else { "ended by an error" };
+        let note = format!("[interrupted turn] The run above was {} before it finished. Its tool calls did run, in the order they finished:{}",why,log);
+        let msg = j::message("user",j::single(j::block(note)));
+        msg.set("interrupted",j::flag(true));
+        fitted.push(msg);
+    }
+    forget_partial(cfg);
 }
 
 fn finalize_turn(cfg: &Json, root: &Json, path: String, msgs: Json, state: String, err_msg: String) {
@@ -74,7 +340,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     }
     let path = j::text(cfg,"session");
     j::put(cfg,"last_error","");
-    cfg.set("agy_consumed_steers",j::arr());
+    cfg.set("delivered",j::arr());
     let mut msgs = j::field(root,"messages");
     let user_blocks = images::user_content_blocks(prompt.clone());
     msgs.push(j::message("user",user_blocks));
@@ -96,14 +362,16 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         store::save(path.clone(),root);
         store::write_meta(cfg,root,"running");
         let serial = j::int(root,"turn") + 1;
-        let blocks = stream::complete(cfg,root,&request_msgs,&usage,serial);
+        forget_partial(cfg);
+        let blocks = stream::complete(cfg,root,&with_notes(&request_msgs),&usage,serial);
         let fitted = j::field(root,"messages");
-        persist_agy_consumed_steers(cfg,&fitted);
+        keep_delivered(cfg,&fitted);
         if blocks.len() == 0 {
             let err = j::text(cfg,"last_error");
             let cancelled = tui_chrome::steer_cancelled(cfg);
             if cancelled { ui_transcript::emit_end(cfg,"aborted",""); }
             let state = if cancelled { "aborted" } else { "error" };
+            keep_partial(cfg,&fitted,j::text(cfg,"partial"),cancelled);
             finalize_turn(cfg,root,path,fitted,state,if cancelled { "" } else { err });
             return;
         }
@@ -118,17 +386,14 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         let text = j::plain(&blocks);
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
+            keep_partial(cfg,&fitted,text.clone(),true);
             finalize_turn(cfg,root,path,fitted,"aborted","");
             answer(cfg,text,&usage,turn,"cancelled");
             return;
         }
         let stop_reason = if calls.len() > 0 { "tool_use" } else { "end_turn" };
-        ui_transcript::emit_assistant(cfg,&blocks,stop_reason);
-        let msg = j::message("assistant",blocks);
-        j::put(&msg,"model",j::text(cfg,"model"));
-        j::put(&msg,"provider",j::text(cfg,"provider"));
-        msg.set("timestamp",j::num(std::time::unix_ms()));
-        fitted.push(msg);
+        ui_transcript::emit_assistant(cfg,&unpublished(cfg,&blocks),stop_reason);
+        fitted.push(reply_message(cfg,blocks,j::text(cfg,"notes"),if calls.len() == 0 { work_log(cfg,step_room(cfg)) } else { String::new() }));
         root.set("turn",j::num(serial));
         root.set("usage",j::copy(&usage));
         if calls.len() > 0 {
@@ -138,15 +403,16 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             }
             tui_chrome::working(cfg,root,"running");
             tools::execute(root,&calls,&fitted,cfg,serial);
-            let _ = inject_steering(cfg,&fitted);
             if tui_chrome::steer_cancelled(cfg) {
                 ui_transcript::emit_end(cfg,"aborted","");
                 finalize_turn(cfg,root,path,fitted,"aborted","");
                 answer(cfg,text,&usage,turn,"cancelled");
                 return;
             }
+            // Without a step left to answer it, a new message stays in line and starts the next turn.
+            if turn < max { let _ = inject_steering(cfg,&fitted); }
         } else {
-            if inject_steering(cfg,&fitted) {
+            if turn < max && inject_steering(cfg,&fitted) {
                 root.set("messages",fitted.clone());
                 store::save(path.clone(),root);
                 store::write_meta(cfg,root,"running");

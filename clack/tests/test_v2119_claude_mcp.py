@@ -127,7 +127,8 @@ Path({str(self.log)!r}).write_text(json.dumps({{"mcp_dir": str(mcp_path.parent),
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}")
         out = json.loads(proc.stdout)
         self.assertEqual(out["turns"], 1, out)
-        self.assertEqual(out["text"], "Checking.\n\nDone.", out)
+        # What the model says before another tool call is progress, not the answer.
+        self.assertEqual(out["text"], "Done.", out)
         self.assertEqual((self.work / "count.txt").read_text().splitlines(), ["ONCE"])
         info = json.loads(self.log.read_text())
         self.assertFalse(Path(info["mcp_dir"]).exists(), "temp MCP dir must be removed after turn")
@@ -219,7 +220,7 @@ import json, sys, urllib.request
 from pathlib import Path
 
 argv = sys.argv[1:]
-sys.stdin.read()
+sys.stdin.readline()
 srv = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text())["mcpServers"]["gauss-tools"]
 req = urllib.request.Request(
     srv["url"],

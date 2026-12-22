@@ -477,7 +477,8 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let done_path = std::path::join(dir.clone(),"done");
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
-    argv.push("sh -c \"$0\" >\"$1\" 2>&1; rc=$?; (printf '%s' \"$rc\" >\"$2.tmp\" && mv -f \"$2.tmp\" \"$2\") || : >\"$2\"; exit \"$rc\"");
+    // No stdin: a sibling started at the same moment can inherit this pipe, and a command reading it would never see the end.
+    argv.push("sh -c \"$0\" </dev/null >\"$1\" 2>&1; rc=$?; (printf '%s' \"$rc\" >\"$2.tmp\" && mv -f \"$2.tmp\" \"$2\") || : >\"$2\"; exit \"$rc\"");
     argv.push(cmd);
     argv.push(out_path.clone());
     argv.push(done_path.clone());
@@ -489,9 +490,10 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     std::process::pipe_close_stdin(h);
     let mut killed = false;
     let mut timed_out = false;
+    let own_cancel = j::text(cfg,"call_cancel");
     let started = std::time::unix_ms();
     while !std::fs::exists(done_path.clone()) {
-        if cancel_file != "" && std::fs::exists(cancel_file.clone()) {
+        if (cancel_file != "" && std::fs::exists(cancel_file.clone())) || (own_cancel != "" && std::fs::exists(own_cancel.clone())) {
             killed = true;
             break;
         }
@@ -524,12 +526,51 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     j::dump(&j::single(entry))
 }
 
+fn job_worker(inbox: i64) -> i64 {
+    let cfg = j::parse_json(std::sync::channel_recv(inbox).unwrap());
+    let job = j::parse_json(std::sync::channel_recv(inbox).unwrap());
+    let done = std::sync::channel_recv(inbox).unwrap().parse_i64().unwrap_or(-1);
+    std::sync::channel_send(done,run_cancellable_job(&cfg,&job,""));
+    0
+}
+
+// The commands of a worker end with it: one that ran on after a cancel could overwrite newer work.
+fn run_worker_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
+    let out = j::arr();
+    let mut from: usize = 0;
+    while from < jobs.len() {
+        let mut threads: Vec<i64> = Vec::new();
+        let mut results: Vec<i64> = Vec::new();
+        while from < jobs.len() && (threads.len() as i64) < limit {
+            let inbox = std::sync::channel_new();
+            let done = std::sync::channel_new();
+            std::sync::channel_send(inbox,j::dump(cfg));
+            std::sync::channel_send(inbox,j::dump(&j::item(jobs,from)));
+            std::sync::channel_send(inbox,format!("{}",done));
+            let thread = std::thread::spawn(job_worker,inbox);
+            if thread < 1 { let _ = job_worker(inbox); }
+            threads.push(thread);
+            results.push(done);
+            from = from + 1;
+        }
+        let mut i: usize = 0;
+        while i < threads.len() {
+            out.push(j::item(&j::parse_json(std::sync::channel_recv(results[i]).unwrap()),0));
+            if threads[i] > 0 { std::thread::join(threads[i]); }
+            std::sync::channel_drop(results[i]);
+            i = i + 1;
+        }
+    }
+    j::dump(&out)
+}
+
 fn run_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
     let cancel_file = j::text(cfg,"bridge_cancel");
     if cancel_file != "" && jobs.len() == 1 {
         let job = j::item(jobs,0);
         return run_cancellable_job(cfg,&job,cancel_file);
     }
+    if j::env("GAUSS_WORKER") == "1" { return run_worker_jobs(cfg,jobs,limit); }
     if !j::truth(cfg,"tui") { return std::process::run_batch(j::dump(jobs),limit); }
     let inbox = std::sync::channel_new();
     let events = std::sync::channel_new();
@@ -560,7 +601,7 @@ fn announce_end(cfg: &Json, root: &Json, call: &Json, args: &Json, result: &Json
     let is_err = j::truth(result,"is_error");
     let content = j::text(result,"content");
     if j::truth(cfg,"tui") {
-        let err_line = if is_err { tui_chrome::first_error_snippet(content.clone(),120) } else { String::new() };
+        let err_line = if is_err { tui_chrome::step_failure(content.clone(),120) } else { String::new() };
         tui_chrome::tool_end(cfg,j::text(call,"id"),name.clone(),tool_summary(name.clone(),args),!is_err,std::time::unix_ms() - start,err_line);
     }
     ui_transcript::emit_tool_result(cfg,j::text(call,"id"),name,content,is_err);

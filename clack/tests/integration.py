@@ -11,6 +11,7 @@ import threading
 import time
 from unittest.mock import patch
 
+os.environ['GAUSS_MAX_RETRIES'] = '0'
 BIN = Path(sys.argv[1] if len(sys.argv) > 1 else 'clack/build/gauss').resolve()
 
 
@@ -43,6 +44,9 @@ class Server(BaseHTTPRequestHandler):
             self.send_error(500, 'unexpected request')
             return
         chunks = self.server.fixtures.pop(0)
+        if chunks == 0:  # hang up before any header
+            self.close_connection = True
+            return
         if isinstance(chunks, int):
             self.send_error(chunks)
             return
@@ -69,12 +73,12 @@ def invoke(*args, stdin='', ok=True):
     return p.stdout if ok else p.stderr
 
 
-def run(provider, *fixtures, flags=(), stdin='', ok=True):
+def run(provider, *fixtures, flags=(), stdin='', ok=True, key='local'):
     server.requests = []
     server.fixtures = list(fixtures)
     url = f'http://127.0.0.1:{server.server_port}'
     start = time.perf_counter()
-    out = invoke('--provider', provider, '--base-url', url, '--model', 'mock', '--api-key', 'local',
+    out = invoke('--provider', provider, '--base-url', url, '--model', 'mock', '--api-key', key,
                  '--cwd', str(work), *([] if stdin else ['-p', 'hello']), *flags, stdin=stdin, ok=ok)
     elapsed = time.perf_counter() - start
     assert not server.fixtures, (server.fixtures, out)
@@ -174,6 +178,67 @@ def test_misc():
     out, bodies, _ = run('anthropic',body,body,flags=['--no-persist'])
     assert out == 'non-streaming\n' and not bodies[-1]['stream']
     print('PASS HTTP errors, interactive stdin, timeout, JSON fallback')
+
+
+def test_retries():
+    done = [dict(type='response.output_text.delta',delta='fine'),dict(type='response.completed',response=dict(usage=dict(input_tokens=3,output_tokens=1)))]
+    failed = lambda code, message: [dict(type='response.failed',response=dict(error=dict(code=code,message=message)))]
+    js = ['--json','--no-persist']
+    with patch.dict(os.environ, GAUSS_MAX_RETRIES='2'):
+        out, bodies, _ = run('anthropic',503,anthropic('fine'),flags=js)
+        assert json.loads(out)['text'] == 'fine' and len(bodies) == 2, (out,bodies)
+        out, bodies, _ = run('openai',failed('server_error','Please try again'),done,flags=js)
+        assert json.loads(out)['text'] == 'fine' and len(bodies) == 2, (out,bodies)
+        out, bodies, _ = run('openai',[dict(type='error',message='An error occurred. You can retry your request.')],done,flags=js)
+        assert json.loads(out)['text'] == 'fine' and len(bodies) == 2, (out,bodies)
+        err, bodies, _ = run('openai',503,failed('server_is_overloaded','Busy'),anthropic('cut')[:-1],flags=js,ok=False)
+        assert 'incomplete response (tried 3 times)' in err and len(bodies) == 3, err
+        for fixture, text in ((429,'HTTP 429'),(400,'HTTP 400'),(failed('invalid_prompt','Key Bearer abc123 and sk-test-1 refused'),'invalid_prompt: Key Bearer [hidden] and [hidden] refused')):
+            err, bodies, _ = run('openai',fixture,flags=js,ok=False)
+            assert text in err and len(bodies) == 1, err
+        # A named refusal or rate limit ends the turn whatever its sentence says, and no spacing reveals a key.
+        for error, text in ((dict(code='rate_limit_exceeded',message='Limit reached. Please retry your request in 30 seconds.'),'rate_limit_exceeded: Limit'),
+                            (dict(type='invalid_request_error',message='Do not retry your request.'),'invalid_request_error: Do not'),
+                            (dict(code=400,message='Rejected'),'400: Rejected'),
+                            (dict(code='sk-test-canary',message='Bearer   canary1 and Bearer\tcanary2 and key=canary3'),'[hidden]: Bearer [hidden] and Bearer [hidden] and [hidden]'),
+                            (dict(code='unsupported_country_region_territory',message='No'),'unsupported_country_region_territory: No'),
+                            (dict(code='invalid_api_key',message='Incorrect API key provided: test_canary_'+'0123456789'*3+'.'),'invalid_api_key: Incorrect API key provided: [hidden]'),
+                            (dict(code='bad_local_key',message='The key (local-7) is wrong'),'bad_local_key: The key ([hidden]) is wrong'),
+                            (dict(code='sk_canaryabcdefghijklmnopqrstuvwxyz',message='No'),'[hidden]: No')):
+            err, bodies, _ = run('openai',[dict(type='response.failed',response=dict(error=error))],flags=js,ok=False,key='local-7')
+            assert text in err and 'canary' not in err and len(bodies) == 1, err
+        for key, code, message, text in (('abc','bad_key','The key "abc" is not abcd','bad_key: The key "[hidden]" is not abcd'),
+                                         ('zp439','invalid_api_key','Invalid API key:zp439.','invalid_api_key: Invalid API key:[hidden].'),
+                                         ('zp439','invalid_api_key','API key \u201czp439\u201d is not valid.','API key \u201c[hidden]\u201d is not valid.'),
+                                         ('quartzlocal','invalid_quartzlocal','No','invalid_[hidden]: No'),
+                                         ('d_d','invalid_d_d','No','invalid_[hidden]: No')):
+            err, bodies, _ = run('openai',failed(code,message),flags=js,ok=False,key=key)
+            assert text in err and len(bodies) == 1, err
+        out, bodies, _ = run('openai',0,done,flags=js)
+        assert json.loads(out)['text'] == 'fine' and len(bodies) == 2, (out,bodies)
+        # A cut-off reply without a stream is not printed before it is known to be whole.
+        whole = lambda why: dict(choices=[dict(message=dict(content='REPLY'),finish_reason=why)])
+        out, bodies, _ = run('openai-chat',[],whole(None),503,whole('stop'),flags=['--no-persist'])
+        assert out == 'REPLY\n' and [b['stream'] for b in bodies] == [True,False,False,False], (out,bodies)
+        # The reply is already on the screen, so asking again would print it twice.
+        err, bodies, _ = run('anthropic',anthropic('half a reply')[:-1],flags=['--no-persist'],ok=False)
+        assert 'incomplete' in err and len(bodies) == 1, err
+    print('PASS retries: brief failures only, nothing shown twice, reasons kept, keys hidden')
+
+
+def test_resuming_an_interrupted_turn():
+    path = work/'interrupted.json'
+    said = lambda role, text, **more: dict(role=role,content=[dict(type='text',text=text)],**more)
+    for provider, reply in (('anthropic',anthropic('on it')),('openai',[dict(type='response.output_text.delta',delta='on it'),dict(type='response.completed',response=dict(usage=dict()))]),
+                            ('openai-chat',[dict(choices=[dict(delta=dict(content='on it'),finish_reason='stop')]),'[DONE]']),
+                            ('gemini',[dict(candidates=[dict(content=dict(parts=[dict(text='on it')]),finishReason='STOP')])])):
+        path.write_text(json.dumps(dict(messages=[said('user','edit BLUE.md'),said('assistant','Half done.',interrupted=True,model='m',provider='claude-code',timestamp=1),
+                                                  said('user','[interrupted turn] work log',interrupted=True)],todos=[],turn=1)))
+        out, bodies, _ = run(provider,reply,flags=['--json','--session',str(path)])
+        sent = json.dumps(bodies[0])
+        assert json.loads(out)['text'] == 'on it' and '"interrupted"' not in sent and '"timestamp"' not in sent, sent
+        assert all(text in sent for text in ('edit BLUE.md','Half done.','[interrupted turn] work log')), sent
+    print('PASS an interrupted turn resumes on every direct API')
 
 
 def test_limits_and_resume():
@@ -321,6 +386,8 @@ if __name__ == '__main__':
             test_openai()
             test_gemini()
             test_misc()
+            test_retries()
+            test_resuming_an_interrupted_turn()
             test_limits_and_resume()
             test_codex_rpc()
             test_claude()
