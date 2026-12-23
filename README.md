@@ -1,10 +1,23 @@
 # Gauss
 
-Gauss is a small coding agent for your terminal. It works with the AI model and the login you already have.
+Same model. Smaller bill. Gauss is an open-source coding agent for your terminal that works with the AI model and the login you already have.
 
 [Website](https://paretocybernetics.com/projects/gauss/) · [Guide](docs/guide.md) · [Benchmarks](docs/benchmarks.md) · [Releases](https://github.com/michael-berardi/gauss/releases) · [Changelog](CHANGELOG.md)
 
-Most coding agents send long instructions and many tool descriptions with every request, and you pay for them each time. Gauss gives the model a short prompt and one main tool, the shell, and lets it tidy its own history. On 20 small coding tasks with the same model, it cost 52% less than Claude Code, and both solved every task. [See the numbers](#what-it-costs)
+Before you type a word, a coding agent sends the model its own instructions and tools, and it carries them through every step. You pay for that. Gauss sends the least of the eight agents we measured:
+
+| | Tokens sent before your first word |
+|---|---:|
+| **Gauss** | **1,289** |
+| Pi | 1,467 |
+| OpenCode | 6,958 |
+| Oh My Pi | 9,307 |
+| Codex | 10,234 |
+| Hermes Agent | 10,949 |
+| Crush | 12,240 |
+| Claude Code | 12,330 |
+
+[How we measured](docs/first-request.md). Less does not mean worse: on 20 small coding tasks with the same model, Gauss and Claude Code both got every one right, and Gauss cost 52% less. [See the numbers](#what-it-costs)
 
 ## Install
 
