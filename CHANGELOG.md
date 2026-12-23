@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.28] - 2026-12-23
+
+### Changed
+- **Built with Clack 0.6.2 (`clack/src/j.cl`)**: decimal numbers are rounded after each step again, as before Clack 0.6.
+
 ## [2.1.27] - 2026-12-23
 
 ### Changed
