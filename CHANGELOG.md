@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.25] - 2026-12-22
+
+### Changed
+- **Built with Clack 0.5.3 (`clack/src/j.cl`, `scripts/build-release.sh`)**: Gauss works as before. `gauss doctor` and context files named Clack 0.5.1 whatever the binary was built with; a release now stops unless that name is the compiler's own version.
+
 ## [2.1.24] - 2026-12-22
 
 ### Added

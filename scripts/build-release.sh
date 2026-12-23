@@ -31,6 +31,8 @@ VERSION=$(sed -n 's/^ *"version": "\(.*\)",*$/\1/p' package.json)
 for f in clack.toml clack/clack.toml clack/src/j.cl; do
   grep -qF "\"$VERSION\"" "$f" || fail "$f is not at $VERSION"
 done
+CLACK_IS=$(clack --version | sed 's/^clack //')
+grep -qF "clack_version() -> String { \"$CLACK_IS\" }" clack/src/j.cl || fail "clack/src/j.cl names another Clack than the installed $CLACK_IS"
 grep -qF "## [$VERSION]" CHANGELOG.md || fail "CHANGELOG.md has no entry for $VERSION"
 
 # A folder without a user name in its path: the compiler writes paths into the binary.

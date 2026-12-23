@@ -1,4 +1,4 @@
-// std::net lacks getsockname and timed accept in Clack 0.4.1. Only request
+// Clack's std::net has no getsockname and no timed accept. Only request
 // the first four bytes of sockaddr_in; bytes 2 and 3 are the big-endian port.
 #[repr(C)]
 struct AddressPrefix { family: u16, high: u8, low: u8 }

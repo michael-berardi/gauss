@@ -1,4 +1,4 @@
-// Clack 0.4.1 has one process-wide pipe table. Allocate and retire handles
+// Clack has one process-wide pipe table. Allocate and retire handles
 // under one lock; each live pipe has exactly one reader/writer.
 // USAP v2 runtime: contract-verified DAG (dependsOn) wave scheduling +
 // canonicalized disjoint ownedPaths enforcement + atomic run snapshots.

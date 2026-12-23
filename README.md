@@ -2,7 +2,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/michael-berardi/gauss?style=flat-square&label=release)](https://github.com/michael-berardi/gauss/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
-[![Clack: 0.5.1](https://img.shields.io/badge/Clack-0.5.1-2b6cb0?style=flat-square)](https://github.com/michael-berardi/clack)
+[![Clack: 0.5.3](https://img.shields.io/badge/Clack-0.5.3-2b6cb0?style=flat-square)](https://github.com/michael-berardi/clack)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-555?style=flat-square)](package.json)
 
 **One shell tool, model-managed context, and zero dependencies — a minimal coding-agent harness.**
@@ -17,7 +17,7 @@ Inspired by the Bitter Lesson thesis behind Microsoft's FreeHand, **Gauss** give
 - **Zero-LLM-cost deterministic compaction + `gauss ctx`**: Models can prune their own `transcript.json` directly or in one safe shell command (`gauss ctx stat|prune|compact`), and overflow compaction collapses old tool outputs deterministically without an API call.
 - **First-class Claude Code & Antigravity compatibility shims**: Run Gauss on your existing `claude` CLI subscription login (`--provider claude-code` / `gauss-claude`) or `agy` CLI login via ACP loopback MCP bridge (`--provider agy` / `gauss-agy`), plus direct Anthropic, OpenAI Responses, OpenAI-compatible Chat Completions, and Gemini APIs.
 - **Calm, readable TUI**: Markdown replies, collapsed command bursts with exit status and timing, a live status band with context/cache/cost, multi-line composer and slash-command completion, in a muted neutral palette.
-- **Native Clack binary & embeddable SDK**: From `v2.0.0`, `gauss` (`gauss-agy`, `gauss-claude`) compiles directly from [Clack](https://github.com/michael-berardi/clack) into one `1.5 MB` native executable with zero runtime dependencies (`6.0 MB` peak RSS; `359 proved / 0 unproved` contracts), covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`. The `gauss-harness` ESM SDK remains in `src/` as the programmatic compatibility layer powering [Carl](https://github.com/michael-berardi/carl).
+- **Native Clack binary & embeddable SDK**: From `v2.0.0`, `gauss` (`gauss-agy`, `gauss-claude`) compiles directly from [Clack](https://github.com/michael-berardi/clack) into one `1.5 MB` native executable with zero runtime dependencies (`6.0 MB` peak RSS; `362 proved / 0 unproved` contracts), covering all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `openai-codex`, `claude-code`, `agy`), parallel `bash`, `todo` + finish guard, `usap_subagents` / `usap_hub`, raw-mode TUI, `ultracompress` hook, `doctor`, and `--rpc`. The `gauss-harness` ESM SDK remains in `src/` as the programmatic compatibility layer powering [Carl](https://github.com/michael-berardi/carl).
 
 ## Benchmarks
 
@@ -138,9 +138,9 @@ It includes all 7 providers (`anthropic`, `openai`, `openai-chat`, `gemini`, `op
 | Peak RSS (`--version`) | 38.8 MB | **6.0 MB** | **6.4× smaller** |
 | Peak RSS (tool turn) | 54.7 MB | **9.2 MB** | **5.9× smaller** |
 
-Both sides are release 2.1.24 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: memory is the median of four runs of 15 starts and 10 tool turns each. The Mac was doing other work, so the times are the fastest runs, not medians: nine rounds of 150 starts and 40 tool turns, the best four rounds within 10% of each other. The native binary is the signed release build (`1,452,736` bytes). `clack verify --strict .` reports `359 proved, 1405 runtime checked, 0 unproved`.
+Both sides are release 2.1.24 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py`: memory is the median of four runs of 15 starts and 10 tool turns each. The Mac was doing other work, so the times are the fastest runs, not medians: nine rounds of 150 starts and 40 tool turns, the best four rounds within 10% of each other. The native binary is the signed release build (`1,452,736` bytes). `clack verify --strict .` reports `362 proved, 1405 runtime checked, 0 unproved`.
 
-Build from a checkout with [Clack 0.5.1+](https://github.com/michael-berardi/clack):
+Build from a checkout with [Clack 0.5.3+](https://github.com/michael-berardi/clack):
 
 ```sh
 clack verify .

@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Started from a Gauss terminal or worker, the tests would inherit its settings.
 for name in $(compgen -e | grep -E '^(GAUSS|ULTRATERM)_'); do unset "$name"; done
+export GAUSS_CLAUDE_ACCOUNT_ROUTER=off  # the tests bring their own accounts
 CLACK="${CLACK:-clack}"
 "$CLACK" verify --strict .
 "$CLACK" test .
