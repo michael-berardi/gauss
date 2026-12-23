@@ -176,10 +176,11 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "r
             "dir_a": str(self.dir_a),
             "dir_b": str(self.dir_b),
         }))
-        proc = self.run_gauss(self.base_env())
+        proc = self.run_gauss({**self.base_env(), "GAUSS_AUTH_RETRY_MS": "50"})
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("excluded", proc.stderr)
-        self.assertEqual(len(self.read_jsonl(self.claude_log)), 1)
+        # The login is tried once more, in case another program was renewing it, and no other one is used.
+        self.assertEqual([c["configDir"] for c in self.read_jsonl(self.claude_log)], [str(self.dir_a)] * 2)
 
     def test_non_auth_error_does_not_failover(self) -> None:
         self.state_file.write_text(json.dumps({

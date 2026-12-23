@@ -2,6 +2,18 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.27] - 2026-12-23
+
+### Changed
+- **Built with Clack 0.6.1 (`clack/src/j.cl`)**: the native program is 1.2 MB instead of 1.5 MB.
+- **Measured again (`docs/benchmarks.md`)**, now with Claude Sonnet 5.6 and the newest Claude Code.
+- **A finished worker's report is shown in full once (`clack/src/usap.cl`)**: every look at a run repeated all reports so far, which filled the model's memory. After the first time it is cut to 200 characters; asking for that worker by name gives all of it. `list` names runs and workers, without reports.
+- **A change to the to-do list answers with the change (`clack/src/tools.cl`)**: what changed, the task in progress, and how many are open and done. It repeated the whole list after every step. `list` still gives everything.
+
+### Fixed
+- **A login that is being renewed is tried again (`clack/src/claude_code.cl`)**: "OAuth session expired and could not be refreshed" ended the turn when no other login was left. Often another program is renewing the same login at that moment. Gauss now waits five seconds and tries once more in each turn, and one line says so.
+- **An error can be read to its end (`clack/src/tui_chrome.cl`)**: it was cut to one row, before the cause. It now takes up to six.
+
 ## [2.1.26] - 2026-12-22
 
 ### Added

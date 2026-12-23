@@ -887,6 +887,27 @@ fn stopped(cfg: &Json) -> bool {
     tui_chrome::steer_cancelled(cfg) || !usap::parent_alive()
 }
 
+// Often another program is renewing the same login at this moment, and it works again seconds later. With no other login left
+// it is tried once more in each turn.
+fn may_retry_login(cfg: &Json, res: &Json) -> bool {
+    !j::truth(cfg,"auth_retried") && j::truth(res,"leave") && !j::truth(res,"spent")
+}
+
+// False when the user stopped the turn during the wait.
+fn wait_for_login(cfg: &Json, why: String, who: String) -> bool {
+    cfg.set("auth_retried",j::flag(true));
+    let ms = j::env("GAUSS_AUTH_RETRY_MS").parse_i64().unwrap_or(5000);
+    let note = format!("Trying {} again. {}",if who == "" { String::from("the login") } else { who },why);
+    if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,note,"muted"); }
+    else if !j::truth(cfg,"json") { std::io::eprintln(format!("gauss: {}",note)); }
+    let until = std::time::unix_ms() + ms;
+    while std::time::unix_ms() < until {
+        if stopped(cfg) { return false; }
+        std::time::sleep_ms(30);
+    }
+    !stopped(cfg)
+}
+
 // The folders of the list, beginning with the one in use: those that did not fail lately, or all of them.
 fn folders(cfg: &Json, dirs: &Vec<String>, all: bool) -> Vec<String> {
     let none: Vec<String> = Vec::new();
@@ -934,6 +955,12 @@ fn with_folders(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64, r
         n = n + 1;
         if j::truth(&res,"final") {
             let next = folders(cfg,&dirs,false);
+            if next.len() == 0 && may_retry_login(cfg,&res) {
+                if !wait_for_login(cfg,last_err,std::path::file_name(dir.clone())) { return j::arr(); }
+                set_aside(cfg,dir.clone(),0);
+                use_folder(cfg,&dirs,dir);
+                return go_on(cfg);
+            }
             if !leave || next.len() == 0 { return failed_for_good(cfg,&res,last_err); }
             if moved_enough(cfg) { return failed_for_good(cfg,&res,format!("{} — and this turn changed logins 20 times already",last_err)); }
             say_moved(cfg,last_err,std::path::file_name(dir),std::path::file_name(next[0].clone()));
@@ -943,6 +970,12 @@ fn with_folders(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64, r
         }
         // Another failure is no reason to ask a login again that is known to be spent.
         if spent && !leave { break; }
+        if n == order.len() && may_retry_login(cfg,&res) {
+            if !wait_for_login(cfg,last_err.clone(),std::path::file_name(dir.clone())) { return j::arr(); }
+            set_aside(cfg,dir,0);
+            n = n - 1;
+            continue;
+        }
         if n < order.len() { say_moved(cfg,last_err.clone(),std::path::file_name(dir),std::path::file_name(order[n].clone())); }
     }
     if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
@@ -977,7 +1010,8 @@ fn with_router(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) ->
         }
         let id = j::text(cfg,"routed-account-id");
         let label = j::text(cfg,"routed-label");
-        let res = attempt_claude(cfg,root,msgs,total,turn,j::text(cfg,"routed-config-dir"));
+        let dir = j::text(cfg,"routed-config-dir");
+        let res = attempt_claude(cfg,root,msgs,total,turn,dir.clone());
         if j::truth(&res,"ok") { set_aside(cfg,id,0); return j::field(&res,"reply"); }
         if stopped(cfg) { return j::arr(); }
         let em = j::text(&res,"error");
@@ -987,7 +1021,7 @@ fn with_router(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) ->
             return stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");
         }
         // This login is over for now, for the next message as well.
-        if id != "" { set_aside(cfg,id.clone(),j::int(&res,"until")); if !is_excluded(&excluded,id.clone()) { excluded.push(id); } }
+        if id != "" { set_aside(cfg,id.clone(),j::int(&res,"until")); if !is_excluded(&excluded,id.clone()) { excluded.push(id.clone()); } }
         j::put(cfg,"routed-account-id","");
         j::put(cfg,"routed-config-dir","");
         attempt = attempt + 1;
@@ -995,6 +1029,20 @@ fn with_router(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) ->
         if moved_enough(cfg) { return failed_for_good(cfg,&res,format!("{} — and this turn changed logins 20 times already",last_err)); }
         let sel = choose(cfg,&excluded,false);
         if stopped(cfg) { return j::arr(); }
+        if !j::truth(&sel,"ok") && may_retry_login(cfg,&res) {
+            if !wait_for_login(cfg,last_err.clone(),label) { return j::arr(); }
+            set_aside(cfg,id.clone(),0);
+            j::put(cfg,"routed-account-id",id.clone());
+            j::put(cfg,"routed-config-dir",dir);
+            if j::truth(&res,"final") { return go_on(cfg); }
+            // The same login again; it is not one more of the four.
+            let mut kept: Vec<String> = Vec::new();
+            let mut i: usize = 0;
+            while i < excluded.len() { if excluded[i] != id { kept.push(excluded[i].clone()); } i = i + 1; }
+            excluded = kept;
+            attempt = attempt - 1;
+            continue;
+        }
         if !j::truth(&sel,"ok") { return failed_for_good(cfg,&res,format!("{} — and No Claude account is available: {}",last_err,j::text(&sel,"error"))); }
         say_moved(cfg,last_err.clone(),label,j::text(&sel,"label"));
         if j::truth(&res,"final") {
@@ -1011,12 +1059,17 @@ pub fn claude_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn:
     j::put(cfg,"router",account_router_path());
     if j::text(cfg,"router") != "" { return with_router(cfg,root,msgs,total,turn); }
 
-    let res = attempt_claude(cfg,root,msgs,total,turn,"");
+    let mut res = attempt_claude(cfg,root,msgs,total,turn,"");
+    if !j::truth(&res,"ok") && !stopped(cfg) && may_retry_login(cfg,&res) {
+        if !wait_for_login(cfg,j::text(&res,"error"),"") { return j::arr(); }
+        if j::truth(&res,"final") { return go_on(cfg); }
+        res = attempt_claude(cfg,root,msgs,total,turn,"");
+    }
     if j::truth(&res,"ok") {
         return j::field(&res,"reply");
     }
     let last_err = j::text(&res,"error");
-    if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
+    if stopped(cfg) { return j::arr(); }
     if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
     stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory")
 }

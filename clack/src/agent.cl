@@ -195,8 +195,9 @@ pub fn list_result(state: &Json, content: &Json) {
     let list = std::json::parse(if content.is_array() { j::plain(content) } else { content.as_str() });
     if list.is_err() { return; }
     let tasks: Json = list.unwrap();
-    if !tasks.is_array() { return; }
-    let open = tools::open_count(&tasks);
+    // A whole list, or what a change to it answers: the count of open tasks.
+    if !tasks.is_array() && !tasks.has("open") { return; }
+    let open = if tasks.is_array() { tools::open_count(&tasks) } else { j::int(&tasks,"open") };
     if open == 0 && j::int(state,"list_open") > 0 { state.set("list_closed",j::flag(true)); }
     state.set("list_open",j::num(open));
 }
@@ -463,6 +464,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     }
     cfg.set("delivered",j::arr());
     cfg.set("moves",j::num(0));
+    cfg.set("auth_retried",j::flag(false));
     let user_blocks = images::user_content_blocks(prompt.clone());
     msgs.push(j::message("user",user_blocks));
     ui_transcript::emit_user(cfg,prompt);

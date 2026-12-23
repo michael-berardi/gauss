@@ -552,8 +552,8 @@ send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdat
     def test_a_list_of_titles_needs_no_op(self) -> None:
         self.client('''
 out = [json.loads(tool("todo", args, ident=i)[0]["result"]["content"][0]["text"]) for i, args in enumerate((
-    {"items": ["a", "b"]}, {"items": ["c"]}, {"op": "init", "items": [{"title": "Phase 1", "items": ["x", "y"]}, {"title": "Phase 2", "items": ["z"]}]}), 1)]
-if not OUT.exists(): OUT.write_text(json.dumps([[(t.get("phase", ""), t["task"]) for t in tasks] for tasks in out]))
+    {"items": ["a", "b"]}, {"items": ["c"]}, {"op": "list"}, {"op": "init", "items": [{"title": "Phase 1", "items": ["x", "y"]}, {"title": "Phase 2", "items": ["z"]}]}), 1)]
+if not OUT.exists(): OUT.write_text(json.dumps([[(t.get("phase", ""), t["task"]) for t in tasks] for tasks in (out[0], out[2], out[3])]))
 text("ok")
 ''')
         self.run_once()
@@ -562,8 +562,8 @@ text("ok")
     def test_items_of_a_list_speak_for_themselves(self) -> None:
         self.client('''
 out = [json.loads(tool("todo", args, ident=i)[0]["result"]["content"][0]["text"]) for i, args in enumerate((
-    {"items": [{"title": "first"}]}, {"items": [{"title": "second"}, {"task": "third", "status": "done", "phase": "P2"}]}), 1)]
-if not OUT.exists(): OUT.write_text(json.dumps([[t.get("phase", ""), t["task"], t["status"]] for t in out[1]]))
+    {"items": [{"title": "first"}]}, {"items": [{"title": "second"}, {"task": "third", "status": "done", "phase": "P2"}]}, {"op": "list"}), 1)]
+if not OUT.exists(): OUT.write_text(json.dumps([[t.get("phase", ""), t["task"], t["status"]] for t in out[2]]))
 text("ok")
 ''')
         self.run_once("--max-turns", "1")  # the tasks stay open, so Gauss would ask to go on until the limit

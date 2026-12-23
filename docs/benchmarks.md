@@ -1,30 +1,32 @@
 # Benchmarks
 
-## Gauss 2.1.26 · ParetoBench, 2026-12-22
+## Gauss 2.1.27 · ParetoBench, 2026-12-23
 
-Native binary, 20 tasks, hidden deterministic checkers, paired on task and repeat. Every harness solved every run. Costs are list prices applied to the tokens used. Full rows: [Sonnet 5.5](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-22-harness-sonnet-short), [Haiku 5.5](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-22-harness-haiku-short), [DeepSeek V4.1 Flash](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-22-harness-deepseek-short).
+Native binary, 20 tasks, hidden deterministic checkers, paired on task and repeat. Every harness solved every run. Costs are list prices applied to the tokens used. Full rows: [Sonnet 5.6](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-23-harness-sonnet-short), [Haiku 5.5](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-23-harness-haiku-short), [DeepSeek V4.1 Flash](https://github.com/michael-berardi/paretobench/tree/main/benchmarks/2026-12-23-harness-deepseek-short).
 
 | Model | Repeats | Compared with | Gauss per run | Other per run | Cost ratio (95%) | Cheaper in |
 |---|---:|---|---:|---:|---|---:|
-| Claude Sonnet 5.5 | 3 | Claude Code 2.1.356 | $0.0093 | $0.0241 | 0.39 (0.36 to 0.42) | 60/60 |
-| Claude Haiku 5.5 | 3 | Claude Code 2.1.356 | $0.0010 | $0.0027 | 0.39 (0.34 to 0.44) | 59/60 |
-| DeepSeek V4.1 Flash | 2 | DeepSeek Harness 0.2.2-rc.1 | $0.00042 | $0.00095 | 0.44 (0.37 to 0.51) | 37/40 |
+| Claude Sonnet 5.6 | 3 | Claude Code 2.1.357 | $0.0124 | $0.0257 | 0.48 (0.40 to 0.57) | 58/60 |
+| Claude Haiku 5.5 | 3 | Claude Code 2.1.357 | $0.0011 | $0.0026 | 0.40 (0.35 to 0.44) | 60/60 |
+| DeepSeek V4.1 Flash | 2 | DeepSeek Harness 0.3.0-rc.4 | $0.00042 | $0.00099 | 0.42 (0.35 to 0.50) | 40/40 |
 
-Both Claude Code and Gauss ran without the user's own settings, `CLAUDE.md`, hooks and plugins. In normal use with `--provider claude-code` those are loaded and can add tokens. The Mac was busy, so no times are quoted here.
+Both Claude Code and Gauss ran without the user's own settings, `CLAUDE.md`, hooks and plugins. In normal use with `--provider claude-code` those are loaded and can add tokens. Median times are in the full rows; they are rough, because the three models ran at the same time.
+
+With Sonnet 5.5 the ratio was 0.39 (0.36 to 0.42), measured on 2.1.26. Side by side on Sonnet 5.6, 60 runs each, 2.1.26 cost $0.0122 per run and 2.1.27 $0.0109: the change comes with the model, not with this release.
 
 The run below used 0.11.3, the Node.js version. It charged cache writes at the five-minute price, so its costs cannot be compared with the table above.
 
-## Size, start and memory of the native program (2.1.26)
+## Size, start and memory of the native program (2.1.27)
 
 | Metric | Node.js version | Native program | Difference |
 |---|---:|---:|---:|
-| Size on disk | 1.0 MB JS + 41.7 MB Node | 1.5 MB | 29× smaller with its runtime |
-| `--version`, fastest of 450 | 52.2 ms | 3.5 ms | 15× faster |
-| Tool turn, fastest of 120 | 97.7 ms | 14.0 ms | 7.0× faster |
-| Peak memory (`--version`) | 38.7 MB | 6.0 MB | 6.4× smaller |
-| Peak memory (tool turn) | 54.5 MB | 9.3 MB | 5.9× smaller |
+| Size on disk | 1.0 MB JS + 41.7 MB Node | 1.2 MB | 35× smaller with its runtime |
+| `--version`, fastest of 450 | 50.4 ms | 3.1 ms | 16× faster |
+| Tool turn, fastest of 120 | 93.7 ms | 12.2 ms | 7.7× faster |
+| Peak memory (`--version`) | 38.6 MB | 6.0 MB | 6.4× smaller |
+| Peak memory (tool turn) | 54.2 MB | 9.1 MB | 6.0× smaller |
 
-Both sides are release 2.1.26 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py --fastest --reps-startup 150 --reps-turn 40`, three times in a row. The Mac was doing other work, so the times are the fastest runs, not medians; memory is the median of the three. The native program is the signed release build (`1,487,408` bytes).
+Both sides are release 2.1.27 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py --fastest --reps-startup 150 --reps-turn 40`, three times in a row. The Mac was doing other work, so the times are the fastest runs, not medians; memory is the median of the three. The native program is the signed release build (`1,198,624` bytes).
 
 The Node.js package replaced 117 packages (118.1 MB) in [Carl](https://github.com/michael-berardi/carl) with one of 0.29 MB.
 

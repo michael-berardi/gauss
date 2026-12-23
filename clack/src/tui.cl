@@ -156,7 +156,7 @@ fn scan(s: String, cols: i64, mode: i64) -> i64 {
 
 pub fn width_of(s: String) -> i64 { scan(s,0,0) }
 
-fn head_fit(s: String, cols: i64) -> String {
+pub fn head_fit(s: String, cols: i64) -> String {
     if cols <= 0 { return String::new(); }
     let end = scan(s.clone(),cols,1) as usize;
     s.slice(0,end)

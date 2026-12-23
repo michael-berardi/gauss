@@ -206,14 +206,14 @@ def test_ultraplan_todo_ops():
             )
         if turn == 2:
             t1 = json.loads(msgs[-1]["content"][1]["content"])
-            assert t1[0]["status"] == "blocked" and t1[0]["reason"] == "awaiting spec", t1
-            assert t1[1]["status"] == "in_progress", t1
+            assert t1["changed"][0]["status"] == "blocked" and t1["changed"][0]["reason"] == "awaiting spec", t1
+            assert t1["active"] == {"id": 2, "task": "review tests"}, t1
             return anthropic_sse(
                 ("todo", {"op": "unblock", "task": "read code"}),
                 ("todo", {"op": "done", "items": ["read code", "review tests", "ship binary"]}),
             )
         t2 = json.loads(msgs[-1]["content"][1]["content"])
-        assert all(x["status"] == "done" for x in t2), t2
+        assert (t2["open"], t2["done"]) == (0, 3), t2
         return anthropic_sse("ULTRAPLAN_TODO_OK")
 
     srv = MockAnthropic(handler)

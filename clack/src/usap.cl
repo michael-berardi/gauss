@@ -722,6 +722,8 @@ pub fn init(cfg: &Json, argv0: String) {
     cfg.set("state-lock",j::num(std::sync::mutex_new()));
     let queue = std::sync::channel_new();
     cfg.set("queue",j::num(queue));
+    let shown = std::sync::channel_new();
+    cfg.set("shown-ch",j::num(shown));
     let threads = j::arr();
     if j::env("GAUSS_WORKER") != "1" {
         let limit = core::parallel(j::int(cfg,"max-workers"),32);
@@ -788,6 +790,7 @@ pub fn shutdown(cfg: &Json) {
     // Finalize any still-running background runs and retire surviving .jobs.json sidecars
     end_runs(cfg,dir.clone(),false);
     std::sync::channel_drop(queue);
+    std::sync::channel_drop(j::int(cfg,"shown-ch"));
     std::sync::mutex_drop(j::int(cfg,"pipe-lock"));
     std::sync::mutex_drop(j::int(cfg,"state-lock"));
     std::fs::remove_file(j::text(cfg,"stop"));
@@ -967,6 +970,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
     if j::truth(args,"background") { j::put(result,"content",j::dump(&run)); }
     else {
         let done = wait_run(cfg,file,120);
+        once_whole(cfg,&done,"");
         j::put(result,"content",j::dump(&done));
     }
 }
@@ -984,6 +988,92 @@ fn cancel_run_workers(state: &Json) {
         i = i + 1;
     }
     state.set("workers",next);
+}
+
+fn finished(w: &Json) -> bool {
+    let st = j::text(w,"status");
+    st != "running" && st != "queued" && st != "waiting" && j::text(w,"output") != ""
+}
+
+// The first `count` characters, never a part of one.
+fn first_chars(s: String, count: i64) -> String {
+    let b = s.as_bytes();
+    let mut seen: i64 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let v = b[i] as i64;
+        if v < 128 || v >= 192 {
+            if seen == count { return s.slice(0,i); }
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    s
+}
+
+// Every poll would repeat what each finished worker said. An output is given whole once; after that it is cut, except for the
+// worker asked for by name. The record sits in a channel, because calls of a bridge run on threads with a copy of cfg.
+fn once_whole(cfg: &Json, run: &Json, asked: String) {
+    let workers = j::field(run,"workers");
+    if !workers.is_array() { return; }
+    // A call that was stopped may never reach the model, so it shows nothing.
+    let mut lost = false;
+    let mut names = "call_cancel bridge_cancel".split(" ");
+    let mut n: usize = 0;
+    while n < names.len() {
+        let file = j::text(cfg,names[n].clone());
+        if file != "" && std::fs::exists(file) { lost = true; }
+        n = n + 1;
+    }
+    let lock = j::int(cfg,"state-lock");
+    let cell = j::int(cfg,"shown-ch");
+    std::sync::mutex_lock(lock);
+    let held = std::sync::channel_try_recv(cell);
+    let shown = if held.is_some() { j::parse_json(held.unwrap()) } else { j::obj() };
+    let next = j::arr();
+    let mut i: usize = 0;
+    while i < workers.len() {
+        let w = j::item(&workers,i);
+        if finished(&w) {
+            let label = j::text(&w,"label");
+            let key = format!("{}/{}",j::text(run,"runId"),label);
+            if shown.has(key.clone()) && label != asked {
+                let output = j::text(&w,"output");
+                let head = first_chars(output.clone(),200);
+                if head.len() < output.len() {
+                    j::put(&w,"output",head);
+                    j::put(&w,"outputShown",format!("cut here, shown before; usap_hub status with worker: {} gives it whole",label));
+                }
+            } else if !lost { shown.set(key,j::flag(true)); }
+        }
+        next.push(w);
+        i = i + 1;
+    }
+    run.set("workers",next);
+    std::sync::channel_send(cell,j::dump(&shown));
+    std::sync::mutex_unlock(lock);
+}
+
+// What action list says about a run: enough to choose one, without any output.
+fn brief_run(run: &Json) -> Json {
+    let out = j::obj();
+    j::put(&out,"runId",j::text(run,"runId"));
+    j::put(&out,"goal",j::text(run,"goal"));
+    j::put(&out,"state",j::text(run,"state"));
+    out.set("startedAt",j::num(j::int(run,"startedAt")));
+    let workers = j::field(run,"workers");
+    let rows = j::arr();
+    let mut i: usize = 0;
+    while workers.is_array() && i < workers.len() {
+        let w = j::item(&workers,i);
+        let row = j::obj();
+        j::put(&row,"label",j::text(&w,"label"));
+        j::put(&row,"status",j::text(&w,"status"));
+        rows.push(row);
+        i = i + 1;
+    }
+    out.set("workers",rows);
+    out
 }
 
 fn filter_worker_result(run: &Json, label: String, result: &Json) {
@@ -1019,7 +1109,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
             let name = names[i].clone();
             if name.starts_with("usap-") && name.ends_with(".json") && !name.ends_with(".jobs.json") {
                 let path = std::path::join(j::text(cfg,"run-dir"),name.clone());
-                if action == "list" { runs.push(read_state(path.clone())); }
+                if action == "list" { runs.push(brief_run(&read_state(path.clone()))); }
                 if id != "" {
                     if name == format!("{}.json",id) { file = path; }
                 } else if latest_name == "" || name > latest_name {
@@ -1057,9 +1147,18 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     }
     let run = wait_run(cfg,file,timeout);
     if action == "status" && worker_filter != "" {
-        filter_worker_result(&run,worker_filter,result);
+        filter_worker_result(&run,worker_filter.clone(),result);
+        // Given whole just now, so it counts as shown. The others stay as they are.
+        if !j::truth(result,"is_error") {
+            let one = j::parse_json(j::text(result,"content"));
+            let only = j::obj();
+            j::put(&only,"runId",j::text(&one,"runId"));
+            only.set("workers",j::single(j::field(&one,"worker")));
+            once_whole(cfg,&only,worker_filter);
+        }
         return;
     }
+    once_whole(cfg,&run,worker_filter);
     j::put(result,"content",j::dump(&run));
 }
 

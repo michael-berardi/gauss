@@ -259,9 +259,35 @@ pub fn render_user_band(cfg: &Json, text: String) {
 
 // ---- 3. Muted note rows (exact match to src/tui/app.js note()) ----
 
+// An error names its cause at the end, so it takes the rows it needs instead of being cut to one.
+fn error_rows(text: String, room: i64) -> Vec<String> {
+    let lines = text.split("\n");
+    let mut rows: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let mut rest = tui::sanitize(lines[i].clone()).trim();
+        while rest != "" {
+            if rows.len() == 5 || tui::width_of(rest.clone()) <= room {
+                rows.push(tui::truncate(rest.clone(),room));
+                if rows.len() == 6 { return rows; }
+                break;
+            }
+            let mut cut = tui::head_fit(rest.clone(),room).len();
+            let b = rest.as_bytes();
+            let mut space = cut;
+            while space > cut / 3 && (b[space] as i64) != 32 { space = space - 1; }
+            if (b[space] as i64) == 32 { cut = space; }
+            rows.push(rest.slice(0,cut).trim());
+            rest = rest.slice(cut,rest.len()).trim();
+        }
+        i = i + 1;
+    }
+    rows
+}
+
 pub fn note_text(text: String, tone: String, width: i64, color: bool) -> String {
     let w = if width < 16 { 16 } else { width };
-    let lines = text.split("\n");
+    let lines = if tone == "error" { error_rows(text,w - 3) } else { text.split("\n") };
     let mut out = String::new();
     let mut idx: usize = 0;
     let mut printed = false;

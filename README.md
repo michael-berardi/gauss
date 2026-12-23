@@ -4,7 +4,7 @@ Gauss is a small coding agent for your terminal. It works with the AI model and 
 
 [Website](https://paretocybernetics.com/projects/gauss/) · [Guide](docs/guide.md) · [Benchmarks](docs/benchmarks.md) · [Releases](https://github.com/michael-berardi/gauss/releases) · [Changelog](CHANGELOG.md)
 
-Most coding agents send long instructions and many tool descriptions with every request, and you pay for them each time. Gauss gives the model a short prompt and one main tool, the shell, and lets it tidy its own history. On 20 small coding tasks with the same model, it cost 61% less than Claude Code, and both solved every task. [See the numbers](#what-it-costs)
+Most coding agents send long instructions and many tool descriptions with every request, and you pay for them each time. Gauss gives the model a short prompt and one main tool, the shell, and lets it tidy its own history. On 20 small coding tasks with the same model, it cost 52% less than Claude Code, and both solved every task. [See the numbers](#what-it-costs)
 
 ## Install
 
@@ -45,15 +45,15 @@ You can also use an API key from Anthropic, OpenAI or Google, your ChatGPT plan,
 
 ## What it costs
 
-We gave three agents the same 20 small coding tasks, three times each, on Claude Sonnet 5.5. All three solved every task.
+We gave three agents the same 20 small coding tasks, three times each, on Claude Sonnet 5.6. All three solved every task.
 
 | | Cost per task | Compared with Claude Code |
 |---|---:|---:|
-| Claude Code 2.1.356 | $0.0241 | |
-| Steak Pi 0.54.5 | $0.0135 | 44% less |
-| Gauss 2.1.26 | $0.0093 | 61% less |
+| Claude Code 2.1.357 | $0.0257 | |
+| Steak Pi 0.54.7 | $0.0148 | 42% less |
+| Gauss 2.1.27 | $0.0124 | 52% less |
 
-Measured on December 22, 2026 with [ParetoBench](https://github.com/michael-berardi/paretobench). Costs are list prices for the tokens used, not a bill. The tasks are short, so this does not tell you how the agents compare on a large project. [All results](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md)
+Measured on December 23, 2026 with [ParetoBench](https://github.com/michael-berardi/paretobench). Costs are list prices for the tokens used, not a bill. The tasks are short, so this does not tell you how the agents compare on a large project. [All results](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md)
 
 ## Before you use it
 

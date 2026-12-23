@@ -315,7 +315,62 @@ fn refusal(tasks: &Json, op: String, id: i64, label: String) -> String {
     format!("todo: there is no task \"{}\"; op list shows the tasks and their ids",if id != 0 { id.to_string() } else { name })
 }
 
+// What a change to the list did. The whole list again after every step costs tokens and says nothing new.
+fn changes(before: &Json, after: &Json) -> Json {
+    let changed = j::arr();
+    let out = j::obj();
+    let mut keys = "task status reason phase".split(" ");
+    let mut done: i64 = 0;
+    let mut i: usize = 0;
+    while i < after.len() {
+        let now = j::item(after,i);
+        let at = resolve_task_idx(before,j::int(&now,"id"),"");
+        let mut same = at >= 0;
+        let mut k: usize = 0;
+        while same && k < keys.len() {
+            let was = j::item(before,at as usize);
+            same = j::text(&was,keys[k].clone()) == j::text(&now,keys[k].clone());
+            k = k + 1;
+        }
+        if !same { changed.push(j::copy(&now)); }
+        let status = norm_status(j::text(&now,"status"));
+        if status == "done" { done = done + 1; }
+        if status == "in_progress" && !out.has("active") {
+            let active = j::obj();
+            active.set("id",j::num(j::int(&now,"id")));
+            j::put(&active,"task",j::text(&now,"task"));
+            out.set("active",active);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < before.len() {
+        let id = j::int(&j::item(before,i),"id");
+        if resolve_task_idx(after,id,"") < 0 {
+            let gone = j::obj();
+            gone.set("id",j::num(id));
+            gone.set("removed",j::flag(true));
+            changed.push(gone);
+        }
+        i = i + 1;
+    }
+    out.set("changed",changed);
+    out.set("open",j::num(open_count(after)));
+    out.set("done",j::num(done));
+    out
+}
+
 fn todo(root: &Json, args: &Json, result: &Json) {
+    // A copy of its own: the steps below change entries in place.
+    let before = j::parse_json(j::dump(&j::field(root,"todos")));
+    let op = todo_step(root,args,result);
+    if !j::truth(result,"is_error") && (op == "add" || op == "append" || is_mut_op(op)) {
+        j::put(result,"content",j::dump(&changes(&before,&j::field(root,"todos"))));
+    }
+}
+
+// Carries the call out and says which operation it was.
+fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
     let mut op = j::text(args,"op");
     if op == "" { op = j::text(args,"action"); }
     if op == "" || op == "init" || op == "replace" {
@@ -334,7 +389,7 @@ fn todo(root: &Json, args: &Json, result: &Json) {
     }
     if (op == "replace" || op == "init") && (args.get("phases").is_array() || args.get("todos").is_array() || args.get("list").is_array()) {
         todo_replace(root,args,op == "init",result);
-        return;
+        return op;
     }
     // A list for any other op is a batch, whatever it is called.
     let mut other = "todos list tasks".split(" ");
@@ -354,7 +409,7 @@ fn todo(root: &Json, args: &Json, result: &Json) {
         if items.len() == 0 {
             j::put(result,"content","todo: items array must be non-empty");
             result.set("is_error",j::flag(true));
-            return;
+            return op;
         }
         let mut bi: usize = 0;
         let mut why = String::new();
@@ -383,11 +438,11 @@ fn todo(root: &Json, args: &Json, result: &Json) {
         if why == "" {
             j::put(result,"content",j::dump(&cur));
             root.set("todos",cur);
-            return;
+            return op;
         }
         j::put(result,"content",format!("{}. Nothing changed.",why));
         result.set("is_error",j::flag(true));
-        return;
+        return op;
     }
 
     let mut label = j::text(args,"task");
@@ -401,9 +456,10 @@ fn todo(root: &Json, args: &Json, result: &Json) {
         j::put(result,"content",j::dump(&next));
         root.set("todos",next);
     } else {
-        j::put(result,"content",refusal(&cur,op,id,label));
+        j::put(result,"content",refusal(&cur,op.clone(),id,label));
         result.set("is_error",j::flag(true));
     }
+    op
 }
 fn command(args: &Json) -> String {
     let mut cmd = j::text(args,"command");

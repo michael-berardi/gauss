@@ -678,11 +678,15 @@ os.execv(sys.argv[2], sys.argv[2:])"""
 
     def test_a_list_for_any_todo_op_is_a_batch(self) -> None:
         self.client('''
-def todo(**args): return tool("todo", args, ident=len(got) + 1)[0]["result"]["content"][0]["text"]
-got = []
+def todo(**args):
+    calls.append(args)
+    return tool("todo", args, ident=len(calls))[0]["result"]["content"][0]["text"]
+got, calls = [], []
 for args in ({"op": "init", "items": ["one", "two", "three", "four"]}, {"action": "update", "todos": [{"task": "one", "status": "done"}, {"task": "two", "status": "blocked"}]},
              {"op": "done", "items": ["3"]}, {"op": "update", "list": [{"id": 4, "task": "four renamed", "status": "done"}]}, {"op": "clear", "todos": []},
-             {"op": "init", "tasks": ["five", "six"]}, {"op": "list", "items": []}, {"op": "clear", "items": []}): got.append(todo(**args))
+             {"op": "init", "tasks": ["five", "six"]}, {"op": "list", "items": []}, {"op": "clear", "items": []}):
+    todo(**args)
+    got.append(todo(op="list"))  # a change answers with what changed
 OUT.write_text(json.dumps(got)); text("ok")
 ''')
         self.go_on("--session-id", "s1")
