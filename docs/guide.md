@@ -88,7 +88,7 @@ A helper that edits should get its own `ownedPaths`. Gauss refuses a run whose p
 
 ## To-do list and finish guard
 
-The model keeps its plan with `todo`. A turn that would end while items are open gets another step, as long as the turn limit (`--max-turns`) allows. Hosts of the Node.js package can tune this: `GaussAgent` takes `finishGuard` and, for a host's own task list, `getTodos`.
+The model keeps its plan with `todo`. A turn that would end while items are open gets another step, as long as the turn limit (`--max-turns`) allows; after three such steps in which the list did not change, the turn ends. Hosts of the Node.js package can tune this: `GaussAgent` takes `finishGuard` and, for a host's own task list, `getTodos`.
 
 ## Blocked models
 

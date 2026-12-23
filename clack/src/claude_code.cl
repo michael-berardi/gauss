@@ -279,6 +279,7 @@ fn launch(cfg: &Json, dir: String, stderr_path: String, input_path: String, mcp_
     argv.push("--no-session-persistence");
     if j::text(cfg,"model") != "" { argv.push("--model"); argv.push(j::text(cfg,"model")); }
     if j::text(cfg,"effort") != "" { argv.push("--effort"); argv.push(j::text(cfg,"effort")); }
+    if j::truth(cfg,"turns-given") { argv.push("--max-turns"); argv.push(format!("{}",core::turns(j::int(cfg,"max-turns")))); }
     if mcp_path != "" {
         argv.push("--mcp-config");
         argv.push(mcp_path);
@@ -631,6 +632,8 @@ fn run_totals(state: &Json, event: &Json) {
     let mut i: usize = 0;
     while i < from.len() { sum = sum + j::int(&u,from[i].clone()); i = i + 1; }
     if sum <= 0 { return; }
+    let hour = j::int(&j::field(&u,"cache_creation"),"ephemeral_1h_input_tokens");
+    if hour > 0 { state.set("cacheWrite1h",j::num(j::int(state,"cacheWrite1h") + hour)); }
     let before = j::field(state,"before");
     i = 0;
     while i < from.len() {
@@ -709,7 +712,9 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                     } else if kind == "result" {
                         run_totals(state,&event);
                         let text = j::text(&event,"result").trim();
-                        if j::truth(&event,"is_error") || j::text(&event,"subtype").starts_with("error") || j::text(&event,"terminal_reason") == "api_error" {
+                        // The limit the user gave is an end like any other: what was said so far is the answer.
+                        if j::text(&event,"subtype") == "error_max_turns" { state.set("turn_limit",j::flag(true)); }
+                        else if j::truth(&event,"is_error") || j::text(&event,"subtype").starts_with("error") || j::text(&event,"terminal_reason") == "api_error" {
                             state.set("failed",j::flag(true));
                             if text != "" { j::put(state,"error_msg",text.clone()); }
                         }
@@ -754,7 +759,7 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
     let lingers = j::truth(state,"lingers");
     let timeout = lingers || j::truth(state,"credits") || j::truth(state,"silent") || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive();
     let code = usap::finish_pipe(cfg,h,timeout);
-    if code != 0 && !lingers { state.set("failed",j::flag(true)); }
+    if code != 0 && !lingers && !j::truth(state,"turn_limit") { state.set("failed",j::flag(true)); }
     if j::truth(state,"silent") && j::text(state,"error_msg") == "" { j::put(state,"error_msg","claude printed nothing for 15 minutes and was stopped"); }
     let text = agent::run_answer(cfg,root,state);
     settle_messages(cfg,state);
@@ -818,8 +823,11 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
     let bridge_called = agy::bridge_end(&bridge,root,cfg);
     tui_chrome::clear_active_tools(cfg);
     mcp_called = bridge_called || j::truth(&state,"mcp_called");
-    if text == "" && pending.len() == 0 && !mcp_called { state.set("failed",j::flag(true)); }
-    if !mcp_called && pending.len() > 0 {
+    let limited = j::truth(&state,"turn_limit");
+    agent::tally(cfg,j::field(&state,"usage_ids").len() as i64,if mcp_called || limited { pending.len() as i64 } else { 0 });
+    if limited { cfg.set("turns_used",j::flag(true)); }
+    if text == "" && pending.len() == 0 && !mcp_called && !limited { state.set("failed",j::flag(true)); }
+    if !mcp_called && !limited && pending.len() > 0 {
         // Gauss runs these calls itself, so this is one ordinary model step and everything said belongs to it.
         text = j::text(&state,"said");
         j::put(cfg,"unshown",j::text(&state,"fresh"));

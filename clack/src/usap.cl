@@ -584,7 +584,7 @@ pub fn parent_alive() -> bool {
 
 pub fn format_empty_exit_error(stop_reason: String, turns: i64) -> String {
     if stop_reason == "max_turns" {
-        return format!("worker reached max-turns ({} turns) without a final text answer; retry with higher maxTurns or narrower scope", turns);
+        return format!("worker reached max-turns ({} turns) without a final answer; retry with higher maxTurns or narrower scope", turns);
     }
     if stop_reason != "" {
         return format!("worker exited 0 with empty text (stopReason={}, turns={})", stop_reason, turns);
@@ -622,8 +622,8 @@ fn run_worker(job: &Json) {
     argv.push(j::text(job,"bin"));
     argv.push("--json");
     argv.push("--no-persist");
-    argv.push("--max-turns");
-    argv.push(format!("{}",j::int(job,"turns")));
+    // Claude Code has no limit of its own, so a worker there gets one only when somebody asked for it.
+    if j::truth(job,"turns-given") { argv.push("--max-turns"); argv.push(format!("{}",j::int(job,"turns"))); }
     let fields = "provider model effort cwd base-url config-dir prompt".split(" ");
     let mut i: usize = 0;
     while i < fields.len() {
@@ -647,7 +647,9 @@ fn run_worker(job: &Json) {
                 if line.starts_with("GAUSS_EXIT:") {
                     finish_pipe(job,h,false);
                     let ok_out = if json_output != "" { json_output.clone() } else { raw_output.clone() };
-                    if line == "GAUSS_EXIT:0" && ok_out != "" { update_worker(job,"completed",ok_out); }
+                    if line == "GAUSS_EXIT:0" && stop_reason == "max_turns" && json_output != "" {
+                        update_worker(job,"failed",format!("{}. The last it said: {}",format_empty_exit_error(stop_reason, json_turns),json_output));
+                    } else if line == "GAUSS_EXIT:0" && ok_out != "" { update_worker(job,"completed",ok_out); }
                     else if line == "GAUSS_EXIT:0" {
                         update_worker(job,"failed",format_empty_exit_error(stop_reason, json_turns));
                     } else {
@@ -666,6 +668,8 @@ fn run_worker(job: &Json) {
                             if response.has("text") { json_output = j::text(&response,"text"); }
                             if response.has("stopReason") { stop_reason = j::text(&response,"stopReason"); }
                             if response.has("turns") { json_turns = j::int(&response,"turns"); }
+                            // One turn on a Claude login is many requests, and the limit counts those.
+                            if j::int(&response,"requests") > json_turns { json_turns = j::int(&response,"requests"); }
                             let err_field = j::text(&response,"error");
                             if err_field != "" { raw_output = append_raw_line(raw_output, err_field); }
                         } else {
@@ -927,6 +931,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         j::put(&job,"effort",inherit(&task,cfg,"effort"));
         j::put(&job,"cwd",cwd);
         let mut turns = j::int(&task,"maxTurns");
+        job.set("turns-given",j::flag(turns >= 1 || j::truth(cfg,"turns-given")));
         if turns < 1 { turns = j::int(cfg,"max-turns"); }
         job.set("turns",j::num(core::turns(turns)));
         let paths = j::field(&task,"ownedPaths");

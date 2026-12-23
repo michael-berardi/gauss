@@ -1159,7 +1159,7 @@ fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Js
         scan_transcript(state);
         push_live_usage(cfg,root,state,base_ui);
     } else if tag == "agent_thought_chunk" { tui_chrome::set_phase(cfg,"thinking"); }
-    else if tag == "tool_call" { take_warning(state); agent::step_begins(cfg,root,state,call_name(update)); tui_chrome::set_phase(cfg,"running"); }
+    else if tag == "tool_call" { agent::tally(cfg,0,1); take_warning(state); agent::step_begins(cfg,root,state,call_name(update)); tui_chrome::set_phase(cfg,"running"); }
 }
 
 // How long agy may stay silent with no tool running. The variable is for tests.

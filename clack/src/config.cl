@@ -149,7 +149,7 @@ pub fn apply_file_defaults(cfg: &Json) {
     let mo = j::int(&f, "maxOutputTokens");
     if mo > 0 && j::int(cfg, "max-output") <= 0 { cfg.set("max-output", j::num(mo)); }
     let mt = j::int(&f, "maxTurns");
-    if mt > 0 { cfg.set("max-turns", j::num(mt)); }
+    if mt > 0 { cfg.set("max-turns", j::num(mt)); cfg.set("turns-given", j::flag(true)); }
 }
 
 pub fn providers() -> String { String::from("anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy") }

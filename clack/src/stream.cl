@@ -637,6 +637,7 @@ fn add_usage(total: &Json, state: &Json) {
     accumulate(total,state,"output");
     accumulate(total,state,"cacheRead");
     accumulate(total,state,"cacheWrite");
+    if j::int(state,"cacheWrite1h") > 0 { accumulate(total,state,"cacheWrite1h"); }
     let usd = j::decimal(total,"costUsd") + j::decimal(state,"costUsd");
     if usd > 0.0 { total.set("costUsd",std::Json::float(usd)); }
     meter(total,state,"contextTokens","contextTokens");

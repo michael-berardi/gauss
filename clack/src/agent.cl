@@ -10,6 +10,12 @@ fn guard(open: i64, left: i64) -> bool {
     false
 }
 
+// What a run did: requests to the model, where the provider tells, and the tool calls it made.
+pub fn tally(cfg: &Json, requests: i64, calls: i64) {
+    cfg.set("requests",j::num(j::int(cfg,"requests") + requests));
+    cfg.set("tool_calls",j::num(j::int(cfg,"tool_calls") + calls));
+}
+
 fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
     if j::truth(cfg,"json") {
         let info = j::obj();
@@ -18,6 +24,8 @@ fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
         j::put(&info,"session",j::text(cfg,"session"));
         info.set("usage",j::copy(usage));
         info.set("turns",j::num(turn));
+        if j::int(cfg,"requests") > 0 { info.set("requests",j::num(j::int(cfg,"requests"))); }
+        info.set("toolCalls",j::num(j::int(cfg,"tool_calls")));
         if j::truth(cfg,"rpc") { cfg.set("answer",info); }
         else { println!("{}",j::dump(&info)); }
     }
@@ -465,6 +473,9 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     cfg.set("delivered",j::arr());
     cfg.set("moves",j::num(0));
     cfg.set("auth_retried",j::flag(false));
+    cfg.set("requests",j::num(0));
+    cfg.set("tool_calls",j::num(0));
+    cfg.remove("turns_used");
     let user_blocks = images::user_content_blocks(prompt.clone());
     msgs.push(j::message("user",user_blocks));
     ui_transcript::emit_user(cfg,prompt);
@@ -476,6 +487,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     // What a reply said before the output limit cut it off, and how often it went on since.
     let mut earlier = String::new();
     let mut pieces: i64 = 0;
+    let mut latest = String::new();
+    // Reminders of open tasks since the list last changed: a model that leaves it as it is will not finish it at the fourth one.
+    let mut pushes: i64 = 0;
+    let mut reminded = String::new();
+    let own_loop = j::text(cfg,"provider") != "claude-code" && j::text(cfg,"provider") != "agy";
     while turn < max {
         if !usap::parent_alive() {
             finalize_turn(cfg,root,path,msgs,"aborted","");
@@ -514,6 +530,12 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             continue;
         }
         cfg.remove("go_on");
+        if own_loop { tally(cfg,1,0); }
+        if blocks.len() == 0 && j::truth(cfg,"turns_used") {
+            keep_partial(cfg,&fitted,j::text(cfg,"partial"),"stopped at the turn limit",16000);
+            msgs = fitted;
+            break;
+        }
         if blocks.len() == 0 {
             let err = j::text(cfg,"last_error");
             let cancelled = tui_chrome::steer_cancelled(cfg);
@@ -532,6 +554,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             n = n + 1;
         }
         let text = j::plain(&blocks);
+        if text.trim() != "" { latest = text.clone(); }
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
             keep_partial(cfg,&fitted,text.clone(),"stopped",16000);
@@ -545,7 +568,12 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         root.set("usage",j::copy(&usage));
         let limit = j::truth(cfg,"at_limit");
         cfg.remove("at_limit");
+        if j::truth(cfg,"turns_used") {
+            msgs = fitted;
+            break;
+        }
         if calls.len() > 0 {
+            tally(cfg,0,calls.len() as i64);
             earlier = "";
             pieces = 0;
             if !usap::parent_alive() {
@@ -585,8 +613,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             earlier = "";
             pieces = 0;
             let tasks = j::field(root,"todos");
-            if guard(tools::open_count(&tasks),max - turn) {
-                let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",j::dump(&tasks));
+            let listed = j::dump(&tasks);
+            if listed != reminded { reminded = listed.clone(); pushes = 0; }
+            if pushes < 3 && guard(tools::open_count(&tasks),max - turn) {
+                pushes = pushes + 1;
+                let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",listed);
                 fitted.push(j::message("user",j::single(j::block(reminder))));
             } else {
                 ui_transcript::emit_end(cfg,"stop","");
@@ -601,7 +632,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     cfg.set("turn_limit",j::flag(true));
     ui_transcript::emit_end(cfg,"error","Turn limit reached.");
     finalize_turn(cfg,root,path,msgs,"max_turns","");
-    answer(cfg,"",&usage,turn,"max_turns");
+    answer(cfg,latest,&usage,turn,"max_turns");
     if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,"Turn limit reached.","warning"); }
     else if !j::truth(cfg,"json") { std::io::eprintln("gauss: turn limit reached"); }
 }

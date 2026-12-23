@@ -2,6 +2,19 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.31] - 2026-12-23
+
+### Fixed
+- **`--max-turns` holds on a Claude login (`clack/src/claude_code.cl`)**: it was never passed on, so a run there had no limit. It is passed on when you, a config file or a worker's `maxTurns` names one; without one there is still none.
+- **A run that reaches its limit keeps what it said (`clack/src/agent.cl`)**: `--json` gave an empty text with `max_turns`. It now holds the last words of the model. A worker that reached its limit is reported as failed, with those words.
+- **Reminders of open tasks end (`clack/src/agent.cl`)**: a model that left its list as it was got the same reminder until the turn limit, each time as a full request. After three without a change of the list, the turn ends.
+
+### Added
+- **`--json` tells what a run did**: `requests` (model requests, where the provider tells), `toolCalls`, and `cacheWrite1h` in `usage`, the part of the cache writes with the one-hour lifetime, which costs more. A run on a Claude login used to look like one turn.
+
+### Changed
+- **The default turn limit is 400 instead of 48 (`clack/src/main.cl`)**: long work on an API key stopped halfway.
+
 ## [2.1.30] - 2026-12-23
 
 ### Fixed

@@ -59,7 +59,7 @@ fn usage() {
     println!("  --session <path>            Transcript JSON file (default: a new session)");
     println!("  --no-persist, --no-session  In-memory only; no saved outputs");
     println!("  -C, --cwd <dir>             Working directory for commands");
-    println!("  --max-turns <n>             1–1000 (default 48)");
+    println!("  --max-turns <n>             1–1000 (default 400; on claude-code only when given)");
     println!("  --max-parallel <n>          Concurrent Bash commands (default 4, cap 32)");
     println!("  --max-workers <n>           Concurrent subagents (default 8, cap 32)");
     println!("  --context-window <n>        Override context window size in tokens");
@@ -77,7 +77,7 @@ fn usage() {
 }
 
 fn defaults() -> Json {
-    let cfg = j::parse_json("{\"max-turns\":48,\"max-parallel\":4,\"max-workers\":8}");
+    let cfg = j::parse_json("{\"max-turns\":400,\"max-parallel\":4,\"max-workers\":8}");
     j::put(&cfg, "cwd", std::env::current_dir());
     j::put(&cfg, "session", "");
     j::put(&cfg, "provider", j::env("GAUSS_PROVIDER"));
@@ -131,6 +131,7 @@ fn option(cfg: &Json, flag: String, value: String) {
         let integer = value.parse_i64();
         if integer.is_err() { agent::fail(format!("{} requires an integer", flag)); }
         cfg.set(flag.slice(2, flag.len()), j::num(integer.unwrap()));
+        if flag == "--max-turns" { cfg.set("turns-given",j::flag(true)); }
     } else if flag == "--tool-gate" {
         // Workers and nested runs read the variable, so none of them starts without the gate.
         if !value.starts_with("/") || !std::fs::is_file(value.clone()) { agent::fail("--tool-gate requires the absolute path of a program"); }
