@@ -60,11 +60,9 @@ You can also use an API key from Anthropic, OpenAI or Google, your ChatGPT plan,
 
 We gave three agents the same 20 small coding tasks, three times each, on Claude Sonnet 5.6. All three solved every task.
 
-| | Cost per task | Compared with Claude Code |
-|---|---:|---:|
-| Claude Code 2.1.357 | $0.0257 | |
-| Steak Pi 0.54.7 | $0.0148 | 42% less |
-| Gauss 2.1.27 | $0.0124 | 52% less |
+- **Gauss 2.1.27** cost $0.0124 per task, 52% less than Claude Code.
+- **Steak Pi 0.54.7** cost $0.0148, 42% less.
+- **Claude Code 2.1.357** cost $0.0257.
 
 Measured on December 23, 2026 with [ParetoBench](https://github.com/michael-berardi/paretobench). Costs are list prices for the tokens used, not a bill. The tasks are short, so this does not tell you how the agents compare on a large project. [All results](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md)
 
