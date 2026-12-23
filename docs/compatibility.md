@@ -48,6 +48,7 @@ Supported Claude Code flags include `-p/--print`, `--model`, `--effort`, `--outp
 - Spawns `agy acp --agent gauss-bridge --process-per-session --disable-telemetry`, negotiates ACP v1 with empty `clientCapabilities` (zero native fs/terminal exposure), sets `model` and `effort` via `session/set_config_option`, and intercepts every `tools/call` so Gauss executes `bash` directly through its own executor, output budgeter, and meter.
 - Auto-denies any `session/request_permission` prompt that does not target Gauss's own `gauss-tools` MCP server.
 - Clamps single-call `bash` execution below the HTTP MCP client deadline (default `170s`, override via `GAUSS_AGY_TOOL_TIMEOUT_S` or `maxToolTimeoutS`) with detached-job guidance (`nohup ... > LOG 2>&1 &`), and automatically closes and reopens the ACP session and MCP bridge in the same turn if an MCP transport failure still occurs.
+- When Google's service breaks off, the native binary starts `agy` again and resumes the same conversation: after 300 seconds without a sign of life, or when `agy` reports a passing error in place of an answer. After three tries without any new work, or 20 in one turn, the turn ends with the reason. A used-up quota or a missing sign-in ends it at once.
 
 ### Headless fallback
 

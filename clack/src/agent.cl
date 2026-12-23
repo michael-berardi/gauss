@@ -499,10 +499,13 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         let fitted = j::field(root,"messages");
         keep_delivered(cfg,&fitted);
         if blocks.len() == 0 && j::truth(cfg,"go_on") && !tui_chrome::steer_cancelled(cfg) {
-            // The login of that run is at its limit and the next one takes over. It knows only what is written here.
+            // The login of that run is at its limit and the next one takes over, or agy lost the conversation. The new run knows only
+            // what is written here.
             cfg.remove("go_on");
+            let from = if j::text(cfg,"go_from") != "" { j::text(cfg,"go_from") } else { "another login" };
+            cfg.remove("go_from");
             keep_partial(cfg,&fitted,j::text(cfg,"partial"),"stopped by the provider",48000);
-            let go = j::message("user",j::single(j::block("[same turn, another login] Go on with the work from where that run stopped. Check what its last call left behind and repeat nothing that is done.")));
+            let go = j::message("user",j::single(j::block(format!("[same turn, {}] Go on with the work from where that run stopped. Check what its last call left behind and repeat nothing that is done.",from))));
             go.set("interrupted",j::flag(true));
             fitted.push(go);
             let _ = inject_steering(cfg,&fitted);

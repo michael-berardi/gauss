@@ -562,7 +562,7 @@ pub fn provider_error(cfg: &Json, message: String) -> Json {
 }
 
 // Wait before sending a request again; false when the user or the parent stopped it meanwhile.
-fn pause(cfg: &Json, ms: i64) -> bool {
+pub fn pause(cfg: &Json, ms: i64) -> bool {
     let until = std::time::unix_ms() + ms;
     while std::time::unix_ms() < until {
         tui_chrome::poll_steering(cfg);

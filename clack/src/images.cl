@@ -107,6 +107,25 @@ fn valid_image_file(candidate: String) -> String {
     path
 }
 
+// A path copied from the screen has the line breaks and the indent of the pane in it. A break inside a word joins its halves, one
+// between two words stands for the space; bit n of `spaces` says so for break n.
+fn unwrapped(raw: String, spaces: i64) -> String {
+    let lines = raw.replace("\r","").split("\n");
+    let mut out = lines[0].clone();
+    let mut bit: i64 = 1;
+    let mut i: usize = 1;
+    while i < lines.len() {
+        let line = lines[i].clone();
+        let mut k: usize = 0;
+        while k < line.len() && line.slice(k,k + 1) == " " { k = k + 1; }
+        if (spaces / bit) % 2 == 1 { out.push_str(" "); }
+        if bit <= spaces { bit = bit * 2; }
+        out.push_str(line.slice(k,line.len()));
+        i = i + 1;
+    }
+    out
+}
+
 fn already_added(paths: &Vec<String>, candidate: String) -> bool {
     let mut i: usize = 0;
     while i < paths.len() {
@@ -164,7 +183,12 @@ pub fn extract_image_paths(text: String) -> Vec<String> {
         if raw.starts_with("file://") {
             raw = raw.slice(7, raw.len());
         }
-        let verified = valid_image_file(raw);
+        let mut verified = valid_image_file(raw.clone());
+        let mut ways: i64 = if raw.contains("\n") && raw.len() < 4096 { 1 } else { 0 };
+        let mut breaks = if ways > 0 { raw.split("\n").len() - 1 } else { 0 };
+        while breaks > 0 && ways < 64 { ways = ways * 2; breaks = breaks - 1; }
+        let mut way: i64 = 0;
+        while verified == "" && way < ways { verified = valid_image_file(unwrapped(raw.clone(),way)); way = way + 1; }
         if verified != "" && !already_added(&found, verified.clone()) {
             found.push(verified);
         }
@@ -330,4 +354,10 @@ fn drag_drop_extracts_quoted_and_escaped_png() {
     assert!(is_image_ext(f1.clone()));
     assert_eq!(unescape_shell_path("/tmp/my\\ shot\\ 1.png"), "/tmp/my shot 1.png");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_path_copied_from_a_narrow_pane_is_whole_again() {
+    assert_eq!(unwrapped("/tmp/dro\n   ps/Shot at 3.19.\n   59\u{202f}PM.png",0), "/tmp/drops/Shot at 3.19.59\u{202f}PM.png");
+    assert_eq!(unwrapped("/tmp/a\n  b/c\n  d.png",2), "/tmp/ab/c d.png");
 }

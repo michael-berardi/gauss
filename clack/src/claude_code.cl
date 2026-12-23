@@ -231,6 +231,9 @@ fn build_mcp_config(bridge: &Json) -> Json {
     j::put(&entry,"type","http");
     j::put(&entry,"url",j::text(&srv,"url"));
     entry.set("headers",headers_obj);
+    // Claude Code gives up on a call that shows no result for five minutes, whatever Gauss allows. Gauss ends its commands itself,
+    // and a call that waits for workers may take hours.
+    entry.set("timeout",j::num(86400000));
     let servers = j::obj();
     servers.set("gauss-tools",entry);
     let root_cfg = j::obj();

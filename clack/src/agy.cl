@@ -1068,12 +1068,78 @@ fn call_name(call: &Json) -> String {
     if bridge_call(call) { "todo" } else { "" }
 }
 
+// agy reports a failure of its service as words of the model: one piece of its own, "\n⚠ <what failed>\n", and then a normal end.
+fn sounds_failed(chunk: String) -> bool { chunk.starts_with("\n⚠") && chunk.ends_with("\n") }
+
+// More came after the warning, so the run went on and the warning is only a part of what was said.
+fn take_warning(state: &Json) {
+    let held = j::text(state,"warning");
+    if held == "" { return; }
+    j::put(state,"warning","");
+    j::put(state,"text",format!("{}{}",j::text(state,"text"),held));
+    j::put(state,"answer",format!("{}{}",j::text(state,"answer"),held));
+}
+
+// The failure that ended a prompt in place of an answer, or "". `said` is all the prompt brought, `used` the tokens it took.
+fn service_failure(state: &Json, said: String, used: i64) -> String {
+    let held = j::text(state,"warning");
+    if held != "" { j::put(state,"warning",""); return bare_warning(held); }
+    if used > 0 || !said.trim().starts_with("⚠") { return ""; }
+    let text = j::text(state,"text");
+    j::put(state,"text",text.slice(0,text.len() - said.len()));
+    state.set("words",j::num(j::int(state,"words_before")));
+    j::put(state,"answer","");
+    bare_warning(said)
+}
+
+// Why a run of agy ended, when its last words or its error reply name a cause, and whether that passes by itself.
+fn note_cause(state: &Json) {
+    let held = j::text(state,"warning");
+    if held != "" {
+        j::put(state,"warning","");
+        if j::text(state,"error_msg") == "" { j::put(state,"error_msg",bare_warning(held)); }
+    }
+    let why = j::text(state,"error_msg");
+    if why != "" && passing(why.clone()) {
+        state.set("broke",j::flag(true));
+        state.set("answered",j::flag(true));
+        state.remove("gone");
+    } else if lasting(why) { state.remove("broke"); }
+}
+
+fn bare_warning(raw: String) -> String { tui_chrome::clean_single(raw.trim().replace("⚠\u{fe0f}","").replace("⚠","")).trim() }
+
+// A failure that passes by itself. A used-up quota or a missing sign-in does not.
+fn passing(why: String) -> bool {
+    if lasting(why.clone()) { return false; }
+    names_one(why,"unavailable|overloaded|failed to construct executor|failed to get|deadline exceeded|timed out|timeout|connection|network|internal error|(code 500)|(code 502)|(code 503)|(code 504)|eof|try again")
+}
+
+fn lasting(why: String) -> bool { names_one(why,"quota|limit|exhausted|upgrade|sign in|log in|logged in|permission|denied") }
+
+fn names_one(why: String, words: String) -> bool {
+    let low = why.to_lower();
+    let list = words.split("|");
+    let mut i: usize = 0;
+    while i < list.len() { if low.contains(list[i].clone()) { return true; } i = i + 1; }
+    false
+}
+
 fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Json) {
     let tag = j::text(update,"sessionUpdate");
     if tag == "agent_message_chunk" {
         let content = j::field(update,"content");
         let chunk = j::text(&content,"text");
-        if chunk != "" {
+        let part = j::text(update,"messageId");
+        // The last paragraph of an answer belongs to the message before it; a failure is a message of its own.
+        let own = part == "" || part != j::text(state,"part");
+        if chunk != "" { j::put(state,"part",part); }
+        if own && sounds_failed(chunk.clone()) {
+            take_warning(state);
+            j::put(state,"warning",chunk);
+        } else if chunk != "" {
+            take_warning(state);
+            state.set("words",j::num(j::int(state,"words") + (chunk.trim().len() as i64)));
             let mut text = j::text(state,"text");
             text.push_str(chunk.clone());
             j::put(state,"text",text);
@@ -1084,12 +1150,16 @@ fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Js
         tui_chrome::set_phase(cfg,"responding");
     } else if tag == "usage_update" {
         let nested = j::field(update,"usage");
+        // Tokens are counted for words of the model, never for a failure: then the warning was a part of the answer.
+        let meta = j::field(update,"_meta");
+        let counted = token_field(&j::field(&j::field(&meta,"antigravity"),"turnUsage"),"outputTokens output_tokens");
+        if counted > j::int(state,"counted") { take_warning(state); state.set("counted",j::num(counted)); }
         acp_usage(state,&nested,false);
         acp_usage(state,update,false);
         scan_transcript(state);
         push_live_usage(cfg,root,state,base_ui);
     } else if tag == "agent_thought_chunk" { tui_chrome::set_phase(cfg,"thinking"); }
-    else if tag == "tool_call" { agent::step_begins(cfg,root,state,call_name(update)); tui_chrome::set_phase(cfg,"running"); }
+    else if tag == "tool_call" { take_warning(state); agent::step_begins(cfg,root,state,call_name(update)); tui_chrome::set_phase(cfg,"running"); }
 }
 
 // How long agy may stay silent with no tool running. The variable is for tests.
@@ -1125,6 +1195,7 @@ fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: 
         }
     }
     j::put(state,"lost",format!("agy sent nothing for {} seconds",limit / 1000000000));
+    state.set("broke",j::flag(true));
     None
 }
 
@@ -1286,14 +1357,22 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
     let meta = j::obj();
     meta.set("antigravity",ag);
     create.set("_meta",meta);
-    let session = acp(cfg,root,bridge,base_ui,h,2,"session/new",create,state);
-    let sid = j::text(&session,"sessionId");
+    // After a break the same conversation is opened again: agy still has every call and every word of it.
+    let known = j::text(state,"resume");
+    if known != "" { j::put(&create,"sessionId",known.clone()); }
+    let session = acp(cfg,root,bridge,base_ui,h,2,if known != "" { "session/resume" } else { "session/new" },create,state);
+    if known != "" && (j::truth(state,"failed") || !session.is_object()) {
+        if !j::truth(state,"broke") { state.set("gone",j::flag(true)); }
+        return false;
+    }
+    let sid = if known != "" { known.clone() } else { j::text(&session,"sessionId") };
     if sid == "" {
         if !j::truth(state,"failed") { j::put(state,"lost","agy opened no session; check its login with: agy models"); }
         return false;
     }
     j::put(state,"transcript",transcript_path(sid.clone()));
-    state.set("cursor",j::obj());
+    if known == "" { state.set("cursor",j::obj()); }
+    j::put(state,"sid",sid.clone());
     let options = j::field(&session,"configOptions");
     let mut i: usize = 0;
     while i < options.len() {
@@ -1312,7 +1391,7 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
         }
         i = i + 1;
     }
-    let mut blocks = format_prompt_blocks(msgs);
+    let mut blocks = if known != "" { j::single(j::block(GO_ON)) } else { format_prompt_blocks(msgs) };
     let mut round: i64 = 0;
     while true {
         let prompt = j::obj();
@@ -1320,6 +1399,9 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
         prompt.set("prompt",blocks);
         j::put(state,"refused","");
         let before = j::text(state,"text").len();
+        state.set("asked",j::flag(true));
+        state.set("words_before",j::num(j::int(state,"words")));
+        state.set("counted",j::num(0));
         let response = acp(cfg,root,bridge,base_ui,h,if round == 0 { 3 } else { 1000 + round },"session/prompt",prompt,state);
         let _ = drain_bridge(cfg,root,bridge);
         final_usage(state,&response);
@@ -1330,6 +1412,13 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
             j::put(state,"answer",j::text(&response,"text"));
         }
         if j::truth(state,"failed") { return false; }
+        let whole = j::text(state,"text");
+        let spent = j::field(&response,"usage");
+        let failure = service_failure(state,whole.slice(before as i64,whole.len() as i64),token_field(&spent,"outputTokens output_tokens"));
+        if failure != "" {
+            j::put(state,"error_msg",failure);
+            return false;
+        }
         // Only words of this round count: what an earlier one said on the way is not an answer.
         let refused = j::text(state,"refused");
         let all = j::text(state,"text");
@@ -1347,6 +1436,46 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
         blocks = j::single(j::block(if refused != "" { format!("The call to {} was refused: it is not available here. Use only the gauss-tools tools ({}); bash reads, searches and edits files. Go on with the task.",refused,TOOL_NAMES) } else { "You ended the turn without an answer. Finish the task and give the answer." }));
     }
     false
+}
+
+const GO_ON: String = "The connection to the model broke off there. Go on with the task from where it stopped. Check what your last call left behind and repeat nothing that is done.";
+
+// After a break of the service: true when agy is to be started again. What was done stays: the same conversation is resumed when
+// it holds any work, and the bridge with its tools runs on. It is tried three times without a new call or word, and 20 times in all.
+fn try_again(cfg: &Json, root: &Json, bridge: &Json, state: &Json) -> bool {
+    note_cause(state);
+    if !j::truth(state,"broke") || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return false; }
+    let _ = drain_bridge(cfg,root,bridge);
+    let done = j::field(cfg,"work").len() as i64 + j::int(cfg,"work_dropped") + j::int(state,"words");
+    if done > j::int(state,"done_before") { state.set("breaks",j::num(0)); }
+    state.set("done_before",j::num(done));
+    let breaks = j::int(state,"breaks") + 1;
+    let total = j::int(state,"all_breaks") + 1;
+    if breaks > 3 || total > 20 { return false; }
+    state.set("breaks",j::num(breaks));
+    state.set("all_breaks",j::num(total));
+    let mut why = j::text(state,"error_msg");
+    if why == "" { why = j::text(state,"lost"); }
+    let failed_at_once = j::truth(state,"answered");
+    // A prompt that agy refused before the model saw it is asked again; one that went out is in the conversation.
+    let before = j::text(state,"resume");
+    let resume = if before != "" { before } else if j::truth(state,"asked") && (done > 0 || j::int(bridge,"running") > 0 || !failed_at_once) { j::text(state,"sid") } else { "" };
+    let note = format!("Trying Antigravity again ({} of 3). {}",breaks,why);
+    if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,note,"warning"); }
+    else if !j::truth(cfg,"json") { std::io::eprintln(format!("gauss: {}",note)); }
+    // Words without a call after them were cut off, so they are progress and no part of the answer.
+    agent::step_begins(cfg,root,state,"");
+    next_round(state);
+    let mut gone = "failed broke answered asked lost error_msg refused part".split(" ");
+    let mut i: usize = 0;
+    while i < gone.len() { state.remove(gone[i].clone()); i = i + 1; }
+    j::put(state,"resume",resume);
+    if j::text(state,"text") != "" { j::put(state,"text",format!("{}\n\n",j::text(state,"text"))); }
+    // A silent service has been waited for; one that answers with an error needs a moment.
+    if !failed_at_once { return true; }
+    let set = j::env("GAUSS_AGY_RETRY_MS").parse_i64().unwrap_or(-1);
+    let wait: i64 = if set >= 0 { set } else if breaks == 1 { 5000 } else if breaks == 2 { 15000 } else { 45000 };
+    stream::pause(cfg,wait)
 }
 
 pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
@@ -1371,17 +1500,21 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     args.push("--disable-telemetry");
     args.push("--add-dir");
     args.push(j::text(cfg,"cwd"));
-    let h = usap::spawn_pipe(cfg,"/bin/sh",args,dir.clone());
-    if h < 1 { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"could not launch agy acp"); }
     let base_ui = j::copy(&j::field(cfg,"ui"));
     let cancel_file = std::path::join(dir.clone(),"bridge.cancel");
     let bridge = bridge_start(cfg,root,cancel_file);
-    if !bridge.has("server") { std::process::pipe_close_stdin(h); usap::finish_pipe(cfg,h,true); std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"agy: cannot start loopback MCP listener"); }
+    if !bridge.has("server") { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"agy: cannot start loopback MCP listener"); }
     let state = j::parse_json("{\"order\":[]}");
     state.set("list_open",j::num(tools::open_count(&j::field(root,"todos"))));
-    let ok = acp_session(h,cfg,root,msgs,&bridge,&state,&base_ui);
-    std::process::pipe_close_stdin(h);
-    usap::finish_pipe(cfg,h,true);
+    let mut ok = false;
+    while true {
+        let h = usap::spawn_pipe(cfg,"/bin/sh",args.clone(),dir.clone());
+        if h < 1 { j::put(&state,"lost","could not launch agy acp"); break; }
+        ok = acp_session(h,cfg,root,msgs,&bridge,&state,&base_ui);
+        std::process::pipe_close_stdin(h);
+        usap::finish_pipe(cfg,h,true);
+        if ok || !try_again(cfg,root,&bridge,&state) { break; }
+    }
     let _ = bridge_end(&bridge,root,cfg);
     read_lists(&bridge,&state,true);
     if !ok { scan_transcript(&state); }
@@ -1401,6 +1534,13 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
         stream::account(cfg,&build_live_step(&state),total);
         // Nobody is left to read an error of a turn that was stopped, or whose parent is gone.
         if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
+        // agy no longer has the conversation: a new one goes on with what Gauss wrote down of the work.
+        if j::truth(&state,"gone") && j::int(cfg,"moves") < 3 {
+            cfg.set("moves",j::num(j::int(cfg,"moves") + 1));
+            j::put(cfg,"go_from","a new conversation");
+            cfg.set("go_on",j::flag(true));
+            return j::arr();
+        }
         return stream::provider_error(cfg,format!("agy ACP failed: {}",if detail != "" { detail } else { "agy stopped and gave no reason" }));
     }
     // Restore base_ui right before stream::finish so final authoritative totals are added exactly once.
@@ -1428,4 +1568,15 @@ fn declared_only() {
     assert!(unknown_tool("read_file").contains("no tool named read_file. The gauss-tools tools are: bash, todo"));
     let other_loader = j::parse_json("{\"name\":\"call_mcp_tool\",\"rawInput\":{\"ServerName\":\"other\",\"ToolName\":\"load_tools\"}}");
     assert!(!bridge_call(&other_loader));
+}
+
+#[test]
+fn a_failure_of_the_service_is_known() {
+    assert!(sounds_failed("\n⚠ UNAVAILABLE (code 503): down\n"));
+    assert!(!sounds_failed("⚠ Mind the gap."));
+    assert!(passing("UNAVAILABLE (code 503): The service is currently unavailable."));
+    assert!(passing(bare_warning("\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n")));
+    assert!(passing("failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"));
+    assert!(!passing("Individual quota reached. Resets in 3h7m54s."));
+    assert!(!passing("INVALID_ARGUMENT (code 400): no such field"));
 }

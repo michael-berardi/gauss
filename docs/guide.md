@@ -82,7 +82,7 @@ Gauss does not load a project's `AGENTS.md` or `CLAUDE.md` itself. With `claude-
 
 ## Helpers
 
-The model can start helpers with `usap_subagents`, up to 32 in one call, and watch them with `usap_hub`. Up to 8 work at once (`--max-workers`); the rest wait their turn.
+The model can start helpers with `usap_subagents`, up to 32 in one call, and watch them with `usap_hub`. Up to 8 work at once (`--max-workers`); the rest wait their turn. A worker ends when its work or its turns end, and at the latest after six hours (`GAUSS_WORKER_LIMIT_MS`).
 
 A helper that edits should get its own `ownedPaths`. Gauss refuses a run whose paths overlap those of a run in progress and tells each helper to stay inside its own. That is guidance to the helper, not a sandbox. `dependsOn` puts helpers in order. `background: true` returns a run id at once, and `usap_hub({action: "wait", runId, timeout_s: 60})` waits without ending the run.
 

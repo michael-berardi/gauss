@@ -599,6 +599,16 @@ fn append_raw_line(acc: String, line: String) -> String {
     store::preview(format!("{}\n{}", acc, line), 4096)
 }
 
+// A worker is bounded by its turns. This limit is only for one that hangs, so it is far above any real piece of work.
+fn worker_limit_ms() -> i64 {
+    let set = j::env("GAUSS_WORKER_LIMIT_MS").parse_i64().unwrap_or(0);
+    if set > 0 { set } else { 21600000 }
+}
+
+fn span(ms: i64) -> String {
+    if ms >= 7200000 { format!("{} hours",ms / 3600000) } else if ms >= 120000 { format!("{} minutes",ms / 60000) } else { format!("{} seconds",ms / 1000) }
+}
+
 fn run_worker(job: &Json) {
     if !active(job) { return; }
     update_worker(job,"running","");
@@ -630,7 +640,8 @@ fn run_worker(job: &Json) {
     let mut json_turns: i64 = 0;
     let mut raw_output = String::new();
     let start = std::time::unix_ms();
-    while active(job) && std::time::unix_ms() - start < 3600000 {
+    let limit = worker_limit_ms();
+    while active(job) && std::time::unix_ms() - start < limit {
         match std::process::pipe_read_line(h,100) {
             Some(line) => {
                 if line.starts_with("GAUSS_EXIT:") {
@@ -668,6 +679,7 @@ fn run_worker(job: &Json) {
             None => { std::time::sleep_ms(10); }
         }
     }
+    let late = std::time::unix_ms() - start >= limit;
     // The worker ends its own CLI and removes its files when it is told to stop. Killing it outright would leave both behind.
     // One that does not listen is killed soon enough that quitting Gauss does not seem to hang.
     let _ = std::fs::write_atomic(halt.clone(),"");
@@ -681,7 +693,7 @@ fn run_worker(job: &Json) {
     }
     finish_pipe(job,h,!ended);
     std::fs::remove_file(halt);
-    update_worker(job,"failed","worker interrupted or timed out");
+    update_worker(job,"failed",if late { format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS); what it changed on disk is still there",span(limit)) } else { String::from("stopped before it finished; what it changed on disk is still there") });
 }
 
 fn worker_loop(channel: i64) -> i64 {
@@ -887,8 +899,8 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         if brief.trim() == "" { error(result,"each worker needs a task"); return; }
         let mut cwd = inherit(&task,cfg,"cwd");
         if !cwd.starts_with("/") { cwd = std::path::join(default_cwd.clone(),cwd); }
-        if !std::fs::is_dir(cwd.clone()) { error(result,"invalid worker cwd"); return; }
         let label = task_label(&task,i);
+        if !std::fs::is_dir(cwd.clone()) { error(result,format!("worker {}: there is no folder {} (its cwd). No worker was started.",label,cwd)); return; }
         let wave = j::item(&waves,i).as_i64();
         let deps_json = j::item(&plan_deps,i);
         let np_json = j::item(&norm_paths,i);

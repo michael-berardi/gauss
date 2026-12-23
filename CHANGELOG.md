@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.30] - 2026-12-23
+
+### Fixed
+- **A break of Google's service no longer costs an Antigravity run its work (`clack/src/agy.cl`)**: when no answer came for five minutes, the turn or worker failed and everything it had done was lost to it. Gauss now starts `agy` again, resumes the same conversation and goes on. In a terminal one line says so. It tries three times without any new work, and 20 times in one turn, before it gives up and names the reason.
+- **An error of Antigravity is no longer taken for an answer (`clack/src/agy.cl`)**: "failed to construct executor" or "Individual quota reached" came back as the finished reply of a worker. An error that passes by itself is tried again; a used-up quota fails at once and says so.
+- **A command or a wait of more than five minutes reaches Claude again (`clack/src/claude_code.cl`)**: Claude Code gave up on it after 300 seconds, so the model read an error while Gauss showed the call as finished. Gauss now tells it to wait for as long as the call takes.
+- **Workers are no longer stopped after 60 minutes (`clack/src/usap.cl`)**: longer work was cut off and reported as "interrupted or timed out". The limit is now six hours and only there for a worker that hangs, `GAUSS_WORKER_LIMIT_MS` changes it, and the report says whether the limit or a stop ended the worker.
+- **The model sees which providers a worker can have (`clack/src/request.cl`)**: it guessed names like `claude`, and the call was refused. A missing worker folder is now named in the error.
+- **A quoted image path copied from a narrow pane still attaches the image (`clack/src/images.cl`)**: the line breaks of the pane were part of the path, so the model never saw the picture.
+
 ## [2.1.29] - 2026-12-23
 
 ### Fixed
