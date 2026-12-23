@@ -152,7 +152,7 @@ cd gauss
 npm test
 ```
 
-The native program needs [Clack](https://github.com/michael-berardi/clack) 0.5.3 or later:
+The native program needs [Clack](https://github.com/michael-berardi/clack) 0.6.2 or later:
 
 ```sh
 clack verify .
