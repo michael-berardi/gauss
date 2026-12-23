@@ -39,6 +39,124 @@ pub fn open_count(tasks: &Json) -> i64 {
     count
 }
 
+// Lower-case words with single spaces around each, so that a phrase is found only as whole words. A number below zero is no number.
+fn plain_words(raw: String) -> String {
+    let low = raw.to_lower();
+    let b = low.as_bytes();
+    let mut out = String::from(" ");
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i] as i64;
+        let digit = c >= 48 && c <= 57;
+        if (c >= 97 && c <= 122) || digit || c == 58 { out.push_str(low.slice(i,i + 1)); }
+        else if c == 45 && out.ends_with(" ") && i + 1 < b.len() && (b[i + 1] as i64) >= 48 && (b[i + 1] as i64) <= 57 { out.push_str("x"); }
+        else if !out.ends_with(" ") { out.push_str(" "); }
+        i = i + 1;
+    }
+    if !out.ends_with(" ") { out.push_str(" "); }
+    out
+}
+
+fn says(words: String, phrases: String) -> bool {
+    let list = phrases.split("|");
+    let mut i: usize = 0;
+    while i < list.len() {
+        if words.contains(format!(" {} ",list[i])) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn whole(s: String) -> i64 {
+    let b = s.as_bytes();
+    if b.len() == 0 || b.len() > 9 { return -1; }
+    let mut i: usize = 0;
+    while i < b.len() {
+        if (b[i] as i64) < 48 || (b[i] as i64) > 57 { return -1; }
+        i = i + 1;
+    }
+    s.parse_i64().unwrap_or(-1)
+}
+
+// A length of time, a clock time, a date or the number of a process: something that shows when the wait ends.
+fn tells_when(words: String) -> bool {
+    let units = "s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|day|days";
+    let w = words.trim().split(" ");
+    let mut i: usize = 0;
+    while i < w.len() {
+        let n = whole(w[i].clone());
+        let next = if i + 1 < w.len() { w[i + 1].clone() } else { String::new() };
+        if n > 0 && next != "" && says(format!(" {} ",next),units) { return true; }
+        if w[i] == "pid" && whole(next.replace(":","")) > 0 { return true; }
+        if n >= 1000 && n <= 9999 && i + 2 < w.len() {
+            let month = whole(next);
+            let day = whole(w[i + 2].clone());
+            if month >= 1 && month <= 12 && day >= 1 && day <= 31 { return true; }
+        }
+        let clock = w[i].split(":");
+        if clock.len() == 2 || clock.len() == 3 {
+            let hour = whole(clock[0].clone());
+            let minute = whole(clock[1].clone());
+            if hour >= 0 && hour <= 23 && clock[1].len() == 2 && minute >= 0 && minute <= 59 { return true; }
+        }
+        // 71h, 30min
+        let mut k: usize = 0;
+        let b = w[i].as_bytes();
+        while k < b.len() && (b[k] as i64) >= 48 && (b[k] as i64) <= 57 { k = k + 1; }
+        if k > 0 && k < b.len() && whole(w[i].slice(0,k)) > 0 && says(format!(" {} ",w[i].slice(k,b.len())),units) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// Can the model do nothing about this but wait? A sign-in, an approval or a payment is for a person; a limit counts only with
+// the time it ends. The Node.js version has the same rule in src/finish-guard.js.
+fn waits_outside(reason: String) -> bool {
+    let w = plain_words(reason);
+    if says(w.clone(),"2fa|two factor|otp|verification code|credential|credentials|password|api key|token expired|missing token|login|log in|sign in|payment|billing|spend|paid route|legal|sign off|signoff|approval card|operator approval|operator confirmation|user approval|user confirmation|confirmation required|confirmation needed|confirmation from|approval required|approval needed|approval from|awaiting approval|awaiting confirmation|consent|physical|hardware") { return true; }
+    let limits = "rate limit|rate limited|rate limiting|cooldown|external wait|external pacing|pacing window|scheduled window|external job|running detached|out of quota|over quota|quota reached|quota exceeded|quota exhausted|quota used up|quota reset|quota resets|quota returns|usage limit".split("|");
+    let mut found = w.contains(" detached ") && says(w.clone(),"running|job|capture|worker");
+    let mut i: usize = 0;
+    while i < limits.len() {
+        let l = limits[i].clone();
+        if says(w.clone(),format!("no {}|not {}|without {}|none {}",l,l,l,l)) { return false; }
+        if w.contains(format!(" {} ",l)) { found = true; }
+        i = i + 1;
+    }
+    if says(w.clone(),"no detached|not detached|without detached|no eta|no pid|no retry|no time|no window|unknown eta|unknown pid|unknown retry|unknown time|eta unknown|eta: unknown|eta is unknown|eta tbd|eta: tbd|eta none|eta: none|eta n a|eta: n a|pid unknown|pid: unknown|pid none|pid: none|retry at unknown|retry at: unknown|retry after unknown|retry after: unknown") { return false; }
+    found && tells_when(w)
+}
+
+/// The tasks a turn may not end with: all open ones but those that wait for something outside.
+pub fn unfinished_count(tasks: &Json) -> i64 {
+    let mut count: i64 = 0;
+    let mut i: usize = 0;
+    while i < tasks.len() {
+        let entry = j::item(tasks,i);
+        if phase(&entry) < 2 && !(norm_status(j::text(&entry,"status")) == "blocked" && waits_outside(j::text(&entry,"reason"))) { count = count + 1; }
+        i = i + 1;
+    }
+    count
+}
+
+#[test]
+fn a_blocked_task_may_wait_only_for_something_outside() {
+    assert!(waits_outside("External: both listening models are out of quota for about 71 h from 2026-12-23."));
+    assert!(waits_outside("rate-limited, retry at 14:00"));
+    assert!(waits_outside("Quota resets in 70h"));
+    assert!(waits_outside("detached build is running, pid 4312"));
+    assert!(waits_outside("needs a 2FA code"));
+    assert!(waits_outside("waiting for operator approval"));
+    assert!(!waits_outside(""));
+    assert!(!waits_outside("circular import in module x"));
+    assert!(!waits_outside("out of quota"));
+    assert!(!waits_outside("not out of quota, 3 hours of work left"));
+    assert!(!waits_outside("rate limited, retry in 0 minutes"));
+    assert!(!waits_outside("rate limited, retry in -5 minutes"));
+    assert!(!waits_outside("cooldown, ETA: unknown, tried 3 hours"));
+    assert!(!waits_outside("tests fail since 14:00 — résumé"));
+}
+
 fn push_todo_item(out: &Json, raw: &Json, phase_title: String, cap: usize) {
     if out.len() >= cap { return; }
     let mut t = j::text(raw,"task");

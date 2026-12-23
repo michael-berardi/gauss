@@ -615,7 +615,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             let tasks = j::field(root,"todos");
             let listed = j::dump(&tasks);
             if listed != reminded { reminded = listed.clone(); pushes = 0; }
-            if pushes < 3 && guard(tools::open_count(&tasks),max - turn) {
+            if pushes < 3 && guard(tools::unfinished_count(&tasks),max - turn) {
                 pushes = pushes + 1;
                 let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",listed);
                 fitted.push(j::message("user",j::single(j::block(reminder))));

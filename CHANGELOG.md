@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.32] - 2026-12-23
+
+### Fixed
+- **A task that waits for something outside no longer draws reminders (`clack/src/tools.cl`)**: the native version reminded the model of every open task, also of one marked blocked because of a missing approval, a sign-in or a limit that ends at a stated time. Each reminder was a full request that could change nothing. Such a task now stays on the list and the turn may end, as in the Node.js version. A task blocked for any other reason, or by a limit without its end, still draws them.
+- **A used-up quota counts as such a limit (`src/finish-guard.js`)**: "out of quota for 71 h" was not recognized by the Node.js version, only "rate limit" and "cooldown" were.
+
 ## [2.1.31] - 2026-12-23
 
 ### Fixed

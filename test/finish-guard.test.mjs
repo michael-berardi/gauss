@@ -131,6 +131,10 @@ test("isExternalBlocker recognizes real external blockers only", () => {
   }
   assert.equal(isExternalBlocker({ blockedReason: "waiting for user approval" }), true);
   assert.equal(isExternalBlocker("stuck on a tricky refactor"), false);
+  assert.equal(isExternalBlocker("External: both listening models are out of quota for about 71 h from 2026-12-23."), true);
+  assert.equal(isExternalBlocker("Quota resets in 70h"), true);
+  assert.equal(isExternalBlocker("out of quota"), false, "a limit counts only with the time it ends");
+  assert.equal(isExternalBlocker("not out of quota, 3 hours of work left"), false);
   assert.equal(isExternalBlocker(""), false);
 });
 

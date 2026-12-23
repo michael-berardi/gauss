@@ -33,8 +33,8 @@ export const FINISH_GUARD_MAX_PUSH_CAP = MAX_PUSH_CAP;
 /** A blocker an agent cannot solve itself: 2FA, an approval, a missing credential, payment, legal sign-off. */
 const EXTERNAL_BLOCKER = /\b(?:2fa|two[- ]factor|otp|verification code|credential|credentials|password|api key|token expired|missing (?:credential|api key|password|token)|log ?in|sign[- ]in|payment|billing|spend|paid route|legal|sign-?off|approval card|operator approval|user (?:confirmation|approval)|confirmation (?:required|needed|from)|approval (?:required|needed|from)|awaiting (?:user |operator )?(?:confirmation|approval)|consent|physical|hardware)\b/i;
 /** Explicit external wait/pacing blocker on a blocked todo: must name both a non-negated external wait/rate-limit/detached job and validated positive time/PID/duration evidence. */
-const EXTERNAL_WAIT_SUBJECT = /\b(?:rate[- ]limit(?:ed|ing)?|cooldown|external wait|external pacing|pacing window|scheduled window|detached\b[^\n]{0,60}\b(?:running|job|capture|worker)|running detached|external job)\b/i;
-const EXTERNAL_WAIT_NEGATED = /\b(?:no|not|without|none)\s+(?:rate[- ]limit(?:ed|ing)?|cooldown|external wait|external pacing|pacing window|scheduled window|detached\b|external job)\b|\b(?:no|unknown|tbd|n\/a|without|none|unspecified)\s+(?:eta|pid|retry|time|window)\b|\b(?:eta|pid|retry[- ]?(?:at|after))\s*(?:[:=]|is)?\s*(?:unknown|tbd|n\/a|none|unspecified)\b/i;
+const EXTERNAL_WAIT_SUBJECT = /\b(?:rate[- ]limit(?:ed|ing)?|(?:out of|over) quota|quota (?:reached|exceeded|exhausted|used up|resets?|returns)|usage limit|cooldown|external wait|external pacing|pacing window|scheduled window|detached\b[^\n]{0,60}\b(?:running|job|capture|worker)|running detached|external job)\b/i;
+const EXTERNAL_WAIT_NEGATED = /\b(?:no|not|without|none)\s+(?:rate[- ]limit(?:ed|ing)?|(?:out of|over) quota|quota (?:reached|exceeded|exhausted|used up|resets?|returns)|usage limit|cooldown|external wait|external pacing|pacing window|scheduled window|detached\b|external job)\b|\b(?:no|unknown|tbd|n\/a|without|none|unspecified)\s+(?:eta|pid|retry|time|window)\b|\b(?:eta|pid|retry[- ]?(?:at|after))\s*(?:[:=]|is)?\s*(?:unknown|tbd|n\/a|none|unspecified)\b/i;
 const WAIT_PID_RE = /\bpid\s*[:#=]?\s*(\d+)\b/gi;
 const WAIT_DURATION_RE = /(?:^|[^\w.-])(-?\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?)\b/gi;
 const WAIT_CLOCK_RE = /\b(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm|utc|gmt|z))?\b/gi;
@@ -417,7 +417,7 @@ export function finishVerdict(opts) {
       lines.push(`- [${item.status}] ${oneLine(item.content)}${why ? ` (blocked: ${oneLine(why)})` : ""}`);
     }
     if (open.length > MAX_LISTED) lines.push(`- ... and ${open.length - MAX_LISTED} more`);
-    lines.push("A 'blocked' item counts as open unless its reason is a real external blocker (2FA, credential, payment/spend approval, legal sign-off, or an explicit external rate-limit/cooldown/detached wait with retry-at, ETA, or PID).");
+    lines.push("A 'blocked' item counts as open unless its reason is a real external blocker (2FA, credential, payment/spend approval, legal sign-off, or an explicit external rate-limit/quota/cooldown/detached wait with retry-at, ETA, or PID).");
     lines.push("Update completed items with todo (op: done|start|block|drop|view).");
   }
   if (phrases.length) {
