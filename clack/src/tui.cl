@@ -619,10 +619,9 @@ pub fn visible_width_ansi(s: String) -> i64 {
     width_of(plain)
 }
 
-/// Cut every row of a styled block to `cols` columns and keep its styling. Row layouts have minimum sizes that a very
-/// narrow pane cannot hold, and one wrapped row leaves copies of the live area behind. Wider panes need no cut.
+/// Cut every row of a styled block to `cols` columns and keep its styling. The live area always goes through this: a row
+/// that wraps takes a line the next redraw does not know of, and every redraw then leaves a copy behind.
 pub fn fit_rows(block: String, cols: i64) -> String {
-    if cols >= 60 { return block; }
     let lines = block.split("\n");
     let mut out = String::new();
     let mut i: usize = 0;
@@ -2175,6 +2174,7 @@ fn widths_and_truncation() {
     assert_eq!(clamp_width(3), 20);
     assert_eq!(fit_rows("\x1b[2mabcdef\x1b[0mgh\r\nab",5), "\x1b[2mabcde\x1b[0m\r\nab");
     assert_eq!(fit_rows("abcdefgh",60), "abcdefgh");
+    assert_eq!(fit_rows(format!("{}\r\nab",repeat("x",90)),80), format!("{}\r\nab",repeat("x",80)));
     assert_eq!(clamp_width(500), 240);
     assert_eq!(clamp_width(120), 120);
     assert_eq!(width_of("abc"), 3);

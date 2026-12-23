@@ -1285,7 +1285,11 @@ pub fn slash_menu_rows(buf: String, current_effort: String, hint: String, width:
 
 // The transcript log contains semantic entries, never physical terminal rows.
 // Resize reflows it at the new width. The header and live UI are not entries.
-fn entry_rows(entry: &Json, cols: i64, color: bool) -> String { tui::fit_rows(entry_layout(entry,cols,color),cols) }
+// Nothing in the log is drawn over, so a long row may wrap there; only very narrow panes, which the layouts do not fit, cut it.
+fn entry_rows(entry: &Json, cols: i64, color: bool) -> String {
+    let rows = entry_layout(entry,cols,color);
+    if cols >= 60 { rows } else { tui::fit_rows(rows,cols) }
+}
 
 fn entry_layout(entry: &Json, cols: i64, color: bool) -> String {
     let kind = j::text(entry,"kind");
@@ -1814,7 +1818,7 @@ fn active_tool_rows(cfg: &Json, cols: i64, height: i64, color: bool) -> Vec<Stri
         let running = j::int(&cnt, "running");
         let head_lbl = if running > 0 { "Working" } else { "Thinking" };
         let sum = burst_summary_parts(&cnt);
-        let hint: String = if mouse_enabled() && w >= 48 { " · click or Ctrl+O to collapse" } else { " · Ctrl+O to collapse" };
+        let hint: String = if mouse_enabled() && w >= 60 { " · click or Ctrl+O to collapse" } else if w >= 50 { " · Ctrl+O to collapse" } else { "" };
         let used = 16 + tui::width_of(hint.clone());
         let room = if w > used + 4 { w - used } else { 4 };
         out.push(format!(
@@ -1884,7 +1888,7 @@ fn active_tool_rows(cfg: &Json, cols: i64, height: i64, color: bool) -> Vec<Stri
                 p_style(dur, "dim", false, color)
             ));
         } else if !j::truth(&item, "ok") {
-            let room = w - 18;
+            let room = w - 23;
             let fit = tui::truncate(lbl, if room > 4 { room } else { 4 });
             out.push(format!(
                 " {} {}{} {} {}",
@@ -3570,4 +3574,44 @@ fn chrome_mouse_click_and_focus_controls() {
     let long_fail = j::parse_json("{\"name\":\"bash\",\"summary\":\"very-long-command-name-with-many-arguments-and-flags-that-would-fill-the-pane\",\"done\":true,\"ok\":false,\"ms\":5,\"err\":\"SyntaxError: bad\"}");
     let narrow_row = burst_fail_tree_row(&long_fail, 50, false);
     assert!(narrow_row.contains("SyntaxError: bad"));
+}
+
+// The cut in `fit_rows` is the safety net; the rows must fit by themselves, or their last words are lost.
+#[test]
+fn chrome_live_steps_fit_every_pane() {
+    let long = "ls -la ~/.cache/a-folder-with-a-very-long-name ~/Library/another-folder-with-a-very-long-name /tmp/and-one-more-of-them ~/and/a/last/one/that/goes/past/any/pane";
+    let fail = format!("{{\"name\":\"bash\",\"summary\":\"{}\",\"done\":true,\"ok\":false,\"ms\":61000,\"err\":\"{}\"}}",long,long);
+    let ok = format!("{{\"name\":\"bash\",\"summary\":\"{}\",\"done\":true,\"ok\":true,\"ms\":61000,\"err\":\"\"}}",long);
+    let live = format!("{{\"name\":\"bash\",\"summary\":\"{}\",\"done\":false,\"started\":1,\"ms\":0,\"err\":\"\"}}",long);
+    let mut sets: Vec<String> = Vec::new();
+    sets.push(format!("[{}]",fail));
+    sets.push(format!("[{}]",ok));
+    sets.push(format!("[{}]",live));
+    sets.push(format!("[{},{},{},{},{}]",fail,ok,fail,live,live));
+    let mut i: usize = 0;
+    while i < sets.len() {
+        let cfg = j::obj();
+        cfg.set("burst_calls",j::parse_json(sets[i].clone()));
+        let mut cols: i64 = 40;
+        while cols <= 140 {
+            let mut open = 0;
+            while open < 2 {
+                cfg.set("live_burst_expanded",j::flag(open == 1));
+                let rows = active_tool_rows(&cfg,cols,40,true);
+                assert!(rows.len() > 0);
+                let mut r: usize = 0;
+                while r < rows.len() {
+                    if tui::visible_width_ansi(rows[r].clone()) > cols { println!("{} columns: {}",cols,rows[r]); }
+                    assert!(tui::visible_width_ansi(rows[r].clone()) <= cols);
+                    r = r + 1;
+                }
+                open = open + 1;
+            }
+            cols = cols + 1;
+        }
+        i = i + 1;
+    }
+    let cfg = j::obj();
+    cfg.set("burst_calls",j::parse_json(sets[0].clone()));
+    assert!(active_tool_rows(&cfg,66,40,false)[0].ends_with("… failed"));
 }

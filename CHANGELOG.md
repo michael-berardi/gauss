@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.29] - 2026-12-23
+
+### Fixed
+- **A failed step no longer repeats its "Thinking" line (`clack/src/tui_chrome.cl`)**: while the only step so far had failed, its line was up to five columns too long for the pane. It wrapped, and each redraw left one more copy above it. The line now fits and ends with "failed".
+- **No live line can wrap (`clack/src/tui.cl`)**: lines in the live area were cut to the pane only below 60 columns. They are now cut at every width.
+
 ## [2.1.28] - 2026-12-23
 
 ### Changed
