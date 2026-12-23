@@ -18,11 +18,21 @@ pub fn parallel(n: i64, jobs: i64) -> i64
     }
 }
 
+// The longest a tool call may take, in seconds. agy drops a call after 180 s, whatever it is told; the others wait.
 #[total]
-pub fn deadline(ms: i64) -> i64
-    ensures { result >= 1 && result <= 170000 }
+pub fn longest(short: bool) -> i64
+    ensures { result == 170 || result == 600 }
 {
-    if ms < 1 { 120000 } else if ms > 170000 { 170000 } else { ms }
+    if short { 170 } else { 600 }
+}
+
+#[total]
+pub fn deadline(ms: i64, short: bool) -> i64
+    ensures { result >= 1 && result <= 600000 }
+{
+    if ms < 1 { 120000 }
+    else if short { if ms > 170000 { 170000 } else { ms } }
+    else if ms > 600000 { 600000 } else { ms }
 }
 
 #[total]
@@ -95,8 +105,12 @@ fn bounds() {
     assert_eq!(turns(0), 1);
     assert_eq!(parallel(100, 4), 4);
     assert_eq!(parallel(50, 60), 32);
-    assert_eq!(deadline(0), 120000);
-    assert_eq!(deadline(200000), 170000);
+    assert_eq!(longest(true), 170);
+    assert_eq!(longest(false), 600);
+    assert_eq!(deadline(0, true), 120000);
+    assert_eq!(deadline(200000, true), 170000);
+    assert_eq!(deadline(200000, false), 200000);
+    assert_eq!(deadline(9000000, false), 600000);
     assert_eq!(tokens(5), 2);
     assert_eq!(window(1), 8192);
     assert_eq!(budget(8192, 4096), 4096);

@@ -202,7 +202,7 @@ def test_pty_tty_detach_head_tail_timeout_and_recovery():
 
             # 3. Actionable timeout diagnostics
             assert "process timeout exceeded" in results[2], f"Missing timeout message: {results[2]!r}"
-            assert "[timeout 1s · killed; raise timeout_s (max 170s)" in results[2], f"Missing timeout hint: {results[2]!r}"
+            assert "[timeout 1s · killed; raise timeout_s (max 600s)" in results[2], f"Missing timeout hint: {results[2]!r}"
 
             # 4. TUI burst display: recovered python3 -c is NOT shown as failed, no dangling quote
             plain = strip_ansi(buf.decode("utf-8", errors="replace"))

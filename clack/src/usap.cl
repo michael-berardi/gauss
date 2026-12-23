@@ -214,7 +214,7 @@ pub fn validate_plan(tasks: &Json, default_cwd: String) -> Json {
     let out = j::obj();
     if !tasks.is_array() || tasks.len() == 0 || tasks.len() > 32 || core::usap_batch_valid(tasks.len() as i64) == 0 {
         out.set("ok",j::flag(false));
-        j::put(&out,"error","expected 1..32 tasks");
+        j::put(&out,"error",format!("this call has {} tasks and a run takes 1 to 32: put the rest into another run",if tasks.is_array() { tasks.len() } else { 0 }));
         return out;
     }
     let n = tasks.len();
@@ -809,9 +809,11 @@ fn wait_run(cfg: &Json, path: String, seconds: i64) -> Json {
         if cancel_file != "" && std::fs::exists(cancel_file.clone()) { break; }
         if own_cancel != "" && std::fs::exists(own_cancel.clone()) { break; }
         if !parent_alive() { break; }
+        // The workers go on, and the model answers the user now. The mark stays until the model has the message.
+        if cancel_file != "" && std::fs::exists(agy::typed_mark(cancel_file.clone())) { break; }
         if poll_ui {
             tui_chrome::poll_steering(cfg);
-            if tui_chrome::steer_cancelled(cfg) { break; }
+            if tui_chrome::steer_cancelled(cfg) || tui_chrome::has_message(cfg) { break; }
         }
         std::time::sleep_ms(30);
         run = read_state(path.clone());
@@ -1049,7 +1051,8 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         if args.has("timeout_s") { timeout = j::int(args,"timeout_s"); }
         else if args.has("timeoutSeconds") { timeout = j::int(args,"timeoutSeconds"); }
         else { timeout = 30; }
-        if timeout > 120 { timeout = 120; }
+        let most = tools::longest_call(j::text(cfg,"provider"));
+        if timeout > most { timeout = most; }
         if timeout < 0 { timeout = 0; }
     }
     let run = wait_run(cfg,file,timeout);

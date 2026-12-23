@@ -142,7 +142,7 @@ fn recover_steps(cfg: &Json, root: &Json) -> i64 {
     cfg.set("delivered",done);
     let fitted = j::field(root,"messages");
     keep_delivered(cfg,&fitted);
-    keep_partial(cfg,&fitted,said,"cut off, because Gauss or the computer stopped,");
+    keep_partial(cfg,&fitted,said,"cut off, because Gauss or the computer stopped,",16000);
     root.set("messages",fitted);
     store::save(j::text(cfg,"session"),root);
     store::note_saved(cfg);
@@ -403,11 +403,11 @@ fn forget_partial(cfg: &Json) {
 
 // A claude-code or agy run is one long model call with its tools inside. When it is stopped or fails, the conversation keeps
 // what it said and its newest tool calls; otherwise the next message meets a model that knows nothing of the work.
-fn keep_partial(cfg: &Json, fitted: &Json, text: String, why: String) {
+fn keep_partial(cfg: &Json, fitted: &Json, text: String, why: String, most: i64) {
     let said = text.trim();
     // A small context window must still hold both parts and the next message.
     let half = core::window(j::int(cfg,"context")) / 2;
-    let room = (if half < 16000 { half } else { 16000 }) as usize;
+    let room = (if half < most { half } else { most }) as usize;
     if said != "" {
         let msg = j::message("assistant",j::single(j::block(store::tail_preview(said,room))));
         msg.set("interrupted",j::flag(true));
@@ -462,6 +462,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         }
     }
     cfg.set("delivered",j::arr());
+    cfg.set("moves",j::num(0));
     let user_blocks = images::user_content_blocks(prompt.clone());
     msgs.push(j::message("user",user_blocks));
     ui_transcript::emit_user(cfg,prompt);
@@ -480,6 +481,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         }
         turn = turn + 1;
         tui_chrome::working(cfg,root,"thinking");
+        if tui_chrome::steer_cancelled(cfg) {
+            ui_transcript::emit_end(cfg,"aborted","");
+            finalize_turn(cfg,root,path,msgs,"aborted","");
+            return;
+        }
         let request_msgs = compress::fit_context(cfg,&msgs,false);
         root.set("messages",j::copy(&request_msgs));
         store::save(path.clone(),root);
@@ -490,12 +496,25 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         let blocks = stream::complete(cfg,root,&with_notes(&request_msgs),&usage,serial);
         let fitted = j::field(root,"messages");
         keep_delivered(cfg,&fitted);
+        if blocks.len() == 0 && j::truth(cfg,"go_on") && !tui_chrome::steer_cancelled(cfg) {
+            // The login of that run is at its limit and the next one takes over. It knows only what is written here.
+            cfg.remove("go_on");
+            keep_partial(cfg,&fitted,j::text(cfg,"partial"),"stopped by the provider",48000);
+            let go = j::message("user",j::single(j::block("[same turn, another login] Go on with the work from where that run stopped. Check what its last call left behind and repeat nothing that is done.")));
+            go.set("interrupted",j::flag(true));
+            fitted.push(go);
+            let _ = inject_steering(cfg,&fitted);
+            msgs = fitted;
+            turn = turn - 1;
+            continue;
+        }
+        cfg.remove("go_on");
         if blocks.len() == 0 {
             let err = j::text(cfg,"last_error");
             let cancelled = tui_chrome::steer_cancelled(cfg);
             if cancelled { ui_transcript::emit_end(cfg,"aborted",""); }
             let state = if cancelled { "aborted" } else { "error" };
-            keep_partial(cfg,&fitted,j::text(cfg,"partial"),if cancelled { "stopped" } else { "ended by an error" });
+            keep_partial(cfg,&fitted,j::text(cfg,"partial"),if cancelled { "stopped" } else { "ended by an error" },16000);
             finalize_turn(cfg,root,path,fitted,state,if cancelled { "" } else { err });
             return;
         }
@@ -510,7 +529,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         let text = j::plain(&blocks);
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
-            keep_partial(cfg,&fitted,text.clone(),"stopped");
+            keep_partial(cfg,&fitted,text.clone(),"stopped",16000);
             finalize_turn(cfg,root,path,fitted,"aborted","");
             answer(cfg,text,&usage,turn,"cancelled");
             return;

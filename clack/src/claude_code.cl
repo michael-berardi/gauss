@@ -124,6 +124,98 @@ pub fn is_auth_error(msg: String) -> bool {
         || low.contains("api 403")
 }
 
+// The plan of this login is used up. Claude Code has already waited and tried again when it says so.
+pub fn is_limit_error(msg: String) -> bool {
+    let low = msg.to_lowercase();
+    if low.contains("hit your") && low.contains("limit") { return true; }
+    let signs = "weekly limit|session limit|usage limit|limit reached|out of extra usage|out of usage credits|credit balance|insufficient_quota|billing_error|rate_limit_error|api error: 429|api 429".split("|");
+    let mut i: usize = 0;
+    while i < signs.len() {
+        if low.contains(signs[i].clone()) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn credits_allowed() -> bool { j::env("GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS") == "1" }
+
+// Tell the router what Claude Code said about the limits of this login, so that every program on this computer chooses well.
+// Without "wait" nothing here waits for it.
+fn report_limits(cfg: &Json, info: &Json, wait: bool) {
+    let router = j::text(cfg,"router");
+    let id = j::text(cfg,"routed-account-id");
+    if router == "" || id == "" || !info.get("unifiedWindows").is_object() { return; }
+    let known = j::obj();
+    let keys = "status resetsAt rateLimitType overageStatus overageDisabledReason isUsingOverage unifiedWindows".split(" ");
+    let mut i: usize = 0;
+    while i < keys.len() {
+        if info.has(keys[i].clone()) { known.set(keys[i].clone(),j::field(info,keys[i].clone())); }
+        i = i + 1;
+    }
+    known.set("isUsingOverage",j::flag(j::truth(info,"isUsingOverage")));
+    let event = j::obj();
+    j::put(&event,"account",id.clone());
+    event.set("observedAt",j::num(std::time::unix_ms() / 1000));
+    j::put(&event,"type","rate_limit_event");
+    event.set("rate_limit_info",known);
+    let mut args: Vec<String> = Vec::new();
+    args.push("-c");
+    args.push(format!("{{ printf '%s' \"$2\" | \"$0\" ingest --provider claude --account \"$1\"; }} >/dev/null 2>&1{}",if wait { "" } else { " &" }));
+    args.push(router);
+    args.push(id);
+    args.push(j::dump(&event));
+    let _ = std::process::run_timeout("/bin/sh",args,"/",5000);
+}
+
+// Until when a login that failed is not asked again. Only a refusal, or the change to paid credits, is about the window that
+// Claude Code named; anything else is over soon. A limit that seems to be over already gets a minute: the clocks may differ.
+fn asleep_until(limits: &Json, credits: bool, now: i64) -> i64 {
+    let resets = j::int(limits,"resetsAt") * 1000;
+    if resets <= 0 || !(credits || j::text(limits,"status") == "rejected") { return now + 600000; }
+    if resets < now + 60000 { now + 60000 } else { resets }
+}
+
+// Logins that failed in this session, each with the time until which it is not asked again. A time that is over removes it.
+fn set_aside(cfg: &Json, id: String, until: i64) {
+    let now = std::time::unix_ms();
+    let rows = j::field(cfg,"spent-logins");
+    let kept = j::arr();
+    let mut i: usize = 0;
+    while rows.is_array() && i < rows.len() {
+        let row = j::item(&rows,i);
+        if j::text(&row,"id") != id && j::int(&row,"until") > now { kept.push(row); }
+        i = i + 1;
+    }
+    if until > now {
+        let row = j::obj();
+        j::put(&row,"id",id);
+        row.set("until",j::num(until));
+        kept.push(row);
+    }
+    cfg.set("spent-logins",kept);
+}
+
+fn not_now(cfg: &Json, excluded: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < excluded.len() { out.push(excluded[i].clone()); i = i + 1; }
+    let rows = j::field(cfg,"spent-logins");
+    i = 0;
+    while rows.is_array() && i < rows.len() {
+        let row = j::item(&rows,i);
+        let id = j::text(&row,"id");
+        if j::int(&row,"until") > std::time::unix_ms() && !is_excluded(&out,id.clone()) { out.push(id); }
+        i = i + 1;
+    }
+    out
+}
+
+fn say_moved(cfg: &Json, why: String, from: String, to: String) {
+    let note = format!("Going on with {}. {}: {}",to,if from == "" { String::from("The login before") } else { from },why);
+    if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,note,"warning"); }
+    else if !j::truth(cfg,"json") { std::io::eprintln(format!("gauss: {}",note)); }
+}
+
 fn build_mcp_config(bridge: &Json) -> Json {
     let srv = j::field(bridge,"server");
     let headers_arr = j::field(&srv,"headers");
@@ -166,11 +258,15 @@ fn launch(cfg: &Json, dir: String, stderr_path: String, input_path: String, mcp_
     argv.push(input_path);
     }
     if dir != "" { argv.push(format!("CLAUDE_CONFIG_DIR={}",dir)); }
+    // The user's hooks stay on, guards among them. A hook that describes Claude Code to the model can tell this run by it.
+    argv.push("GAUSS_CLAUDE_CODE_RUN=1");
     argv.push(binary());
     argv.push("-p");
     argv.push("--output-format");
     argv.push("stream-json");
     argv.push("--verbose");
+    // Only the partial messages carry the output tokens of a step; the whole ones repeat what was known at its start.
+    argv.push("--include-partial-messages");
     argv.push("--input-format");
     argv.push("stream-json");
     if live { argv.push("--replay-user-messages"); }
@@ -278,15 +374,19 @@ fn send_typed(cfg: &Json, h: i64, state: &Json) {
         j::put(&row,"id",id.clone());
         j::put(&row,"text",text.clone());
         sent.push(row);
-        let content = j::single(j::block(text.clone()));
+        // Claude Code runs a message that starts with one of its own commands instead of passing it on.
+        let content = j::single(j::block(if text.starts_with("/") { format!(" {}",text) } else { text.clone() }));
         let pictures = images::conversation_images(&j::single(j::message("user",images::user_content_blocks(text))),20);
         let mut n: usize = 0;
         while n < pictures.len() { content.push(j::item(&pictures,n)); n = n + 1; }
         let _ = hand_over(h,state,user_line(content,id));
         i = i + 1;
     }
+    if typed.len() > 0 { let _ = std::fs::write_atomic(unread_mark(state),"1"); }
     state.set("sent",sent);
 }
+
+fn unread_mark(state: &Json) -> String { agy::typed_mark(std::path::join(j::text(state,"dir"),"bridge.cancel")) }
 
 // The CLI repeats a message at the moment it goes to the model, which then has its usual time to answer.
 fn taken(cfg: &Json, root: &Json, state: &Json, id: String) {
@@ -310,6 +410,7 @@ fn taken(cfg: &Json, root: &Json, state: &Json, id: String) {
         } else { rest.push(row); }
         i = i + 1;
     }
+    if rest.len() == 0 && j::text(state,"dir") != "" { let _ = std::fs::remove_file(unread_mark(state)); }
     state.set("sent",rest);
 }
 
@@ -472,6 +573,49 @@ fn note_usage(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, msg: &Json)
     }
 }
 
+fn is_piece(line: String) -> bool {
+    line.starts_with("{\"type\":\"stream_event\"") && !line.contains("\"type\":\"message_start\"") && !line.contains("\"type\":\"message_delta\"")
+}
+
+// The start of a step names its prompt, the end its whole output.
+fn note_stream(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, event: &Json) {
+    let part = j::field(event,"event");
+    let kind = j::text(&part,"type");
+    if kind == "message_start" { note_usage(cfg,root,state,base_ui,&j::field(&part,"message")); }
+    else if kind == "message_delta" && part.get("usage").is_object() {
+        let msg = j::obj();
+        let id = j::text(event,"api_message_id");
+        j::put(&msg,"id",if id != "" { id } else { j::text(state,"usage_last") });
+        msg.set("usage",j::field(&part,"usage"));
+        note_usage(cfg,root,state,base_ui,&msg);
+    }
+}
+
+// Only Claude Code knows what a run cost, and it says so when the run ends. Asked to stop, it answers within milliseconds.
+fn ask_totals(cfg: &Json, root: &Json, h: i64, state: &Json, base_ui: &Json) {
+    if !j::truth(state,"open") { return; }
+    let ask = j::parse_json("{\"type\":\"control_request\",\"request\":{\"subtype\":\"interrupt\"}}");
+    j::put(&ask,"request_id",agy::uuid());
+    if !hand_over(h,state,format!("{}\n",j::dump(&ask))) { return; }
+    let until = std::time::unix_ms() + 700;
+    let mut empty: i64 = 0;
+    while std::time::unix_ms() < until && empty < 3 {
+        let began = std::time::monotonic_ns();
+        match std::process::pipe_read_line(h,50) {
+            Some(line) => {
+                empty = 0;
+                if is_piece(line.clone()) { continue; }
+                let parsed = std::json::parse(line);
+                if parsed.is_err() { continue; }
+                let event: Json = parsed.unwrap();
+                if j::text(&event,"type") == "stream_event" { note_stream(cfg,root,state,base_ui,&event); }
+                if j::text(&event,"type") == "result" { run_totals(state,&event); return; }
+            }
+            None => { if std::time::monotonic_ns() - began < 25000000 { empty = empty + 1; } else { empty = 0; } }
+        }
+    }
+}
+
 // The result event reports the tokens of everything since the last result, so it replaces the live sums from there on, zeros
 // included. Some errors report nothing but zeros after a run that did use tokens; those keep the sums. The cost is the total.
 fn run_totals(state: &Json, event: &Json) {
@@ -497,11 +641,25 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
     while true {
         match claude_line(cfg,root,bridge,h,state) {
             Some(line) => {
+                if is_piece(line.clone()) { continue; }
                 let parsed = std::json::parse(line);
                 if parsed.is_ok() {
                     let event: Json = parsed.unwrap();
                     let kind = j::text(&event,"type");
-                    if kind == "assistant" {
+                    if kind == "stream_event" { note_stream(cfg,root,state,base_ui,&event); }
+                    else if kind == "rate_limit_event" {
+                        let info = j::field(&event,"rate_limit_info");
+                        state.set("limits",info.clone());
+                        if j::truth(&info,"isUsingOverage") && !credits_allowed() {
+                            state.set("credits",j::flag(true));
+                            state.set("failed",j::flag(true));
+                            j::put(state,"error_msg","its plan is used up and it would go on with paid usage credits; GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1 allows that");
+                            break;
+                        }
+                        let now = std::time::unix_ms();
+                        // A refusal ends the run, and the router hears of it before it is asked for the next login.
+                        if j::text(&info,"status") != "rejected" && now - j::int(state,"told_ms") > 60000 { state.set("told_ms",j::num(now)); report_limits(cfg,&info,false); }
+                    } else if kind == "assistant" {
                         tui_chrome::set_phase(cfg,"responding");
                         let msg = j::field(&event,"message");
                         let synthetic = j::text(&msg,"model") == "<synthetic>";
@@ -589,8 +747,9 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
             None => { break; }
         }
     }
+    if tui_chrome::steer_cancelled(cfg) { ask_totals(cfg,root,h,state,base_ui); }
     let lingers = j::truth(state,"lingers");
-    let timeout = lingers || j::truth(state,"silent") || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive();
+    let timeout = lingers || j::truth(state,"credits") || j::truth(state,"silent") || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive();
     let code = usap::finish_pipe(cfg,h,timeout);
     if code != 0 && !lingers { state.set("failed",j::flag(true)); }
     if j::truth(state,"silent") && j::text(state,"error_msg") == "" { j::put(state,"error_msg","claude printed nothing for 15 minutes and was stopped"); }
@@ -689,6 +848,13 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
         let er = std::fs::read_to_string(stderr_path.clone());
         if er.is_ok() { err_msg = tui_chrome::first_error_snippet(er.unwrap(), 180); }
     }
+    // What the CLI said about the login. The words of the model come after this and never count.
+    let limits = j::field(&state,"limits");
+    let spent = j::truth(&state,"credits") || is_limit_error(err_msg.clone()) || j::text(&limits,"status") == "rejected";
+    out.set("spent",j::flag(spent));
+    out.set("leave",j::flag(spent || is_auth_error(err_msg.clone())));
+    out.set("until",j::num(asleep_until(&limits,j::truth(&state,"credits"),std::time::unix_ms())));
+    if spent && !tui_chrome::steer_cancelled(cfg) { report_limits(cfg,&limits,true); }
     if err_msg == "" && partial_text.trim() != "" {
         err_msg = tui_chrome::first_error_snippet(partial_text, 180);
     }
@@ -706,74 +872,144 @@ fn failed_for_good(cfg: &Json, res: &Json, why: String) -> Json {
     stream::provider_error(cfg,if why != "" { format!("{}: {}",what,why) } else { what })
 }
 
+// The run did some work, so the turn goes on from there with the next login instead of starting over (see agent::run_prompt).
+fn go_on(cfg: &Json) -> Json {
+    cfg.set("go_on",j::flag(true));
+    j::arr()
+}
+
+// More than anyone needs in one turn. A turn that comes this far goes round between logins.
+fn moved_enough(cfg: &Json) -> bool { j::int(cfg,"moves") >= 20 }
+
+// Choosing a login takes seconds, and the user may stop the turn meanwhile.
+fn stopped(cfg: &Json) -> bool {
+    tui_chrome::poll_steering(cfg);
+    tui_chrome::steer_cancelled(cfg) || !usap::parent_alive()
+}
+
+// The folders of the list, beginning with the one in use: those that did not fail lately, or all of them.
+fn folders(cfg: &Json, dirs: &Vec<String>, all: bool) -> Vec<String> {
+    let none: Vec<String> = Vec::new();
+    let aside = if all { Vec::new() } else { not_now(cfg,&none) };
+    let start = j::int(cfg,"account-index") as usize;
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < dirs.len() {
+        let dir = dirs[(start + i) % dirs.len()].trim();
+        if dir != "" && !is_excluded(&aside,dir.clone()) && !is_excluded(&out,dir.clone()) { out.push(dir); }
+        i = i + 1;
+    }
+    out
+}
+
+fn use_folder(cfg: &Json, dirs: &Vec<String>, dir: String) {
+    let mut i: usize = 0;
+    while i < dirs.len() {
+        if dirs[i].trim() == dir { cfg.set("account-index",j::num(i as i64)); return; }
+        i = i + 1;
+    }
+}
+
+fn with_folders(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64, raw: String) -> Json {
+    let dirs = raw.replace(":",",").split(",");
+    let mut last_err = String::new();
+    let mut order = folders(cfg,&dirs,false);
+    // At the start of a turn a folder that failed earlier is better than none, as with the router.
+    let spent = order.len() == 0;
+    if spent { order = folders(cfg,&dirs,true); }
+    let mut n: usize = 0;
+    while n < order.len() {
+        let dir = order[n].clone();
+        let res = attempt_claude(cfg,root,msgs,total,turn,dir.clone());
+        if j::truth(&res,"ok") {
+            set_aside(cfg,dir.clone(),0);
+            use_folder(cfg,&dirs,dir);
+            return j::field(&res,"reply");
+        }
+        let em = j::text(&res,"error");
+        if em != "" { last_err = em; }
+        if stopped(cfg) { return j::arr(); }
+        let leave = j::truth(&res,"leave");
+        if leave { set_aside(cfg,dir.clone(),j::int(&res,"until")); }
+        n = n + 1;
+        if j::truth(&res,"final") {
+            let next = folders(cfg,&dirs,false);
+            if !leave || next.len() == 0 { return failed_for_good(cfg,&res,last_err); }
+            if moved_enough(cfg) { return failed_for_good(cfg,&res,format!("{} — and this turn changed logins 20 times already",last_err)); }
+            say_moved(cfg,last_err,std::path::file_name(dir),std::path::file_name(next[0].clone()));
+            use_folder(cfg,&dirs,next[0].clone());
+            cfg.set("moves",j::num(j::int(cfg,"moves") + 1));
+            return go_on(cfg);
+        }
+        // Another failure is no reason to ask a login again that is known to be spent.
+        if spent && !leave { break; }
+        if n < order.len() { say_moved(cfg,last_err.clone(),std::path::file_name(dir),std::path::file_name(order[n].clone())); }
+    }
+    if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
+    stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory")
+}
+
+// Ask the router for a login other than those that just failed. At the start of a turn one that failed earlier is better than
+// none: its limit may have been raised, or the user may have signed in again.
+fn choose(cfg: &Json, excluded: &Vec<String>, first: bool) -> Json {
+    let router = j::text(cfg,"router");
+    let model = j::text(cfg,"model");
+    let mut aside = not_now(cfg,excluded);
+    let mut sel = select_account(router.clone(),model.clone(),&aside);
+    if !j::truth(&sel,"ok") && first && aside.len() > excluded.len() { sel = select_account(router,model,excluded); }
+    if j::truth(&sel,"ok") {
+        j::put(cfg,"routed-account-id",j::text(&sel,"id"));
+        j::put(cfg,"routed-config-dir",j::text(&sel,"configDir"));
+        j::put(cfg,"routed-label",j::text(&sel,"label"));
+    }
+    sel
+}
+
+fn with_router(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
+    let mut excluded: Vec<String> = Vec::new();
+    let mut last_err = String::new();
+    let mut attempt: i64 = 0;
+    while attempt < 4 {
+        if j::text(cfg,"routed-config-dir") == "" {
+            let sel = choose(cfg,&excluded,attempt == 0 && j::int(cfg,"moves") == 0);
+            if stopped(cfg) { return j::arr(); }
+            if !j::truth(&sel,"ok") { return stream::provider_error(cfg,format!("claude-code failed: No Claude account is available: {}",j::text(&sel,"error"))); }
+        }
+        let id = j::text(cfg,"routed-account-id");
+        let label = j::text(cfg,"routed-label");
+        let res = attempt_claude(cfg,root,msgs,total,turn,j::text(cfg,"routed-config-dir"));
+        if j::truth(&res,"ok") { set_aside(cfg,id,0); return j::field(&res,"reply"); }
+        if stopped(cfg) { return j::arr(); }
+        let em = j::text(&res,"error");
+        if em != "" { last_err = em; }
+        if !j::truth(&res,"leave") {
+            if j::truth(&res,"final") || last_err != "" { return failed_for_good(cfg,&res,last_err); }
+            return stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");
+        }
+        // This login is over for now, for the next message as well.
+        if id != "" { set_aside(cfg,id.clone(),j::int(&res,"until")); if !is_excluded(&excluded,id.clone()) { excluded.push(id); } }
+        j::put(cfg,"routed-account-id","");
+        j::put(cfg,"routed-config-dir","");
+        attempt = attempt + 1;
+        if attempt == 4 && !j::truth(&res,"final") { break; }
+        if moved_enough(cfg) { return failed_for_good(cfg,&res,format!("{} — and this turn changed logins 20 times already",last_err)); }
+        let sel = choose(cfg,&excluded,false);
+        if stopped(cfg) { return j::arr(); }
+        if !j::truth(&sel,"ok") { return failed_for_good(cfg,&res,format!("{} — and No Claude account is available: {}",last_err,j::text(&sel,"error"))); }
+        say_moved(cfg,last_err.clone(),label,j::text(&sel,"label"));
+        if j::truth(&res,"final") {
+            cfg.set("moves",j::num(j::int(cfg,"moves") + 1));
+            return go_on(cfg);
+        }
+    }
+    stream::provider_error(cfg,format!("claude-code failed: {}",last_err))
+}
+
 pub fn claude_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
     let raw_dirs = j::text(cfg,"config-dir").trim();
-    if raw_dirs != "" {
-        let dirs = raw_dirs.replace(":",",").split(",");
-        let mut last_err = String::new();
-        let mut n: usize = 0;
-        while n < dirs.len() {
-            let idx = ((j::int(cfg,"account-index") as usize) + n) % dirs.len();
-            let res = attempt_claude(cfg,root,msgs,total,turn,dirs[idx].trim());
-            if j::truth(&res,"ok") {
-                cfg.set("account-index",j::num(idx as i64));
-                return j::field(&res,"reply");
-            }
-            let em = j::text(&res,"error");
-            if em != "" { last_err = em; }
-            if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
-            if j::truth(&res,"final") { return failed_for_good(cfg,&res,last_err); }
-            n = n + 1;
-        }
-        if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
-        return stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");
-    }
-
-    let router = account_router_path();
-    if router != "" {
-        let model = j::text(cfg,"model");
-        let mut excluded: Vec<String> = Vec::new();
-        let mut last_err = String::new();
-        let mut attempt: i64 = 0;
-        while attempt < 4 {
-            let mut active_id = j::text(cfg,"routed-account-id");
-            let mut active_dir = j::text(cfg,"routed-config-dir");
-            if active_dir == "" {
-                let sel = select_account(router.clone(),model.clone(),&excluded);
-                if !j::truth(&sel,"ok") {
-                    let sel_err = j::text(&sel,"error");
-                    if last_err != "" {
-                        return stream::provider_error(cfg,format!("claude-code failed: {} — and No Claude account is available: {}",last_err,sel_err));
-                    }
-                    return stream::provider_error(cfg,format!("claude-code failed: No Claude account is available: {}",sel_err));
-                }
-                active_id = j::text(&sel,"id");
-                active_dir = j::text(&sel,"configDir");
-                j::put(cfg,"routed-account-id",active_id.clone());
-                j::put(cfg,"routed-config-dir",active_dir.clone());
-            }
-            let res = attempt_claude(cfg,root,msgs,total,turn,active_dir);
-            if j::truth(&res,"ok") {
-                return j::field(&res,"reply");
-            }
-            if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return j::arr(); }
-            let em = j::text(&res,"error");
-            if em != "" { last_err = em.clone(); }
-            if j::truth(&res,"final") { return failed_for_good(cfg,&res,last_err); }
-            if !is_auth_error(em) {
-                if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
-                return stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");
-            }
-            if active_id != "" && !is_excluded(&excluded,active_id.clone()) {
-                excluded.push(active_id);
-            }
-            j::put(cfg,"routed-account-id","");
-            j::put(cfg,"routed-config-dir","");
-            attempt = attempt + 1;
-        }
-        if last_err != "" { return stream::provider_error(cfg,format!("claude-code failed: {}",last_err)); }
-        return stream::provider_error(cfg,"claude-code failed; check GAUSS_CLAUDE_BIN and Claude login/config directory");
-    }
+    if raw_dirs != "" { return with_folders(cfg,root,msgs,total,turn,raw_dirs); }
+    j::put(cfg,"router",account_router_path());
+    if j::text(cfg,"router") != "" { return with_router(cfg,root,msgs,total,turn); }
 
     let res = attempt_claude(cfg,root,msgs,total,turn,"");
     if j::truth(&res,"ok") {
@@ -791,6 +1027,36 @@ fn claude_auth_error_detection() {
     assert!(is_auth_error("API 401: invalid key"));
     assert!(is_auth_error("Not logged in · Please run /login"));
     assert!(!is_auth_error("API 529: overloaded"));
+}
+
+#[test]
+fn claude_limit_detection() {
+    assert!(is_limit_error("You've hit your weekly limit · resets 6pm (Etc/UTC)"));
+    assert!(is_limit_error("You've hit your limit · resets 3am"));
+    assert!(is_limit_error("Claude AI usage limit reached|1798570800"));
+    assert!(is_limit_error("Credit balance is too low"));
+    assert!(!is_limit_error("API Error: 529 overloaded"));
+    assert!(!is_limit_error("Prompt is too long"));
+    assert!(!is_limit_error("claude printed nothing for 15 minutes and was stopped"));
+}
+
+#[test]
+fn a_login_rests_until_its_own_limit_is_over() {
+    let refused = j::parse_json("{\"status\":\"rejected\",\"resetsAt\":9000}");
+    let fine = j::parse_json("{\"status\":\"allowed\",\"resetsAt\":9000}");
+    assert_eq!(asleep_until(&refused,false,1000000), 9000000);
+    assert_eq!(asleep_until(&fine,true,1000000), 9000000);
+    // A short refusal while the week is fine says nothing about the week.
+    assert_eq!(asleep_until(&fine,false,1000000), 1600000);
+    assert_eq!(asleep_until(&j::obj(),false,1000000), 1600000);
+    assert_eq!(asleep_until(&refused,false,9000000), 9060000);
+}
+
+#[test]
+fn only_pieces_of_text_are_skipped_unread() {
+    assert!(is_piece("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"text\":\"x\"}}}"));
+    assert!(!is_piece("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}}"));
+    assert!(!is_piece("{\"type\":\"user\",\"message\":{\"content\":\"a stream_event in a file\"}}"));
 }
 
 #[test]

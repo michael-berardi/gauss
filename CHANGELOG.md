@@ -2,6 +2,23 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.26] - 2026-12-22
+
+### Added
+- **A Claude login at its limit hands over in the middle of a turn (`clack/src/claude_code.cl`, `clack/src/agent.cl`)**: "You've hit your weekly limit" ended the turn, and the next message went to the same login and failed again. Gauss now takes the next login of the account router, or of the list in `--config-dir`, gives it the work done so far, and goes on, at most 20 times in one turn. One line says so. A login that is spent is left alone until its limit resets, one that is signed out for ten minutes, and the router hears of the limits that Claude Code reports. When no login is left, the error says so and why.
+- **No paid usage credits without your word (`clack/src/claude_code.cl`)**: when a plan is used up and Claude Code would go on with paid credits, the native binary now stops that run, as the Node.js package does, and moves on as above. `GAUSS_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1` allows them.
+
+### Changed
+- **A command may take up to 600 s (`clack/src/core.cl`, `clack/src/tools.cl`)**: every provider had the 170 s that only Antigravity needs. The default stays 120 s, and the tools name the limit of their provider.
+- **A wait for workers ends when you write (`clack/src/usap.cl`)**: your message waited until the wait was over. A wait may now take as long as a command; it was cut at 120 s without a word.
+- **The model is told that it runs in Gauss (`clack/src/request.cl`)**: `CLAUDE.md` files and hooks written for Claude Code made it look for a to-do list or a subagent tool that is not there. Hooks stay on; one that should not run here can check `GAUSS_CLAUDE_CODE_RUN=1`.
+
+### Fixed
+- **A readable README (`README.md`, `docs/guide.md`)**: the README says what Gauss is and how to start; everything else is in a guide. It named three SDK hooks that do not exist; the guide names the real ones.
+- **Token counts are right while Claude works (`clack/src/claude_code.cl`)**: the output count showed a small part of the real one until the turn ended, and stayed wrong after a stop. A stopped turn now has its cost as well.
+- **A message that starts with a slash reaches the model (`clack/src/claude_code.cl`)**: typed while Claude works, `/review the last change` ran as a command of Claude Code, and the model never saw it.
+- **A refused call says what was wrong (`clack/src/tools.cl`, `clack/src/usap.cl`)**: too many workers names their number and the limit, and a to-do call names the task it did not find.
+
 ## [2.1.25] - 2026-12-22
 
 ### Changed

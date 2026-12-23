@@ -197,13 +197,20 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
     def test_a_dead_lock_is_taken_by_one_only(self) -> None:
         self.take_dead_locks({})
 
-    def without_file_locks(self, anywhere: bool) -> dict:
-        """Some network drives have no flock. It still works in /tmp, unless it is to fail anywhere."""
-        source, lib = self.tmp / "no-flock.c", self.tmp / f"no-flock-{anywhere}.so"
+    def stand_in(self, name: str, code: str) -> dict:
+        """A library that Gauss loads first. On a Mac it lists what it replaces; on Linux it has the names of what it replaces."""
+        source, lib = self.tmp / f"{name}.c", self.tmp / f"{name}.so"
         mac = sys.platform == "darwin"
         if mac and "runtime" in subprocess.run(["codesign", "-dv", v20.BIN], capture_output=True, text=True).stderr.partition("flags=")[2].split(" ")[0]:
-            self.skipTest("a release signature refuses the stand-in for flock; run this on the build before it is signed")
-        source.write_text('''#define _GNU_SOURCE
+            self.skipTest("a release signature refuses a stand-in for a system call; run this on the build before it is signed")
+        source.write_text(code)
+        subprocess.run(["cc", "-shared", "-fPIC", "-o", str(lib), str(source)], check=True)
+        return {"DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": str(lib)}
+
+    def without_file_locks(self, anywhere: bool) -> dict:
+        """Some network drives have no flock. It still works in /tmp, unless it is to fail anywhere."""
+        return self.stand_in(f"no-flock-{anywhere}", f"#define ANYWHERE {int(anywhere)}" + '''
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <sys/file.h>
@@ -219,8 +226,46 @@ __attribute__((used, section("__DATA,__interpose"))) static struct { const void 
 int flock(int fd, int op) { if (served(fd)) return ((int (*)(int, int))dlsym(RTLD_NEXT, "flock"))(fd, op); errno = ENOTSUP; return -1; }
 #endif
 ''')
-        subprocess.run(["cc", "-shared", "-fPIC", f"-DANYWHERE={int(anywhere)}", "-o", str(lib), str(source)], check=True)
-        return {"DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": str(lib)}
+
+    def held_at(self, moment: str) -> dict:
+        """Gauss stops once, right after it "found" the dead lock or right before it "takes" it, until the file "go" is there."""
+        return self.stand_in(f"held-{moment}", f"#define FOUND {int(moment == 'found')}\n#define DIR {json.dumps(str(self.dir))}" + '''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static void hold(void) {
+    static int done;
+    if (done++) return;
+    int was = errno;
+    close(open(DIR "/held", O_CREAT | O_WRONLY, 0600));
+    for (int i = 0; i < 20000 && access(DIR "/go", F_OK); i++) usleep(1000);
+    errno = was;
+}
+#ifdef __APPLE__
+#define REAL(name, ...) name
+#define OURS(name) our_##name
+#else
+#define REAL(name, ...) ((int (*)(__VA_ARGS__))dlsym(RTLD_NEXT, #name))
+#define OURS(name) name
+#endif
+int OURS(mkdir)(const char *path, mode_t mode) {
+    int got = REAL(mkdir, const char *, mode_t)(path, mode);
+    if (FOUND && got && !strcmp(path, DIR "/.turn.lock")) hold();
+    return got;
+}
+int OURS(rename)(const char *from, const char *to) {
+    if (!FOUND && !strcmp(from, DIR "/.turn.lock/claim") && !strcmp(to, DIR "/.turn.lock/pid")) hold();
+    return REAL(rename, const char *, const char *)(from, to);
+}
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose"))) static struct { const void *now, *was; } swap[] = { { our_mkdir, mkdir }, { our_rename, rename } };
+#endif
+''')
 
     def test_a_dead_lock_is_taken_by_one_only_without_file_locks(self) -> None:
         self.take_dead_locks(self.without_file_locks(False))
@@ -265,42 +310,25 @@ int flock(int fd, int op) { if (served(fd)) return ((int (*)(int, int))dlsym(RTL
         # Gauss before 2.1.22 does not ask for the guard: it can put its lock there while this one still looks at the dead one.
         self.client(ANSWER)
         self.go_on("--session-id", "s1")
-        self.extra = {}
-        holder, lock, aside, first = self.other_gauss(), self.dir / ".turn.lock", self.dir / "aside", 0
-        rounds = 0
-        while first < 4:
-            rounds += 1
-            self.assertLess(rounds, 60, "this Gauss was faster nearly every time")
-            lock.mkdir()
-            (lock / "pid").write_text(str(os.getpid()))
-            (lock / "at").write_text(str(int(time.time() * 1000)))
-            proc = self.start_turn()
-            guard, held = os.open(self.dir, os.O_RDONLY), False
-            while not held and proc.poll() is None:
-                try:
-                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(guard, fcntl.LOCK_UN)
-                except BlockingIOError:
-                    held = True
-            os.close(guard)
-            # Only the dead lock is removed. When this Gauss was faster its own is there by now, and that is fair.
-            try:
-                lock.rename(aside)
-                if not (aside / "pid").exists() or (aside / "pid").read_text() != str(os.getpid()):
-                    aside.rename(lock)
-                shutil.rmtree(aside, ignore_errors=True)
+        holder, lock = self.other_gauss(), self.dir / ".turn.lock"
+        for moment in ("found", "takes"):
+            with self.subTest(moment=moment):
+                self.extra = self.held_at(moment)
+                self.lock(str(os.getpid()), 0)
+                proc = self.start_turn()
+                end = time.time() + 20
+                while not (self.dir / "held").exists() and proc.poll() is None and time.time() < end:
+                    time.sleep(0.01)
+                self.assertTrue((self.dir / "held").exists(), "Gauss never came to that moment")
+                shutil.rmtree(lock)
                 lock.mkdir()
-            except (FileExistsError, FileNotFoundError):
-                self.assertEqual((proc.communicate(timeout=40), proc.returncode)[1], 0)
-                shutil.rmtree(lock, ignore_errors=True)
-                continue
-            # It writes its number once and does not look whether that worked.
-            (lock / "pid").write_text(str(holder.pid))
-            _, err = proc.communicate(timeout=40)
-            self.assertIn("already running", err)
-            self.assertEqual((lock / "pid").read_text(), str(holder.pid))
-            shutil.rmtree(lock)
-            first += 1
+                (lock / "pid").write_text(str(holder.pid))
+                (self.dir / "go").touch()
+                _, err = proc.communicate(timeout=40)
+                self.assertIn("already running", err)
+                self.assertEqual([(p.name, p.read_text()) for p in lock.iterdir()], [("pid", str(holder.pid))])
+                shutil.rmtree(lock)
+                for name in ("held", "go"): (self.dir / name).unlink()
 
     def take_dead_locks(self, more: dict) -> None:
         # Each turn leaves a mark while it runs and counts the marks it sees.

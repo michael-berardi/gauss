@@ -88,7 +88,7 @@ fn summarize_call(name: String, args: &Json) -> String {
 }
 
 // Everything except a declared tool call, which goes through the calls below.
-fn mcp(msg: &Json) -> String {
+fn mcp(msg: &Json, most: i64) -> String {
     let method = j::text(msg,"method");
     let params = j::field(msg,"params");
     let reply = rpc_reply(msg);
@@ -99,7 +99,7 @@ fn mcp(msg: &Json) -> String {
         j::put(&sinfo,"version",j::version());
         result.set("serverInfo",sinfo);
         if params.has("protocolVersion") { result.set("protocolVersion",j::field(&params,"protocolVersion")); }
-    } else if method == "tools/list" { result.set("tools",request::declarations("mcp")); }
+    } else if method == "tools/list" { result.set("tools",request::declarations("mcp",most)); }
     else if method == "tools/call" {
         let name = j::text(&params,"name");
         if declared(name.clone()) {
@@ -202,6 +202,8 @@ fn flush_replies(cfg: &Json, state: &Json, live: bool) {
                 let mut k: usize = 0;
                 while k < newer.len() { steers.push(j::item(&newer,k)); k = k + 1; }
                 state.set("steers",steers);
+                // The model has not read them after all, so a wait for workers ends for them again.
+                if live { let _ = std::fs::write_atomic(typed_mark(j::text(cfg,"bridge_cancel")),"1"); }
             }
         }
         std::net::close(fd);
@@ -318,6 +320,8 @@ fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json,
         return;
     }
     let steers = if client_finished(fd) || steers_in_flight(state) { j::arr() } else { waiting_steers(cfg,state) };
+    // They go with this answer, so the next wait for workers has nothing to end for.
+    if steers.len() > 0 { let _ = std::fs::remove_file(typed_mark(j::text(cfg,"bridge_cancel"))); }
     let mut shown = content;
     let mut i: usize = 0;
     while i < steers.len() {
@@ -344,6 +348,9 @@ fn call_worker(inbox: i64) -> i64 {
     std::sync::channel_send(j::int(&job,"reply"),j::dump(&run_call(&cfg,&root,&call)));
     0
 }
+
+// The file that says the user wrote and the model has not read it yet. It ends one wait for workers.
+pub fn typed_mark(cancel_file: String) -> String { format!("{}.typed",cancel_file) }
 
 fn cancel_marker(cfg: &Json, call: &Json) -> String {
     let base = j::text(cfg,"bridge_cancel");
@@ -507,7 +514,7 @@ fn serve(fd: i64, cfg: &Json, root: &Json, calls: &Json, state: &Json) -> bool {
     }
     let name = j::text(&params,"name");
     if j::text(&msg,"method") != "tools/call" || !declared(name.clone()) || !params.get("arguments").is_object() {
-        http_reply(fd,"200 OK",mcp(&msg));
+        http_reply(fd,"200 OK",mcp(&msg,tools::longest_call(j::text(cfg,"provider"))));
         return false;
     }
     let replies = j::field(state,"outs");
@@ -744,6 +751,9 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
     let steer_ch = j::int(bridge,"steer");
     if steer_ch >= 0 && !j::truth(bridge,"own_messages") {
         let queued = tui_chrome::pop_steering(cfg);
+        // The mark comes first: the thread that takes the messages removes it.
+        let mark = typed_mark(j::text(bridge,"cancel_file"));
+        if queued.len() > 0 { let _ = std::fs::write_atomic(mark,"1"); }
         let mut i: usize = 0;
         while i < queued.len() {
             std::sync::channel_send(steer_ch,queued[i].clone());

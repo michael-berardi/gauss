@@ -302,6 +302,19 @@ fn todo_apply_op(tasks: &Json, op: String, id: i64, label: String, new_status: S
     out
 }
 
+// Why a call on one task was refused, in words that say what to send instead.
+fn refusal(tasks: &Json, op: String, id: i64, label: String) -> String {
+    let name = label.trim();
+    if op == "add" || op == "append" { return format!("todo: {} needs a title, in task or items",op); }
+    if op == "init" || op == "replace" { return format!("todo: {} needs the tasks, in phases, list, todos or items",op); }
+    if !is_mut_op(op.clone()) {
+        return format!("todo: there is no op \"{}\"; use init/replace (phases/list/todos), add, append, start, done, block, unblock, drop, update, remove/rm, list/view or clear",op);
+    }
+    if id == 0 && name == "" { return format!("todo: {} needs the id or the title of a task, in id, task or items",op); }
+    if resolve_task_idx(tasks,id,label) == -2 { return format!("todo: more than one task starts with \"{}\"; use its id",name); }
+    format!("todo: there is no task \"{}\"; op list shows the tasks and their ids",if id != 0 { id.to_string() } else { name })
+}
+
 fn todo(root: &Json, args: &Json, result: &Json) {
     let mut op = j::text(args,"op");
     if op == "" { op = j::text(args,"action"); }
@@ -344,7 +357,7 @@ fn todo(root: &Json, args: &Json, result: &Json) {
             return;
         }
         let mut bi: usize = 0;
-        let mut all_ok = true;
+        let mut why = String::new();
         while bi < items.len() {
             let it = j::item(&items,bi);
             let mut lbl = if it.is_str() { it.as_str() } else { j::text(&it,"task") };
@@ -361,18 +374,18 @@ fn todo(root: &Json, args: &Json, result: &Json) {
             // "3" means task 3 when there is one.
             let named = if it.is_str() && is_mut_op(op.clone()) { lbl.trim().parse_i64().unwrap_or(0) } else { 0 };
             if named > 0 && resolve_task_idx(&cur,named,"") >= 0 { iid = named; lbl = ""; }
-            let step = todo_apply_op(&cur_snap,op.clone(),iid,lbl,if own_status != "" { own_status } else { new_status.clone() },if own_phase != "" { own_phase } else { ph.clone() },if own_reason != "" { own_reason } else { reason.clone() },bi == 0);
-            if !j::truth(&step,"ok") { all_ok = false; break; }
+            let step = todo_apply_op(&cur_snap,op.clone(),iid,lbl.clone(),if own_status != "" { own_status } else { new_status.clone() },if own_phase != "" { own_phase } else { ph.clone() },if own_reason != "" { own_reason } else { reason.clone() },bi == 0);
+            if !j::truth(&step,"ok") { why = refusal(&cur_snap,op.clone(),iid,lbl); break; }
             let step_next = j::field(&step,"next");
             cur = j::parse_json(j::dump(&step_next));
             bi = bi + 1;
         }
-        if all_ok {
+        if why == "" {
             j::put(result,"content",j::dump(&cur));
             root.set("todos",cur);
             return;
         }
-        j::put(result,"content","todo: unknown or ambiguous task in items batch");
+        j::put(result,"content",format!("{}. Nothing changed.",why));
         result.set("is_error",j::flag(true));
         return;
     }
@@ -382,13 +395,13 @@ fn todo(root: &Json, args: &Json, result: &Json) {
     if label == "" { label = j::text(args,"title"); }
     let mut id = j::int(args,"id");
     if id == 0 { id = j::text(args,"id").parse_i64().unwrap_or(0); }
-    let res = todo_apply_op(&cur,op,id,label,new_status,ph,reason,true);
+    let res = todo_apply_op(&cur,op.clone(),id,label.clone(),new_status,ph,reason,true);
     if j::truth(&res,"ok") {
         let next = j::field(&res,"next");
         j::put(result,"content",j::dump(&next));
         root.set("todos",next);
     } else {
-        j::put(result,"content","todo: use init/replace (phases/list/todos), add, append, start, done, block, unblock, drop, update, remove/rm, list/view or clear");
+        j::put(result,"content",refusal(&cur,op,id,label));
         result.set("is_error",j::flag(true));
     }
 }
@@ -456,7 +469,19 @@ pub fn sanitize_utf8_lossy(raw: String) -> String {
     out
 }
 
-fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize, timeout_ms: i64) {
+// agy gives up on a call after three minutes.
+fn hurried(provider: String) -> bool { provider == "agy" }
+
+pub fn longest_call(provider: String) -> i64 { core::longest(hurried(provider)) }
+
+fn time_limit(args: &Json, provider: String) -> i64 {
+    let mut timeout = j::int(args,"timeout_ms");
+    let seconds = j::int(args,"timeout_s");
+    if timeout == 0 && seconds > 0 { timeout = if seconds > 600 { 600000 } else { seconds * 1000 }; }
+    core::deadline(timeout,hurried(provider))
+}
+
+fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize, timeout_ms: i64, most: i64) {
     let raw = sanitize_utf8_lossy(format!("{}{}",j::text(out,"stdout"),j::text(out,"stderr")));
     let mut body = String::new();
     if raw.len() > 16384 {
@@ -479,7 +504,7 @@ fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize,
     let code = j::int(out,"exit_code");
     if !ok && code == -1 && raw.contains("process timeout exceeded") {
         let secs: i64 = if timeout_ms > 0 { (timeout_ms + 999) / 1000 } else { 120 };
-        body.push_str(format!("\n[timeout {}s · killed; raise timeout_s (max 170s) or run long jobs detached (`nohup CMD </dev/null > LOG 2>&1 & echo $!`) and poll LOG/PID]",secs));
+        body.push_str(format!("\n[timeout {}s · killed; raise timeout_s (max {}s) or run long jobs detached (`nohup CMD </dev/null > LOG 2>&1 & echo $!`) and poll LOG/PID]",secs,most));
     }
     body.push_str(format!("\n[exit {}]",code));
     result.set("is_error",j::flag(!ok));
@@ -728,12 +753,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             let job = j::obj();
             j::put(&job,"cmd",command(&args));
             j::put(&job,"cwd",j::text(cfg,"cwd"));
-            let mut timeout = j::int(&args,"timeout_ms");
-            let seconds = j::int(&args,"timeout_s");
-            if timeout == 0 && seconds > 0 {
-                if seconds > 170 { timeout = 170000; } else { timeout = seconds * 1000; }
-            }
-            job.set("timeout_ms",j::num(core::deadline(timeout)));
+            job.set("timeout_ms",j::num(time_limit(&args,j::text(cfg,"provider"))));
             jobs.push(job);
         }
         i = i + 1;
@@ -773,7 +793,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             if n < results.len() {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
-                bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t);
+                bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t,longest_call(j::text(cfg,"provider")));
             } else {
                 j::put(&result,"content","bash: process batch failed to return output\n[exit 1]");
                 result.set("is_error",j::flag(true));
@@ -875,7 +895,7 @@ fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     out.set("exit_code", j::num(101));
     out.set("ok", j::flag(false));
     let res = j::obj();
-    bash_result(&res, &out, "", 1, 0, 120000);
+    bash_result(&res, &out, "", 1, 0, 120000, 600);
     let content = j::text(&res, "content");
     assert!(content.contains("HEAD_START"));
     assert!(content.contains("bytes omitted"));
@@ -889,8 +909,9 @@ fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     tout.set("exit_code", j::num(-1));
     tout.set("ok", j::flag(false));
     let tres = j::obj();
-    bash_result(&tres, &tout, "", 2, 0, 120000);
+    bash_result(&tres, &tout, "", 2, 0, 120000, 600);
     let tc = j::text(&tres, "content");
+    assert!(tc.contains("(max 600s)"));
     assert!(tc.contains("process timeout exceeded"));
     assert!(tc.contains("[timeout 120s · killed;"));
     assert!(tc.contains("nohup CMD </dev/null"));

@@ -2789,6 +2789,19 @@ pub fn pop_steering(cfg: &Json) -> Vec<String> {
     out
 }
 
+// A message in line that the model could take now. A command waits for the end of the turn.
+pub fn has_message(cfg: &Json) -> bool {
+    if !cfg.has("steer") { return false; }
+    let q = j::field(&j::field(cfg,"steer"),"queue");
+    let mut i: usize = 0;
+    while q.is_array() && i < q.len() {
+        let s = j::item(&q,i).as_str();
+        if s.trim() != "" && !is_command(s) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
 pub fn steer_cancelled(cfg: &Json) -> bool {
     if !cfg.has("steer") { return false; }
     let steer = j::field(cfg, "steer");

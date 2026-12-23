@@ -30,7 +30,7 @@ All local state stays inside standard user directories with restrictive permissi
 |---|---|---|
 | `~/.config/gauss/config.json` | User settings (`provider`, `model`, `updates`) | User-managed; remove to reset |
 | `~/.config/gauss/trusted.json` | Directories trusted for `AGENTS.md` / `CLAUDE.md` | User-managed |
-| `~/.local/share/gauss/sessions/<id>/` | Editable `transcript.json`, command spillover logs, git undo snapshots | Skipped with `--no-session`; safe to delete anytime |
+| `~/.local/share/gauss/sessions/<id>/` | Editable `transcript.json`, the steps of the answer in progress (`steps.jsonl`, native program), command spillover logs, git undo snapshots | Skipped with `--no-session`; safe to delete anytime |
 | `~/.cache/gauss/update-check.json` | Single small JSON file caching last release check timestamp | Overwritten atomically |
 | `~/.cache/gauss/context-windows.json` | Provider-reported model context windows (model ID + token count only; no prompts or credentials) | Bounded to 256 most recent entries; written only when changed |
 | `~/.cache/gauss/update.log` | Automatic updates and local cleanup errors | Capped at 256 KB; deleted by `gauss update --auto off` |
