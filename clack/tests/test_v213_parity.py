@@ -23,6 +23,7 @@ import time
 import urllib.request
 import uuid
 os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
+os.environ["GAUSS_CONFIG_DIR"] = "/nonexistent"  # nor may the lists and bans of whoever runs them count
 
 BIN = str(Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / ".clack-out/gauss").resolve())
 
@@ -305,7 +306,7 @@ def test_anthropic_multimodal_image_payload():
             env = os.environ.copy()
             env["ANTHROPIC_API_KEY"] = "test-key"
             res = sp.run(
-                [BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-5",
+                [BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-6",
                  "--base-url", f"http://127.0.0.1:{srv.server_port}",
                  "--session", str(tpath), "-p", f"'{img}' describe this"],
                 capture_output=True, text=True, env=env, check=True,
@@ -382,7 +383,7 @@ def test_astra_audit_regressions():
 
             # A. --session /tmp/.../meta.json keeps valid transcript (never overwritten with meta object)
             mfile = Path(tmp) / "meta.json"
-            r = sp.run([BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-5", "--base-url", base,
+            r = sp.run([BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-6", "--base-url", base,
                         "--session", str(mfile), "-p", "hi"], capture_output=True, text=True, env=env, check=True)
             mdoc = json.loads(mfile.read_text())
             assert mdoc.get("version") == 1 and isinstance(mdoc.get("messages"), list) and "turnState" not in mdoc
@@ -391,13 +392,13 @@ def test_astra_audit_regressions():
             sdir = Path(tmp) / "sessions"
             sid = str(uuid.uuid4())
             env["GAUSS_SESSIONS_DIR"] = str(sdir)
-            r = sp.run([BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-5", "--base-url", base,
+            r = sp.run([BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-6", "--base-url", base,
                         "--session-id", sid, "-p", "hi"], capture_output=True, text=True, env=env, check=True)
             meta = json.loads((sdir / sid / "meta.json").read_text())
             assert meta["turnState"] == "idle" and meta["usage"]["input"] == 123 and meta["usage"]["output"] == 45, meta
 
             state["mode"] = "400"
-            r400 = sp.run([BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-5", "--base-url", base,
+            r400 = sp.run([BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-6", "--base-url", base,
                            "--session-id", sid, "-p", "trigger 400"], capture_output=True, text=True, env=env)
             assert r400.returncode != 0
             meta400 = json.loads((sdir / sid / "meta.json").read_text())
@@ -414,7 +415,7 @@ def test_astra_audit_regressions():
             penv.update({"TERM": "xterm-256color", "COLORTERM": "truecolor"})
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
-            proc = sp.Popen([BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-5", "--base-url", base,
+            proc = sp.Popen([BIN, "--provider", "anthropic", "--model", "claude-sonnet-5-6", "--base-url", base,
                              "--session-id", sid2, "--cwd", tmp],
                             stdin=slave, stdout=slave, stderr=slave, env=penv, close_fds=True)
             os.close(slave)

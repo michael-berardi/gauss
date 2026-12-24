@@ -450,6 +450,33 @@ fn finalize_turn(cfg: &Json, root: &Json, path: String, msgs: Json, state: Strin
     }
 }
 
+// Workers go on when a turn is stopped, and may finish between two turns.
+fn worker_news(cfg: &Json, msgs: &Json) {
+    let open = usap::open_runs(cfg,"news");
+    if open == "" { return; }
+    let news = j::message("user",j::single(j::block(format!("[workers] {}. usap_hub has their results.",open))));
+    news.set("interrupted",j::flag(true));
+    msgs.push(news);
+}
+
+// The workers to remind the model of before the turn ends. A run on its own takes them along when it ends; at the terminal their
+// results would wait unread. Each reminder is a request: where the conversation goes on, every run gets one while it works and
+// one when it has finished; a run on its own up to three while its workers work.
+fn workers_open(cfg: &Json, told: i64) -> String {
+    if j::truth(cfg,"tui") || j::truth(cfg,"rpc") { return usap::open_runs(cfg,"guard"); }
+    let open = usap::open_runs(cfg,"");
+    if told == 0 || (told < 3 && open.contains("still runs")) { open } else { "" }
+}
+
+// For the parent of a worker that failed: what it cost, and whether the provider is out, where that is known for certain.
+fn tell_parent(cfg: &Json, usage: &Json) {
+    if j::env("GAUSS_WORKER") != "1" || !j::truth(cfg,"json") || j::truth(cfg,"rpc") { return; }
+    let info = j::parse_json("{\"workerFailed\":true}");
+    j::put(&info,"verdict",j::text(cfg,"verdict"));
+    info.set("usage",j::copy(usage));
+    println!("{}",j::dump(&info));
+}
+
 pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     if !store::acquire_turn_lock(cfg) {
         let busy_msg = "session is already running in another Gauss process";
@@ -458,6 +485,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     }
     let path = j::text(cfg,"session");
     j::put(cfg,"last_error","");
+    j::put(cfg,"verdict","");
     let behind = store::behind(cfg);
     let was = if behind { j::dump(root) } else { String::new() };
     let kept = if behind { catch_up(cfg,root) } else { -1 };
@@ -477,6 +505,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     cfg.set("tool_calls",j::num(0));
     cfg.remove("turns_used");
     let user_blocks = images::user_content_blocks(prompt.clone());
+    worker_news(cfg,&msgs);
     msgs.push(j::message("user",user_blocks));
     ui_transcript::emit_user(cfg,prompt);
     tui_chrome::begin_turn_steering(cfg);
@@ -491,6 +520,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     // Reminders of open tasks since the list last changed: a model that leaves it as it is will not finish it at the fourth one.
     let mut pushes: i64 = 0;
     let mut reminded = String::new();
+    let mut calls_home: i64 = 0;
     let own_loop = j::text(cfg,"provider") != "claude-code" && j::text(cfg,"provider") != "agy";
     while turn < max {
         if !usap::parent_alive() {
@@ -542,6 +572,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             if cancelled { ui_transcript::emit_end(cfg,"aborted",""); }
             let state = if cancelled { "aborted" } else { "error" };
             keep_partial(cfg,&fitted,j::text(cfg,"partial"),if cancelled { "stopped" } else { "ended by an error" },16000);
+            if !cancelled { tell_parent(cfg,&usage); }
             finalize_turn(cfg,root,path,fitted,state,if cancelled { "" } else { err });
             return;
         }
@@ -619,6 +650,13 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
                 pushes = pushes + 1;
                 let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",listed);
                 fitted.push(j::message("user",j::single(j::block(reminder))));
+                msgs = fitted;
+                continue;
+            }
+            let open = if turn < max { workers_open(cfg,calls_home) } else { String::new() };
+            if open != "" {
+                calls_home = calls_home + 1;
+                fitted.push(j::message("user",j::single(j::block(format!("[finish guard] Your workers are not finished with: {}. Wait for them with usap_hub, use what they report and then answer in full, or cancel a run that is no longer needed.",open)))));
             } else {
                 ui_transcript::emit_end(cfg,"stop","");
                 finalize_turn(cfg,root,path,fitted,"idle","");

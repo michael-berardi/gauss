@@ -88,7 +88,7 @@ fn summarize_call(name: String, args: &Json) -> String {
 }
 
 // Everything except a declared tool call, which goes through the calls below.
-fn mcp(msg: &Json, most: i64) -> String {
+fn mcp(cfg: &Json, msg: &Json, most: i64) -> String {
     let method = j::text(msg,"method");
     let params = j::field(msg,"params");
     let reply = rpc_reply(msg);
@@ -99,7 +99,7 @@ fn mcp(msg: &Json, most: i64) -> String {
         j::put(&sinfo,"version",j::version());
         result.set("serverInfo",sinfo);
         if params.has("protocolVersion") { result.set("protocolVersion",j::field(&params,"protocolVersion")); }
-    } else if method == "tools/list" { result.set("tools",request::declarations("mcp",most)); }
+    } else if method == "tools/list" { result.set("tools",request::declarations(cfg,"mcp",most)); }
     else if method == "tools/call" {
         let name = j::text(&params,"name");
         if declared(name.clone()) {
@@ -514,7 +514,7 @@ fn serve(fd: i64, cfg: &Json, root: &Json, calls: &Json, state: &Json) -> bool {
     }
     let name = j::text(&params,"name");
     if j::text(&msg,"method") != "tools/call" || !declared(name.clone()) || !params.get("arguments").is_object() {
-        http_reply(fd,"200 OK",mcp(&msg,tools::longest_call(j::text(cfg,"provider"))));
+        http_reply(fd,"200 OK",mcp(cfg,&msg,tools::longest_call(j::text(cfg,"provider"))));
         return false;
     }
     let replies = j::field(state,"outs");

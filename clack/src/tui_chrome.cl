@@ -3253,6 +3253,8 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
             render_note(cfg, refusal, "warning");
             return 1;
         }
+        config::find_address(cfg);
+        let missing = config::sign_in(cfg);
         if j::env("GAUSS_CONTEXT_WINDOW") == "" {
             cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
         }
@@ -3260,6 +3262,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         ui.set("contextWindow",j::num(0));
         cfg.set("ui",ui);
         render_note(cfg, format!("Switched to {} / {}{}", j::text(cfg, "provider"), j::text(cfg, "model"), if j::text(cfg, "effort") != "" { format!(" · {}", j::text(cfg, "effort")) } else { String::new() }), "accent");
+        if missing != "" { render_note(cfg, missing, "warning"); }
         return 1;
     }
 

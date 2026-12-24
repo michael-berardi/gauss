@@ -91,8 +91,6 @@ fn defaults() -> Json {
     let mut cdir = j::env("GAUSS_CLAUDE_CODE_CONFIG_DIR");
     if cdir == "" { cdir = j::env("CLAUDE_CONFIG_DIR"); }
     j::put(&cfg, "config-dir", cdir);
-    j::put(&cfg, "base-url", j::env("GAUSS_BASE_URL"));
-    j::put(&cfg, "api-key-env", j::env("GAUSS_API_KEY_ENV"));
     let cw = j::env("GAUSS_CONTEXT_WINDOW").parse_i64().unwrap_or(0);
     if cw > 0 { cfg.set("context", j::num(cw)); }
     let mo = j::env("GAUSS_MAX_OUTPUT_TOKENS").parse_i64().unwrap_or(0);
@@ -111,7 +109,7 @@ fn option(cfg: &Json, flag: String, value: String) {
     } else if flag == "--thinking" || flag == "--effort" {
         j::put(cfg, "effort", value);
     } else if flag == "--api-base" || flag == "--base-url" {
-        j::put(cfg, "base-url", value);
+        j::put(cfg, "given-base-url", value);
     } else if flag == "-C" || flag == "--cwd" {
         j::put(cfg, "cwd", value);
     } else if flag == "-r" || flag == "--resume" || flag == "--conversation" {
@@ -139,7 +137,12 @@ fn option(cfg: &Json, flag: String, value: String) {
         // Workers and nested runs read the variable, so none of them starts without the gate.
         if !value.starts_with("/") || !std::fs::is_file(value.clone()) { agent::fail("--tool-gate requires the absolute path of a program"); }
         std::env::set_var("GAUSS_TOOL_GATE", value);
-    } else if flag == "--provider" || flag == "--api-key" || flag == "--api-key-env" || flag == "--session" || flag == "--config-dir" {
+    } else if flag == "--api-key" {
+        j::put(cfg, "given-api-key", value.clone());
+        std::env::set_var("GAUSS_WORKER_KEY", value); // for workers of the same provider
+    } else if flag == "--api-key-env" {
+        j::put(cfg, "given-api-key-env", value);
+    } else if flag == "--provider" || flag == "--session" || flag == "--config-dir" {
         j::put(cfg, flag.slice(2, flag.len()), value);
         if flag == "--provider" { cfg.set("provider-flag", j::flag(true)); }
     } else {
@@ -158,31 +161,9 @@ fn setup(cfg: &Json) {
         cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
     }
     if provider == "antigravity" { j::put(cfg, "provider", "agy"); return; }
-    if provider == "agy" || provider == "claude-code" { return; }
     if provider == "" && j::truth(cfg, "rpc") { return; }
-    if provider == "openai-codex" {
-        let auth = codex_auth::read_auth();
-        let token = j::text(&auth, "api-key");
-        if token == "" { agent::fail("openai-codex: sign in with codex or set GAUSS_CODEX_AUTH_PATH"); }
-        j::put(cfg, "api-key", token);
-        j::put(cfg, "account", j::text(&auth, "account"));
-        if j::text(cfg, "model") == "" { agent::fail("specify --model <id>"); }
-        return;
-    }
-    let mut var: String = j::text(cfg, "api-key-env");
-    if var == "" {
-        if provider == "anthropic" { var = "ANTHROPIC_API_KEY"; }
-        else if provider == "gemini" { var = "GEMINI_API_KEY"; }
-        else if provider == "openai" || provider == "openai-chat" { var = "OPENAI_API_KEY"; }
-        else { agent::fail(format!("specify --provider {}",config::providers())); }
-    } else if provider != "anthropic" && provider != "gemini" && provider != "openai" && provider != "openai-chat" {
-        agent::fail(format!("specify --provider {}",config::providers()));
-    }
-    if j::text(cfg, "model") == "" { agent::fail("specify --model <id>"); }
-    if !cfg.has("api-key") { j::put(cfg, "api-key", j::env(var.clone())); }
-    let key = j::text(cfg, "api-key");
-    if key.contains("\n") || key.contains("\r") { agent::fail("invalid API key"); }
-    if key == "" && j::text(cfg, "base-url") == "" { agent::fail(format!("set {} or pass --api-key", var)); }
+    let missing = config::sign_in(cfg);
+    if missing != "" { agent::fail(missing); }
 }
 
 fn workspace(cfg: &Json) {
@@ -268,6 +249,8 @@ fn main() {
         if named != "" { j::put(&cfg, "provider", named); }
         j::put(&cfg, "model", route[1].clone());
     }
+    j::put(&cfg, "first-provider", j::text(&cfg, "provider"));
+    config::find_address(&cfg);
     j::put(&cfg, "ultracompress", compress::discover());
     if j::truth(&cfg, "update") { update::run(&cfg); return; }
     if j::truth(&cfg, "check") || j::truth(&cfg, "update-rollback") || j::truth(&cfg, "update-skip") || j::truth(&cfg, "update-background") || cfg.has("update-auto") {

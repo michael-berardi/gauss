@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BIN = ROOT / "clack" / ".clack-out" / "gauss"
+os.environ["GAUSS_CONFIG_DIR"] = "/nonexistent"  # nor may the lists and bans of whoever runs them count
 BIN = Path(os.environ.get("GAUSS_BIN", str(DEFAULT_BIN)))
 
 

@@ -461,6 +461,12 @@ fn update_worker(job: &Json, status: String, output: String) {
             let row = j::item(&workers,i);
             if (i as i64) == j::int(job,"index") {
                 if status == "running" { row.set("startedAt",j::num(std::time::unix_ms())); }
+                else { row.set("endedAt",j::num(std::time::unix_ms())); }
+                let mut keys = "provider model effort".split(" ");
+                let mut k: usize = 0;
+                while k < keys.len() { j::put(&row,keys[k].clone(),j::text(job,keys[k].clone())); k = k + 1; }
+                if job.has("tried") { row.set("tried",j::field(job,"tried")); }
+                if job.has("used") { row.set("usage",j::field(job,"used")); }
                 j::put(&row,"status",status.clone());
                 j::put(&row,"output",kept_output(path.clone(),i as i64,output.clone()));
             }
@@ -609,14 +615,94 @@ fn span(ms: i64) -> String {
     if ms >= 7200000 { format!("{} hours",ms / 3600000) } else if ms >= 120000 { format!("{} minutes",ms / 60000) } else { format!("{} seconds",ms / 1000) }
 }
 
-fn run_worker(job: &Json) {
-    if !active(job) { return; }
-    update_worker(job,"running","");
-    if !active(job) { return; }
+// The route cannot do this work now: a used-up plan, a missing sign-in, a model that is not offered. `why` is what Gauss or the
+// provider said, never the words of the model. A task that failed for a reason of its own would fail on the next route too.
+fn route_out(why: String) -> bool {
+    if claude_code::is_limit_error(why.clone()) || claude_code::is_auth_error(why.clone()) { return true; }
+    let low = why.to_lower();
+    let codes = "401|402|403|404|429|503|529".split("|");
+    let mut i: usize = 0;
+    // A bare number may stand for anything, so it counts only where a provider's status stands.
+    while i < codes.len() { if low.contains(format!("http {}:",codes[i])) || low.contains(format!("api error: {} ",codes[i])) { return true; } i = i + 1; }
+    let signs = "quota|rate limit|rate-limit|rate_limit|too many requests|resource_exhausted|payment required|account is available|_api_key or pass|sign in with codex|may not exist or you may not have access|model_not_found|not_found_error|unknown model|overloaded|sent nothing for|binary not found|(blockedmodels in".split("|");
+    i = 0;
+    while i < signs.len() { if low.contains(signs[i].clone()) { return true; } i = i + 1; }
+    false
+}
+
+// The worker's own verdict on its provider counts more than the words of the error.
+fn hands_over(res: &Json) -> bool {
+    let verdict = j::text(res,"verdict");
+    if verdict != "" { verdict == "out" } else { route_out(j::text(res,"why")) }
+}
+
+fn run_worker(first: &Json) {
+    if !active(first) { return; }
+    let job = j::copy(first);
+    let mut spent = j::obj();
+    while true {
+        update_worker(&job,"running","");
+        if !active(&job) { return; }
+        let res = attempt(&job);
+        // A route that gave up halfway was paid for as well.
+        if res.has("used") { spent = add_cost(&spent,&j::field(&res,"used")); job.set("used",j::copy(&spent)); }
+        let why = j::text(&res,"why");
+        let left = j::field(&job,"next");
+        if j::text(&res,"status") != "failed" || !left.is_array() || left.len() == 0 || !hands_over(&res) || !active(&job) {
+            update_worker(&job,j::text(&res,"status"),j::text(&res,"output"));
+            return;
+        }
+        let here = route_name(&job);
+        let said = store::preview(why,300);
+        let tried = if job.has("tried") { j::field(&job,"tried") } else { j::arr() };
+        tried.push(j::strval(format!("{}: {}",here,said)));
+        job.set("tried",tried);
+        job.remove("provider-assumed");
+        take_route(&job,&j::item(&left,0));
+        let rest = j::arr();
+        let mut i: usize = 1;
+        while i < left.len() { rest.push(j::item(&left,i)); i = i + 1; }
+        job.set("next",rest);
+        j::put(&job,"prompt",format!("{}\n\n[An earlier worker on this task ({}) had to stop: {}. Check what it left behind and repeat nothing that is done.]",j::text(first,"prompt"),here,said));
+    }
+}
+
+fn ended(status: String, output: String, why: String) -> Json {
+    let res = j::obj();
+    j::put(&res,"status",status);
+    j::put(&res,"output",output);
+    j::put(&res,"why",why);
+    res
+}
+
+// What the worker's own JSON says about its cost, in three numbers.
+fn cost_of(usage: &Json) -> Json {
+    let out = j::obj();
+    out.set("input",j::num(j::int(usage,"input") + j::int(usage,"cacheRead") + j::int(usage,"cacheWrite")));
+    out.set("output",j::num(j::int(usage,"output")));
+    if usage.has("costUsd") { out.set("costUsd",j::field(usage,"costUsd")); }
+    out
+}
+
+fn add_cost(a: &Json, b: &Json) -> Json {
+    let out = j::obj();
+    out.set("input",j::num(j::int(a,"input") + j::int(b,"input")));
+    out.set("output",j::num(j::int(a,"output") + j::int(b,"output")));
+    if a.has("costUsd") && b.has("costUsd") { out.set("costUsd",Json::float(j::field(a,"costUsd").as_f64() + j::field(b,"costUsd").as_f64())); }
+    else if a.has("costUsd") { out.set("costUsd",j::field(a,"costUsd")); }
+    else if b.has("costUsd") { out.set("costUsd",j::field(b,"costUsd")); }
+    out
+}
+
+fn attempt(job: &Json) -> Json {
     let parent_pid = store::current_pid();
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
-    argv.push(format!("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", parent_pid));
+    // The address and the key variable of the session are for its own provider; another one must not get that key, nor be sent there.
+    let apart = if j::text(job,"apart") == "" { "-u GAUSS_WORKER_APART" }
+        else if j::env("GAUSS_PROVIDER") != "" { "-u GAUSS_WORKER_KEY GAUSS_WORKER_APART=1" } // the variables name their provider
+        else { "-u GAUSS_WORKER_KEY -u GAUSS_BASE_URL -u GAUSS_API_KEY_ENV GAUSS_WORKER_APART=1" };
+    argv.push(format!("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID {} GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", apart, parent_pid));
     let halt = format!("{}.halt-{}",j::text(job,"file"),j::int(job,"index"));
     argv.push(halt.clone());
     argv.push(j::text(job,"bin"));
@@ -624,7 +710,7 @@ fn run_worker(job: &Json) {
     argv.push("--no-persist");
     // Claude Code has no limit of its own, so a worker there gets one only when somebody asked for it.
     if j::truth(job,"turns-given") { argv.push("--max-turns"); argv.push(format!("{}",j::int(job,"turns"))); }
-    let fields = "provider model effort cwd base-url config-dir prompt".split(" ");
+    let fields = "provider model effort cwd base-url api-key-env config-dir prompt".split(" ");
     let mut i: usize = 0;
     while i < fields.len() {
         let key = fields[i].clone();
@@ -633,10 +719,12 @@ fn run_worker(job: &Json) {
         i = i + 1;
     }
     let h = spawn_pipe(job,"/bin/sh",argv,j::text(job,"cwd"));
-    if h <= 0 { update_worker(job,"failed","could not start worker"); return; }
+    if h <= 0 { return ended("failed","could not start worker",""); }
+    let mut used = j::obj();
     std::process::pipe_close_stdin(h);
     let mut json_output = String::new();
     let mut stop_reason = String::new();
+    let mut verdict = String::new();
     let mut json_turns: i64 = 0;
     let mut raw_output = String::new();
     let start = std::time::unix_ms();
@@ -647,17 +735,20 @@ fn run_worker(job: &Json) {
                 if line.starts_with("GAUSS_EXIT:") {
                     finish_pipe(job,h,false);
                     let ok_out = if json_output != "" { json_output.clone() } else { raw_output.clone() };
+                    let mut res = j::obj();
                     if line == "GAUSS_EXIT:0" && stop_reason == "max_turns" && json_output != "" {
-                        update_worker(job,"failed",format!("{}. The last it said: {}",format_empty_exit_error(stop_reason, json_turns),json_output));
-                    } else if line == "GAUSS_EXIT:0" && ok_out != "" { update_worker(job,"completed",ok_out); }
+                        res = ended("failed",format!("{}. The last it said: {}",format_empty_exit_error(stop_reason, json_turns),json_output),"");
+                    } else if line == "GAUSS_EXIT:0" && ok_out != "" { res = ended("completed",ok_out,""); }
                     else if line == "GAUSS_EXIT:0" {
-                        update_worker(job,"failed",format_empty_exit_error(stop_reason, json_turns));
+                        res = ended("failed",format_empty_exit_error(stop_reason, json_turns),"");
                     } else {
-                        let err_out = if raw_output != "" { raw_output } else { json_output };
+                        let err_out = if raw_output != "" { raw_output.clone() } else { json_output };
                         let hint = if j::truth(job,"provider-assumed") { format!(" (the task named model {} but no provider, so it ran on this session's provider, {})",j::text(job,"model"),j::text(job,"provider")) } else { String::new() };
-                        update_worker(job,"failed",format!("{}{}{}",line,if err_out != "" { format!(" {}",err_out) } else { String::new() },hint));
+                        res = ended("failed",format!("{}{}{}",line,if err_out != "" { format!(" {}",err_out) } else { String::new() },hint),raw_output);
+                        j::put(&res,"verdict",verdict);
                     }
-                    return;
+                    if used.has("output") { res.set("used",used); }
+                    return res;
                 }
                 let trimmed = line.trim();
                 if trimmed != "" {
@@ -667,11 +758,15 @@ fn run_worker(job: &Json) {
                         if response.is_object() && (response.has("text") || response.has("stopReason")) {
                             if response.has("text") { json_output = j::text(&response,"text"); }
                             if response.has("stopReason") { stop_reason = j::text(&response,"stopReason"); }
+                            if j::field(&response,"usage").is_object() { used = cost_of(&j::field(&response,"usage")); }
                             if response.has("turns") { json_turns = j::int(&response,"turns"); }
                             // One turn on a Claude login is many requests, and the limit counts those.
                             if j::int(&response,"requests") > json_turns { json_turns = j::int(&response,"requests"); }
                             let err_field = j::text(&response,"error");
                             if err_field != "" { raw_output = append_raw_line(raw_output, err_field); }
+                        } else if response.is_object() && j::truth(&response,"workerFailed") {
+                            used = cost_of(&j::field(&response,"usage"));
+                            verdict = j::text(&response,"verdict");
                         } else {
                             raw_output = append_raw_line(raw_output, trimmed);
                         }
@@ -697,7 +792,7 @@ fn run_worker(job: &Json) {
     }
     finish_pipe(job,h,!ended);
     std::fs::remove_file(halt);
-    update_worker(job,"failed",if late { format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS); what it changed on disk is still there",span(limit)) } else { String::from("stopped before it finished; what it changed on disk is still there") });
+    ended("failed",if late { format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS); what it changed on disk is still there",span(limit)) } else { String::from("stopped before it finished; what it changed on disk is still there") },"")
 }
 
 fn worker_loop(channel: i64) -> i64 {
@@ -753,6 +848,7 @@ pub fn init(cfg: &Json, argv0: String) {
     cfg.set("threads",threads);
     cfg.set("began",j::num(std::time::unix_ms()));
     end_runs(cfg,dir,true);
+    cfg.set("kinds",offer());
 }
 
 // Another conversation takes over. Runs that still work keep writing to the files they started with.
@@ -761,6 +857,7 @@ pub fn use_session(cfg: &Json) {
     let dir = format!("{}.usap",j::text(cfg,"session"));
     j::put(cfg,"run-dir",dir.clone());
     end_runs(cfg,dir,true);
+    cfg.set("kinds",offer());
 }
 
 // Marks runs that nobody works on any more: its own when Gauss ends, and at the start those a crash or a power cut left as
@@ -846,6 +943,211 @@ fn inherit(task: &Json, cfg: &Json, key: String) -> String {
     value
 }
 
+// ---- Which model a worker gets: the lists under "workers" in the user's config.json ----
+
+fn route_name(route: &Json) -> String { format!("{}/{}",j::text(route,"provider"),j::text(route,"model")) }
+
+// "provider/model", "provider/model@effort", or an object with provider, model, effort, baseUrl and configDir.
+fn route_of(raw: &Json) -> Json {
+    let out = j::obj();
+    let mut name = if raw.is_str() { raw.as_str() } else { j::text(raw,"model") };
+    let mut effort = j::text(raw,"effort");
+    let parts = name.split("@");
+    if raw.is_str() && parts.len() > 1 && "|off|minimal|low|medium|high|xhigh|max|".contains(format!("|{}|",parts[parts.len() - 1])) {
+        effort = parts[parts.len() - 1].clone();
+        name = name.slice(0,name.len() - effort.len() - 1);
+    }
+    let named = config::named_route(j::text(raw,"provider"),name);
+    j::put(&out,"provider",if named[0] == "antigravity" { "agy" } else { named[0].clone() });
+    j::put(&out,"model",named[1].clone());
+    j::put(&out,"effort",effort);
+    j::put(&out,"base-url",j::text(raw,"baseUrl"));
+    j::put(&out,"config-dir",j::text(raw,"configDir"));
+    out
+}
+
+// Every list with its routes, or {"error": why it cannot be read}. The file is read each time, as with blockedModels.
+fn worker_lists() -> Json {
+    let out = j::obj();
+    let bad = j::obj();
+    if config::broken_with("workers") { j::put(&bad,"error",format!("{} is not valid JSON, so its \"workers\" lists cannot be read",config::config_path())); return bad; }
+    let set = j::field(&config::load_file(),"workers");
+    if set.is_null() { return out; }
+    j::put(&bad,"error",format!("\"workers\" in {} must be lists of routes, such as {{\"default\": [\"provider/model@medium\"], \"review\": [\"provider/model\"]}}",config::config_path()));
+    if !set.is_object() { return bad; }
+    let names = set.keys();
+    let mut i: usize = 0;
+    while i < names.len() {
+        let raw = j::field(&set,names[i].clone());
+        if !raw.is_array() || raw.len() == 0 || names[i] == "error" { return bad; }
+        let routes = j::arr();
+        let mut n: usize = 0;
+        while n < raw.len() {
+            let route = route_of(&j::item(&raw,n));
+            if !config::known_provider(j::text(&route,"provider")) || j::text(&route,"model") == "" { return bad; }
+            routes.push(route);
+            n = n + 1;
+        }
+        out.set(names[i].clone(),routes);
+        i = i + 1;
+    }
+    out
+}
+
+/// What the tool definition says about the lists: their names, and each with the first route that may be used. It is made once
+/// for a conversation, because a definition that changes on the way costs the provider's cache of everything before it.
+fn offer() -> Json {
+    let out = j::obj();
+    let lists = worker_lists();
+    let names = kinds();
+    let rows = j::arr();
+    let mut text = String::new();
+    let mut i: usize = 0;
+    while i < names.len() {
+        let list = j::field(&lists,names[i].clone());
+        let mut n: usize = 0;
+        while n < list.len() && config::route_refusal(j::text(&j::item(&list,n),"provider"),j::text(&j::item(&list,n),"model")) != "" { n = n + 1; }
+        if n < list.len() {
+            text.push_str(format!("{}{} {}",if text == "" { "" } else { ", " },names[i],route_name(&j::item(&list,n))));
+            rows.push(j::strval(names[i].clone()));
+        }
+        i = i + 1;
+    }
+    out.set("names",rows);
+    j::put(&out,"text",text);
+    out
+}
+
+fn kinds() -> Vec<String> {
+    let none: Vec<String> = Vec::new();
+    let lists = worker_lists();
+    if lists.has("error") { return none; }
+    lists.keys()
+}
+
+fn tail_from(list: &Json, provider: String, model: String) -> Json {
+    let out = j::arr();
+    let mut i: usize = 0;
+    while list.is_array() && i < list.len() {
+        let r = j::item(list,i);
+        if out.len() > 0 || ((model == "" || j::text(&r,"model") == model) && (provider == "" || j::text(&r,"provider") == provider)) { out.push(j::copy(&r)); }
+        i = i + 1;
+    }
+    out
+}
+
+// The routes for one task, best first: the one it names, or its list. A named route that stands in a list goes on along that
+// list when it cannot work, so naming the usual model loses nothing. {"error"} or {"routes", "assumed"}.
+fn routes_for(cfg: &Json, task: &Json) -> Json {
+    let out = j::obj();
+    let lists = worker_lists();
+    if lists.has("error") { return lists; }
+    let mut kind = j::text(task,"kind");
+    if kind != "" && kind != "default" && !lists.has(kind.clone()) {
+        let names = kinds();
+        let mut all = String::new();
+        let mut n: usize = 0;
+        while n < names.len() { all.push_str(format!("{}{}",if n > 0 { ", " } else { "" },names[n])); n = n + 1; }
+        j::put(&out,"error",if names.len() == 0 { format!("there is no kind {}: {} has no \"workers\" lists. Leave kind out",kind,config::config_path()) } else { format!("there is no kind {}; use one of {}",kind,all) });
+        return out;
+    }
+    if kind == "" { kind = "default"; }
+    let named_provider = j::text(task,"provider");
+    let named_model = j::text(task,"model");
+    let mut routes = j::arr();
+    if named_model == "" && named_provider == "" {
+        // A ban added later must not stop the work while the list has another route.
+        let list = j::field(&lists,kind.clone());
+        let mut refusal = String::new();
+        let mut i: usize = 0;
+        while list.is_array() && i < list.len() {
+            let r = j::item(&list,i);
+            let no = config::route_refusal(j::text(&r,"provider"),j::text(&r,"model"));
+            if no == "" { routes.push(j::copy(&r)); } else if refusal == "" { refusal = no; }
+            i = i + 1;
+        }
+        if routes.len() == 0 && refusal != "" { j::put(&out,"error",refusal); return out; }
+    } else {
+        let named = config::named_route(named_provider,named_model.clone());
+        let mut provider = named[0].clone();
+        if provider == "" && named_model != "" && named[1] == j::text(cfg,"model") { provider = j::text(cfg,"provider"); }
+        if provider == "antigravity" { provider = "agy"; }
+        routes = tail_from(&j::field(&lists,kind),provider.clone(),named[1].clone());
+        let names = kinds();
+        let mut i: usize = 0;
+        while routes.len() == 0 && i < names.len() {
+            routes = tail_from(&j::field(&lists,names[i].clone()),provider.clone(),named[1].clone());
+            i = i + 1;
+        }
+    }
+    if routes.len() == 0 {
+        let r = j::obj();
+        let named = config::named_route(j::text(task,"provider"),inherit(task,cfg,"model"));
+        j::put(&r,"provider",if named[0] != "" { named[0].clone() } else { j::text(cfg,"provider") });
+        j::put(&r,"model",if named[0] != "" { named[1].clone() } else { inherit(task,cfg,"model") });
+        j::put(&r,"effort",inherit(task,cfg,"effort"));
+        if named[0] == "" && named_model != "" && named_model != j::text(cfg,"model") { out.set("assumed",j::flag(true)); }
+        routes.push(r);
+    }
+    let mut n: usize = 0;
+    let done = j::arr();
+    while n < routes.len() {
+        let r = j::item(&routes,n);
+        if j::text(task,"effort") != "" { j::put(&r,"effort",j::text(task,"effort")); }
+        let mut base = j::text(task,"baseUrl");
+        if base == "" { base = j::text(task,"base-url"); }
+        let mut dir = j::text(task,"configDir");
+        if dir == "" { dir = j::text(task,"config-dir"); }
+        // An address or a login belongs to the route the task named, not to the next one of the list.
+        if n > 0 { base = ""; dir = ""; }
+        if base == "" { base = j::text(&r,"base-url"); }
+        if dir == "" { dir = j::text(&r,"config-dir"); }
+        if j::text(&r,"provider") == j::text(cfg,"provider") {
+            // The key goes with the address it was given for.
+            if base == "" {
+                base = j::text(cfg,"base-url");
+                j::put(&r,"api-key-env",if cfg.has("given-api-key") && j::text(cfg,"provider") == j::text(cfg,"first-provider") { "GAUSS_WORKER_KEY" } else { j::text(cfg,"api-key-env") });
+            }
+            if dir == "" { dir = j::text(cfg,"config-dir"); }
+        }
+        if j::text(&r,"provider") != j::text(cfg,"first-provider") { j::put(&r,"apart","1"); }
+        j::put(&r,"base-url",base);
+        j::put(&r,"config-dir",dir);
+        done.push(r);
+        n = n + 1;
+    }
+    out.set("routes",done);
+    out
+}
+
+fn take_route(job: &Json, route: &Json) {
+    let keys = "provider model effort base-url api-key-env config-dir apart".split(" ");
+    let mut i: usize = 0;
+    while i < keys.len() { j::put(job,keys[i].clone(),j::text(route,keys[i].clone())); i = i + 1; }
+}
+
+// Fields of other harnesses' worker tools. A parent that sent one must not believe it holds here.
+fn ignored_fields(args: &Json, tasks: &Json) -> Json {
+    let seen = j::arr();
+    let known = "|goal|tasks|tasksJson|background|constraints|label|name|id|task|prompt|instructions|kind|cwd|provider|model|effort|maxTurns|configDir|config-dir|baseUrl|base-url|ownedPaths|dependsOn|";
+    let mut had = String::from("|");
+    let mut i: usize = 0;
+    while i <= tasks.len() {
+        let from = if i == 0 { args.clone() } else { j::item(tasks,i - 1) };
+        if from.is_object() {
+            let keys = from.keys();
+            let mut k: usize = 0;
+            while k < keys.len() {
+                let mark = format!("|{}|",keys[k]);
+                if !known.contains(mark.clone()) && !had.contains(mark) { had.push_str(format!("{}|",keys[k])); seen.push(j::strval(first_chars(keys[k].clone(),40))); }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    seen
+}
+
 fn task_brief(task: &Json) -> String {
     if task.is_str() { return task.as_str(); }
     let mut b = j::text(task,"task");
@@ -888,6 +1190,10 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
     j::put(&run,"state","running");
     run.set("pid",j::num(store::current_pid()));
     run.set("startedAt",j::num(std::time::unix_ms()));
+    let odd = ignored_fields(args,&tasks);
+    if odd.len() > 0 { run.set("ignoredFields",odd); }
+    let given = j::field(args,"constraints");
+    let rules = if given.is_str() { given.as_str() } else if given.is_array() && given.len() > 0 { j::dump(&given) } else { String::new() };
     let ready_jobs = j::arr();
     let deferred_jobs = j::obj();
     let mut has_deferred = false;
@@ -910,25 +1216,21 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         let np_json = j::item(&norm_paths,i);
 
         let job = j::obj();
-        let provider = inherit(&task,cfg,"provider");
+        let chosen = routes_for(cfg,&task);
+        if chosen.has("error") { error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,j::text(&chosen,"error"))); return; }
+        let routes = j::field(&chosen,"routes");
+        let route = j::item(&routes,0);
+        let provider = j::text(&route,"provider");
         if !config::known_provider(provider.clone()) { error(result,format!("worker {}: {}; use one of {}",label,if provider == "" { String::from("no provider named") } else { format!("there is no provider {}",provider) },config::providers().replace("|",", "))); return; }
         // Nothing is queued before every task has passed. The worker reads its model the same way.
-        let refusal = config::route_refusal(provider.clone(),config::named_route(provider.clone(),inherit(&task,cfg,"model"))[1].clone());
+        let refusal = config::route_refusal(provider.clone(),config::named_route(provider.clone(),j::text(&route,"model"))[1].clone());
         if refusal != "" { error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,refusal)); return; }
-        let mut t_base = j::text(&task,"baseUrl");
-        if t_base == "" { t_base = j::text(&task,"base-url"); }
-        let mut t_cdir = j::text(&task,"configDir");
-        if t_cdir == "" { t_cdir = j::text(&task,"config-dir"); }
-        if provider == j::text(cfg,"provider") {
-            if t_base == "" { t_base = j::text(cfg,"base-url"); }
-            if t_cdir == "" { t_cdir = j::text(cfg,"config-dir"); }
-        }
-        if t_base != "" { j::put(&job,"base-url",t_base); }
-        if t_cdir != "" { j::put(&job,"config-dir",t_cdir); }
-        if j::text(&task,"provider") == "" && j::text(&task,"model") != "" && j::text(&task,"model") != j::text(cfg,"model") { job.set("provider-assumed",j::flag(true)); }
-        j::put(&job,"provider",provider);
-        j::put(&job,"model",inherit(&task,cfg,"model"));
-        j::put(&job,"effort",inherit(&task,cfg,"effort"));
+        take_route(&job,&route);
+        if j::truth(&chosen,"assumed") { job.set("provider-assumed",j::flag(true)); }
+        let next = j::arr();
+        let mut ri: usize = 1;
+        while ri < routes.len() { next.push(j::item(&routes,ri)); ri = ri + 1; }
+        job.set("next",next);
         j::put(&job,"cwd",cwd);
         let mut turns = j::int(&task,"maxTurns");
         job.set("turns-given",j::flag(turns >= 1 || j::truth(cfg,"turns-given")));
@@ -937,6 +1239,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         let paths = j::field(&task,"ownedPaths");
         let mut prompt = format!("You are a bounded parallel worker. Parent owns final integration.\nGoal: {}\nWorker label: {}\n",j::text(args,"goal"),label);
         if paths.is_array() && paths.len() > 0 { prompt.push_str(format!("Owned paths (only modify files within these paths): {}\n",j::dump(&paths))); }
+        if rules != "" { prompt.push_str(format!("Constraints: {}\n",rules)); }
         prompt.push_str(format!("Task: {}",brief));
         j::put(&job,"prompt",prompt);
         j::put(&job,"file",file.clone());
@@ -952,6 +1255,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         let row = j::obj();
         j::put(&row,"label",label);
         j::put(&row,"status",if deps_json.len() == 0 { "queued" } else { "waiting" });
+        j::put(&row,"provider",j::text(&job,"provider"));
         j::put(&row,"model",wmodel);
         j::put(&row,"effort",weffort);
         row.set("wave",j::num(wave));
@@ -986,7 +1290,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
     }
     if j::truth(args,"background") { j::put(result,"content",j::dump(&run)); }
     else {
-        let done = wait_run(cfg,file,120);
+        let done = wait_run(cfg,file,tools::longest_call(j::text(cfg,"provider")));
         once_whole(cfg,&done,"");
         j::put(result,"content",j::dump(&done));
     }
@@ -1157,7 +1461,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     if action == "wait" {
         if args.has("timeout_s") { timeout = j::int(args,"timeout_s"); }
         else if args.has("timeoutSeconds") { timeout = j::int(args,"timeoutSeconds"); }
-        else { timeout = 30; }
+        else { timeout = 86400; }
         let most = tools::longest_call(j::text(cfg,"provider"));
         if timeout > most { timeout = most; }
         if timeout < 0 { timeout = 0; }
@@ -1198,6 +1502,85 @@ pub fn active_runs_snapshot(cfg: &Json) -> Json {
         i = i + 1;
     }
     active
+}
+
+// The runs of this conversation that still work, and the finished ones whose results the model has not read; "" when there are
+// none. What a parent does not know of is lost: the turn was stopped, or it ended before the workers did. `once` names the way
+// of telling: each run is then named once while it works and once when it has finished. "" names them every time.
+pub fn open_runs(cfg: &Json, once: String) -> String {
+    let mut out = String::new();
+    let dir = j::text(cfg,"run-dir");
+    if dir == "" || !std::fs::is_dir(dir.clone()) { return out; }
+    let entries = std::fs::read_dir(dir.clone());
+    if entries.is_err() { return out; }
+    let lock = j::int(cfg,"state-lock");
+    let cell = j::int(cfg,"shown-ch");
+    std::sync::mutex_lock(lock);
+    let held = std::sync::channel_try_recv(cell);
+    let shown = if held.is_some() { j::parse_json(held.unwrap()) } else { j::obj() };
+    let names: Vec<String> = entries.unwrap();
+    let mut i: usize = 0;
+    while i < names.len() {
+        let name = names[i].clone();
+        i = i + 1;
+        if !name.starts_with("usap-") || !name.ends_with(".json") || name.ends_with(".jobs.json") { continue; }
+        let run = read_state(std::path::join(dir.clone(),name));
+        let id = j::text(&run,"runId");
+        let state = j::text(&run,"state");
+        if id == "" || state == "cancelled" || j::int(&run,"pid") != store::current_pid() || j::int(&run,"startedAt") < j::int(cfg,"began") { continue; }
+        let workers = j::field(&run,"workers");
+        let mut unread = String::new();
+        let mut done: i64 = 0;
+        let mut n: usize = 0;
+        while n < workers.len() {
+            let w = j::item(&workers,n);
+            let st = j::text(&w,"status");
+            if st != "running" && st != "queued" && st != "waiting" { done = done + 1; }
+            if finished(&w) && !shown.has(format!("{}/{}",id,j::text(&w,"label"))) { unread.push_str(format!("{}{}",if unread == "" { "" } else { ", " },j::text(&w,"label"))); }
+            n = n + 1;
+        }
+        let what = if state == "running" { format!("still runs ({} of {} workers done)",done,workers.len()) } else if unread != "" { format!("has finished, not read yet: {}",unread) } else { String::new() };
+        if what == "" { continue; }
+        if once != "" {
+            let now = if state == "running" { "running" } else { "done" };
+            if j::text(&shown,format!("{}/{}",once,id)) == now { continue; }
+            j::put(&shown,format!("{}/{}",once,id),now);
+            // Word that comes with a message saves the reminder, which would be a request of its own.
+            if once == "news" { j::put(&shown,format!("guard/{}",id),now); }
+        }
+        out.push_str(format!("{}{} \"{}\" {}",if out == "" { "" } else { "; " },id,first_chars(j::text(&run,"goal"),80),what));
+    }
+    std::sync::channel_send(cell,j::dump(&shown));
+    std::sync::mutex_unlock(lock);
+    out
+}
+
+#[test]
+fn a_route_is_read_from_text_or_an_object() {
+    let r = route_of(&j::strval("openai-chat/acme/model-x@high"));
+    assert_eq!(j::text(&r,"provider"),"openai-chat");
+    assert_eq!(j::text(&r,"model"),"acme/model-x");
+    assert_eq!(j::text(&r,"effort"),"high");
+    let odd = route_of(&j::strval("gemini/model@v2"));
+    assert_eq!(j::text(&odd,"model"),"model@v2");
+    let o = route_of(&j::parse_json("{\"provider\":\"antigravity\",\"model\":\"m\",\"effort\":\"low\",\"configDir\":\"/d\"}"));
+    assert_eq!(j::text(&o,"config-dir"),"/d");
+    assert_eq!(j::text(&o,"effort"),"low");
+}
+
+#[test]
+fn only_a_route_that_is_out_hands_over() {
+    assert!(route_out("gauss: agy ACP failed: Individual quota reached. Resets in 3h"));
+    assert!(route_out("gauss: claude-code failed: You've hit your weekly limit"));
+    assert!(route_out("gauss: set OPENAI_API_KEY or pass --api-key"));
+    assert!(!route_out("gauss: Prompt is too long"));
+    assert!(!route_out("gauss: provider returned an empty response"));
+    assert!(route_out("gauss: anthropic HTTP 404: request failed"));
+    assert!(route_out("gauss: claude-code failed: API Error: 529 overloaded"));
+    assert!(route_out("gauss: openai-codex: sign in with codex or set GAUSS_CODEX_AUTH_PATH"));
+    assert!(!route_out("gauss: claude-code failed: Prompt is too long: 214290 tokens > 200000 maximum"));
+    assert!(!route_out("gauss: claude-code failed: API Error: 400 invalid request (request id req_011429ab)"));
+    assert!(!route_out("gauss: claude-code failed: API Error: 400 Output is blocked by content filtering policy"));
 }
 
 #[test]

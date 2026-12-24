@@ -1,10 +1,10 @@
 # What an agent sends before your first word
 
-Measured on December 23, 2026. Every agent carries its own instructions and the descriptions of its tools, and sends them with every request. This is the size of that load at the start of a session.
+Measured on December 23, 2026 (Gauss on December 24). Every agent carries its own instructions and the descriptions of its tools, and sends them with every request. This is the size of that load at the start of a session.
 
 | Agent | Version | Tokens | Instructions | Tools | Other |
 |---|---|---:|---:|---:|---:|
-| Gauss | 2.1.32 | 1,289 | 173 | 1,115 | 1 |
+| Gauss | 2.1.34 | 1,289 | 241 | 1,047 | 1 |
 | Pi | 1.11.0 | 1,467 | 601 | 865 | 1 |
 | OpenCode | 1.19.6 | 6,958 | 1,917 | 5,040 | 1 |
 | Oh My Pi | 19.8.12 | 9,307 | 3,286 | 5,965 | 56 |

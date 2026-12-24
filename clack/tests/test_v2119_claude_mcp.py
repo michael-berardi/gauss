@@ -13,6 +13,7 @@ import time
 import unittest
 from pathlib import Path
 os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
+os.environ["GAUSS_CONFIG_DIR"] = "/nonexistent"  # nor may the lists and bans of whoever runs them count
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BIN = ROOT / "clack" / ".clack-out" / "gauss"

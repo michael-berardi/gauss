@@ -82,9 +82,28 @@ Gauss does not load a project's `AGENTS.md` or `CLAUDE.md` itself. With `claude-
 
 ## Helpers
 
-The model can start helpers with `usap_subagents`, up to 32 in one call, and watch them with `usap_hub`. Up to 8 work at once (`--max-workers`); the rest wait their turn. A worker ends when its work or its turns end, and at the latest after six hours (`GAUSS_WORKER_LIMIT_MS`).
+The model starts helpers with `usap_subagents`, up to 32 in one call, and watches them with `usap_hub`. It is told to do so when a task has two or more independent parts of real size, and to do small or strictly sequential work itself. Up to 8 work at once (`--max-workers`); the rest wait their turn. A worker ends when its work or its turns end, and at the latest after six hours on one model (`GAUSS_WORKER_LIMIT_MS`).
 
-A helper that edits should get its own `ownedPaths`. Gauss refuses a run whose paths overlap those of a run in progress and tells each helper to stay inside its own. That is guidance to the helper, not a sandbox. `dependsOn` puts helpers in order. `background: true` returns a run id at once, and `usap_hub({action: "wait", runId, timeout_s: 60})` waits without ending the run.
+A helper that edits should get its own `ownedPaths`. Gauss refuses a run whose paths overlap those of a run in progress and tells each helper to stay inside its own. That is guidance to the helper, not a sandbox. `dependsOn` puts helpers in order. `background: true` returns a run id at once, and `usap_hub({action: "wait", runId})` waits until the run ends or you write.
+
+When the model wants to end its turn while helpers still work or their results are unread, it is reminded: once while a run works and once when it has finished, and with `-p`, where the helpers would end with the turn, up to three times. When you stop a turn, helpers go on, and your next message tells the model about them. A run shows for each helper which model did the work, its tokens and its cost where the provider names one, including what an earlier model spent before the helper moved on. A helper cannot start helpers of its own.
+
+### Which model a helper gets
+
+Without a setting, a helper runs on the model of the conversation. To choose others, put lists of routes into `~/.config/gauss/config.json`:
+
+```json
+{
+  "workers": {
+    "default": ["claude-code/<model-id>@medium", "agy/<model-id>"],
+    "review": ["claude-code/<model-id>@high"]
+  }
+}
+```
+
+A route is `provider/model`, with `@effort` if you want one, or an object with `provider`, `model`, `effort`, `baseUrl` and `configDir`. The names of the lists are yours. The model sees them with their first route and picks one with `kind`; a task without `kind` gets `default`, or the model of the conversation if there is no such list. The model reads the names when a conversation starts; the routes are read for each helper.
+
+The first route does the work. When it cannot, because its limit is used up, its sign-in or key is missing or refused, it does not offer the model or it is overloaded (HTTP 401, 402, 403, 404, 429, 503 and 529), the next one takes over and the run says what was tried. A task that fails for another reason fails. A model the task names itself is used as named; if it stands in one of your lists, the routes after it take over the same way. A task that names only a provider gets the first route of that provider in your lists. Blocked models are left out.
 
 ## To-do list and finish guard
 

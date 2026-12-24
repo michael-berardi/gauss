@@ -9,6 +9,7 @@ import json, os, shutil, subprocess, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+os.environ["GAUSS_CONFIG_DIR"] = "/nonexistent"  # nor may the lists and bans of whoever runs them count
 BIN = os.environ.get("GAUSS_BIN") or str(Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
 
 def anthropic_sse(*items):

@@ -134,14 +134,6 @@ pub fn apply_file_defaults(cfg: &Json) {
         if e == "" { e = j::text(&f, "thinking"); }
         if e != "" { j::put(cfg, "effort", e); }
     }
-    if j::text(cfg, "base-url") == "" {
-        let b = j::text(&f, "baseUrl");
-        if b != "" { j::put(cfg, "base-url", b); }
-    }
-    if j::text(cfg, "api-key-env") == "" {
-        let k = j::text(&f, "apiKeyEnv");
-        if k != "" { j::put(cfg, "api-key-env", k); }
-    }
     let cw = j::int(&f, "contextWindow");
     if cw > 0 && j::env("GAUSS_CONTEXT_WINDOW") == "" {
         cfg.set("context", j::num(cw));
@@ -150,6 +142,85 @@ pub fn apply_file_defaults(cfg: &Json) {
     if mo > 0 && j::int(cfg, "max-output") <= 0 { cfg.set("max-output", j::num(mo)); }
     let mt = j::int(&f, "maxTurns");
     if mt > 0 { cfg.set("max-turns", j::num(mt)); cfg.set("turns-given", j::flag(true)); }
+}
+
+// One provider under both of its names. `openai` and `openai-codex` are not: they sign in differently.
+fn one_provider(a: String, b: String) -> bool {
+    let left = a.to_lower();
+    if left == b.to_lower() { return true; }
+    if left == "openai" || left == "openai-codex" { return false; }
+    let names = same_provider(b);
+    let mut i: usize = 0;
+    while i < names.len() { if names[i] == left { return true; } i = i + 1; }
+    false
+}
+
+/// The address and the key variable for the provider in use, at the start and after each change of it. Both belong to one
+/// provider: another one would send its own key to that address. Flags belong to the provider Gauss started with, variables to
+/// GAUSS_PROVIDER or else to that one too, and the settings of config.json to the provider the file names.
+pub fn find_address(cfg: &Json) {
+    let provider = j::text(cfg, "provider");
+    let first = one_provider(provider.clone(), j::text(cfg, "first-provider"));
+    // An empty address on the command line means the provider's own.
+    let set = first && cfg.has("given-base-url");
+    let mut base = String::new();
+    let mut var = String::new();
+    cfg.remove("api-key");
+    if first {
+        base = j::text(cfg, "given-base-url");
+        var = j::text(cfg, "given-api-key-env");
+        if cfg.has("given-api-key") { j::put(cfg, "api-key", j::text(cfg, "given-api-key")); }
+    }
+    let owner = j::env("GAUSS_PROVIDER");
+    if if owner != "" { one_provider(owner, provider.clone()) } else { first } {
+        if base == "" && !set { base = j::env("GAUSS_BASE_URL"); }
+        if var == "" { var = j::env("GAUSS_API_KEY_ENV"); }
+    }
+    let f = load_file();
+    let named = j::text(&f, "provider");
+    if if named != "" { one_provider(named, provider) } else { first && j::env("GAUSS_WORKER_APART") == "" } {
+        if base == "" && !set { base = j::text(&f, "baseUrl"); }
+        if var == "" { var = j::text(&f, "apiKeyEnv"); }
+    }
+    j::put(cfg, "base-url", base);
+    j::put(cfg, "api-key-env", var);
+}
+
+/// Reads the key or sign-in of the provider in use; the reason when there is none.
+pub fn sign_in(cfg: &Json) -> String {
+    let provider = j::text(cfg, "provider");
+    if provider == "agy" || provider == "antigravity" || provider == "claude-code" { return ""; }
+    if provider == "openai-codex" {
+        let auth = codex_auth::read_auth();
+        let token = j::text(&auth, "api-key");
+        if token == "" { return "openai-codex: sign in with codex or set GAUSS_CODEX_AUTH_PATH"; }
+        j::put(cfg, "api-key", token);
+        j::put(cfg, "account", j::text(&auth, "account"));
+        return if j::text(cfg, "model") == "" { "specify --model <id>" } else { "" };
+    }
+    let mut var = j::text(cfg, "api-key-env");
+    if provider == "anthropic" { if var == "" { var = "ANTHROPIC_API_KEY"; } }
+    else if provider == "gemini" { if var == "" { var = "GEMINI_API_KEY"; } }
+    else if provider == "openai" || provider == "openai-chat" { if var == "" { var = "OPENAI_API_KEY"; } }
+    else { return format!("specify --provider {}",providers()); }
+    if j::text(cfg, "model") == "" { return "specify --model <id>"; }
+    if !cfg.has("api-key") { j::put(cfg, "api-key", j::env(var.clone())); }
+    let key = j::text(cfg, "api-key");
+    if key.contains("\n") || key.contains("\r") { return "invalid API key"; }
+    if key == "" && j::text(cfg, "base-url") == "" { return format!("set {} or pass --api-key", var); }
+    ""
+}
+
+/// The file cannot be read as JSON and names `key`: the caller must say so instead of going on without the setting.
+pub fn broken_with(key: String) -> bool {
+    let p = config_path();
+    if !std::fs::is_file(p.clone()) { return false; }
+    let r = std::fs::read_to_string(p);
+    if r.is_err() { return false; }
+    let raw: String = r.unwrap();
+    let parsed = std::json::parse(raw.clone());
+    if parsed.is_ok() { return false; }
+    raw.contains(format!("\"{}\"", key))
 }
 
 pub fn providers() -> String { String::from("anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy") }

@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.request
 os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
+os.environ["GAUSS_CONFIG_DIR"] = "/nonexistent"  # nor may the lists and bans of whoever runs them count
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("GAUSS_BIN", os.path.join(ROOT, ".clack-out", "gauss"))

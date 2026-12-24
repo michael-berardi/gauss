@@ -19,6 +19,7 @@ import threading
 import time
 from pathlib import Path
 os.environ["GAUSS_NO_UPDATE_CHECK"] = "1"  # the screens under test must not ask GitHub
+os.environ["GAUSS_CONFIG_DIR"] = "/nonexistent"  # nor may the lists and bans of whoever runs them count
 
 BIN = Path(os.environ.get("GAUSS_BIN") or Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")

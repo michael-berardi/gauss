@@ -2,6 +2,23 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.34] - 2026-12-24
+
+### Added
+- **You choose the models of helpers (`clack/src/usap.cl`)**: lists of routes under `workers` in `config.json`. The model picks a list by name with `kind`. When a route is at its limit, signed out or does not offer the model, the next one takes over, and the run says what was tried. Until now a helper without a named model ran on the model of the conversation, often the most expensive one, and a used-up limit ended it.
+- **Runs show what helpers cost**: provider, tokens, cost and the time they ended.
+- **`constraints` on a run** reaches every helper, and fields Gauss does not know are named in the answer (`ignoredFields`).
+
+### Fixed
+- **The model knows when to use helpers (`clack/src/request.cl`)**: the instructions named the tool but never said when it pays. With providers that load no instructions of yours, long work with independent parts was done one after the other.
+- **No result of a helper is lost (`clack/src/agent.cl`)**: a run with `-p` that ended its turn too early stopped its own helpers. The model is now told to fetch their results first. After a stopped turn, the next message says which helpers still work and which have finished.
+- **Waiting costs one request (`clack/src/usap.cl`)**: a wait without a time ended after 30 seconds, and a run in the foreground after two minutes, each with another request to ask again. Both now last until the helpers are done, you write, or the longest time a call may take is over.
+- **Helpers no longer get the tools for helpers**, which they cannot use.
+- **A key goes only to its own provider (`clack/src/config.cl`)**: an address set for one provider also applied to another one named with `-m`, `/model` or by a helper, which then sent its own key there. `--base-url`, `--api-key` and `--api-key-env` now hold for the provider Gauss starts with, `GAUSS_BASE_URL` and `GAUSS_API_KEY_ENV` for `GAUSS_PROVIDER` or else that one, and `baseUrl` and `apiKeyEnv` in `config.json` for the provider the file names. `/model` picks up the address and the key of the new provider. A helper on the provider of the conversation gets the key of the conversation.
+
+### Changed
+- The descriptions of the tools are shorter. The first request is as large as before (1,289 tokens).
+
 ## [2.1.33] - 2026-12-23
 
 ### Fixed

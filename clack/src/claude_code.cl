@@ -686,7 +686,7 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                                 pending.push(b);
                             } else if btype == "text" {
                                 let piece = j::text(&b,"text");
-                                if synthetic && piece.trim() != "" { j::put(state,"error_msg",piece.trim()); }
+                                if synthetic && piece.trim() != "" { j::put(state,"error_msg",piece.trim()); state.set("cli_said",j::flag(true)); }
                                 if piece != "" {
                                     add_answer(state,piece.clone());
                                     // What the model said, without the CLI's own error messages.
@@ -769,6 +769,7 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
 
 fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64, dir: String) -> Json {
     let out = j::obj();
+    j::put(cfg,"verdict","");
     let tmp_dir = std::path::join(std::env::temp_dir(),format!("gauss-claude-{}",agy::nonce()));
     if std::fs::create_dir_all(tmp_dir.clone()).is_err() {
         out.set("ok", j::flag(false));
@@ -869,6 +870,11 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
     if err_msg == "" && partial_text.trim() != "" {
         err_msg = tui_chrome::first_error_snippet(partial_text, 180);
     }
+    // An error whose text the model wrote says nothing about the login or the model, unless Claude Code said so in its own name.
+    let said = j::text(&state,"said");
+    let own = err_msg != "" && !j::truth(&state,"cli_said") && (said.contains(err_msg.clone()) || err_msg == tui_chrome::first_error_snippet(said,180));
+    let gone = j::truth(&state,"credits") || j::text(&limits,"status") == "rejected" || (j::truth(&out,"leave") && !own);
+    j::put(cfg,"verdict",if gone { "out" } else if own { "task" } else { "" });
     std::fs::remove_dir_all(tmp_dir);
     out.set("ok", j::flag(false));
     out.set("mcp_called", j::flag(mcp_called));
