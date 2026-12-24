@@ -21,4 +21,4 @@ python3 tests/test_live_chrome.py "$bin"
 python3 tests/test_v213_parity.py "$bin"
 python3 tests/test_v2113_fixes.py "$bin"
 for name in v217_dag_ultraplan v218_tables v219_paste_hold_delete v2114_fixes v2117_fixes; do python3 "tests/test_$name.py"; done
-for name in e2e_v2 test_v2118_claude_accounts test_v2119_claude_mcp test_v2120_bridge test_v2122_persistence test_v2124_update test_v2126_fixes test_v2127_fixes test_v2129_fixes test_v2130_fixes test_v2131_fixes test_v2132_fixes; do python3 "tests/$name.py" --bin "$bin"; done
+for name in e2e_v2 test_v2118_claude_accounts test_v2119_claude_mcp test_v2120_bridge test_v2122_persistence test_v2124_update test_v2126_fixes test_v2127_fixes test_v2129_fixes test_v2130_fixes test_v2131_fixes test_v2132_fixes test_v2133_fixes; do python3 "tests/$name.py" --bin "$bin"; done

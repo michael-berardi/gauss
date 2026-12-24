@@ -138,6 +138,20 @@ fn already_added(paths: &Vec<String>, candidate: String) -> bool {
 /// Extract valid existing local image file paths from raw user text (quoted, escaped, or bare).
 pub fn extract_image_paths(text: String) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let _ = scan_images(text, &mut found);
+    found
+}
+
+/// The text as the screen shows it: "[image: shot.png]" stands where the path of each attached image was.
+pub fn labelled(text: String) -> String {
+    let mut found: Vec<String> = Vec::new();
+    scan_images(text, &mut found)
+}
+
+// Collects the images and returns the labelled text.
+fn scan_images(text: String, found: &mut Vec<String>) -> String {
+    let mut shown = String::new();
+    let mut copied: usize = 0;
     let b = text.as_bytes();
     let n = b.len();
     let mut i: usize = 0;
@@ -148,6 +162,8 @@ pub fn extract_image_paths(text: String) -> Vec<String> {
             continue;
         }
         let mut raw = String::new();
+        let mut from = i;
+        let mut after: usize = 0;
         if c == 39 {
             // Single-quoted token: '...'
             let start = i + 1;
@@ -174,7 +190,10 @@ pub fn extract_image_paths(text: String) -> Vec<String> {
                 if v == 32 || v == 9 || v == 10 || v == 13 { break; }
                 i = i + 1;
             }
-            raw = trim_trailing_punct(unescape_shell_path(text.slice(start, i)));
+            let whole = unescape_shell_path(text.slice(start, i));
+            raw = trim_trailing_punct(whole.clone());
+            after = whole.len() - raw.len();
+            if raw.starts_with("(") || raw.starts_with("[") || raw.starts_with("<") { from = from + 1; }
         }
         // Strip leading wrapper punctuation like (/<path>) or file://
         if raw.starts_with("(") || raw.starts_with("[") || raw.starts_with("<") {
@@ -189,11 +208,14 @@ pub fn extract_image_paths(text: String) -> Vec<String> {
         while breaks > 0 && ways < 64 { ways = ways * 2; breaks = breaks - 1; }
         let mut way: i64 = 0;
         while verified == "" && way < ways { verified = valid_image_file(unwrapped(raw.clone(),way)); way = way + 1; }
-        if verified != "" && !already_added(&found, verified.clone()) {
-            found.push(verified);
-        }
+        if verified == "" { continue; }
+        shown.push_str(text.slice(copied, from));
+        shown.push_str(format!("[image: {}]", std::path::file_name(verified.clone())));
+        copied = i - after;
+        if !already_added(found, verified.clone()) { found.push(verified); }
     }
-    found
+    shown.push_str(text.slice(copied, n));
+    shown
 }
 
 /// Build canonical user content blocks: text block plus any verified local image attachments.
@@ -307,23 +329,6 @@ pub fn conversation_images(msgs: &Json, limit: usize) -> Json {
         part.set("source", src);
         out.push(j::block(format!("Image {}:", j::text(&img, "path"))));
         out.push(part);
-    }
-    out
-}
-
-/// Compact display badge for any attached image blocks, e.g. "[image: shot.png]".
-pub fn badges_for_blocks(blocks: &Json) -> String {
-    let mut out = String::new();
-    let mut i: usize = 0;
-    while i < blocks.len() {
-        let b = j::item(blocks, i);
-        if j::text(&b, "type") == "image" {
-            let p = j::text(&b, "path");
-            let name = if p != "" { std::path::file_name(p) } else { "image" };
-            if out != "" { out.push_str(" "); }
-            out.push_str(format!("[image: {}]", name));
-        }
-        i = i + 1;
     }
     out
 }

@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.33] - 2026-12-23
+
+### Fixed
+- **The keyboard stays with Gauss (`clack/src/tui.cl`)**: a command that started an interactive shell, such as `zsh -ic`, could take the terminal and end without giving it back. No key arrived after that: no message, no Esc, no Ctrl+C, and at the prompt Gauss could close. Gauss now takes its terminal back before it reads a key, also from a command that still runs, and restores the mode of the terminal if the command changed it. A shell that put Gauss in the background keeps the terminal.
+- **An attached image shows once (`clack/src/images.cl`)**: a dropped screenshot stood in the message as its full path and again as `[image: name]`. The label now stands where the path was. The model still gets the path and the image.
+
 ## [2.1.32] - 2026-12-23
 
 ### Fixed

@@ -33,6 +33,8 @@ fn sig_action(handler: i64) -> SigAction {
 // Writing to a program that has gone must not end Gauss. Ignoring SIGPIPE would do that, but an ignored signal stays ignored
 // in every command Gauss starts, and then `ls | head` fails with "Broken pipe". A handler is reset when a command starts.
 // getpid does nothing as a handler and is safe to call from one.
+//
+// SIGTTIN (21, on macOS and Linux) gets it too: when a command took the terminal, reading a key must fail and not stop Gauss.
 fn survive_broken_pipes() {
     let name = CName { bytes:110404021020007 }; // "getpid" and its end, as the bytes C reads
     let image: i64 = if std::env::os() == "macos" { -2 } else { 0 };
@@ -41,6 +43,7 @@ fn survive_broken_pipes() {
     let next = sig_action(handler);
     let last = sig_action(0);
     let _ = unsafe { sigaction(13,&next,&last) };
+    let _ = unsafe { sigaction(21,&next,&last) };
 }
 
 fn usage() {
@@ -341,7 +344,7 @@ fn interactive(cfg: &Json, root: &Json) {
                     let action = tui_chrome::handle_slash(cfg, root, trimmed.clone());
                     if action == 2 { break; }
                     if action == 1 { continue; }
-                    if !on_screen { tui_chrome::render_user_blocks(cfg,trimmed.clone(),&images::user_content_blocks(line.clone())); }
+                    if !on_screen { tui_chrome::render_user(cfg,trimmed.clone()); }
                 } else if trimmed == "/exit" || trimmed == "/quit" {
                     break;
                 }
@@ -351,5 +354,5 @@ fn interactive(cfg: &Json, root: &Json) {
         }
     }
     if tty_tui { tui_chrome::end_screen(cfg); }
-    if j::truth(cfg, "session_raw") { std::term::raw_exit(); }
+    if j::truth(cfg, "session_raw") { let _ = tui::hold_terminal(); std::term::raw_exit(); }
 }

@@ -53,6 +53,52 @@ pub fn clamp_width(cols: i64) -> i64
 
 pub fn term_width() -> i64 { clamp_width(std::term::cols()) }
 
+// ---- owning the terminal ----
+
+extern "C" {
+    #[axiom] fn tcgetpgrp(fd: i32) -> i32;
+    #[axiom] fn tcsetpgrp(fd: i32, group: i32) -> i32;
+    #[axiom] fn getpgrp() -> i32;
+    #[axiom] fn getppid() -> i32;
+    #[axiom] fn getpgid(pid: i32) -> i32;
+    #[axiom] fn getsid(pid: i32) -> i32;
+    #[axiom] fn sigprocmask(how: i32, next: &Words, last: &Words) -> i32;
+    #[axiom] fn tcgetattr(fd: i32, mode: &Words) -> i32;
+}
+
+// Room for a signal mask (4 bytes on macOS, 128 on Linux) and for the mode of a terminal (72 and 60).
+struct Words { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64, k: i64, l: i64, m: i64, n: i64, o: i64, p: i64 }
+
+fn words(first: i64) -> Words {
+    Words { a:first, b:0, c:0, d:0, e:0, f:0, g:0, h:0, i:0, j:0, k:0, l:0, m:0, n:0, o:0, p:0 }
+}
+
+/// Call before reading keys. The commands Gauss runs share its terminal, and an interactive shell among them (`zsh -ic`)
+/// makes itself the owner. Killed, it never gives the terminal back: every read of Gauss then fails and no key arrives.
+/// False when a shell put Gauss in the background: the shell keeps the terminal, and reading keys would look like their end.
+pub fn hold_terminal() -> bool {
+    let ours = unsafe { getpgrp() };
+    let owner = unsafe { tcgetpgrp(0) };
+    if owner < 0 || owner == ours { return true; }
+    if owner == unsafe { getsid(0) } || owner == unsafe { getpgid(getppid()) } { return false; }
+    // Taking it from the background raises SIGTTOU (22), which stops a program. It is blocked for this thread only:
+    // an ignored signal would stay ignored in a command that starts meanwhile.
+    let mac = std::env::os() == "macos";
+    let block = words(2097152);
+    let last = words(0);
+    let _ = unsafe { sigprocmask(if mac { 1 } else { 0 },&block,&last) };
+    let taken = unsafe { tcsetpgrp(0,ours) } == 0;
+    if taken {
+        // Entering raw mode drops the keys that wait, so only when the command left another mode (ICANON).
+        let mode = words(0);
+        let known = unsafe { tcgetattr(0,&mode) } == 0;
+        let cooked = if mac { (mode.d / 256) % 2 } else { (mode.b / 8589934592) % 2 };
+        if known && cooked != 0 { std::term::raw_exit(); let _ = std::term::raw_enter(); }
+    }
+    let _ = unsafe { sigprocmask(if mac { 3 } else { 2 },&last,&block) };
+    taken
+}
+
 // ---- display width ----
 
 #[total]
@@ -2096,6 +2142,7 @@ fn edit_loop(label: String, history: &Json) -> Json {
     let mut idle: i64 = 0;
     while jint(&st,"done") == 0 {
         let began = std::time::monotonic_ns();
+        if !hold_terminal() { std::time::sleep_ms(100); continue; }
         let key = std::term::read_key(100);
         if key.len() == 0 {
             // A timeout takes ~100 ms. An instant empty read means stdin hit EOF or hung up;

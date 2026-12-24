@@ -1418,11 +1418,9 @@ pub fn end_screen(cfg: &Json) {
     std::io::eprint(tui_mode_exit());
 }
 
-pub fn render_user_blocks(cfg: &Json, text: String, blocks: &Json) {
+pub fn render_user(cfg: &Json, text: String) {
     finish_burst(cfg);
-    let badges = images::badges_for_blocks(blocks);
-    let shown = if badges != "" { format!("{}  {}", text, badges) } else { text };
-    render_user_band(cfg, shown);
+    render_user_band(cfg, images::labelled(text));
 }
 
 fn commit_raw_row(cfg: &Json, rendered: String) {
@@ -2677,7 +2675,7 @@ fn submit_midturn(cfg: &Json, steer: &Json) {
         commit_raw_row(cfg, String::new());
         cfg.set("stream_log_idx",j::num(-1));
     }
-    render_user_blocks(cfg,msg.clone(),&images::user_content_blocks(msg));
+    render_user(cfg,msg);
 }
 
 // Give back messages the model never took, ahead of anything typed since.
@@ -2699,8 +2697,9 @@ pub fn poll_steering(cfg: &Json) {
     let steer = j::field(cfg, "steer");
     if !j::truth(&steer, "raw") { return; }
     let empty_hist = j::arr();
+    let ours = tui::hold_terminal();
     let mut reads: i64 = 0;
-    while reads < 64 {
+    while ours && reads < 64 {
         let mut key = String::new();
         if j::int(&steer, "has_unread") != 0 {
             steer.set("has_unread", j::num(0));
@@ -2999,6 +2998,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
 
     while j::int(&st, "done") == 0 {
         let began = std::time::monotonic_ns();
+        if !tui::hold_terminal() { std::time::sleep_ms(100); continue; }
         let key = std::term::read_key(100);
         if key.len() == 0 {
             if j::text(&st, "carry") == "\x1b" { st.set("carry", j::strval("")); }
