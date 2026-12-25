@@ -206,12 +206,43 @@ fn depends_transitively(dep_matrix: &Json, n: usize, src: usize, dst: usize) -> 
     false
 }
 
+pub fn expand_home(p: String) -> String {
+    let s = p.trim_c();
+    if s == "" || !s.starts_with("~") { return s; }
+    let mut home = j::env("HOME");
+    if home == "" { home = std::env::home_dir(); }
+    if home == "" { return s; }
+    if s == "~" { return home; }
+    if s.starts_with("~/") { return std::path::join(home,s.slice(2,s.len())); }
+    s
+}
+
+fn expand_dirs(raw: String) -> String {
+    let s = raw.trim_c();
+    if s == "" || !s.contains("~") { return s; }
+    let sep = if s.contains(",") { "," } else if s.contains(":") { ":" } else { "" };
+    if sep == "" { return expand_home(s); }
+    let parts = s.split(sep);
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let item = expand_home(parts[i].clone());
+        if item != "" {
+            if out != "" { out.push_str(sep); }
+            out.push_str(item);
+        }
+        i = i + 1;
+    }
+    out
+}
+
 fn resolve_worker_cwd(task: &Json, default_cwd: String) -> String {
-    let mut c = j::text(task,"cwd").trim_c();
-    if c == "" { c = default_cwd.trim_c(); }
+    let mut c = expand_home(j::text(task,"cwd"));
+    let base = expand_home(default_cwd);
+    if c == "" { c = base.clone(); }
     if c == "" { return ""; }
-    if !c.starts_with("/") && default_cwd.trim_c() != "" {
-        c = std::path::join(default_cwd,c);
+    if !c.starts_with("/") && base != "" {
+        c = std::path::join(base,c);
     }
     canonicalize_prefix(c)
 }
@@ -222,9 +253,14 @@ fn resolve_worker_cwd(task: &Json, default_cwd: String) -> String {
 /// Returns { ok: bool, error: String, waves: [int], normPaths: [[string]] }.
 pub fn validate_plan(tasks: &Json, default_cwd: String) -> Json {
     let out = j::obj();
-    if !tasks.is_array() || tasks.len() == 0 || tasks.len() > 32 || core::usap_batch_valid(tasks.len() as i64) == 0 {
+    let count = if tasks.is_array() { tasks.len() } else { 0 };
+    if !tasks.is_array() || count == 0 || count > 32 || core::usap_batch_valid(count as i64) == 0 {
         out.set("ok",j::flag(false));
-        j::put(&out,"error",format!("this call has {} tasks and a run takes 1 to 32: put the rest into another run",if tasks.is_array() { tasks.len() } else { 0 }));
+        if count == 0 {
+            j::put(&out,"error","usap_subagents: no tasks given. Pass tasks: [{ label, task, ... }] (or tasksJson, or single-worker task), or action: \"help\" for usage and routes.");
+        } else {
+            j::put(&out,"error",format!("this call has {} tasks and a run takes 1 to 32: put the rest into another run",count));
+        }
         return out;
     }
     let n = tasks.len();
@@ -1167,12 +1203,12 @@ fn routes_for(cfg: &Json, task: &Json) -> Json {
         if j::text(task,"effort") != "" { j::put(&r,"effort",j::text(task,"effort")); }
         let mut base = j::text(task,"baseUrl");
         if base == "" { base = j::text(task,"base-url"); }
-        let mut dir = j::text(task,"configDir");
-        if dir == "" { dir = j::text(task,"config-dir"); }
+        let mut dir = expand_dirs(j::text(task,"configDir"));
+        if dir == "" { dir = expand_dirs(j::text(task,"config-dir")); }
         // An address or a login belongs to the route the task named, not to the next one of the list.
         if n > 0 { base = ""; dir = ""; }
         if base == "" { base = j::text(&r,"base-url"); }
-        if dir == "" { dir = j::text(&r,"config-dir"); }
+        if dir == "" { dir = expand_dirs(j::text(&r,"config-dir")); }
         if j::text(&r,"provider") == j::text(cfg,"provider") {
             // The key goes with the address it was given for.
             if base == "" {
@@ -1200,7 +1236,7 @@ fn take_route(job: &Json, route: &Json) {
 // Fields of other harnesses' worker tools. A parent that sent one must not believe it holds here.
 fn ignored_fields(args: &Json, tasks: &Json) -> Json {
     let seen = j::arr();
-    let known = "|goal|tasks|tasksJson|background|constraints|label|name|id|task|prompt|instructions|kind|cwd|provider|model|effort|maxTurns|configDir|config-dir|baseUrl|base-url|ownedPaths|dependsOn|";
+    let known = "|goal|tasks|tasksJson|workers|workersJson|background|constraints|label|name|id|task|prompt|instructions|brief|description|kind|cwd|provider|model|effort|maxTurns|configDir|config-dir|baseUrl|base-url|ownedPaths|readPaths|dependsOn|action|op|runId|worker|timeout_s|timeoutSeconds|timeoutMs|";
     let mut had = String::from("|");
     let mut i: usize = 0;
     while i <= tasks.len() {
@@ -1224,7 +1260,75 @@ fn task_brief(task: &Json) -> String {
     let mut b = j::text(task,"task");
     if b == "" { b = j::text(task,"prompt"); }
     if b == "" { b = j::text(task,"instructions"); }
+    if b == "" { b = j::text(task,"brief"); }
+    if b == "" { b = j::text(task,"description"); }
     b
+}
+
+fn first_str(a: String, b: String) -> String {
+    if a != "" { a } else { b }
+}
+
+fn normalize_hub_action(raw: String) -> String {
+    let key = raw.trim_c().to_lowercase();
+    if key == "list" || key == "ls" || key == "runs" { return String::from("list"); }
+    if key == "status" || key == "get" || key == "inspect" || key == "check" || key == "poll" || key == "tail" || key == "logs" || key == "log" || key == "output" || key == "result" || key == "results" || key == "show" || key == "view" { return String::from("status"); }
+    if key == "wait" || key == "await" || key == "join" { return String::from("wait"); }
+    if key == "cancel" || key == "stop" || key == "abort" || key == "kill" { return String::from("cancel"); }
+    if key == "help" || key == "?" || key == "routes" || key == "models" || key == "providers" || key == "usage" || key == "options" { return String::from("help"); }
+    String::new()
+}
+
+fn format_help(cfg: &Json) -> String {
+    let off = offer();
+    let names = j::field(&off,"names");
+    let has_kinds = names.is_array() && names.len() > 0;
+    let route_line = if has_kinds {
+        format!("Configured worker kinds ({}): {} (default when kind omitted: {}).",config::config_path(),j::text(&off,"text"),if j::dump(&names).contains("\"default\"") { "default" } else { "session model" })
+    } else {
+        format!("No worker kinds in {}; workers default to this session's provider/model ({}/{}).",config::config_path(),j::text(cfg,"provider"),j::text(cfg,"model"))
+    };
+    format!(
+        "USAP subagents usage:\n- usap_subagents({{ goal, tasks: [{{ label?, task, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, ownedPaths?, readPaths?, dependsOn? }}], background?, constraints?, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, tasksJson? }})\n- Single-worker shorthand: usap_subagents({{ task, label?, goal?, ... }}); workers/workersJson are aliases for tasks/tasksJson.\n- Run-level kind/provider/model/effort/configDir/baseUrl/cwd/maxTurns apply as defaults for every task unless overridden per task.\n- usap_hub({{ action: \"list\"|\"status\"|\"wait\"|\"cancel\"|\"help\", runId?, worker?, timeout_s? }}) (aliases: ls/runs -> list; get/inspect/check/poll/tail/logs/output/results -> status; await/join -> wait; stop/abort/kill -> cancel; routes/models/usage/? -> help).\n- {}\n- Supported providers: {}.",
+        route_line,
+        config::providers().replace("|",", ")
+    )
+}
+
+// Merge run-level defaults from args into a task when the task did not override them.
+fn effective_task(args: &Json, raw_task: &Json) -> Json {
+    let t = if raw_task.is_object() { j::copy(raw_task) } else {
+        let o = j::obj();
+        if raw_task.is_str() { j::put(&o,"task",raw_task.as_str()); }
+        o
+    };
+    let t_kind = j::text(&t,"kind");
+    let t_prov = j::text(&t,"provider");
+    let t_model = j::text(&t,"model");
+    let a_kind = j::text(args,"kind");
+    let a_prov = j::text(args,"provider");
+    let a_model = j::text(args,"model");
+    let t_has_route = t_kind != "" || t_prov != "" || t_model != "";
+    if !t_has_route {
+        if a_kind != "" { j::put(&t,"kind",a_kind.clone()); }
+        if a_prov != "" { j::put(&t,"provider",a_prov.clone()); }
+        if a_model != "" { j::put(&t,"model",a_model.clone()); }
+    } else if t_kind == "" && t_prov == "" && t_model != "" && !t_model.contains("/") && a_prov != "" {
+        j::put(&t,"provider",a_prov.clone());
+    }
+    let same_prov = t_prov == "" || a_prov == "" || t_prov == a_prov;
+    if j::text(&t,"effort") == "" && j::text(args,"effort") != "" && t_kind == "" && same_prov {
+        j::put(&t,"effort",j::text(args,"effort"));
+    }
+    let same_kind = t_kind == "" || a_kind == "" || t_kind == a_kind;
+    let t_dir = first_str(j::text(&t,"configDir"),j::text(&t,"config-dir"));
+    let a_dir = first_str(j::text(args,"configDir"),j::text(args,"config-dir"));
+    if t_dir == "" && a_dir != "" && same_prov && same_kind { j::put(&t,"configDir",a_dir); }
+    let t_url = first_str(j::text(&t,"baseUrl"),j::text(&t,"base-url"));
+    let a_url = first_str(j::text(args,"baseUrl"),j::text(args,"base-url"));
+    if t_url == "" && a_url != "" && same_prov && same_kind { j::put(&t,"baseUrl",a_url); }
+    if j::int(&t,"maxTurns") < 1 && j::int(args,"maxTurns") >= 1 { t.set("maxTurns",j::num(j::int(args,"maxTurns"))); }
+    t
 }
 
 fn task_label(task: &Json, idx: usize) -> String {
@@ -1236,14 +1340,36 @@ fn task_label(task: &Json, idx: usize) -> String {
 }
 
 pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
+    let raw_action = first_str(j::text(args,"action"),j::text(args,"op"));
+    let has_batch = args.has("tasks") || args.has("tasksJson") || args.has("workers") || args.has("workersJson");
+    let has_single = task_brief(args).trim_c() != "";
+    if raw_action != "" && !has_batch && !has_single {
+        hub(cfg,args,result);
+        return;
+    }
     if cfg.get("threads").len() == 0 { error(result,"no workers available (nested delegation is disabled)"); return; }
     let mut tasks = j::field(args,"tasks");
-    if args.has("tasksJson") {
-        let parsed = std::json::parse(j::text(args,"tasksJson"));
+    if !tasks.is_array() && args.has("workers") { tasks = j::field(args,"workers"); }
+    let raw_json = first_str(j::text(args,"tasksJson"),j::text(args,"workersJson"));
+    if raw_json != "" {
+        let parsed = std::json::parse(raw_json);
         if parsed.is_err() { error(result,"invalid tasksJson"); return; }
         tasks = parsed.unwrap();
+    } else if !tasks.is_array() && has_single {
+        let one = j::obj();
+        let copy_keys = "label name id task prompt instructions brief description kind cwd provider model effort maxTurns configDir config-dir baseUrl base-url ownedPaths readPaths dependsOn".split(" ");
+        let mut ci: usize = 0;
+        while ci < copy_keys.len() {
+            let ck = copy_keys[ci].clone();
+            if args.has(ck.clone()) { one.set(ck.clone(),j::field(args,ck)); }
+            ci = ci + 1;
+        }
+        tasks = j::single(one);
     }
-    let default_cwd = j::text(cfg,"cwd");
+    let session_cwd = expand_home(j::text(cfg,"cwd"));
+    let mut default_cwd = expand_home(j::text(args,"cwd"));
+    if default_cwd == "" { default_cwd = session_cwd.clone(); }
+    else if !default_cwd.starts_with("/") && session_cwd != "" { default_cwd = std::path::join(session_cwd,default_cwd); }
     let plan = validate_plan(&tasks,default_cwd.clone());
     if !j::truth(&plan,"ok") { error(result,j::text(&plan,"error")); return; }
     let waves = j::field(&plan,"waves");
@@ -1276,18 +1402,20 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
             error(result,"each worker needs a task object (if your MCP client dropped nested objects in tasks to null, pass tasksJson as a JSON-encoded string instead)");
             return;
         }
-        let brief = task_brief(&task);
+        let eff_task = effective_task(args,&task);
+        let brief = task_brief(&eff_task);
         if brief.trim_c() == "" { error(result,"each worker needs a task"); return; }
-        let mut cwd = inherit(&task,cfg,"cwd");
+        let mut cwd = expand_home(j::text(&eff_task,"cwd"));
+        if cwd == "" { cwd = default_cwd.clone(); }
         if !cwd.starts_with("/") { cwd = std::path::join(default_cwd.clone(),cwd); }
-        let label = task_label(&task,i);
+        let label = task_label(&eff_task,i);
         if !std::fs::is_dir(cwd.clone()) { error(result,format!("worker {}: there is no folder {} (its cwd). No worker was started.",label,cwd)); return; }
         let wave = j::item(&waves,i).as_i64();
         let deps_json = j::item(&plan_deps,i);
         let np_json = j::item(&norm_paths,i);
 
         let job = j::obj();
-        let chosen = routes_for(cfg,&task);
+        let chosen = routes_for(cfg,&eff_task);
         if chosen.has("error") { error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,j::text(&chosen,"error"))); return; }
         let routes = j::field(&chosen,"routes");
         let route = j::item(&routes,0);
@@ -1303,13 +1431,15 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         while ri < routes.len() { next.push(j::item(&routes,ri)); ri = ri + 1; }
         job.set("next",next);
         j::put(&job,"cwd",cwd);
-        let mut turns = j::int(&task,"maxTurns");
+        let mut turns = j::int(&eff_task,"maxTurns");
         job.set("turns-given",j::flag(turns >= 1 || j::truth(cfg,"turns-given")));
         if turns < 1 { turns = j::int(cfg,"max-turns"); }
         job.set("turns",j::num(core::turns(turns)));
-        let paths = j::field(&task,"ownedPaths");
+        let paths = j::field(&eff_task,"ownedPaths");
+        let rpaths = j::field(&eff_task,"readPaths");
         let mut prompt = format!("You are a bounded parallel worker. Parent owns final integration.\nGoal: {}\nWorker label: {}\n",j::text(args,"goal"),label);
         if paths.is_array() && paths.len() > 0 { prompt.push_str(format!("Owned paths (only modify files within these paths): {}\n",j::dump(&paths))); }
+        if rpaths.is_array() && rpaths.len() > 0 { prompt.push_str(format!("Read-only paths: {}\n",j::dump(&rpaths))); }
         if rules != "" { prompt.push_str(format!("Constraints: {}\n",rules)); }
         prompt.push_str(format!("Task: {}",brief));
         j::put(&job,"prompt",prompt);
@@ -1505,7 +1635,16 @@ fn filter_worker_result(run: &Json, label: String, result: &Json) {
 }
 
 pub fn hub(cfg: &Json, args: &Json, result: &Json) {
-    let action = j::text(args,"action");
+    let raw_action = first_str(j::text(args,"action"),j::text(args,"op"));
+    let action = normalize_hub_action(raw_action.clone());
+    if action == "help" {
+        j::put(result,"content",format_help(cfg));
+        return;
+    }
+    if action == "" {
+        error(result,format!("usap_hub: unknown action '{}'; expected list, status, wait, cancel or help",raw_action));
+        return;
+    }
     let id = j::text(args,"runId");
     let worker_filter = j::text(args,"worker");
     let runs = j::arr();
@@ -1545,11 +1684,15 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         }
         std::sync::mutex_unlock(lock);
         let _ = std::fs::remove_file(jobs_file_for(file.clone()));
-    } else if action != "status" && action != "wait" { error(result,"expected list, status, wait or cancel"); return; }
+    }
     let mut timeout: i64 = 0;
     if action == "wait" {
         if args.has("timeout_s") { timeout = j::int(args,"timeout_s"); }
         else if args.has("timeoutSeconds") { timeout = j::int(args,"timeoutSeconds"); }
+        else if args.has("timeoutMs") {
+            let ms = j::int(args,"timeoutMs");
+            timeout = if ms <= 0 { 0 } else { (ms + 999) / 1000 };
+        }
         else { timeout = 86400; }
         let most = tools::longest_call(j::text(cfg,"provider"));
         if timeout > most { timeout = most; }

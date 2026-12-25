@@ -934,7 +934,7 @@ fn folders(cfg: &Json, dirs: &Vec<String>, all: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut i: usize = 0;
     while i < dirs.len() {
-        let dir = dirs[(start + i) % dirs.len()].trim_c();
+        let dir = usap::expand_home(dirs[(start + i) % dirs.len()].clone());
         if dir != "" && !is_excluded(&aside,dir.clone()) && !is_excluded(&out,dir.clone()) { out.push(dir); }
         i = i + 1;
     }
@@ -944,7 +944,7 @@ fn folders(cfg: &Json, dirs: &Vec<String>, all: bool) -> Vec<String> {
 fn use_folder(cfg: &Json, dirs: &Vec<String>, dir: String) {
     let mut i: usize = 0;
     while i < dirs.len() {
-        if dirs[i].trim_c() == dir { cfg.set("account-index",j::num(i as i64)); return; }
+        if usap::expand_home(dirs[i].clone()) == dir { cfg.set("account-index",j::num(i as i64)); return; }
         i = i + 1;
     }
 }

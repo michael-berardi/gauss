@@ -894,7 +894,15 @@ fn stopped(cfg: &Json) -> bool {
 fn tool_summary(name: String, args: &Json) -> String {
     if name == "bash" { return tui::summarize_shell_cmd(j::text(args,"command"),80); }
     if name == "todo" { return j::text(args,"op"); }
-    if name == "usap_subagents" { return j::text(args,"goal"); }
+    if name == "usap_subagents" {
+        let g = j::text(args,"goal");
+        if g != "" { return g; }
+        let a = j::text(args,"action");
+        if a != "" { return a; }
+        let l = j::text(args,"label");
+        if l != "" { return l; }
+        return j::text(args,"task");
+    }
     j::text(args,"action")
 }
 

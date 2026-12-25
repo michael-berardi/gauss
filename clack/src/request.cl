@@ -21,11 +21,11 @@ fn schema(cfg: &Json, name: String, provider: String, most: i64) -> Json {
             else { String::from("provider, model and effort default to this session's; name the provider when the model is from another one.") };
         j::put(&tool,"description",format!("Run workers at the same time: agents with bash that see only their task and the goal. Use it for two or more independent parts of real size, reading and research included; quick or sequential work is faster without. background:true returns a runId at once: do your own part, then usap_hub wait. Workers that edit need disjoint ownedPaths; dependsOn orders those that share files or need a result. {}",routes));
         let kind = if some { format!("\"kind\":{{\"type\":\"string\",\"enum\":{}}},",j::dump(&kinds)) } else { String::new() };
-        let shape = String::from("{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\",\"description\":\"What it is all for, and the rules that hold for every worker.\"},\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"task\":{\"type\":\"string\",\"description\":\"Everything the worker needs: paths, what to do, how to check it, what to report.\"},\"cwd\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\",\"enum\":[\"anthropic\",\"openai\",\"openai-chat\",\"gemini\",\"openai-codex\",\"claude-code\",\"agy\"]},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"maxTurns\":{\"type\":\"integer\",\"description\":\"Leave out unless the worker must be capped: it fails at this many model requests.\"},\"configDir\":{\"type\":\"string\"},\"baseUrl\":{\"type\":\"string\"},\"ownedPaths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"dependsOn\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Labels that must finish first; their results are handed on.\"}},\"required\":[\"task\"]}},\"tasksJson\":{\"type\":\"string\",\"description\":\"tasks as a JSON string, for a client that drops nested objects.\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"goal\"]}");
+        let shape = String::from("{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\",\"description\":\"What it is all for, and the rules that hold for every worker.\"},\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"task\":{\"type\":\"string\",\"description\":\"Everything the worker needs: paths, what to do, how to check it, what to report.\"},\"cwd\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\",\"enum\":[\"anthropic\",\"openai\",\"openai-chat\",\"gemini\",\"openai-codex\",\"claude-code\",\"agy\"]},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"maxTurns\":{\"type\":\"integer\",\"description\":\"Leave out unless the worker must be capped: it fails at this many model requests.\"},\"configDir\":{\"type\":\"string\"},\"baseUrl\":{\"type\":\"string\"},\"ownedPaths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"readPaths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"dependsOn\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Labels that must finish first; their results are handed on.\"}},\"required\":[\"task\"]}},\"tasksJson\":{\"type\":\"string\",\"description\":\"tasks as a JSON string, for a client that drops nested objects.\"},\"background\":{\"type\":\"boolean\"},\"constraints\":{\"type\":\"string\",\"description\":\"Shared constraints included in every worker prompt.\"},\"cwd\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\",\"enum\":[\"anthropic\",\"openai\",\"openai-chat\",\"gemini\",\"openai-codex\",\"claude-code\",\"agy\"]},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"maxTurns\":{\"type\":\"integer\"},\"configDir\":{\"type\":\"string\"},\"baseUrl\":{\"type\":\"string\"},\"task\":{\"type\":\"string\",\"description\":\"Single-worker shorthand when tasks is omitted.\"},\"label\":{\"type\":\"string\"},\"ownedPaths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"action\":{\"type\":\"string\",\"description\":\"Optional hub action (e.g. help).\"}}}");
         params = j::parse_json(shape.replace("\"cwd\":{",format!("{}\"cwd\":{{",kind)));
     } else {
-        j::put(&tool,"description",format!("List, inspect, wait for or cancel a worker run. Defaults to the latest run. Pass worker label on status to inspect one worker. wait ends when the run does or the user writes, or after timeout_s: at most {}s, which is also the default.",most));
-        params = j::parse_json("{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"wait\",\"cancel\"]},\"runId\":{\"type\":\"string\"},\"worker\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\"}},\"required\":[\"action\"]}");
+        j::put(&tool,"description",format!("List, inspect, wait for, cancel, or get help on worker runs. Defaults to the latest run. Pass worker label on status to inspect one worker. wait ends when the run does or the user writes, or after timeout_s: at most {}s, which is also the default.",most));
+        params = j::parse_json("{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"wait\",\"cancel\",\"help\"]},\"runId\":{\"type\":\"string\"},\"worker\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\"}},\"required\":[\"action\"]}");
     }
     // Never add readOnlyHint here to get parallel calls: Claude Code then also runs the tool in plan mode.
     if provider == "mcp" { tool.set("inputSchema",params); }
@@ -323,6 +323,28 @@ pub fn instructions(cfg: &Json, msgs: &Json) -> String {
         i = i + 1;
     }
     system
+}
+
+// Concise parameter reference for MCP clients that lazy-load tools without showing their schemas (e.g. agy ACP).
+pub fn mcp_guide(cfg: &Json, most: i64) -> String {
+    let mut out = format!(
+        " gauss-tools MCP arguments (call via call_mcp_tool with ServerName=\"gauss-tools\"): bash({{command, timeout_s?<= {}}}); todo({{action: init|replace|add|append|start|done|block|unblock|drop|update|remove|list|view|clear, phases?, todos?, items?, task?, phase?, reason?, id?, status?}}).",
+        most
+    );
+    if worker() { return out; }
+    let offer = j::field(cfg,"kinds");
+    let kinds = j::field(&offer,"names");
+    let some = kinds.is_array() && kinds.len() > 0;
+    let route_note = if some {
+        format!(" Worker kinds: {} ({} when kind omitted; set provider/model/configDir only when targeting a specific route/account).",j::text(&offer,"text"),if j::dump(&kinds).contains("\"default\"") { "default" } else { "session model" })
+    } else {
+        String::from(" provider/model/effort default to this session's.")
+    };
+    out.push_str(format!(
+        " usap_subagents({{goal, tasks: [{{label?, task, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, ownedPaths?, readPaths?, dependsOn?}}], background?, constraints?, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, tasksJson?}}) (or single-worker {{task, label?, goal?, ...}}, or {{action: \"help\"}}).{} usap_hub({{action: list|status|wait|cancel|help, runId?, worker?, timeout_s?<= {}}}).",
+        route_note, most
+    ));
+    out
 }
 
 // "most" is the longest a call may take, in seconds.

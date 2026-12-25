@@ -84,7 +84,15 @@ fn summarize_call(name: String, args: &Json) -> String {
         if op == "" { op = j::text(args,"action"); }
         return op;
     }
-    if name == "usap_subagents" { return j::text(args,"goal"); }
+    if name == "usap_subagents" {
+        let g = j::text(args,"goal");
+        if g != "" { return g; }
+        let a = j::text(args,"action");
+        if a != "" { return a; }
+        let l = j::text(args,"label");
+        if l != "" { return l; }
+        return j::text(args,"task");
+    }
     j::text(args,"action")
 }
 
@@ -1352,7 +1360,7 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
     j::put(&create,"cwd",j::text(cfg,"cwd"));
     create.set("mcpServers",j::single(j::field(bridge,"server")));
     let system = j::obj();
-    j::put(&system,"append",format!("{} Use only the gauss-tools MCP server; no native tools.",request::instructions(cfg,msgs)));
+    j::put(&system,"append",format!("{} Use only the gauss-tools MCP server; no native tools.{}",request::instructions(cfg,msgs),request::mcp_guide(cfg,tools::longest_call("agy"))));
     let ag = j::obj();
     ag.set("systemPrompt",system);
     let meta = j::obj();
@@ -1374,23 +1382,37 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
     j::put(state,"transcript",transcript_path(sid.clone()));
     if known == "" { state.set("cursor",j::obj()); }
     j::put(state,"sid",sid.clone());
-    let options = j::field(&session,"configOptions");
-    let mut i: usize = 0;
-    while i < options.len() {
-        let opt = j::item(&options,i);
-        let key = j::text(&opt,"id");
-        let mut value = String::new();
-        if key == "model" || j::text(&opt,"category") == "model" { value = j::text(cfg,"model"); }
-        if key == "thought_level" || key == "effort" { value = j::text(cfg,"effort"); }
-        if value != "" && value != j::text(&opt,"currentValue") {
-            let change = j::obj();
-            j::put(&change,"sessionId",sid.clone());
-            j::put(&change,"configId",key);
-            j::put(&change,"value",value);
-            acp(cfg,root,bridge,base_ui,h,4 + (i as i64),"session/set_config_option",change,state);
-            if j::truth(state,"failed") { return false; }
+    // Apply model first and refresh configOptions from its response so thought_level/effort reflects the new model.
+    let mut options = j::field(&session,"configOptions");
+    let mut pass: i64 = 0;
+    let mut req_id: i64 = 4;
+    while pass < 2 {
+        let mut i: usize = 0;
+        let mut switched = false;
+        while options.is_array() && i < options.len() {
+            let opt = j::item(&options,i);
+            let key = j::text(&opt,"id");
+            let cat = j::text(&opt,"category");
+            let is_model = key == "model" || cat == "model";
+            let is_effort = key == "thought_level" || key == "effort" || cat == "thought_level";
+            let mut value = String::new();
+            if pass == 0 && is_model { value = j::text(cfg,"model"); }
+            if pass == 1 && is_effort { value = j::text(cfg,"effort"); }
+            if value != "" && value != j::text(&opt,"currentValue") {
+                let change = j::obj();
+                j::put(&change,"sessionId",sid.clone());
+                j::put(&change,"configId",key);
+                j::put(&change,"value",value);
+                let updated = acp(cfg,root,bridge,base_ui,h,req_id,"session/set_config_option",change,state);
+                req_id = req_id + 1;
+                if j::truth(state,"failed") { return false; }
+                let next_opts = j::field(&updated,"configOptions");
+                if next_opts.is_array() { options = next_opts; switched = true; break; }
+            }
+            i = i + 1;
         }
-        i = i + 1;
+        if switched && pass == 0 { pass = 1; continue; }
+        pass = pass + 1;
     }
     let mut blocks = if known != "" { j::single(j::block(GO_ON)) } else { format_prompt_blocks(msgs) };
     let mut round: i64 = 0;

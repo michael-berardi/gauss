@@ -2,6 +2,14 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.38] - 2026-12-25
+
+### Fixed
+- **Antigravity ACP sessions now see the `gauss-tools` MCP tool arguments (`clack/src/agy.cl`, `clack/src/request.cl`)**: `agy` lazy-loads MCP tools behind `call_mcp_tool` without showing their JSON schemas to the model. Gauss now appends a compact, cache-stable parameter guide (including configured `workers` kinds for parent sessions, while keeping workers free of delegation tools) to the `agy` ACP system prompt.
+- **Run-level USAP defaults and tilde paths now apply to every worker (`clack/src/usap.cl`, `clack/src/claude_code.cl`)**: run-level `kind`, `provider`, `model`, `effort`, `configDir`, `baseUrl`, `cwd`, and `maxTurns` passed on `usap_subagents` are inherited by tasks that do not override them instead of being silently dropped. Leading `~` / `~/` in `configDir`, `cwd`, and `--config-dir` now expands to `$HOME`.
+- **`usap_hub` and `usap_subagents` help, aliases, and shorthand parity (`clack/src/usap.cl`, `clack/src/request.cl`, `clack/src/agy.cl`, `clack/src/tools.cl`)**: `usap_hub` now supports `action: "help"` and common action aliases (`ls`/`runs`, `get`/`inspect`/`check`/`poll`/`tail`/`logs`/`output`/`results`, `await`/`join`, `stop`/`abort`/`kill`, `routes`/`models`/`usage`/`?`) and validates `action` before checking for existing runs. `usap_subagents` now accepts `{ action: "help" }` (and hub forwarding), single-worker `{ task, ... }` shorthand, `workers`/`workersJson` aliases, `readPaths`, `timeoutMs`, and gives a clear usage error when no tasks are provided.
+- **Antigravity ACP re-reads `configOptions` after a model switch (`clack/src/agy.cl`)**: `session/set_config_option` now applies `model` first and refreshes `configOptions` from its response so `thought_level`/`effort` is applied accurately for the newly selected model.
+
 ## [2.1.37] - 2026-12-25
 
 ### Changed
