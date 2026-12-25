@@ -716,14 +716,15 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let timeout_ms = if raw_timeout > 0 { raw_timeout } else { 170000 };
     let dir = std::path::join(std::env::temp_dir(),format!("gauss-bash-{}",agy::nonce()));
     if std::fs::create_dir_all(dir.clone()).is_err() {
-        return "[{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"failed to create temp directory\"}]";
+        return "[{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"the command did not run: Gauss could not create its temp folder. The disk may be full\"}]";
     }
     let out_path = std::path::join(dir.clone(),"out.bin");
     let done_path = std::path::join(dir.clone(),"done");
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
     // No stdin: a sibling started at the same moment can inherit this pipe, and a command reading it would never see the end.
-    argv.push("sh -c \"$0\" </dev/null >\"$1\" 2>&1; rc=$?; (printf '%s' \"$rc\" >\"$2.tmp\" && mv -f \"$2.tmp\" \"$2\") || : >\"$2\"; exit \"$rc\"");
+    // On a full disk neither file can be written, so the shell then says on its own pipe what happened.
+    argv.push("printf '' >\"$1\" || { echo unopened; exit 1; }; sh -c \"$0\" </dev/null >\"$1\" 2>&1; rc=$?; (printf '%s' \"$rc\" >\"$2.tmp\" && mv -f \"$2.tmp\" \"$2\") || echo unsaved; exit \"$rc\"");
     argv.push(cmd);
     argv.push(out_path.clone());
     argv.push(done_path.clone());
@@ -739,6 +740,7 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     // In the terminal a gate can wait for a person, on the thread that reads the keys.
     let keys = j::truth(job,"keys") && j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode");
     let mut unstarted = String::new();
+    let mut unsaved = false;
     let mut gone: i64 = 0;
     let started = std::time::unix_ms();
     while !std::fs::exists(done_path.clone()) {
@@ -762,7 +764,9 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
         // The shell writes the status before it goes, so when it is gone without one there is nothing to wait for.
         // A closed pipe answers at once instead of after the 30 ms.
         let began = std::time::monotonic_ns();
-        let _ = std::process::pipe_read_line(h,30);
+        let word = std::process::pipe_read_line(h,30).unwrap_or("");
+        if word == "unsaved" { unsaved = true; break; }
+        if word == "unopened" { unstarted = "the command did not run: Gauss could not write in its temp folder. The disk may be full"; break; }
         if std::time::monotonic_ns() - began < 10000000 { gone = gone + 1; } else { gone = 0; }
         if gone >= 3 {
             if !std::fs::exists(done_path.clone()) { unstarted = why_unstarted(j::text(job,"cmd"),j::text(job,"cwd")); }
@@ -787,6 +791,7 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let mut stderr = String::new();
     if timed_out { stderr.push_str("process timeout exceeded"); }
     else if killed { stderr.push_str("cancelled"); }
+    else if unsaved { stderr.push_str("\n[Gauss could not write in its temp folder. The disk may be full, and the output above cut]"); }
     else { stderr.push_str(unstarted.clone()); }
     let failed = killed || unstarted != "";
     let entry = j::obj();
@@ -874,8 +879,8 @@ fn gate_refusal(cfg: &Json, args: &Json) -> String {
     job.set("first_bytes",j::num(16000));
     let out = j::item(&j::parse_json(run_cancellable_job(cfg,&job,j::text(cfg,"bridge_cancel"))),0);
     if j::truth(&out,"ok") && j::int(&out,"exit_code") == 0 { return ""; }
-    let mut why = j::text(&out,"stdout").trim();
-    if why == "" { why = j::text(&out,"stderr").trim(); }
+    let mut why = j::text(&out,"stdout").trim().to_string();
+    if why == "" { why = j::text(&out,"stderr").trim().to_string(); }
     if why == "" { why = "the tool gate gave no answer"; }
     format!("Not run: {}",store::preview(why,4000))
 }

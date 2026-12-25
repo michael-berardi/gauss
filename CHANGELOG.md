@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.36] - 2026-12-25
+
+### Fixed
+- **A command no longer spills its own text over the screen (`clack/src/usap.cl`)**: with a Claude Code or Antigravity login, and for commands behind `--tool-gate`, a command that crashed or ran on a full disk left its whole text on the terminal, over the conversation. That was the shell around the command naming it in an error. This shell no longer writes to the terminal, nor do the ones around Claude Code, Antigravity and helpers.
+- **On a full disk the model learns what happened (`clack/src/tools.cl`)**: a command that ran keeps its exit status, with a note that its output may be cut. One that could not run says so and names the likely cause. Until now both ended with "the command ended without a status".
+
 ## [2.1.35] - 2026-12-24
 
 ### Fixed

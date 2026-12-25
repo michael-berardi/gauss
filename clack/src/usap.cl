@@ -3,10 +3,19 @@
 // USAP v2 runtime: contract-verified DAG (dependsOn) wave scheduling +
 // canonicalized disjoint ownedPaths enforcement + atomic run snapshots.
 
+// Runs a shell with `-c script ...`. A pipe does not carry stderr, so what the shell itself says would land on the screen of
+// Gauss: its errors start with $0, for a command that crashed or a full disk the whole text of the command. The script sends
+// the stderr of what it starts where it belongs.
 pub fn spawn_pipe(cfg: &Json, program: String, args: Vec<String>, cwd: String) -> i64 {
+    let mut quiet: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < args.len() {
+        quiet.push(if i == 1 { format!("exec 2>/dev/null; {}",args[i]) } else { args[i].clone() });
+        i = i + 1;
+    }
     let lock = j::int(cfg,"pipe-lock");
     std::sync::mutex_lock(lock);
-    let h = std::process::pipe_spawn(program,args,cwd);
+    let h = std::process::pipe_spawn(program,quiet,cwd);
     std::sync::mutex_unlock(lock);
     h
 }
