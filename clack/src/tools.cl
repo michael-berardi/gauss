@@ -113,8 +113,8 @@ fn tells_when(words: String) -> bool {
 // the time it ends. The Node.js version has the same rule in src/finish-guard.js.
 fn waits_outside(reason: String) -> bool {
     let w = plain_words(reason);
-    if says(w.clone(),"2fa|two factor|otp|verification code|credential|credentials|password|api key|token expired|missing token|login|log in|sign in|payment|billing|spend|paid route|legal|sign off|signoff|approval card|operator approval|operator confirmation|user approval|user confirmation|confirmation required|confirmation needed|confirmation from|approval required|approval needed|approval from|awaiting approval|awaiting confirmation|consent|physical|hardware") { return true; }
-    let limits = "rate limit|rate limited|rate limiting|cooldown|external wait|external pacing|pacing window|scheduled window|external job|running detached|out of quota|over quota|quota reached|quota exceeded|quota exhausted|quota used up|quota reset|quota resets|quota returns|usage limit".split("|");
+    if says(w.clone(),"2fa|two factor|otp|verification code|credential|credentials|password|api key|token expired|missing token|login|log in|sign in|payment|billing|spend|paid route|legal|sign off|signoff|approval card|operator approval|operator confirmation|user approval|user confirmation|confirmation required|confirmation needed|confirmation from|approval required|approval needed|approval from|awaiting approval|awaiting confirmation|he confirms|she confirms|they confirm|user confirms|operator confirms|client confirms|consent|physical|hardware") { return true; }
+    let limits = "rate limit|rate limited|rate limiting|cooldown|external wait|external pacing|pacing window|scheduled window|external job|running detached|out of quota|over quota|quota reached|quota exceeded|quota exhausted|quota used up|quota reset|quota resets|quota returns|usage limit|limit reset|limit resets".split("|");
     let mut found = w.contains(" detached ") && says(w.clone(),"running|job|capture|worker");
     let mut i: usize = 0;
     while i < limits.len() {
@@ -127,16 +127,24 @@ fn waits_outside(reason: String) -> bool {
     found && tells_when(w)
 }
 
+fn is_unfinished(entry: &Json) -> bool {
+    phase(entry) < 2 && !(norm_status(j::text(entry,"status")) == "blocked" && waits_outside(j::text(entry,"reason")))
+}
+
 /// The tasks a turn may not end with: all open ones but those that wait for something outside.
-pub fn unfinished_count(tasks: &Json) -> i64 {
-    let mut count: i64 = 0;
+pub fn unfinished_tasks(tasks: &Json) -> Json {
+    let out = j::arr();
     let mut i: usize = 0;
     while i < tasks.len() {
         let entry = j::item(tasks,i);
-        if phase(&entry) < 2 && !(norm_status(j::text(&entry,"status")) == "blocked" && waits_outside(j::text(&entry,"reason"))) { count = count + 1; }
+        if is_unfinished(&entry) { out.push(entry); }
         i = i + 1;
     }
-    count
+    out
+}
+
+pub fn unfinished_count(tasks: &Json) -> i64 {
+    unfinished_tasks(tasks).len() as i64
 }
 
 #[test]

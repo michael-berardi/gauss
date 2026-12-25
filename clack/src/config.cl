@@ -267,9 +267,79 @@ pub fn resolve_session_path(id: String) -> String {
     ""
 }
 
+fn ymd_to_ms(y0: i64, mo: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
+    if y0 < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 { return 0; }
+    let y = if mo <= 2 { y0 - 1 } else { y0 };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    (days * 86400 + hh * 3600 + mm * 60 + ss) * 1000
+}
+
+fn iso_to_ms(s: String) -> i64 {
+    if s.len() < 19 { return 0; }
+    let y = s.slice(0, 4).parse_i64().unwrap_or(0);
+    let mo = s.slice(5, 7).parse_i64().unwrap_or(0);
+    let d = s.slice(8, 10).parse_i64().unwrap_or(0);
+    let hh = s.slice(11, 13).parse_i64().unwrap_or(-1);
+    let mm = s.slice(14, 16).parse_i64().unwrap_or(-1);
+    let ss = s.slice(17, 19).parse_i64().unwrap_or(-1);
+    ymd_to_ms(y, mo, d, hh, mm, ss)
+}
+
+fn id_time_ms(name: String) -> i64 {
+    if name.len() >= 14 && name.slice(13, 14) == "-" {
+        let ms = name.slice(0, 13).parse_i64().unwrap_or(0);
+        if ms >= 1000000000000 { return ms; }
+    }
+    if name.len() >= 14 {
+        let y = name.slice(0, 4).parse_i64().unwrap_or(0);
+        if y >= 2020 && y <= 2100 {
+            let mo = name.slice(4, 6).parse_i64().unwrap_or(0);
+            let d = name.slice(6, 8).parse_i64().unwrap_or(0);
+            let hh = name.slice(8, 10).parse_i64().unwrap_or(-1);
+            let mm = name.slice(10, 12).parse_i64().unwrap_or(-1);
+            let ss = name.slice(12, 14).parse_i64().unwrap_or(-1);
+            return ymd_to_ms(y, mo, d, hh, mm, ss);
+        }
+    }
+    0
+}
+
+fn session_updated_ms(dir: String, name: String) -> i64 {
+    let mp = std::path::join(dir, "meta.json");
+    if std::fs::is_file(mp.clone()) {
+        let raw = std::fs::read_to_string(mp);
+        if raw.is_ok() {
+            let parsed = std::json::parse(raw.unwrap());
+            if parsed.is_ok() {
+                let meta: Json = parsed.unwrap();
+                let ms = j::int(&meta, "updatedAtMs");
+                if ms > 0 { return ms; }
+                let iso = iso_to_ms(j::text(&meta, "updatedAt"));
+                if iso > 0 { return iso; }
+            }
+        }
+    }
+    id_time_ms(name)
+}
+
+fn session_has_messages(tr_path: String) -> bool {
+    let raw = std::fs::read_to_string(tr_path);
+    if raw.is_err() { return false; }
+    let parsed = std::json::parse(raw.unwrap());
+    if parsed.is_err() { return false; }
+    let doc: Json = parsed.unwrap();
+    let msgs = if doc.is_array() { doc } else { j::field(&doc, "messages") };
+    msgs.is_array() && msgs.len() > 0
+}
+
 pub fn list_session_ids(limit: i64) -> Vec<String> {
     let root = sessions_root();
     let mut ids: Vec<String> = Vec::new();
+    let mut times: Vec<i64> = Vec::new();
     let rd = std::fs::read_dir(root.clone());
     if rd.is_err() { return ids; }
     let entries = rd.unwrap();
@@ -277,27 +347,32 @@ pub fn list_session_ids(limit: i64) -> Vec<String> {
     while i < entries.len() {
         let name = entries[i].clone();
         if !name.starts_with(".") {
-            let tr = std::path::join(std::path::join(root.clone(), name.clone()), "transcript.json");
+            let sdir = std::path::join(root.clone(), name.clone());
+            let tr = std::path::join(sdir.clone(), "transcript.json");
             if std::fs::is_file(tr) {
-                ids.push(name);
+                ids.push(name.clone());
+                times.push(session_updated_ms(sdir, name));
             }
         }
         i = i + 1;
     }
-    // Sort lexicographically descending (session dirs are timestamp-prefixed YYYYMMDDHHMMSS-*)
+    // Sort by last-updated timestamp descending, breaking ties by folder name descending.
     let n = ids.len();
     let mut a: usize = 0;
     while a < n {
         let mut best = a;
         let mut b = a + 1;
         while b < n {
-            if ids[b] > ids[best] { best = b; }
+            if times[b] > times[best] || (times[b] == times[best] && ids[b] > ids[best]) { best = b; }
             b = b + 1;
         }
         if best != a {
             let tmp = ids[a].clone();
             ids[a] = ids[best].clone();
             ids[best] = tmp;
+            let tt = times[a];
+            times[a] = times[best];
+            times[best] = tt;
         }
         a = a + 1;
     }
@@ -312,9 +387,16 @@ pub fn list_session_ids(limit: i64) -> Vec<String> {
 }
 
 pub fn latest_session_path() -> String {
-    let ids = list_session_ids(1);
+    let root = sessions_root();
+    let ids = list_session_ids(200);
     if ids.len() == 0 { return ""; }
-    std::path::join(std::path::join(sessions_root(), ids[0].clone()), "transcript.json")
+    let mut i: usize = 0;
+    while i < ids.len() {
+        let tr = std::path::join(std::path::join(root.clone(), ids[i].clone()), "transcript.json");
+        if session_has_messages(tr.clone()) { return tr; }
+        i = i + 1;
+    }
+    std::path::join(std::path::join(root, ids[0].clone()), "transcript.json")
 }
 
 pub fn print_sessions() {

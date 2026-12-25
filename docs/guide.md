@@ -107,7 +107,7 @@ The first route does the work. When it cannot, because its limit is used up, its
 
 ## To-do list and finish guard
 
-The model keeps its plan with `todo`. A turn that would end while items are open gets another step, as long as the turn limit (`--max-turns`) allows; after three such steps in which the list did not change, the turn ends. A task marked blocked may wait when its reason names something only you can give (a sign-in, an approval, a payment) or a limit with the time it ends. Hosts of the Node.js package can tune this: `GaussAgent` takes `finishGuard` and, for a host's own task list, `getTodos`.
+The model keeps its plan with `todo`. A turn that would end while items are open gets another step, as long as the turn limit (`--max-turns`) allows; after three such steps in which the unfinished list did not change (carried across turns of the session in native Gauss), the turn ends. A task marked blocked may wait when its reason names something only you can give (a sign-in, an approval, a payment) or a limit with the time it ends. Hosts of the Node.js package can tune this: `GaussAgent` takes `finishGuard` and, for a host's own task list, `getTodos`.
 
 ## Blocked models
 

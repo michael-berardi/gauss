@@ -960,3 +960,19 @@ test("a failed guard follow-up does not let the earlier reply stand when the ope
     assert.equal(second.agent.turnState, "final");
   } finally { second.cleanup(); }
 });
+
+test("finishVerdict allows blocked todos waiting on confirmation or a dated limit reset", () => {
+  const v1 = finishVerdict({
+    todos: [{ id: 1, task: "Update site", status: "blocked", reason: "Start only after he confirms the post is up" }],
+    finalText: "Post is ready on your clipboard.",
+    lastUserText: "draft the post",
+  });
+  assert.equal(v1.block, false);
+
+  const v2 = finishVerdict({
+    todos: [{ id: 1, task: "Re-run bench", status: "blocked", reason: "Waiting until after its limit resets on 2026-12-26" }],
+    finalText: "Paused until the limit resets.",
+    lastUserText: "run bench",
+  });
+  assert.equal(v2.block, false);
+});

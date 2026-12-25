@@ -90,3 +90,28 @@ test("a bash timeout below the bridge ceiling explains how to avoid repeating it
   assert.doesNotMatch(res.output, /exceeded the single-call tool deadline/);
   assert.ok(Buffer.byteLength(res.output) <= 512);
 });
+
+test("cli sessions sorts by updatedAtMs rather than folder name", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "gauss-cli-sess-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sroot = join(dir, "gauss", "sessions");
+  const mk = (sid, meta, msgs) => {
+    const d = join(sroot, sid);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "meta.json"), JSON.stringify(meta));
+    writeFileSync(join(d, "transcript.json"), JSON.stringify({ version: 1, messages: msgs, todos: [] }));
+  };
+  mk("f9999999-old-uuid", { sessionId: "f9999999-old-uuid", updatedAtMs: 1798000000000, cwd: dir }, [{ role: "user", content: "old" }]);
+  mk("1798150000000-newer-num", { sessionId: "1798150000000-newer-num", updatedAtMs: 1798150000000, cwd: dir }, [{ role: "user", content: "new" }]);
+  const out = execFileSync(process.execPath, [join(process.cwd(), "bin/gauss"), "sessions"], {
+    env: { ...process.env, XDG_DATA_HOME: dir, GAUSS_SESSIONS_DIR: sroot, GAUSS_NO_UPDATE_CHECK: "1" },
+    encoding: "utf8",
+  });
+  const lines = out.trim().split("\n").map((l) => l.split(/\s+/)[0]);
+  assert.equal(lines[0], "1798150000000-newer-num");
+  assert.equal(lines[1], "f9999999-old-uuid");
+});

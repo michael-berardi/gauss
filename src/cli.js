@@ -334,7 +334,11 @@ function findLatestSessionForCwd(cwd, env = process.env) {
           || readJsonSafe(join(root, d.name, "transcript.last_good.json"), null);
         const msgs = Array.isArray(tr) ? tr : Array.isArray(tr?.messages) ? tr.messages : [];
         if (msgs.length === 0) continue;
-        const t = Date.parse(meta.updatedAt || 0) || statSync(join(root, d.name)).mtimeMs;
+        const isoMs = typeof meta.updatedAt === "string" ? Date.parse(meta.updatedAt) : NaN;
+        const numMs = Number(meta.updatedAtMs);
+        const t = (Number.isFinite(isoMs) && isoMs > 0 ? isoMs : 0)
+          || (Number.isFinite(numMs) && numMs > 0 ? numMs : 0)
+          || statSync(join(root, d.name)).mtimeMs;
         if (t > bestTime) {
           bestTime = t;
           best = d.name;
@@ -382,10 +386,17 @@ async function runSubcommand(sub, args, env = process.env) {
   if (sub === "sessions") {
     const root = sessionsRoot(env);
     try {
-      const dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).sort((a, b) => b.name.localeCompare(a.name));
-      for (const d of dirs.slice(0, 30)) {
+      const dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => {
         const meta = readJsonSafe(join(root, d.name, "meta.json"), {});
-        process.stdout.write(`${d.name}  ${meta.provider || "-"}/${meta.model || "-"}  ${meta.cwd || "-"}\n`);
+        const isoMs = typeof meta.updatedAt === "string" ? Date.parse(meta.updatedAt) : NaN;
+        const numMs = Number(meta.updatedAtMs);
+        const t = (Number.isFinite(isoMs) && isoMs > 0 ? isoMs : 0)
+          || (Number.isFinite(numMs) && numMs > 0 ? numMs : 0)
+          || (() => { try { return statSync(join(root, d.name)).mtimeMs; } catch { return 0; } })();
+        return { name: d.name, meta, t };
+      }).sort((a, b) => (b.t - a.t) || b.name.localeCompare(a.name));
+      for (const d of dirs.slice(0, 30)) {
+        process.stdout.write(`${d.name}  ${d.meta.provider || "-"}/${d.meta.model || "-"}  ${d.meta.cwd || "-"}\n`);
       }
     } catch { /* none */ }
     return 0;

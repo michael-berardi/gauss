@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.35] - 2026-12-24
+
+### Fixed
+- **A killed worker no longer stays running until the six-hour limit (`clack/src/usap.cl`)**: when a worker process died without writing its exit marker, Gauss kept waiting on the closed pipe, holding its worker slot and `ownedPaths` until `GAUSS_WORKER_LIMIT_MS`. Gauss now detects end-of-stream on the worker pipe and marks the worker failed immediately.
+- **A worker stopped at its limit keeps its last words and cost (`clack/src/usap.cl`, `clack/src/agent.cl`)**: halting a worker at the time limit now preserves the worker's reported token usage and tail of its partial output instead of discarding both.
+- **Background worker launches report immediate setup failures (`clack/src/usap.cl`)**: `usap_subagents` with `background: true` now waits briefly for startup so immediate errors (such as a missing API key or bad route) show up right away instead of returning `queued`. Blocked routes in a named route's fallback tail are skipped before launch, and `antigravity` normalizes to `agy` on the fallback path.
+- **Finish guard omits completed tasks and stops repeating across turns (`clack/src/agent.cl`, `clack/src/tools.cl`, `src/finish-guard.js`)**: in native Gauss, `[finish guard]` lists only unfinished tasks instead of repeating already-done items and remembers reminded lists across turns in a session so an unchanged list does not re-nag every turn. Both native Gauss and the Node package (`src/finish-guard.js`) recognize confirmation wording and dated limit resets on blocked tasks.
+- **`--continue` and `gauss sessions` follow last-updated time (`clack/src/config.cl`, `src/cli.js`)**: session listing now sorts by `updatedAtMs` / `updatedAt` rather than folder name (so UUID session names no longer outrank newer timestamped ones), `--continue` skips empty zero-message sessions, and the Node CLI no longer falls into `Date.parse(0)` on native sessions.
+- **Live Claude Code input feeder exits cleanly on pipe EOF (`clack/src/claude_code.cl`)**: if Gauss exits without sending `end` and has not yet been reaped, the feeder shell now tells an immediate pipe EOF apart from its five-second idle timeout and breaks cleanly instead of looping and leaving an orphaned child process behind.
+
 ## [2.1.34] - 2026-12-24
 
 ### Added

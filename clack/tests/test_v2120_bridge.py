@@ -31,8 +31,9 @@ ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("GAUSS_BIN", str(ROOT / "clack" / ".clack-out" / "gauss")))
 
 CLIENT = '''#!/usr/bin/env python3
-import json, os, socket, sys, threading, time, urllib.request
+import json, os, signal, socket, sys, threading, time, urllib.request
 from pathlib import Path
+if hasattr(signal, "alarm"): signal.alarm(120)
 argv = sys.argv[1:]
 LIVE = "--replay-user-messages" in argv  # at a terminal the input stays open: one JSON line per message
 def next_input(): return json.loads(sys.stdin.readline() or "null")

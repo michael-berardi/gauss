@@ -725,13 +725,17 @@ fn attempt(job: &Json) -> Json {
     let mut json_output = String::new();
     let mut stop_reason = String::new();
     let mut verdict = String::new();
+    let mut said = String::new();
     let mut json_turns: i64 = 0;
     let mut raw_output = String::new();
+    let mut empty: i64 = 0;
     let start = std::time::unix_ms();
     let limit = worker_limit_ms();
     while active(job) && std::time::unix_ms() - start < limit {
+        let began = std::time::monotonic_ns();
         match std::process::pipe_read_line(h,100) {
             Some(line) => {
+                empty = 0;
                 if line.starts_with("GAUSS_EXIT:") {
                     finish_pipe(job,h,false);
                     let ok_out = if json_output != "" { json_output.clone() } else { raw_output.clone() };
@@ -767,6 +771,7 @@ fn attempt(job: &Json) -> Json {
                         } else if response.is_object() && j::truth(&response,"workerFailed") {
                             used = cost_of(&j::field(&response,"usage"));
                             verdict = j::text(&response,"verdict");
+                            if j::text(&response,"said") != "" { said = j::text(&response,"said"); }
                         } else {
                             raw_output = append_raw_line(raw_output, trimmed);
                         }
@@ -775,7 +780,20 @@ fn attempt(job: &Json) -> Json {
                     }
                 }
             }
-            None => { std::time::sleep_ms(10); }
+            None => {
+                // pipe_read_line returns None on both timeout and EOF; three instant reads mean the worker process died.
+                if std::time::monotonic_ns() - began < 40000000 { empty = empty + 1; } else { empty = 0; }
+                if empty >= 3 {
+                    finish_pipe(job,h,false);
+                    let tail = if raw_output != "" { raw_output.clone() } else if json_output != "" { json_output } else { said };
+                    let msg = if tail != "" { format!("the worker process ended without a result: {}",tail) } else { String::from("the worker process ended without a result") };
+                    let mut res = ended("failed",msg,raw_output);
+                    j::put(&res,"verdict",verdict);
+                    if used.has("output") { res.set("used",used); }
+                    return res;
+                }
+                std::time::sleep_ms(10);
+            }
         }
     }
     let late = std::time::unix_ms() - start >= limit;
@@ -783,16 +801,45 @@ fn attempt(job: &Json) -> Json {
     // One that does not listen is killed soon enough that quitting Gauss does not seem to hang.
     let _ = std::fs::write_atomic(halt.clone(),"");
     let asked = std::time::unix_ms();
-    let mut ended = false;
-    while !ended && std::time::unix_ms() - asked < 2500 {
+    let mut done = false;
+    let mut drain_empty: i64 = 0;
+    while !done && std::time::unix_ms() - asked < 2500 {
+        let began = std::time::monotonic_ns();
         match std::process::pipe_read_line(h,100) {
-            Some(line) => { ended = line.starts_with("GAUSS_EXIT:"); }
-            None => { std::time::sleep_ms(10); }
+            Some(line) => {
+                drain_empty = 0;
+                if line.starts_with("GAUSS_EXIT:") { done = true; }
+                else {
+                    let trimmed = line.trim();
+                    if trimmed != "" {
+                        let parsed = std::json::parse(trimmed);
+                        if parsed.is_ok() {
+                            let response: Json = parsed.unwrap();
+                            if response.is_object() && j::truth(&response,"workerFailed") {
+                                if j::field(&response,"usage").is_object() { used = cost_of(&j::field(&response,"usage")); }
+                                if j::text(&response,"said") != "" { said = j::text(&response,"said"); }
+                            } else if response.is_object() && response.has("text") {
+                                if j::field(&response,"usage").is_object() { used = cost_of(&j::field(&response,"usage")); }
+                                if j::text(&response,"text") != "" { said = j::text(&response,"text"); }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                if std::time::monotonic_ns() - began < 40000000 { drain_empty = drain_empty + 1; } else { drain_empty = 0; }
+                if drain_empty >= 3 { break; }
+                std::time::sleep_ms(10);
+            }
         }
     }
-    finish_pipe(job,h,!ended);
+    finish_pipe(job,h,!done);
     std::fs::remove_file(halt);
-    ended("failed",if late { format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS); what it changed on disk is still there",span(limit)) } else { String::from("stopped before it finished; what it changed on disk is still there") },"")
+    let mut note = if late { format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS); what it changed on disk is still there",span(limit)) } else { String::from("stopped before it finished; what it changed on disk is still there") };
+    if said != "" { note.push_str(format!(". The last it said: {}",said)); }
+    let mut res = ended("failed",note,"");
+    if used.has("output") { res.set("used",used); }
+    res
 }
 
 fn worker_loop(channel: i64) -> i64 {
@@ -1079,11 +1126,25 @@ fn routes_for(cfg: &Json, task: &Json) -> Json {
             routes = tail_from(&j::field(&lists,names[i].clone()),provider.clone(),named[1].clone());
             i = i + 1;
         }
+        // Keep the requested first route (dispatch refuses it if blocked), but skip blocked fallbacks behind it.
+        if routes.len() > 1 {
+            let kept = j::arr();
+            kept.push(j::item(&routes,0));
+            let mut k: usize = 1;
+            while k < routes.len() {
+                let r = j::item(&routes,k);
+                if config::route_refusal(j::text(&r,"provider"),j::text(&r,"model")) == "" { kept.push(r); }
+                k = k + 1;
+            }
+            routes = kept;
+        }
     }
     if routes.len() == 0 {
         let r = j::obj();
         let named = config::named_route(j::text(task,"provider"),inherit(task,cfg,"model"));
-        j::put(&r,"provider",if named[0] != "" { named[0].clone() } else { j::text(cfg,"provider") });
+        let mut p = if named[0] != "" { named[0].clone() } else { j::text(cfg,"provider") };
+        if p == "antigravity" { p = "agy"; }
+        j::put(&r,"provider",p);
         j::put(&r,"model",if named[0] != "" { named[1].clone() } else { inherit(task,cfg,"model") });
         j::put(&r,"effort",inherit(task,cfg,"effort"));
         if named[0] == "" && named_model != "" && named_model != j::text(cfg,"model") { out.set("assumed",j::flag(true)); }
@@ -1288,8 +1349,26 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         std::sync::channel_send(j::int(cfg,"queue"),j::dump(&job));
         i = i + 1;
     }
-    if j::truth(args,"background") { j::put(result,"content",j::dump(&run)); }
-    else {
+    if j::truth(args,"background") {
+        // Give ready workers a brief moment to start so immediate setup failures (missing key, bad route) report right away.
+        let mut snap = run;
+        if ready_jobs.len() > 0 {
+            let start = std::time::unix_ms();
+            let cancel_file = j::text(cfg,"bridge_cancel");
+            let own_cancel = j::text(cfg,"call_cancel");
+            while std::time::unix_ms() - start < 300 {
+                if cancel_file != "" && std::fs::exists(cancel_file.clone()) { break; }
+                if own_cancel != "" && std::fs::exists(own_cancel.clone()) { break; }
+                if !parent_alive() { break; }
+                std::time::sleep_ms(25);
+                let next_snap = read_state(file.clone());
+                if next_snap.has("state") { snap = next_snap; }
+                if j::text(&snap,"state") != "running" { break; }
+            }
+        }
+        once_whole(cfg,&snap,"");
+        j::put(result,"content",j::dump(&snap));
+    } else {
         let done = wait_run(cfg,file,tools::longest_call(j::text(cfg,"provider")));
         once_whole(cfg,&done,"");
         j::put(result,"content",j::dump(&done));

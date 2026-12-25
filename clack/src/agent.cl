@@ -468,12 +468,14 @@ fn workers_open(cfg: &Json, told: i64) -> String {
     if told == 0 || (told < 3 && open.contains("still runs")) { open } else { "" }
 }
 
-// For the parent of a worker that failed: what it cost, and whether the provider is out, where that is known for certain.
-fn tell_parent(cfg: &Json, usage: &Json) {
+// For the parent of a worker that failed or was halted: what it cost, its last words, and whether the provider is out.
+fn tell_parent(cfg: &Json, usage: &Json, said: String) {
     if j::env("GAUSS_WORKER") != "1" || !j::truth(cfg,"json") || j::truth(cfg,"rpc") { return; }
     let info = j::parse_json("{\"workerFailed\":true}");
     j::put(&info,"verdict",j::text(cfg,"verdict"));
     info.set("usage",j::copy(usage));
+    let trimmed = said.trim();
+    if trimmed != "" { j::put(&info,"said",store::tail_preview(trimmed,2000)); }
     println!("{}",j::dump(&info));
 }
 
@@ -517,13 +519,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     let mut earlier = String::new();
     let mut pieces: i64 = 0;
     let mut latest = String::new();
-    // Reminders of open tasks since the list last changed: a model that leaves it as it is will not finish it at the fourth one.
-    let mut pushes: i64 = 0;
-    let mut reminded = String::new();
     let mut calls_home: i64 = 0;
     let own_loop = j::text(cfg,"provider") != "claude-code" && j::text(cfg,"provider") != "agy";
     while turn < max {
         if !usap::parent_alive() {
+            tell_parent(cfg,&usage,latest);
             finalize_turn(cfg,root,path,msgs,"aborted","");
             return;
         }
@@ -569,10 +569,12 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         if blocks.len() == 0 {
             let err = j::text(cfg,"last_error");
             let cancelled = tui_chrome::steer_cancelled(cfg);
+            let partial = j::text(cfg,"partial");
+            let report = if partial.trim() != "" { partial.clone() } else { latest.clone() };
             if cancelled { ui_transcript::emit_end(cfg,"aborted",""); }
             let state = if cancelled { "aborted" } else { "error" };
-            keep_partial(cfg,&fitted,j::text(cfg,"partial"),if cancelled { "stopped" } else { "ended by an error" },16000);
-            if !cancelled { tell_parent(cfg,&usage); }
+            keep_partial(cfg,&fitted,partial,if cancelled { "stopped" } else { "ended by an error" },16000);
+            if !cancelled { tell_parent(cfg,&usage,report); }
             finalize_turn(cfg,root,path,fitted,state,if cancelled { "" } else { err });
             return;
         }
@@ -608,6 +610,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             earlier = "";
             pieces = 0;
             if !usap::parent_alive() {
+                tell_parent(cfg,&usage,latest);
                 finalize_turn(cfg,root,path,fitted,"aborted","");
                 return;
             }
@@ -643,15 +646,25 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             }
             earlier = "";
             pieces = 0;
-            let tasks = j::field(root,"todos");
-            let listed = j::dump(&tasks);
-            if listed != reminded { reminded = listed.clone(); pushes = 0; }
-            if pushes < 3 && guard(tools::unfinished_count(&tasks),max - turn) {
-                pushes = pushes + 1;
-                let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",listed);
-                fitted.push(j::message("user",j::single(j::block(reminder))));
-                msgs = fitted;
-                continue;
+            // Reminders of unfinished tasks persist across turns in a session so an unchanged held list does not re-nag every turn.
+            let open_tasks = tools::unfinished_tasks(&j::field(root,"todos"));
+            if open_tasks.len() == 0 {
+                j::put(cfg,"fg_reminded","");
+                cfg.set("fg_pushes",j::num(0));
+            } else {
+                let listed = j::dump(&open_tasks);
+                if listed != j::text(cfg,"fg_reminded") {
+                    j::put(cfg,"fg_reminded",listed.clone());
+                    cfg.set("fg_pushes",j::num(0));
+                }
+                let pushes = j::int(cfg,"fg_pushes");
+                if pushes < 3 && guard(open_tasks.len() as i64,max - turn) {
+                    cfg.set("fg_pushes",j::num(pushes + 1));
+                    let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",listed);
+                    fitted.push(j::message("user",j::single(j::block(reminder))));
+                    msgs = fitted;
+                    continue;
+                }
             }
             let open = if turn < max { workers_open(cfg,calls_home) } else { String::new() };
             if open != "" {

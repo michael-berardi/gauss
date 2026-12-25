@@ -375,7 +375,7 @@ text("It says: " + rows(raw("usap_hub", {"action": "wait"}))["a"]["output"])
         self.mock('''
 with open("asked.jsonl", "a") as f: f.write(json.dumps(prompt) + "\\n")
 if "second" in prompt: hub = rows(raw("usap_hub", {"action": "wait"})); text(hub["a"]["output"]); sys.exit(0)
-if "[finish guard]" not in prompt: start([{"label": "a", "task": "t"}], background=True); time.sleep(1.5)
+if "[finish guard]" not in prompt: start([{"label": "a", "task": "t", "model": "slow"}], background=True); time.sleep(2.5)
 text("Started.")
 ''')
         env = self.env()
