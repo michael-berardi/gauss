@@ -1,5 +1,6 @@
 // Clack's std::net has no getsockname and no timed accept. Only request
 // the first four bytes of sockaddr_in; bytes 2 and 3 are the big-endian port.
+use crate::j::Blank;
 #[repr(C)]
 struct AddressPrefix { family: u16, high: u8, low: u8 }
 #[repr(C)]
@@ -293,7 +294,7 @@ fn waiting_steers(cfg: &Json, state: &Json) -> Json {
     let steers = j::field(state,"steers");
     while true {
         match std::sync::channel_try_recv(j::int(cfg,"steer-ch")) {
-            Some(s) => { if s.trim() != "" { steers.push(j::strval(s)); } }
+            Some(s) => { if s.trim_c() != "" { steers.push(j::strval(s)); } }
             None => { break; }
         }
     }
@@ -480,9 +481,9 @@ fn serve(fd: i64, cfg: &Json, root: &Json, calls: &Json, state: &Json) -> bool {
     let mut i: usize = 1;
     while i < headers.len() {
         let line = headers[i].clone();
-        if line.to_lowercase().starts_with("authorization:") { auth = line.slice(14,line.len()).trim() == format!("Bearer {}",j::text(cfg,"token")); }
+        if line.to_lowercase().starts_with("authorization:") { auth = line.slice(14,line.len()).trim_c() == format!("Bearer {}",j::text(cfg,"token")); }
         if line.to_lowercase().starts_with("accept:") { streamed = line.to_lowercase().contains("text/event-stream"); }
-        if line.to_lowercase().starts_with("content-length:") { len = line.slice(15,line.len()).trim().parse_i64().unwrap_or(-1); }
+        if line.to_lowercase().starts_with("content-length:") { len = line.slice(15,line.len()).trim_c().parse_i64().unwrap_or(-1); }
         i = i + 1;
     }
     if !auth { http_reply(fd,"401 Unauthorized",""); return false; }
@@ -666,10 +667,10 @@ pub fn keep_work(cfg: &Json, line: String) {
 }
 
 pub fn work_line(name: String, did: String, content: String) -> String {
-    let result = content.trim();
+    let result = content.trim_c();
     // A command's last lines carry its status.
     let shown = if name == "bash" { store::tail_preview(result,400) } else if name.starts_with("usap_") { worker_states(result) } else { store::preview(result,400) };
-    format!("- {}: {}\n  => {}",name,did.trim().replace("\n","\n  "),shown.replace("\n","\n     "))
+    format!("- {}: {}\n  => {}",name,did.trim_c().replace("\n","\n  "),shown.replace("\n","\n     "))
 }
 
 pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
@@ -780,7 +781,7 @@ pub fn bridge_end(bridge: &Json, root: &Json, cfg: &Json) -> bool {
         while true {
             match std::sync::channel_try_recv(steer_ch) {
                 Some(s) => {
-                    if s.trim() != "" { q.push(j::strval(s)); restored = true; }
+                    if s.trim_c() != "" { q.push(j::strval(s)); restored = true; }
                 }
                 None => { break; }
             }
@@ -1084,7 +1085,7 @@ fn take_warning(state: &Json) {
 fn service_failure(state: &Json, said: String, used: i64) -> String {
     let held = j::text(state,"warning");
     if held != "" { j::put(state,"warning",""); return bare_warning(held); }
-    if used > 0 || !said.trim().starts_with("⚠") { return ""; }
+    if used > 0 || !said.trim_c().starts_with("⚠") { return ""; }
     let text = j::text(state,"text");
     j::put(state,"text",text.slice(0,text.len() - said.len()));
     state.set("words",j::num(j::int(state,"words_before")));
@@ -1107,7 +1108,7 @@ fn note_cause(state: &Json) {
     } else if lasting(why) { state.remove("broke"); }
 }
 
-fn bare_warning(raw: String) -> String { tui_chrome::clean_single(raw.trim().replace("⚠\u{fe0f}","").replace("⚠","")).trim() }
+fn bare_warning(raw: String) -> String { tui_chrome::clean_single(raw.trim_c().replace("⚠\u{fe0f}","").replace("⚠","")).trim_c() }
 
 // A failure that passes by itself. A used-up quota or a missing sign-in does not.
 fn passing(why: String) -> bool {
@@ -1139,7 +1140,7 @@ fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Js
             j::put(state,"warning",chunk);
         } else if chunk != "" {
             take_warning(state);
-            state.set("words",j::num(j::int(state,"words") + (chunk.trim().len() as i64)));
+            state.set("words",j::num(j::int(state,"words") + (chunk.trim_c().len() as i64)));
             let mut text = j::text(state,"text");
             text.push_str(chunk.clone());
             j::put(state,"text",text);
@@ -1422,7 +1423,7 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
         // Only words of this round count: what an earlier one said on the way is not an answer.
         let refused = j::text(state,"refused");
         let all = j::text(state,"text");
-        if all.slice(before as i64,all.len() as i64).trim() != "" && (refused == "" || j::text(state,"answer").trim() != "") { settle_usage(state); return true; }
+        if all.slice(before as i64,all.len() as i64).trim_c() != "" && (refused == "" || j::text(state,"answer").trim_c() != "") { settle_usage(state); return true; }
         // The turn ended in the middle of the work: agy stops at a refused call, and a model sometimes ends without a word.
         // The session still knows everything, so it is asked to go on instead of losing the work.
         if round >= 2 {

@@ -1,3 +1,4 @@
+use crate::j::Blank;
 fn resolve(program: String) -> String {
     if program.contains("/") {
         if std::fs::is_file(program.clone()) { return program; }
@@ -155,7 +156,7 @@ fn rpc_line(cfg: &Json, root: &Json, raw: String) -> bool {
         let mut text = j::text(&params,"prompt");
         if text == "" { text = j::text(&params,"text"); }
         if params.is_str() { text = params.as_str(); }
-        if text.trim() == "" { agy::rpc_error(&reply,-32602,"expected prompt text"); }
+        if text.trim_c() == "" { agy::rpc_error(&reply,-32602,"expected prompt text"); }
         else if j::text(cfg,"provider") == "" { agy::rpc_error(&reply,-32602,"specify --provider"); }
         else {
             agent::run_prompt(cfg,root,text);

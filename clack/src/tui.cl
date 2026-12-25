@@ -7,6 +7,7 @@
 //     bytes, C1 controls and BiDi overrides never reach the terminal.
 //   * Pure *_text functions take explicit width/color and are unit-tested; the pub render_*
 //     wrappers read the terminal once and print.
+use crate::j::Blank;
 
 // ---- small Json helpers ----
 
@@ -536,14 +537,14 @@ fn list_marker(s: String) -> usize {
 }
 
 /// True for a ``` fence line. Callers flip their in-fence flag on these.
-pub fn is_fence_line(line: String) -> bool { line.trim().starts_with("```") }
+pub fn is_fence_line(line: String) -> bool { line.trim_c().starts_with("```") }
 
 /// Render one logical Markdown line into one or more rows (joined with "\n"), each at most
 /// `width` columns. `in_fence` is the caller's code-fence state before this line.
 pub fn markdown_line(line: String, width: i64, in_fence: bool, color: bool) -> String {
     let w = if width < 16 { 16 } else { width };
     let text = sanitize(line);
-    let trimmed = text.trim();
+    let trimmed = text.trim_c();
     if trimmed.starts_with("```") { return format!(" {}",paint(truncate(trimmed,w - 1),"2",color)); }
     if in_fence {
         let code = jarr();
@@ -553,7 +554,7 @@ pub fn markdown_line(line: String, width: i64, in_fence: bool, color: bool) -> S
     if trimmed == "" { return String::new(); }
     let hashes = lead_count(text.clone(),35);
     if hashes >= 1 && hashes <= 6 && text.len() > hashes && text.slice(hashes,hashes + 1) == " " {
-        return wrap(&inline_tokens(text.slice(hashes,text.len()).trim()),w," ",1,1,"1",color);
+        return wrap(&inline_tokens(text.slice(hashes,text.len()).trim_c()),w," ",1,1,"1",color);
     }
     if is_rule(trimmed.clone()) {
         let rule_w = if w - 2 > 48 { 48 } else { w - 2 };
@@ -570,11 +571,11 @@ pub fn markdown_line(line: String, width: i64, in_fence: bool, color: bool) -> S
         if 1 + ind + bw + 1 > w / 2 { ind = 0; }
         let prefix = format!("{}{} ",pad(1 + ind),paint(bullet,"2",color));
         let pw = 1 + ind + bw + 1;
-        return wrap(&inline_tokens(rest.slice(marker,rest.len()).trim()),w,prefix,pw,pw,"",color);
+        return wrap(&inline_tokens(rest.slice(marker,rest.len()).trim_c()),w,prefix,pw,pw,"",color);
     }
     if text.starts_with(">") {
         let quote = format!(" {} ",paint("│","2",color));
-        return wrap(&inline_tokens(text.slice(1,text.len()).trim()),w,quote,3,3,"2",color);
+        return wrap(&inline_tokens(text.slice(1,text.len()).trim_c()),w,quote,3,3,"2",color);
     }
     wrap(&inline_tokens(trimmed),w," ",1,1,"",color)
 }
@@ -584,14 +585,14 @@ pub fn markdown_line(line: String, width: i64, in_fence: bool, color: bool) -> S
 pub fn markdown_line_styled(line: String, width: i64, in_fence: bool, color: bool, pal: &Json) -> String {
     let w = if width < 16 { 16 } else { width };
     let text = sanitize(line);
-    let trimmed = text.trim();
+    let trimmed = text.trim_c();
     let c_text = jtext(pal, "text");
     let c_bright = jtext(pal, "bright");
     let c_muted = jtext(pal, "muted");
     let c_dim = jtext(pal, "dim");
     let c_rule = jtext(pal, "rule");
     if trimmed.starts_with("```") {
-        let lang = trimmed.slice(3, trimmed.len()).trim();
+        let lang = trimmed.slice(3, trimmed.len()).trim_c();
         let label = if lang != "" { format!("─── {} ───", lang) } else { "──────────" };
         return format!(" {}", paint(truncate(label, w - 2), c_rule, color));
     }
@@ -604,7 +605,7 @@ pub fn markdown_line_styled(line: String, width: i64, in_fence: bool, color: boo
     let hashes = lead_count(text.clone(), 35);
     if hashes >= 1 && hashes <= 6 && text.len() > hashes && text.slice(hashes, hashes + 1) == " " {
         let h_base = if c_bright != "" { format!("1;{}", c_bright) } else { "1" };
-        return wrap_pal(&inline_tokens(text.slice(hashes, text.len()).trim()), w, " ", 1, 1, h_base, color, pal);
+        return wrap_pal(&inline_tokens(text.slice(hashes, text.len()).trim_c()), w, " ", 1, 1, h_base, color, pal);
     }
     if is_rule(trimmed.clone()) {
         let rule_w = if w - 2 > 48 { 48 } else { w - 2 };
@@ -621,11 +622,11 @@ pub fn markdown_line_styled(line: String, width: i64, in_fence: bool, color: boo
         if 1 + ind + bw + 1 > w / 2 { ind = 0; }
         let prefix = format!("{}{} ", pad(1 + ind), paint(bullet, c_dim, color));
         let pw = 1 + ind + bw + 1;
-        return wrap_pal(&inline_tokens(rest.slice(marker, rest.len()).trim()), w, prefix, pw, pw, c_text, color, pal);
+        return wrap_pal(&inline_tokens(rest.slice(marker, rest.len()).trim_c()), w, prefix, pw, pw, c_text, color, pal);
     }
     if text.starts_with(">") {
         let quote = format!(" {} ", paint("│", c_rule, color));
-        return wrap_pal(&inline_tokens(text.slice(1, text.len()).trim()), w, quote, 3, 3, c_muted, color, pal);
+        return wrap_pal(&inline_tokens(text.slice(1, text.len()).trim_c()), w, quote, 3, 3, c_muted, color, pal);
     }
     wrap_pal(&inline_tokens(trimmed), w, " ", 1, 1, c_text, color, pal)
 }
@@ -714,7 +715,7 @@ fn clip_ansi(s: String, cols: i64) -> String {
 /// and escaped `\|` inside cell text.
 pub fn parse_table_cells(line: String) -> Vec<String> {
     let mut cells: Vec<String> = Vec::new();
-    let clean = sanitize(line).trim();
+    let clean = sanitize(line).trim_c();
     if clean == "" || !clean.contains("|") { return cells; }
     let b = clean.as_bytes();
     let n = b.len();
@@ -736,7 +737,7 @@ pub fn parse_table_cells(line: String) -> Vec<String> {
             cur.push_str("|");
             i = i + 2;
         } else if ch == 124 {
-            cells.push(cur.trim());
+            cells.push(cur.trim_c());
             cur = String::new();
             i = i + 1;
         } else {
@@ -746,14 +747,14 @@ pub fn parse_table_cells(line: String) -> Vec<String> {
             i = nxt;
         }
     }
-    cells.push(cur.trim());
+    cells.push(cur.trim_c());
     cells
 }
 
 /// Returns alignment code for one GFM separator cell (`---`, `:---`, `:---:`, `---:`):
 /// 0 = invalid, 1 = left, 2 = center, 3 = right.
 fn table_sep_align(cell: String) -> i64 {
-    let s = cell.trim();
+    let s = cell.trim_c();
     let b = s.as_bytes();
     let n = b.len();
     if n == 0 { return 0; }
@@ -792,7 +793,7 @@ pub fn parse_table_aligns(line: String) -> Vec<i64> {
 
 /// True if a line (outside code fences) could belong to a GFM Markdown table.
 pub fn is_table_candidate(line: String) -> bool {
-    let trimmed = sanitize(line).trim();
+    let trimmed = sanitize(line).trim_c();
     if trimmed == "" || trimmed.starts_with("```") || !trimmed.contains("|") { return false; }
     if is_rule(trimmed.clone()) { return false; }
     parse_table_cells(trimmed).len() >= 2
@@ -1171,9 +1172,9 @@ fn strip_chain(l: String) -> String {
     let mut sep: usize = 2;
     if a < 0 || (s >= 0 && s < a) { at = s; sep = 1; }
     if at <= 0 { return l; }
-    let head = l.slice(0,at as usize).trim();
+    let head = l.slice(0,at as usize).trim_c();
     if !is_preamble(head) { return l; }
-    let tail = l.slice((at as usize) + sep,l.len()).trim();
+    let tail = l.slice((at as usize) + sep,l.len()).trim_c();
     if tail == "" { return l; }
     tail
 }
@@ -1237,7 +1238,7 @@ pub fn summarize_shell_cmd(cmd: String, max_len: i64) -> String {
         return truncate(target,max_len);
     }
     if extra > 0 {
-        let mut head_line = line.trim();
+        let mut head_line = line.trim_c();
         let mut sq: i64 = 0;
         let mut dq: i64 = 0;
         let hb = head_line.as_bytes();
@@ -1248,9 +1249,9 @@ pub fn summarize_shell_cmd(cmd: String, max_len: i64) -> String {
             hi = hi + 1;
         }
         if head_line.ends_with("'") && (sq % 2) == 1 && head_line.len() > 1 {
-            head_line = head_line.slice(0, head_line.len() - 1).trim();
+            head_line = head_line.slice(0, head_line.len() - 1).trim_c();
         } else if head_line.ends_with("\"") && (dq % 2) == 1 && head_line.len() > 1 {
-            head_line = head_line.slice(0, head_line.len() - 1).trim();
+            head_line = head_line.slice(0, head_line.len() - 1).trim_c();
         }
         let more = format!(" (+{} {})",extra,if extra == 1 { "line" } else { "lines" });
         let room = max_len - width_of(more.clone());
@@ -1757,7 +1758,7 @@ fn track_hold_delete(st: &Json, which: i64, now_ms: i64) -> bool {
 pub fn editor_push_history(history: &Json, st: &Json) {
     if !history.is_array() { return; }
     let buf = jtext(st, "buf");
-    if buf.trim() == "" { return; }
+    if buf.trim_c() == "" { return; }
     let pastes = jfield(st, "pastes");
     let spans = active_paste_spans(buf.clone(), &pastes);
     if spans.len() > 0 {

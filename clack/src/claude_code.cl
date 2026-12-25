@@ -1,3 +1,4 @@
+use crate::j::Blank;
 pub fn binary() -> String {
     let bin = j::env("GAUSS_CLAUDE_BIN");
     if bin == "" { return "claude"; }
@@ -63,7 +64,7 @@ fn select_account(router: String, model: String, excluded: &Vec<String>) -> Json
     }
     let output = std::process::run_timeout(router, args, "/", 10000);
     let out = j::obj();
-    let raw = output.stdout_str.trim();
+    let raw = j::trimmed(output.stdout_str);
     if raw == "" {
         out.set("ok", j::flag(false));
         let err_tail = tui_chrome::first_error_snippet(output.stderr_str, 180);
@@ -445,7 +446,7 @@ fn owes_answer(state: &Json) -> bool {
 fn say(state: &Json, piece: String) {
     j::put(state,"said",if j::text(state,"said") == "" { piece.clone() } else { format!("{}\n\n{}",j::text(state,"said"),piece) });
     j::put(state,"fresh",if j::text(state,"fresh") == "" { piece.clone() } else { format!("{}\n\n{}",j::text(state,"fresh"),piece) });
-    j::put(state,"latest",piece.trim());
+    j::put(state,"latest",piece.trim_c());
 }
 
 fn add_answer(state: &Json, piece: String) {
@@ -686,7 +687,7 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                                 pending.push(b);
                             } else if btype == "text" {
                                 let piece = j::text(&b,"text");
-                                if synthetic && piece.trim() != "" { j::put(state,"error_msg",piece.trim()); state.set("cli_said",j::flag(true)); }
+                                if synthetic && piece.trim_c() != "" { j::put(state,"error_msg",piece.trim_c()); state.set("cli_said",j::flag(true)); }
                                 if piece != "" {
                                     add_answer(state,piece.clone());
                                     // What the model said, without the CLI's own error messages.
@@ -711,7 +712,7 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                         }
                     } else if kind == "result" {
                         run_totals(state,&event);
-                        let text = j::text(&event,"result").trim();
+                        let text = j::text(&event,"result").trim_c();
                         // The limit the user gave is an end like any other: what was said so far is the answer.
                         if j::text(&event,"subtype") == "error_max_turns" { state.set("turn_limit",j::flag(true)); }
                         else if j::truth(&event,"is_error") || j::text(&event,"subtype").starts_with("error") || j::text(&event,"terminal_reason") == "api_error" {
@@ -726,7 +727,7 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                         // An answer may come in the result alone. The result of an answer that is already here only repeats it.
                         let old = j::text(state,"echo");
                         j::put(state,"echo","");
-                        if !j::truth(state,"failed") && text != "" && j::text(state,"answer").trim() == "" && text != old && text != j::text(state,"latest") {
+                        if !j::truth(state,"failed") && text != "" && j::text(state,"answer").trim_c() == "" && text != old && text != j::text(state,"latest") {
                             goes_on(cfg,state);
                             add_answer(state,text.clone());
                             say(state,text);
@@ -748,7 +749,7 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                         state.set("failed",j::flag(true));
                         let err_obj = j::field(&event,"error");
                         let em = if j::text(&err_obj,"message") != "" { j::text(&err_obj,"message") } else { j::text(&event,"message") };
-                        if em.trim() != "" { j::put(state,"error_msg",em.trim()); }
+                        if em.trim_c() != "" { j::put(state,"error_msg",em.trim_c()); }
                     }
                 }
             }
@@ -867,7 +868,7 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
     out.set("leave",j::flag(spent || is_auth_error(err_msg.clone())));
     out.set("until",j::num(asleep_until(&limits,j::truth(&state,"credits"),std::time::unix_ms())));
     if spent && !tui_chrome::steer_cancelled(cfg) { report_limits(cfg,&limits,true); }
-    if err_msg == "" && partial_text.trim() != "" {
+    if err_msg == "" && partial_text.trim_c() != "" {
         err_msg = tui_chrome::first_error_snippet(partial_text, 180);
     }
     // An error whose text the model wrote says nothing about the login or the model, unless Claude Code said so in its own name.
@@ -933,7 +934,7 @@ fn folders(cfg: &Json, dirs: &Vec<String>, all: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut i: usize = 0;
     while i < dirs.len() {
-        let dir = dirs[(start + i) % dirs.len()].trim();
+        let dir = dirs[(start + i) % dirs.len()].trim_c();
         if dir != "" && !is_excluded(&aside,dir.clone()) && !is_excluded(&out,dir.clone()) { out.push(dir); }
         i = i + 1;
     }
@@ -943,7 +944,7 @@ fn folders(cfg: &Json, dirs: &Vec<String>, all: bool) -> Vec<String> {
 fn use_folder(cfg: &Json, dirs: &Vec<String>, dir: String) {
     let mut i: usize = 0;
     while i < dirs.len() {
-        if dirs[i].trim() == dir { cfg.set("account-index",j::num(i as i64)); return; }
+        if dirs[i].trim_c() == dir { cfg.set("account-index",j::num(i as i64)); return; }
         i = i + 1;
     }
 }
@@ -1071,7 +1072,7 @@ fn with_router(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) ->
 }
 
 pub fn claude_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
-    let raw_dirs = j::text(cfg,"config-dir").trim();
+    let raw_dirs = j::text(cfg,"config-dir").trim_c();
     if raw_dirs != "" { return with_folders(cfg,root,msgs,total,turn,raw_dirs); }
     j::put(cfg,"router",account_router_path());
     if j::text(cfg,"router") != "" { return with_router(cfg,root,msgs,total,turn); }

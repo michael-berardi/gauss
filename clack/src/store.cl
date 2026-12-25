@@ -1,5 +1,6 @@
 // On disk we use Gauss's provider-neutral message format (version 1).
 // Never split a contiguous assistant/tool group, even when several commands ran at once.
+use crate::j::Blank;
 extern "C" {
     #[axiom] fn getpid() -> i32;
     #[axiom] fn kill(pid: i32, sig: i32) -> i32;
@@ -186,13 +187,13 @@ pub fn other_gauss(pid: i64, since_ms: i64) -> bool {
     args.push(format!("{}",pid));
     let r = std::process::run_timeout(if std::fs::is_file("/bin/ps") { "/bin/ps" } else { "/usr/bin/ps" },args,"/",2000);
     if r.code != 0 { return pid_alive(pid); }
-    let shown = r.stdout.trim();
+    let shown = j::trimmed(r.stdout);
     let first = shown.split(" ")[0].clone();
-    let rest = shown.slice(first.len(),shown.len()).trim();
+    let rest = shown.slice(first.len(),shown.len()).trim_c();
     // Ended, and only its parent has not noticed yet.
     if rest.starts_with("Z") { return false; }
     let state = rest.split(" ")[0].clone();
-    if !std::path::file_name(rest.slice(state.len(),rest.len()).trim()).contains("gauss") { return false; }
+    if !std::path::file_name(rest.slice(state.len(),rest.len()).trim_c()).contains("gauss") { return false; }
     let age = ps_seconds(first);
     age < 0 || since_ms <= 0 || std::time::unix_ms() - age * 1000 <= since_ms + 5000
 }
@@ -263,7 +264,7 @@ fn lock_path_for(session_path: String) -> String {
 fn number_in(lpath: String, name: String) -> i64 {
     let raw = std::fs::read_to_string(std::path::join(lpath, name));
     if raw.is_err() { return 0; }
-    raw.unwrap().trim().parse_i64().unwrap_or(0)
+    raw.unwrap().trim_c().parse_i64().unwrap_or(0)
 }
 
 // Who holds the lock: the number of a running Gauss, or 0 when it is free or its holder is gone. A new holder needs a moment to

@@ -2,6 +2,12 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.37] - 2026-12-25
+
+### Changed
+
+- Rebuilt on Clack 0.9.0. The commands work as before.
+
 ## [2.1.36] - 2026-12-25
 
 ### Fixed

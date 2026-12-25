@@ -2,9 +2,10 @@
 // Full UltraPlan / Steak Pi parity: multi-phase plans (phases/list), init, view,
 // add, append, start, done, block (+reason), unblock, drop, update, remove/rm,
 // bulk items array, and unique prefix task matching.
+use crate::j::Blank;
 
 fn norm_status(raw: String) -> String {
-    let s = raw.trim().to_lower();
+    let s = raw.trim_c().to_lower();
     if s == "done" || s == "completed" { return "done"; }
     if s == "in_progress" || s == "active" || s == "working" { return "in_progress"; }
     if s == "blocked" { return "blocked"; }
@@ -81,7 +82,7 @@ fn whole(s: String) -> i64 {
 // A length of time, a clock time, a date or the number of a process: something that shows when the wait ends.
 fn tells_when(words: String) -> bool {
     let units = "s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|day|days";
-    let w = words.trim().split(" ");
+    let w = words.trim_c().split(" ");
     let mut i: usize = 0;
     while i < w.len() {
         let n = whole(w[i].clone());
@@ -172,13 +173,13 @@ fn push_todo_item(out: &Json, raw: &Json, phase_title: String, cap: usize) {
     if t == "" { t = j::text(raw,"content"); }
     if t == "" { t = j::text(raw,"title"); }
     if raw.is_str() { t = raw.as_str(); }
-    if t.trim() == "" { return; }
+    if t.trim_c() == "" { return; }
     let entry = j::obj();
     entry.set("id",j::num((out.len() as i64) + 1));
     j::put(&entry,"task",t);
     let st = norm_status(j::text(raw,"status"));
     j::put(&entry,"status",st.clone());
-    let reason = j::text(raw,"reason").trim();
+    let reason = j::text(raw,"reason").trim_c();
     if st == "blocked" && reason != "" { j::put(&entry,"reason",reason); }
     let mut ph = phase_title;
     if ph == "" { ph = j::text(raw,"phase"); }
@@ -307,7 +308,7 @@ fn resolve_task_idx(tasks: &Json, id: i64, label: String) -> i64 {
         }
         return -1;
     }
-    let q = label.trim();
+    let q = label.trim_c();
     if q == "" { return -1; }
     let mut i: usize = 0;
     while i < tasks.len() {
@@ -348,7 +349,7 @@ fn update_task_entry(entry: &Json, op: String, id: i64, label: String, new_statu
     }
     if op == "block" {
         j::put(entry,"status","blocked");
-        if reason.trim() != "" { j::put(entry,"reason",reason.trim()); }
+        if reason.trim_c() != "" { j::put(entry,"reason",reason.trim_c()); }
         return true;
     }
     if op == "unblock" {
@@ -363,8 +364,8 @@ fn update_task_entry(entry: &Json, op: String, id: i64, label: String, new_statu
     }
     if op == "update" {
         if new_status != "" { j::put(entry,"status",norm_status(new_status)); }
-        if label.trim() != "" && id > 0 { j::put(entry,"task",label); }
-        if reason.trim() != "" { j::put(entry,"reason",reason.trim()); }
+        if label.trim_c() != "" && id > 0 { j::put(entry,"task",label); }
+        if reason.trim_c() != "" { j::put(entry,"reason",reason.trim_c()); }
         return true;
     }
     false
@@ -417,7 +418,7 @@ fn todo_apply_op(tasks: &Json, op: String, id: i64, label: String, new_status: S
         }
         i = i + 1;
     }
-    if (op == "add" || op == "append") && label.trim() != "" {
+    if (op == "add" || op == "append") && label.trim_c() != "" {
         todo_push_new(&next,max_id,label,new_status,ph);
         ok = true;
     }
@@ -430,14 +431,14 @@ fn todo_apply_op(tasks: &Json, op: String, id: i64, label: String, new_status: S
 
 // Why a call on one task was refused, in words that say what to send instead.
 fn refusal(tasks: &Json, op: String, id: i64, label: String) -> String {
-    let name = label.trim();
+    let name = label.trim_c();
     if op == "add" || op == "append" { return format!("todo: {} needs a title, in task or items",op); }
     if op == "init" || op == "replace" { return format!("todo: {} needs the tasks, in phases, list, todos or items",op); }
     if !is_mut_op(op.clone()) {
         return format!("todo: there is no op \"{}\"; use init/replace (phases/list/todos), add, append, start, done, block, unblock, drop, update, remove/rm, list/view or clear",op);
     }
     if id == 0 && name == "" { return format!("todo: {} needs the id or the title of a task, in id, task or items",op); }
-    if resolve_task_idx(tasks,id,label) == -2 { return format!("todo: more than one task starts with \"{}\"; use its id",name); }
+    if resolve_task_idx(tasks,id,label.clone()) == -2 { return format!("todo: more than one task starts with \"{}\"; use its id",name); }
     format!("todo: there is no task \"{}\"; op list shows the tasks and their ids",if id != 0 { id.to_string() } else { name })
 }
 
@@ -553,7 +554,7 @@ fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
             let mut iid = if it.is_int() { it.as_i64() } else { j::int(&it,"id") };
             if iid == 0 { iid = j::text(&it,"id").parse_i64().unwrap_or(0); }
             // "3" means task 3 when there is one.
-            let named = if it.is_str() && is_mut_op(op.clone()) { lbl.trim().parse_i64().unwrap_or(0) } else { 0 };
+            let named = if it.is_str() && is_mut_op(op.clone()) { lbl.trim_c().parse_i64().unwrap_or(0) } else { 0 };
             if named > 0 && resolve_task_idx(&cur,named,"") >= 0 { iid = named; lbl = ""; }
             let step = todo_apply_op(&cur_snap,op.clone(),iid,lbl.clone(),if own_status != "" { own_status } else { new_status.clone() },if own_phase != "" { own_phase } else { ph.clone() },if own_reason != "" { own_reason } else { reason.clone() },bi == 0);
             if !j::truth(&step,"ok") { why = refusal(&cur_snap,op.clone(),iid,lbl); break; }
@@ -590,7 +591,7 @@ fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
 fn command(args: &Json) -> String {
     let mut cmd = j::text(args,"command");
     if cmd == "" { cmd = j::text(args,"cmd"); }
-    if cmd.trim() == "" { return ""; }
+    if cmd.trim_c() == "" { return ""; }
     // run_batch invokes /bin/sh without redirecting stdin; detach from any parent TTY via </dev/null
     // so child commands never see isatty(0)==true or steal raw-mode TUI keystrokes, while heredocs
     // inside -c still override fd 0 for their target command.
@@ -879,8 +880,8 @@ fn gate_refusal(cfg: &Json, args: &Json) -> String {
     job.set("first_bytes",j::num(16000));
     let out = j::item(&j::parse_json(run_cancellable_job(cfg,&job,j::text(cfg,"bridge_cancel"))),0);
     if j::truth(&out,"ok") && j::int(&out,"exit_code") == 0 { return ""; }
-    let mut why = j::text(&out,"stdout").trim().to_string();
-    if why == "" { why = j::text(&out,"stderr").trim().to_string(); }
+    let mut why = j::text(&out,"stdout").trim_c().to_string();
+    if why == "" { why = j::text(&out,"stderr").trim_c().to_string(); }
     if why == "" { why = "the tool gate gave no answer"; }
     format!("Not run: {}",store::preview(why,4000))
 }

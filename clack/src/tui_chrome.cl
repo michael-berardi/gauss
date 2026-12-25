@@ -1,6 +1,7 @@
 // Node-Gauss-identical TUI chrome: muted neutral truecolor/256 palette, `◆ GAUSS` header,
 // raised user message band, `◆ model · effort ━━━━──── ◫ pct%/ctx · tok · cache` status band,
 // rounded TODO box, synchronized `╰─  Message` composer, slash-command suggestions & handlers.
+use crate::j::Blank;
 
 // ---- palette (exact match to src/tui/term.js DARK / LIGHT) ----
 
@@ -265,7 +266,7 @@ fn error_rows(text: String, room: i64) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut i: usize = 0;
     while i < lines.len() {
-        let mut rest = tui::sanitize(lines[i].clone()).trim();
+        let mut rest = tui::sanitize(lines[i].clone()).trim_c();
         while rest != "" {
             if rows.len() == 5 || tui::width_of(rest.clone()) <= room {
                 rows.push(tui::truncate(rest.clone(),room));
@@ -277,8 +278,8 @@ fn error_rows(text: String, room: i64) -> Vec<String> {
             let mut space = cut;
             while space > cut / 3 && (b[space] as i64) != 32 { space = space - 1; }
             if (b[space] as i64) == 32 { cut = space; }
-            rows.push(rest.slice(0,cut).trim());
-            rest = rest.slice(cut,rest.len()).trim();
+            rows.push(rest.slice(0,cut).trim_c());
+            rest = rest.slice(cut,rest.len()).trim_c();
         }
         i = i + 1;
     }
@@ -293,7 +294,7 @@ pub fn note_text(text: String, tone: String, width: i64, color: bool) -> String 
     let mut printed = false;
     while idx < lines.len() {
         let clean = tui::sanitize(lines[idx].clone());
-        if clean.trim() != "" {
+        if clean.trim_c() != "" {
             let prefix = if !printed { format!(" {} ", p_style("◇", tone.clone(), false, color)) } else { "   " };
             let body = tui::truncate(clean, w - 3);
             if printed { out.push_str("\n"); }
@@ -347,7 +348,7 @@ pub fn markdown_themed_doc(text: String, width: i64, color: bool) -> String {
 // ---- 5. Tool burst row & live step tree (Node Gauss / Steak Pi parity) ----
 
 fn is_explore_summary(sum: String) -> bool {
-    let s = sum.trim().to_lower();
+    let s = sum.trim_c().to_lower();
     s.starts_with("cat ") || s.starts_with("head ") || s.starts_with("tail ")
         || s.starts_with("nl ") || s.starts_with("grep ") || s.starts_with("rg ")
         || s.starts_with("ls ") || s == "ls" || s.starts_with("find ")
@@ -422,8 +423,8 @@ pub fn step_failure(content: String, max_cols: i64) -> String {
     let hit = error_line(content.clone());
     if hit != "" { return tui::truncate(hit, lim); }
     let first = first_plain_line(content.clone());
-    let lines: Vec<String> = content.trim().lines();
-    let last = if lines.len() > 0 { lines[lines.len() - 1].trim() } else { "" };
+    let lines: Vec<String> = content.trim_c().lines();
+    let last = if lines.len() > 0 { lines[lines.len() - 1].trim_c() } else { "" };
     if first == "" || !last.starts_with("[exit ") || !last.ends_with("]") { return tui::truncate(first, lim); }
     format!("exit {}", last.slice(6, last.len() - 1))
 }
@@ -480,7 +481,7 @@ fn is_grep_no_match_call(c: &Json) -> bool {
 fn strip_more_lines_suffix(s: String) -> String {
     let at = s.find(" (+");
     if at > 0 && (s.ends_with(" lines)") || s.ends_with(" line)")) {
-        return s.slice(0, at as usize).trim();
+        return s.slice(0, at as usize).trim_c();
     }
     s
 }
@@ -879,14 +880,14 @@ fn todo_title_of(task: &Json) -> String {
 fn todo_split_first_line(title: String, text_w: i64) -> Json {
     let first_fit = tui::head_fit(title.clone(), text_w);
     let mut first_txt = first_fit.clone();
-    let mut rest = if first_fit.len() < title.len() { title.slice(first_fit.len(), title.len()).trim() } else { String::new() };
+    let mut rest = if first_fit.len() < title.len() { title.slice(first_fit.len(), title.len()).trim_c() } else { String::new() };
     if rest != "" && first_fit.contains(" ") {
         let mut cut = first_fit.len();
         let fb = first_fit.as_bytes();
         while cut > 0 && (fb[cut - 1] as i64) != 32 { cut = cut - 1; }
         if cut > 4 {
-            first_txt = first_fit.slice(0, cut).trim();
-            rest = title.slice(cut, title.len()).trim();
+            first_txt = first_fit.slice(0, cut).trim_c();
+            rest = title.slice(cut, title.len()).trim_c();
         }
     }
     let out = j::obj();
@@ -1568,7 +1569,7 @@ fn drain_stream_lines(cfg: &Json, raw: String) -> String {
         } else {
             if tbl.len() > 0 { flush_stream_table(cfg, cols, color, fence); }
             let cur_idx = if cfg.has("stream_log_idx") { j::int(cfg,"stream_log_idx") } else { -1 };
-            if !fence && cur_idx < 0 && line.trim() == "" { continue; }
+            if !fence && cur_idx < 0 && line.trim_c() == "" { continue; }
             let rendered = markdown_themed_line(line.clone(), cols, fence, color);
             if tui::is_fence_line(line.clone()) { fence = !fence; }
             commit_raw_row(cfg, rendered);
@@ -2399,7 +2400,7 @@ pub fn begin_turn_steering(cfg: &Json) {
             let mut qi: usize = 0;
             while qi < oq.len() {
                 let s = j::item(&oq, qi).as_str();
-                if s.trim() != "" { prev_queue.push(j::strval(s)); }
+                if s.trim_c() != "" { prev_queue.push(j::strval(s)); }
                 qi = qi + 1;
             }
         }
@@ -2662,7 +2663,7 @@ fn is_command(line: String) -> bool {
 
 // A message sent while Gauss works looks like any other message. A command waits for the end of the turn.
 fn submit_midturn(cfg: &Json, steer: &Json) {
-    let msg = tui::editor_submit_text(steer).trim();
+    let msg = tui::editor_submit_text(steer).trim_c();
     tui::editor_clear_input(steer);
     steer.set("done", j::num(0));
     if msg == "" { return; }
@@ -2809,7 +2810,7 @@ pub fn pop_steering(cfg: &Json) -> Vec<String> {
         while i < q.len() {
             let s = j::item(&q, i).as_str();
             if is_command(s.clone()) { later.push(j::strval(s)); }
-            else if s.trim() != "" { out.push(s); }
+            else if s.trim_c() != "" { out.push(s); }
             i = i + 1;
         }
         steer.set("queue", later);
@@ -2825,7 +2826,7 @@ pub fn has_message(cfg: &Json) -> bool {
     let mut i: usize = 0;
     while q.is_array() && i < q.len() {
         let s = j::item(&q,i).as_str();
-        if s.trim() != "" && !is_command(s) { return true; }
+        if s.trim_c() != "" && !is_command(s) { return true; }
         i = i + 1;
     }
     false
@@ -2878,7 +2879,7 @@ fn take_queued_steer(cfg: &Json, history: &Json) -> String {
     while qi < q.len() { rest.push(j::item(&q, qi)); qi = qi + 1; }
     steer.set("queue", rest);
     cfg.set("steer", steer);
-    if first.trim() != "" {
+    if first.trim_c() != "" {
         history.push(j::strval(first.clone()));
         return first;
     }
@@ -3067,7 +3068,7 @@ fn last_assistant_text(root: &Json) -> String {
         if j::text(&m, "role") == "assistant" {
             let blocks = j::blocks(&m);
             let txt = j::plain(&blocks);
-            if txt.trim() != "" { return txt; }
+            if txt.trim_c() != "" { return txt; }
         }
     }
     String::new()
@@ -3094,7 +3095,7 @@ fn copy_to_clipboard(text: String) -> bool {
 
 /// Returns: 0 = normal prompt (not slash), 1 = handled slash command, 2 = quit.
 pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
-    let line = raw_line.trim();
+    let line = raw_line.trim_c();
     if !line.starts_with("/") { return 0; }
     if images::extract_image_paths(line.clone()).len() > 0 { return 0; }
     let mut cmd = line.clone();
@@ -3102,7 +3103,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
     let sp: i64 = line.find(" ");
     if sp > 0 {
         cmd = line.slice(0, sp as usize);
-        arg = line.slice((sp as usize) + 1, line.len()).trim();
+        arg = line.slice((sp as usize) + 1, line.len()).trim_c();
     }
     let low = cmd.to_lower();
 
@@ -3224,7 +3225,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         let mut clean_parts: Vec<String> = Vec::new();
         let mut i: usize = 0;
         while i < parts.len() {
-            if parts[i].trim() != "" { clean_parts.push(parts[i].trim()); }
+            if parts[i].trim_c() != "" { clean_parts.push(parts[i].trim_c()); }
             i = i + 1;
         }
         let was_provider = j::text(cfg, "provider");
@@ -3349,7 +3350,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
             if role == "user" || role == "assistant" {
                 let blocks = j::blocks(&m);
                 let txt = j::plain(&blocks);
-                if txt.trim() != "" {
+                if txt.trim_c() != "" {
                     md.push_str(format!("## {}\n\n{}\n\n", if role == "user" { "User" } else { "Assistant" }, txt));
                 }
             }

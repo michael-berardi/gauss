@@ -1,3 +1,4 @@
+use crate::j::Blank;
 pub fn fail(msg: String) {
     std::io::eprintln(format!("gauss: {}",msg));
     std::process::exit(1);
@@ -51,7 +52,7 @@ fn keep_delivered(cfg: &Json, fitted: &Json) {
         let text = j::text(&row,"text");
         if j::text(&row,"role") == "assistant" {
             fitted.push(reply_message(cfg,j::single(j::block(text)),j::text(&row,"notes"),work_log(&row,step_room(cfg))));
-        } else if text.trim() != "" { fitted.push(j::message("user",images::user_content_blocks(text))); }
+        } else if text.trim_c() != "" { fitted.push(j::message("user",images::user_content_blocks(text))); }
         i = i + 1;
     }
     cfg.set("delivered",j::arr());
@@ -70,7 +71,7 @@ pub fn log_message(cfg: &Json, text: String) { log_text(cfg,"user",text); }
 pub fn log_call(cfg: &Json, root: &Json, id: String, name: String, did: String, line: String) {
     let row = j::obj();
     j::put(&row,if line == "" { "start" } else { "end" },id);
-    if line == "" { j::put(&row,"did",format!("- {}: {}",name,did.trim().replace("\n","\n  "))); }
+    if line == "" { j::put(&row,"did",format!("- {}: {}",name,did.trim_c().replace("\n","\n  "))); }
     else {
         j::put(&row,"line",line);
         if name == "todo" { row.set("todos",j::field(root,"todos")); }
@@ -222,7 +223,7 @@ fn look_at_list(root: &Json, state: &Json) {
 
 pub fn step_begins(cfg: &Json, root: &Json, state: &Json, tool: String) {
     look_at_list(root,state);
-    let said = j::text(state,"answer").trim();
+    let said = j::text(state,"answer").trim_c();
     if said != "" { log_text(cfg,"said",said.clone()); }
     if said != "" && j::truth(cfg,"reply_due") {
         // The first words after a message from the user are the reply to it.
@@ -256,7 +257,7 @@ pub fn step_begins(cfg: &Json, root: &Json, state: &Json, tool: String) {
 pub fn run_answer(cfg: &Json, root: &Json, state: &Json) -> String {
     cfg.set("reply_due",j::flag(false));
     look_at_list(root,state);
-    let mut said = joined(j::text(state,"listed"),j::text(state,"answer").trim());
+    let mut said = joined(j::text(state,"listed"),j::text(state,"answer").trim_c());
     j::put(state,"listed","");
     j::put(state,"answer","");
     let mut from = "last closing reply".split(" ");
@@ -313,7 +314,7 @@ pub fn answer_and_go_on(cfg: &Json, root: &Json, state: &Json) -> Json {
 // The model takes a message. What it said until now answers the one before, unless it was only progress.
 pub fn answer_before(cfg: &Json, root: &Json, state: &Json) -> Json {
     look_at_list(root,state);
-    if j::text(state,"answer").trim() == "" {
+    if j::text(state,"answer").trim_c() == "" {
         if j::text(state,"listed") != "" && !closed(root,state) {
             add_note(state,"last");
             j::put(state,"last",j::text(state,"listed"));
@@ -413,7 +414,7 @@ fn forget_partial(cfg: &Json) {
 // A claude-code or agy run is one long model call with its tools inside. When it is stopped or fails, the conversation keeps
 // what it said and its newest tool calls; otherwise the next message meets a model that knows nothing of the work.
 fn keep_partial(cfg: &Json, fitted: &Json, text: String, why: String, most: i64) {
-    let said = text.trim();
+    let said = text.trim_c();
     // A small context window must still hold both parts and the next message.
     let half = core::window(j::int(cfg,"context")) / 2;
     let room = (if half < most { half } else { most }) as usize;
@@ -474,7 +475,7 @@ fn tell_parent(cfg: &Json, usage: &Json, said: String) {
     let info = j::parse_json("{\"workerFailed\":true}");
     j::put(&info,"verdict",j::text(cfg,"verdict"));
     info.set("usage",j::copy(usage));
-    let trimmed = said.trim();
+    let trimmed = said.trim_c();
     if trimmed != "" { j::put(&info,"said",store::tail_preview(trimmed,2000)); }
     println!("{}",j::dump(&info));
 }
@@ -570,7 +571,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             let err = j::text(cfg,"last_error");
             let cancelled = tui_chrome::steer_cancelled(cfg);
             let partial = j::text(cfg,"partial");
-            let report = if partial.trim() != "" { partial.clone() } else { latest.clone() };
+            let report = if partial.trim_c() != "" { partial.clone() } else { latest.clone() };
             if cancelled { ui_transcript::emit_end(cfg,"aborted",""); }
             let state = if cancelled { "aborted" } else { "error" };
             keep_partial(cfg,&fitted,partial,if cancelled { "stopped" } else { "ended by an error" },16000);
@@ -587,7 +588,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             n = n + 1;
         }
         let text = j::plain(&blocks);
-        if text.trim() != "" { latest = text.clone(); }
+        if text.trim_c() != "" { latest = text.clone(); }
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
             keep_partial(cfg,&fitted,text.clone(),"stopped",16000);
@@ -615,7 +616,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
                 return;
             }
             tui_chrome::working(cfg,root,"running");
-            if text.trim() != "" { log_text(cfg,"said",text.clone()); }
+            if text.trim_c() != "" { log_text(cfg,"said",text.clone()); }
             tools::execute(root,&calls,&fitted,cfg,serial);
             cfg.remove("bad_calls");
             if tui_chrome::steer_cancelled(cfg) {

@@ -1,6 +1,7 @@
 // Drag-and-drop image path extraction, magic-byte MIME detection, and RFC 4648 base64 encoding.
 // Supports single-quoted, double-quoted, backslash-escaped, and bare absolute/tilde image paths
 // (including macOS screenshot names with U+202F narrow no-break spaces).
+use crate::j::Blank;
 
 fn is_image_ext(path: String) -> bool {
     let low = path.to_lower();
@@ -95,7 +96,7 @@ fn trim_trailing_punct(raw: String) -> String {
 }
 
 fn valid_image_file(candidate: String) -> String {
-    let path = expand_home(candidate.trim());
+    let path = expand_home(candidate.trim_c());
     if !path.starts_with("/") || !is_image_ext(path.clone()) { return ""; }
     if !std::fs::is_file(path.clone()) { return ""; }
     let sz = std::fs::file_size(path.clone());

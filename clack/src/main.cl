@@ -1,3 +1,4 @@
+use crate::j::Blank;
 mod images;
 mod config;
 mod ui_transcript;
@@ -284,7 +285,7 @@ fn main() {
                 None => { break; }
             }
         }
-        if all.trim() != "" { agent::run_prompt(&cfg, &root, all); }
+        if all.trim_c() != "" { agent::run_prompt(&cfg, &root, all); }
     } else {
         interactive(&cfg, &root);
     }
@@ -318,7 +319,7 @@ fn interactive(cfg: &Json, root: &Json) {
         };
         match line_opt {
             Some(line) => {
-                let trimmed = line.trim();
+                let trimmed = line.trim_c();
                 // A message sent during the last turn was shown when it was sent.
                 let on_screen = j::truth(cfg, "on_screen");
                 cfg.set("on_screen", j::flag(false));

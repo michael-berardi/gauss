@@ -1,5 +1,6 @@
 // Accumulate argument fragments by stream index (not by the most recent
 // call). Each provider can interleave several calls in the same response.
+use crate::j::Blank;
 fn slot(state: &Json, idx: i64) -> Json {
     let key = format!("call{}",idx);
     if !state.has(key.clone()) {
@@ -321,7 +322,7 @@ fn canonical(cfg: &Json, state: Json, text: String, turn: i64) -> Json {
         j::put(&b,"id",id.clone());
         j::put(&b,"name",j::text(&call,"name"));
         let mut input = j::field(&call,"input");
-        let raw = j::text(&call,"arguments").trim();
+        let raw = j::text(&call,"arguments").trim_c();
         if raw != "" {
             let parsed = std::json::parse(raw.clone());
             if parsed.is_ok() { input = parsed.unwrap(); }
@@ -416,7 +417,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
                 let envelope = j::parse_json(raw);
                 let data = j::text(&envelope,"data");
                 if data == "[DONE]" { state.set("done",j::flag(true)); break; }
-                if data.trim() != "" {
+                if data.trim_c() != "" {
                     seen = true;
                     let parsed = std::json::parse(data);
                     if parsed.is_err() { state.set("failed",j::flag(true)); break; }
@@ -441,7 +442,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     if status <= 0 { state.set("retry",j::flag(true)); return format!("{}: no reply from the server",provider); }
     let failed = check_status(provider.clone(),status);
     if failed != "" { state.set("retry",j::flag(status >= 500)); return failed; }
-    if error != "" { state.set("retry",j::flag(true)); return format!("{}: stream transport failed: {}",provider,hide_keys(tui::truncate(error.trim(),160))); }
+    if error != "" { state.set("retry",j::flag(true)); return format!("{}: stream transport failed: {}",provider,hide_keys(tui::truncate(error.trim_c(),160))); }
     if cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some() {
         j::put(state,"cancelled","1");
         return "";
@@ -576,7 +577,7 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
     let provider = j::text(cfg,"provider");
     if provider == "agy" { return agy::agy_complete(cfg,root,msgs,total,turn); }
     if provider == "claude-code" { return claude_code::claude_complete(cfg,root,msgs,total,turn); }
-    let retries = j::env("GAUSS_MAX_RETRIES").trim().parse_i64().unwrap_or(2);
+    let retries = j::env("GAUSS_MAX_RETRIES").trim_c().parse_i64().unwrap_or(2);
     let mut state = j::obj();
     let mut tried: i64 = 0;
     cfg.set("unstreamed",j::flag(false));

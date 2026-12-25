@@ -2,6 +2,7 @@
 // under one lock; each live pipe has exactly one reader/writer.
 // USAP v2 runtime: contract-verified DAG (dependsOn) wave scheduling +
 // canonicalized disjoint ownedPaths enforcement + atomic run snapshots.
+use crate::j::Blank;
 
 // Runs a shell with `-c script ...`. A pipe does not carry stderr, so what the shell itself says would land on the screen of
 // Gauss: its errors start with $0, for a command that crashed or a full disk the whole text of the command. The script sends
@@ -54,7 +55,7 @@ fn save_state(file: String, run: &Json) -> bool {
 
 /// Collapse `.` and `..` path segments lexically (preserving absolute `/` root).
 pub fn collapse_path(raw: String) -> String {
-    let mut s = raw.trim().replace("\\","/");
+    let mut s = raw.trim_c().replace("\\","/");
     while s.contains("//") { s = s.replace("//","/"); }
     let is_abs = s.starts_with("/");
     let parts = s.split("/");
@@ -119,10 +120,10 @@ fn canonicalize_prefix(p: String) -> String {
 }
 
 pub fn norm_owned_path(raw: String, base_cwd: String) -> String {
-    let trimmed = raw.trim().replace("\\","/");
+    let trimmed = raw.trim_c().replace("\\","/");
     if trimmed == "" { return ""; }
     if trimmed.starts_with("/") { return canonicalize_prefix(trimmed); }
-    if base_cwd.trim() != "" {
+    if base_cwd.trim_c() != "" {
         let b = canonicalize_prefix(base_cwd);
         if b == "/" { return canonicalize_prefix(format!("/{}",trimmed)); }
         return canonicalize_prefix(format!("{}/{}",b,trimmed));
@@ -167,12 +168,12 @@ fn parse_string_list(task: &Json, key: String, lbl: String) -> Json {
     let mut i: usize = 0;
     while i < raw.len() {
         let el = j::item(&raw,i);
-        if !el.is_str() || el.as_str().trim() == "" {
+        if !el.is_str() || j::trimmed(el.as_str()) == "" {
             out.set("ok",j::flag(false));
             j::put(&out,"error",format!("usap_subagents: worker '{}' {} entries must be non-empty strings",lbl,key));
             return out;
         }
-        vals.push(j::strval(el.as_str().trim()));
+        vals.push(j::strval(j::trimmed(el.as_str())));
         i = i + 1;
     }
     out.set("ok",j::flag(true));
@@ -206,10 +207,10 @@ fn depends_transitively(dep_matrix: &Json, n: usize, src: usize, dst: usize) -> 
 }
 
 fn resolve_worker_cwd(task: &Json, default_cwd: String) -> String {
-    let mut c = j::text(task,"cwd").trim();
-    if c == "" { c = default_cwd.trim(); }
+    let mut c = j::text(task,"cwd").trim_c();
+    if c == "" { c = default_cwd.trim_c(); }
     if c == "" { return ""; }
-    if !c.starts_with("/") && default_cwd.trim() != "" {
+    if !c.starts_with("/") && default_cwd.trim_c() != "" {
         c = std::path::join(default_cwd,c);
     }
     canonicalize_prefix(c)
@@ -590,7 +591,7 @@ pub fn parent_alive() -> bool {
     if j::env("GAUSS_WORKER") != "1" { return true; }
     let halt = j::env("GAUSS_WORKER_HALT");
     if halt != "" && std::fs::exists(halt) { return false; }
-    let ppid_s = j::env("GAUSS_PARENT_PID").trim();
+    let ppid_s = j::env("GAUSS_PARENT_PID").trim_c();
     if ppid_s == "" { return true; }
     let ppid = ppid_s.parse_i64().unwrap_or(0);
     if ppid <= 1 { return true; }
@@ -763,7 +764,7 @@ fn attempt(job: &Json) -> Json {
                     if used.has("output") { res.set("used",used); }
                     return res;
                 }
-                let trimmed = line.trim();
+                let trimmed = line.trim_c();
                 if trimmed != "" {
                     let parsed = std::json::parse(trimmed.clone());
                     if parsed.is_ok() {
@@ -819,7 +820,7 @@ fn attempt(job: &Json) -> Json {
                 drain_empty = 0;
                 if line.starts_with("GAUSS_EXIT:") { done = true; }
                 else {
-                    let trimmed = line.trim();
+                    let trimmed = line.trim_c();
                     if trimmed != "" {
                         let parsed = std::json::parse(trimmed);
                         if parsed.is_ok() {
@@ -1227,9 +1228,9 @@ fn task_brief(task: &Json) -> String {
 }
 
 fn task_label(task: &Json, idx: usize) -> String {
-    let mut lbl = j::text(task,"label").trim();
-    if lbl == "" { lbl = j::text(task,"name").trim(); }
-    if lbl == "" { lbl = j::text(task,"id").trim(); }
+    let mut lbl = j::text(task,"label").trim_c();
+    if lbl == "" { lbl = j::text(task,"name").trim_c(); }
+    if lbl == "" { lbl = j::text(task,"id").trim_c(); }
     if lbl == "" { lbl = format!("worker-{}",idx + 1); }
     lbl
 }
@@ -1276,7 +1277,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
             return;
         }
         let brief = task_brief(&task);
-        if brief.trim() == "" { error(result,"each worker needs a task"); return; }
+        if brief.trim_c() == "" { error(result,"each worker needs a task"); return; }
         let mut cwd = inherit(&task,cfg,"cwd");
         if !cwd.starts_with("/") { cwd = std::path::join(default_cwd.clone(),cwd); }
         let label = task_label(&task,i);
