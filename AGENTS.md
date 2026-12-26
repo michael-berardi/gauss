@@ -2,7 +2,7 @@
 
 ## Code
 
-Gauss is one native program in pure Clack 0.10.0 (`clack/src/`). No Node.js, JavaScript, TypeScript, Rust, `package.json` or lockfiles. Keep it **strictly provider-neutral** (no built-in models, fallbacks, or personal/client names).
+Gauss is one native program in pure Clack 0.10.1 (`clack/src/`). No Node.js, JavaScript, TypeScript, Rust, `package.json` or lockfiles. Keep it **strictly provider-neutral** (no built-in models, fallbacks, or personal/client names).
 
 [Carl](https://github.com/michael-berardi/carl) runs the `gauss` command: keep `--json`, `--rpc` and session flags backward-compatible.
 

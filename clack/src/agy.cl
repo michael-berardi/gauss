@@ -933,20 +933,22 @@ fn planner_step(cursor: &Json, line: String) {
     cursor.set("contextTokens",j::num(used));
 }
 
-fn scan_transcript(state: &Json) {
+// True when more of the transcript was read: agy is at work, also when it sends nothing.
+fn scan_transcript(state: &Json) -> bool {
     let path = j::text(state,"transcript");
-    if path == "" || !std::fs::is_file(path.clone()) { return; }
+    if path == "" || !std::fs::is_file(path.clone()) { return false; }
     let size = std::fs::file_size(path.clone());
     let mut cursor = j::field(state,"cursor");
     let mut offset = j::int(&cursor,"offset");
     if size < offset { cursor = j::obj(); offset = 0; }
-    if size <= offset || size - offset > 67108864 { return; }
+    if size <= offset || size - offset > 67108864 { return false; }
+    let began = offset;
     let mut args: Vec<String> = Vec::new();
     args.push("-c");
     args.push(format!("+{}",offset + 1));
     args.push(path);
     let result = std::process::run_timeout("/usr/bin/tail",args,"/",1500);
-    if result.code != 0 { return; }
+    if result.code != 0 { return false; }
     let lines = result.stdout.split("\n");
     let mut i: usize = 0;
     while i + 1 < lines.len() {
@@ -956,6 +958,7 @@ fn scan_transcript(state: &Json) {
     }
     cursor.set("offset",j::num(offset));
     state.set("cursor",cursor);
+    offset > began
 }
 
 // `end` marks the totals of the finished run, where a reported zero is a count and replaces the live value.
@@ -1055,7 +1058,7 @@ fn final_usage(state: &Json, response: &Json) {
     let usage = j::field(response,"usage");
     acp_usage(state,&usage,true);
     stream::reported_cost(state,response);
-    scan_transcript(state);
+    let _ = scan_transcript(state);
     let exact = j::field(state,"cursor");
     if j::int(&exact,"contextTokens") > 0 {
         state.set("input",j::field(&exact,"input"));
@@ -1181,7 +1184,7 @@ fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Js
         if counted > j::int(state,"counted") { take_warning(state); state.set("counted",j::num(counted)); }
         acp_usage(state,&nested,false);
         acp_usage(state,update,false);
-        scan_transcript(state);
+        let _ = scan_transcript(state);
         push_live_usage(cfg,root,state,base_ui);
     } else if tag == "agent_thought_chunk" { tui_chrome::set_phase(cfg,"thinking"); }
     else if tag == "tool_call" { agent::tally(cfg,0,1); take_warning(state); agent::step_begins(cfg,root,state,call_name(update)); tui_chrome::set_phase(cfg,"running"); }
@@ -1207,7 +1210,7 @@ fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: 
         if now - last_scan >= 1500000000 {
             last_scan = now;
             state.set("last_scan_ns",j::num(last_scan));
-            scan_transcript(state);
+            if scan_transcript(state) { start = std::time::monotonic_ns(); }
             push_live_usage(cfg,root,state,base_ui);
         }
         let began = std::time::monotonic_ns();
@@ -1594,7 +1597,7 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
             if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,"Antigravity could not see gauss-tools. Reconnecting once.","warning"); }
         }
     }
-    if !ok { scan_transcript(&state); }
+    if !ok { let _ = scan_transcript(&state); }
     tui_chrome::clear_active_tools(cfg);
     let mut detail = j::text(&state,"error_msg");
     if !ok && detail == "" {
@@ -1662,4 +1665,28 @@ fn a_failure_of_the_service_is_known() {
     assert!(mid_turn_invalid_arg(&st_asked,"INVALID_ARGUMENT (code 400): Request contains an invalid argument."));
     assert!(!mid_turn_invalid_arg(&st_asked,"INVALID_ARGUMENT (code 400): no such field"));
     assert!(!mid_turn_invalid_arg(&st_asked,"Individual quota reached."));
+}
+
+#[test]
+fn a_growing_transcript_is_not_silence() {
+    let path = std::path::join(std::env::temp_dir(), format!("gauss-agy-quiet-{}", std::time::monotonic_ns()));
+    assert!(std::fs::write_atomic(path.clone(), "").is_ok());
+    std::env::set_var("GAUSS_AGY_QUIET_MS", "2500");
+    let cfg = j::obj();
+    let mut args: Vec<String> = Vec::new();
+    args.push("-c");
+    // Writes to the transcript for 4.8 seconds without a line on stdout, longer than the limit.
+    args.push(format!("i=0; while [ $i -lt 8 ]; do echo '{{}}' >> '{}'; sleep 0.6; i=$((i+1)); done; echo done; sleep 20", path));
+    let h = usap::spawn_pipe(&cfg,"/bin/sh",args,"/");
+    let state = j::obj();
+    j::put(&state,"transcript",path.clone());
+    state.set("cursor",j::obj());
+    let line = acp_poll_line(&cfg,&j::obj(),&j::obj(),&state,&j::obj(),h);
+    assert_eq!(line.unwrap_or(String::new()).trim_c(), "done");
+    // Nothing on stdout and no growth: still given up.
+    assert!(acp_poll_line(&cfg,&j::obj(),&j::obj(),&state,&j::obj(),h).is_none());
+    assert_eq!(j::text(&state,"lost"), "agy sent nothing for 2 seconds");
+    std::process::pipe_kill(h);
+    std::env::set_var("GAUSS_AGY_QUIET_MS", "");
+    let _ = std::fs::remove_file(path);
 }

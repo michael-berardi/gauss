@@ -385,6 +385,7 @@ fn id_time_ms(name: String) -> i64 {
 fn session_updated_ms(dir: String, name: String) -> i64 {
     let mp = std::path::join(dir, "meta.json");
     if std::fs::is_file(mp.clone()) {
+        let _ = store::reconcile_dead_meta(mp.clone());
         let raw = std::fs::read_to_string(mp);
         if raw.is_ok() {
             let parsed = std::json::parse(raw.unwrap());

@@ -4518,3 +4518,21 @@ fn chrome_streaming_newlines_keep_todo_box_anchored() {
     let after = composer_above(&cfg,80,40,"band",1,false);
     assert_eq!(j::int(&after,"todo_start"), 1);
 }
+
+#[test]
+fn wheel_reports_are_eaten_and_left_clicks_still_toggle() {
+    let cfg = j::parse_json("{\"hit_spans\":{\"todo\":{\"start\":10,\"end\":12}}}");
+    let hist = j::arr();
+    let st = tui::editor_state(&hist);
+    // SGR wheel up, wheel down and release, between typed letters and on top of the TODO rows
+    assert_eq!(process_input_controls(&cfg, &st, "a\x1b[<64;10;11Mb\x1b[<65;10;11Mc\x1b[<64;10;11md"), "abcd");
+    // X10 wheel: the button byte is 32 + 64 or 32 + 65
+    assert_eq!(process_input_controls(&cfg, &st, "e\x1b[M`*+f\x1b[Ma*+g"), "efg");
+    // Reports cut in two
+    assert_eq!(process_input_controls(&cfg, &st, "h\x1b[<6"), "h");
+    assert_eq!(process_input_controls(&cfg, &st, "4;10;11Mi\x1b[M`"), "i");
+    assert_eq!(process_input_controls(&cfg, &st, "*+j"), "j");
+    assert!(!j::truth(&cfg, "todo_expanded"));
+    assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;10;11M\x1b[<0;10;11m"), "");
+    assert!(j::truth(&cfg, "todo_expanded"));
+}

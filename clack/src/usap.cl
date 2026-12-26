@@ -694,9 +694,13 @@ pub fn format_empty_exit_error(stop_reason: String, turns: i64) -> String {
 
 fn append_raw_line(acc: String, line: String) -> String {
     if line == "" { return acc; }
-    if acc == "" { return store::preview(line, 4096); }
-    if acc.len() >= 4096 { return acc; }
-    store::preview(format!("{}\n{}", acc, line), 4096)
+    let all = if acc == "" { line } else { format!("{}\n{}", acc, line) };
+    if all.len() <= 4096 { return all; }
+    // The start says what was run; the last lines say why it failed.
+    let mark = "\n...(truncated)...\n";
+    let head = store::preview(all.clone(), 1024);
+    let room = 4096 - head.len() - mark.len();
+    format!("{}{}{}", head, mark, store::tail_preview(all, room))
 }
 
 // A worker is bounded by its turns. This limit is only for one that hangs, so it is far above any real piece of work.
@@ -2043,4 +2047,27 @@ fn usap_dag_and_owned_paths_invariants() {
     let r_dep = validate_plan(&bad_dep,"/repo");
     assert!(!j::truth(&r_dep,"ok"));
     assert!(j::text(&r_dep,"error").contains("unknown label"));
+}
+
+#[test]
+fn raw_output_keeps_its_first_and_last_lines() {
+    let mut acc = append_raw_line(String::new(), "first line");
+    let mut i: i64 = 0;
+    while i < 500 {
+        acc = append_raw_line(acc, format!("noise 😂é {}", i));
+        assert!(acc.len() <= 4096);
+        i = i + 1;
+    }
+    acc = append_raw_line(acc, "fatal: the real error");
+    assert!(acc.starts_with("first line\n"));
+    assert!(acc.ends_with("\nfatal: the real error"));
+    assert_eq!(acc.split("...(truncated)...").len(), 2);
+    assert!(acc.len() <= 4096);
+    let huge = append_raw_line(append_raw_line(String::new(), "😂".repeat(3000)), "last");
+    assert!(huge.len() <= 4096 && huge.starts_with("😂") && huge.ends_with("\nlast"));
+    // Reading a file back as text fails on anything but UTF-8.
+    let path = std::path::join(std::env::temp_dir(), format!("gauss-raw-{}", std::time::monotonic_ns()));
+    assert!(std::fs::write_atomic(path.clone(), format!("{}{}", acc, huge)).is_ok());
+    assert!(std::fs::read_to_string(path.clone()).is_ok());
+    let _ = std::fs::remove_file(path);
 }

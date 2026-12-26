@@ -2,6 +2,15 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.2.2] - 2026-12-26
+
+### Fixed
+- **USAP worker error output:** keep both the first 1 KB and the trailing lines (within 4096 bytes) instead of dropping everything after the first 4 KB, so final crash/error lines are never lost behind verbose stderr or unparsed output.
+- **Session metadata:** automatically reconcile dead `"turnState":"running"` entries in `meta.json` to `"aborted"` when listing or opening sessions if the recorded Gauss PID is no longer alive (preserving `updatedAtMs` and session ordering).
+- **Antigravity ACP:** reset the quiet-timeout timer whenever live transcript scanning observes new bytes, preventing false 300-second timeouts during long high-effort thinking turns while still timing out genuinely silent stalls.
+- **Mousewheel input:** add regression coverage confirming SGR/X10 wheel reports are cleanly consumed without leaking escape bytes while left clicks continue to toggle drawers.
+- **Toolchain:** built with Clack 0.10.1.
+
 ## [2.2.1] - 2026-12-26
 
 ### Added

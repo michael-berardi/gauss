@@ -110,6 +110,9 @@ pub fn load(path: String) -> Json {
     if !root.get("messages").is_array() { j::fatal("transcript must have a messages array"); }
     if !root.has("todos") { root.set("todos",j::arr()); }
     if !root.get("todos").is_array() { j::fatal("invalid todos array"); }
+    if is_dedicated_session_transcript(path.clone()) {
+        let _ = reconcile_dead_meta(std::path::join(std::path::parent(path),"meta.json"));
+    }
     root.set("version",j::num(1));
     root
 }
@@ -208,6 +211,21 @@ fn active_other_owner(meta_path: String, my_pid: i64) -> bool {
     if j::text(&existing,"turnState") != "running" { return false; }
     let other_pid = j::int(&existing,"pid");
     other_pid != my_pid && other_gauss(other_pid,j::int(&existing,"updatedAtMs"))
+}
+
+// A Gauss that was killed or crashed leaves its turn "running" for good. The time stays, so the order of sessions does too.
+pub fn reconcile_dead_meta(meta_path: String) -> bool {
+    let raw = std::fs::read_to_string(meta_path.clone());
+    if raw.is_err() { return false; }
+    let parsed = std::json::parse(raw.unwrap());
+    if parsed.is_err() { return false; }
+    let meta: Json = parsed.unwrap();
+    if j::text(&meta,"turnState") != "running" { return false; }
+    let pid = j::int(&meta,"pid");
+    if pid <= 0 || pid == current_pid() || other_gauss(pid,j::int(&meta,"updatedAtMs")) { return false; }
+    j::put(&meta,"turnState","aborted");
+    if j::text(&meta,"errorMessage") == "" { j::put(&meta,"errorMessage","process exited unexpectedly"); }
+    std::fs::write_atomic(meta_path,j::dump(&meta)).is_ok()
 }
 
 pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: String) {
@@ -709,4 +727,37 @@ pub fn reattach_turn(cfg: &Json, path: String) -> bool {
     if lock == "" || number_in(lock.clone(),"pid") != current_pid() { return false; }
     j::put(cfg,"turn_lock_path",lock);
     true
+}
+
+#[test]
+fn a_dead_running_meta_is_reconciled() {
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-meta-test-{}", std::time::monotonic_ns()));
+    let sdir = std::path::join(dir.clone(), "20261220110000-abcdef02");
+    assert!(std::fs::create_dir_all(sdir.clone()).is_ok());
+    let meta_path = std::path::join(sdir.clone(), "meta.json");
+    let dead = "{\"pid\":999999,\"turnState\":\"running\",\"updatedAtMs\":5,\"usage\":{\"output\":7},\"todos\":[1]}";
+    assert!(std::fs::write_atomic(meta_path.clone(), dead).is_ok());
+    assert!(reconcile_dead_meta(meta_path.clone()));
+    let meta = j::parse_json(std::fs::read_to_string(meta_path.clone()).unwrap());
+    assert_eq!(j::text(&meta, "turnState"), "aborted");
+    assert_eq!(j::text(&meta, "errorMessage"), "process exited unexpectedly");
+    assert_eq!(j::int(&meta, "updatedAtMs"), 5);
+    assert_eq!(j::int(&j::field(&meta, "usage"), "output"), 7);
+    assert_eq!(j::field(&meta, "todos").len(), 1);
+    assert!(!reconcile_dead_meta(meta_path.clone()));
+    let live = format!("{{\"pid\":{},\"turnState\":\"running\"}}", current_pid());
+    assert!(std::fs::write_atomic(meta_path.clone(), live.clone()).is_ok());
+    assert!(!reconcile_dead_meta(meta_path.clone()));
+    assert_eq!(std::fs::read_to_string(meta_path.clone()).unwrap(), live);
+    let idle = "{\"pid\":999999,\"turnState\":\"idle\"}";
+    assert!(std::fs::write_atomic(meta_path.clone(), idle).is_ok());
+    assert!(!reconcile_dead_meta(meta_path.clone()));
+    assert_eq!(std::fs::read_to_string(meta_path.clone()).unwrap(), idle);
+    // Opening the session does the same.
+    assert!(std::fs::write_atomic(meta_path.clone(), dead).is_ok());
+    let transcript = std::path::join(sdir, "transcript.json");
+    assert!(std::fs::write_atomic(transcript.clone(), "{\"messages\":[]}").is_ok());
+    let _ = load(transcript);
+    assert!(std::fs::read_to_string(meta_path).unwrap().contains("aborted"));
+    let _ = std::fs::remove_dir_all(dir);
 }
