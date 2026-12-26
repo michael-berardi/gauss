@@ -2520,6 +2520,9 @@ fn append_blank_row(out: &Json, band_count: i64, height: i64) {
     }
 }
 
+// Most blank rows left above the boxes after live rows go away.
+const HELD_SLACK: i64 = 2;
+
 fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: i64, color: bool) -> Json {
     let out = j::obj();
     j::put(&out,"body","");
@@ -2561,10 +2564,13 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
             }
         }
         if j::int(&out,"rows") > 0 { append_blank_row(&out,band_count,live_height); }
-        // The boxes keep their place while steps start and end; the rows are given up when the steps move to the log.
+        // The boxes keep their place while a step starts or ends, but only by a couple of rows: a long turn that
+        // once showed a table or an opened step list must not leave a tall blank gap above them until the log moves.
         if u_len + t_len > 0 {
             let rev = j::int(cfg,"log_rev");
-            let held = if j::int(cfg,"held_rev") == rev { j::int(cfg,"held_rows") } else { 0 };
+            let mut held = if j::int(cfg,"held_rev") == rev { j::int(cfg,"held_rows") } else { 0 };
+            let most_held = j::int(&out,"rows") + HELD_SLACK;
+            if held > most_held { held = most_held; }
             while j::int(&out,"rows") < held && j::int(&out,"rows") + band_count + 2 < live_height { append_blank_row(&out,band_count,live_height); }
             cfg.set("held_rows",j::num(j::int(&out,"rows")));
             cfg.set("held_rev",j::num(rev));
@@ -4157,6 +4163,27 @@ fn assert_one_frame(frames: &Vec<String>) {
     assert_eq!(frames[0].split("\x1b[?2026h").len(), 2);
     assert_eq!(frames[0].split("\x1b[?2026l").len(), 2);
     assert!(frames[0].starts_with("\x1b[?2026h\x1b[?25l") && frames[0].ends_with("\x1b[?2026l"));
+}
+
+#[test]
+fn chrome_shrunk_live_steps_leave_no_tall_gap() {
+    let cfg = frame_test_cfg();
+    j::put(&cfg,"phase","thinking");
+    cfg.set("live_todos",j::parse_json("[{\"content\":\"one\",\"status\":\"pending\"}]"));
+    let done = "{\"name\":\"bash\",\"summary\":\"ls\",\"done\":true,\"ok\":true,\"ms\":1,\"err\":\"\"}";
+    let mut many = String::from("[");
+    let mut i = 0;
+    while i < 11 { many.push_str(format!("{},",done)); i = i + 1; }
+    many.push_str(format!("{}]",done));
+    cfg.set("burst_calls",j::parse_json(many));
+    cfg.set("live_burst_expanded",j::flag(true));
+    let tall = composer_above(&cfg,80,40,"band",1,false);
+    cfg.set("live_burst_expanded",j::flag(false));
+    let short = composer_above(&cfg,80,40,"band",1,false);
+    assert!(j::int(&tall,"todo_start") > 10);
+    // One step row, one separator and the slack.
+    assert_eq!(j::int(&short,"todo_start"),2 + HELD_SLACK);
+    assert_eq!(j::int(&composer_above(&cfg,80,40,"band",1,false),"todo_start"),2 + HELD_SLACK);
 }
 
 #[test]

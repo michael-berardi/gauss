@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Terminal:** no more tall blank gap above the Subagents and TODO boxes after live step rows shrink during a long turn.
+
 ## [2.2.1] - 2026-12-26
 
 ### Added
