@@ -1342,25 +1342,29 @@ pub fn tui_mode_exit() -> String {
     }
 }
 
-fn replay(cfg: &Json, cols: i64, height: i64) -> String {
+fn pending_phys_rows(rows: String, cols: i64) -> i64 {
+    if rows == "" { return 0; }
+    let trimmed = if rows.ends_with("\n") { rows.slice(0, rows.len() - 1) } else { rows };
+    phys_lines_of(trimmed, cols)
+}
+
+fn replay(cfg: &Json, cols: i64, _height: i64) -> String {
     // ED2 and even ED0 from home can push stale rows into tmux history.
+    // Overwrite every row in place from home instead of pre-blanking the viewport.
     cfg.set("viewport_scroll_top", j::num(0));
-    let mut out = format!("{}\x1b[3J", tui_mode_enter());
-    let mut r: i64 = 1;
-    while r <= height {
-        out.push_str(format!("\x1b[{};1H\x1b[2K",r));
-        r = r + 1;
-    }
+    let mut out = format!("{}\x1b[3J\x1b[1;1H", tui_mode_enter());
     let color = tui::use_color();
-    out.push_str(format!("\x1b[1;1H{}\r\n\r\n",header_row(cols,color)));
+    let mut body = format!("{}\n\n", header_row(cols, color));
     let log = j::field(cfg,"display_log");
     let mut i: usize = 0;
     while i < log.len() {
         let entry = j::item(&log,i);
-        out.push_str(entry_rows(&entry,cols,color).replace("\n","\r\n"));
-        out.push_str("\r\n");
+        body.push_str(entry_rows(&entry,cols,color));
+        body.push_str("\n");
         i = i + 1;
     }
+    cfg.set("replay_phys", j::num(pending_phys_rows(body.clone(), cols)));
+    out.push_str(overwrite_rows(body, 0, cols));
     out
 }
 
@@ -1370,6 +1374,7 @@ fn frame_start(cfg: &Json, cols: i64, height: i64) -> String {
     let mut out = String::from("\x1b[?2026h\x1b[?25l");
     let rows = j::int(cfg,"live_rows");
     let up = j::int(cfg,"cursor_row");
+    cfg.set("replay_phys", j::num(-1));
     if j::int(cfg,"draw_cols") != cols || j::int(cfg,"draw_rows") != height {
         out.push_str(replay(cfg,cols,height));
         // The log it replays has the waiting rows already.
@@ -1414,9 +1419,13 @@ fn queue_rows(cfg: &Json, rendered: String) {
 }
 
 fn flush_rows(cfg: &Json) {
-    let mut frame = frame_start(cfg,tui::term_width(),terminal_height());
+    let height = terminal_height();
+    let mut frame = frame_start(cfg,tui::term_width(),height);
+    let rphys = j::int(cfg,"replay_phys");
     frame.push_str(j::text(cfg,"pending_rows").replace("\n","\r\n"));
     j::put(cfg,"pending_rows","");
+    if rphys >= 0 && rphys < height { frame.push_str("\x1b[0J"); }
+    cfg.set("replay_phys", j::num(-1));
     frame.push_str("\x1b[?2026l");
     emit(cfg,frame);
 }
@@ -1431,20 +1440,13 @@ fn present_rows(cfg: &Json) {
     } else { flush_rows(cfg); }
 }
 
-fn has_wrapping_row(rows: String, cols: i64) -> bool {
-    let lines = rows.split("\n");
-    let mut i: usize = 0;
-    while i < lines.len() {
-        if tui::visible_width_ansi(lines[i].clone()) > cols { return true; }
-        i = i + 1;
-    }
-    false
-}
-
 // Draws over the old rows instead of blanking them first. The cursor starts on the first old row and ends on the last new one.
+// Counts physical wrapped rows accurately so wrapped log lines overwrite in place without pre-blanking.
 fn overwrite_rows(block: String, old_rows: i64, cols: i64) -> String {
+    let w_cols = if cols < 1 { 1 } else { cols };
     let lines = block.replace("\r\n","\n").split("\n");
     let mut out = String::new();
+    let mut phys: i64 = 0;
     let mut i: usize = 0;
     while i < lines.len() {
         let line = lines[i].clone();
@@ -1453,11 +1455,15 @@ fn overwrite_rows(block: String, old_rows: i64, cols: i64) -> String {
         let tab = line.contains("\t");
         if tab { out.push_str("\x1b[2K"); }
         out.push_str(line.clone());
+        let lw = tui::visible_width_ansi(line);
+        let p = if lw <= w_cols { 1 } else { (lw + w_cols - 1) / w_cols };
+        phys = phys + p;
+        let rem = if lw == 0 { 0 } else { lw % w_cols };
         // After a full row the cursor still stands on the last cell, and erasing would take that cell.
-        if !tab && tui::visible_width_ansi(line) < cols { out.push_str("\x1b[K"); }
+        if !tab && (lw == 0 || rem > 0) { out.push_str("\x1b[K"); }
         i = i + 1;
     }
-    if (lines.len() as i64) < old_rows { out.push_str("\r\n\x1b[0J\x1b[1A"); }
+    if phys < old_rows { out.push_str("\r\n\x1b[0J\x1b[1A"); }
     out
 }
 
@@ -2044,6 +2050,8 @@ fn drain_stream_lines(cfg: &Json, raw: String) -> String {
     pending
 }
 
+const STREAM_FRAME_MS: i64 = 25;
+
 pub fn stream_chunk(cfg: &Json, chunk: String) {
     if !j::truth(cfg,"tui") || chunk == "" { return; }
     hold_frame(cfg);
@@ -2056,7 +2064,13 @@ pub fn stream_chunk(cfg: &Json, chunk: String) {
     j::put(cfg,"phase","responding");
     cfg.set("dirty",j::flag(true));
     poll_steering(cfg);
-    release_frame(cfg);
+    let steer = j::field(cfg,"steer");
+    if j::truth(&steer,"raw") && j::int(cfg,"live_rows") > 0 {
+        // Coalesced frames stay held in pending_rows/dirty until the next pace window or turn boundary.
+        cfg.set("frame_hold",j::num(j::int(cfg,"frame_hold") - 1));
+    } else {
+        release_frame(cfg);
+    }
 }
 
 pub fn clear_live_stream(cfg: &Json) {
@@ -2568,13 +2582,24 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
         // once showed a table or an opened step list must not leave a tall blank gap above them until the log moves.
         if u_len + t_len > 0 {
             let rev = j::int(cfg,"log_rev");
-            let mut held = if j::int(cfg,"held_rev") == rev { j::int(cfg,"held_rows") } else { 0 };
+            let mut held = j::int(cfg,"held_rows");
+            if j::int(cfg,"held_rev") != rev {
+                let pending = j::text(cfg,"pending_rows");
+                if pending != "" {
+                    let committed = pending_phys_rows(pending, cols);
+                    held = if held > committed { held - committed } else { 0 };
+                } else {
+                    held = 0;
+                }
+            }
             let most_held = j::int(&out,"rows") + HELD_SLACK;
             if held > most_held { held = most_held; }
             while j::int(&out,"rows") < held && j::int(&out,"rows") + band_count + 2 < live_height { append_blank_row(&out,band_count,live_height); }
             cfg.set("held_rows",j::num(j::int(&out,"rows")));
             cfg.set("held_rev",j::num(rev));
         }
+    } else {
+        cfg.set("held_rows",j::num(0));
     }
     if u_len > 0 {
         out.set("usap_start",j::num(j::int(&out,"rows")));
@@ -2795,8 +2820,8 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let height = terminal_height();
     let buf = j::text(st,"buf");
     let cur = j::int(st,"cur") as usize;
-    // A new size replays the log. A log row that wraps cannot be drawn over row by row.
-    let redraw = resized(cfg) || has_wrapping_row(j::text(cfg,"pending_rows"),cols);
+    // Only a new terminal size replays the log; wrapped log rows overwrite in place.
+    let redraw = resized(cfg);
     let mut frame = if redraw { frame_start(cfg,cols,height) } else { String::from("\x1b[?2026h\x1b[?25l") };
     let old_rows = j::int(cfg,"live_rows");
     let old_cursor = j::int(cfg,"cursor_row");
@@ -2838,6 +2863,11 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     if old_rows > 0 {
         if old_cursor > 0 { frame.push_str(format!("\x1b[{}A",old_cursor)); }
         frame.push_str(overwrite_rows(format!("{}{}",rows,live),old_rows,cols));
+    } else if redraw {
+        frame.push_str(overwrite_rows(format!("{}{}",rows,live),0,cols));
+        let rphys = j::int(cfg,"replay_phys");
+        if rphys >= 0 && rphys + live_phys < height { frame.push_str("\r\n\x1b[0J\x1b[1A"); }
+        cfg.set("replay_phys", j::num(-1));
     } else {
         frame.push_str(rows.replace("\n","\r\n"));
         frame.push_str(live);
@@ -2848,8 +2878,10 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     emit(cfg,frame);
     j::put(cfg,"pending_rows","");
     j::put(cfg,"live_frame",drawn);
-    cfg.set("cursor_row",j::num(above + cur_row));
-    cfg.set("live_rows",j::num(live_phys));
+    cfg.set("last_draw_ms", j::num(std::time::monotonic_ns() / 1000000));
+    j::put(cfg,"drawn_phase", j::text(cfg,"phase"));
+    cfg.set("cursor_row",j::num(if above + cur_row < height { above + cur_row } else { height - 1 }));
+    cfg.set("live_rows",j::num(if live_phys <= height { live_phys } else { height }));
 }
 
 pub fn clear_working_banner(cfg: &Json) {
@@ -3290,10 +3322,24 @@ pub fn poll_steering(cfg: &Json) {
     }
     cfg.set("frame_hold",j::num(j::int(cfg,"frame_hold") - 1));
     let now = elapsed(cfg);
-    if reads > 0 || j::text(cfg,"pending_rows") != "" || j::truth(cfg,"dirty") || j::int(cfg,"elapsed") / 1000 != now / 1000 || resized(cfg) {
-        cfg.set("elapsed",j::num(now));
-        cfg.set("dirty",j::flag(false));
-        render_composer_block(cfg,&steer,"");
+    let now_ms = std::time::monotonic_ns() / 1000000;
+    let sec_tick = j::int(cfg,"elapsed") / 1000 != now / 1000;
+    let phase_changed = j::text(cfg,"phase") != j::text(cfg,"drawn_phase");
+    if reads > 0 || j::text(cfg,"pending_rows") != "" || j::truth(cfg,"dirty") || sec_tick || resized(cfg) {
+        let immediate = reads > 0
+            || resized(cfg)
+            || sec_tick
+            || phase_changed
+            || j::int(cfg,"live_rows") == 0
+            || j::field(cfg,"frame_sink").is_array()
+            || now_ms - j::int(cfg,"last_draw_ms") >= STREAM_FRAME_MS;
+        if immediate {
+            cfg.set("elapsed",j::num(now));
+            cfg.set("dirty",j::flag(false));
+            render_composer_block(cfg,&steer,"");
+        } else {
+            cfg.set("dirty",j::flag(true));
+        }
     }
     cfg.set("steer", steer);
 }
@@ -4424,4 +4470,51 @@ fn screen_copy_is_bounded_and_leaves_other_files_alone() {
     save_screen(&cfg);
     assert!(!std::fs::exists(path));
     drop_screen_test(&cfg);
+}
+
+
+#[test]
+fn chrome_wrapping_rows_and_replay_do_not_blank_screen() {
+    let cfg = frame_test_cfg();
+    let st = j::field(&cfg,"steer");
+    render_composer_block(&cfg,&st,"");
+    let _ = sent_frames(&cfg);
+    // Wrapped log row overwrites in place with zero \x1b[2K or \x1b[0J pre-blanking.
+    let long_line = format!("{}\n", rep("w", tui::term_width() + 7));
+    stream_chunk(&cfg, long_line);
+    let frames = sent_frames(&cfg);
+    assert_one_frame(&frames);
+    assert!(!frames[0].contains("\x1b[2K"));
+    assert!(!frames[0].contains("\x1b[0J"));
+
+    // Resize replay overwrites from home with zero row-by-row \x1b[2K pre-blanking loop.
+    cfg.set("draw_cols", j::num(0));
+    render_composer_block(&cfg, &st, "");
+    let replayed = sent_frames(&cfg);
+    assert_one_frame(&replayed);
+    assert!(replayed[0].contains("\x1b[3J\x1b[1;1H"));
+    assert!(!replayed[0].contains("\x1b[2K"));
+
+    // overwrite_rows counts wrapped physical lines accurately.
+    assert_eq!(overwrite_rows("abcdef", 2, 4), "\rabcdef\x1b[K");
+    assert_eq!(overwrite_rows("abcdef", 3, 4), "\rabcdef\x1b[K\r\n\x1b[0J\x1b[1A");
+    assert_eq!(overwrite_rows("abcdefgh", 2, 4), "\rabcdefgh");
+}
+
+#[test]
+fn chrome_streaming_newlines_keep_todo_box_anchored() {
+    let cfg = frame_test_cfg();
+    j::put(&cfg,"phase","responding");
+    cfg.set("live_todos",j::parse_json("[{\"content\":\"one\",\"status\":\"pending\"}]"));
+    // Partial streamed line adds 1 stream row + 1 blank separator = 2 rows above TODO box.
+    j::put(&cfg,"live_stream","partial line");
+    let before = composer_above(&cfg,80,40,"band",1,false);
+    assert_eq!(j::int(&before,"todo_start"), 2);
+    // Committing that 1 line increments log_rev and clears live_stream; pending_rows holds 1 row.
+    // Smooth held_rows keeps 1 blank row so the box stays at the exact same screen row (1 + 1 == 2).
+    j::put(&cfg,"live_stream","");
+    j::put(&cfg,"pending_rows","partial line\n");
+    cfg.set("log_rev",j::num(j::int(&cfg,"log_rev") + 1));
+    let after = composer_above(&cfg,80,40,"band",1,false);
+    assert_eq!(j::int(&after,"todo_start"), 1);
 }

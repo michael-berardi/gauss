@@ -121,8 +121,17 @@ pub fn cp_width(cp: i64) -> i64
     else if cp >= 8203 && cp <= 8207 { 0 }
     else if cp >= 8232 && cp <= 8238 { 0 }
     else if cp >= 8288 && cp <= 8303 { 0 }
+    else if cp >= 1155 && cp <= 1161 { 0 }
+    else if cp >= 1425 && cp <= 1469 { 0 }
+    else if cp >= 1552 && cp <= 1562 { 0 }
+    else if cp >= 1611 && cp <= 1631 { 0 }
+    else if cp >= 6832 && cp <= 6911 { 0 }
+    else if cp >= 7616 && cp <= 7679 { 0 }
+    else if cp >= 8400 && cp <= 8447 { 0 }
     else if cp >= 65024 && cp <= 65039 { 0 }
+    else if cp >= 65056 && cp <= 65071 { 0 }
     else if cp == 65279 { 0 }
+    else if cp >= 127995 && cp <= 127999 { 0 }
     else if cp >= 4352 && cp <= 4447 { 2 }
     else if cp >= 11904 && cp <= 42191 { 2 }
     else if cp >= 44032 && cp <= 55203 { 2 }
@@ -168,6 +177,8 @@ fn scan(s: String, cols: i64, mode: i64) -> i64 {
     let n = b.len();
     let mut i: usize = 0;
     let mut w: i64 = 0;
+    let mut after_zwj = false;
+    let mut ri_odd = false;
     while i < n {
         if mode == 2 && w >= cols { return i as i64; }
         let v = b[i] as i64;
@@ -178,8 +189,18 @@ fn scan(s: String, cols: i64, mode: i64) -> i64 {
                 next = next + 1;
                 while next < n && ((b[next] as i64) < 64 || (b[next] as i64) > 126) { next = next + 1; }
                 if next < n { next = next + 1; }
+            } else if next < n && (b[next] as i64) == 93 {
+                next = next + 1;
+                while next < n {
+                    let ob = b[next] as i64;
+                    if ob == 7 { next = next + 1; break; }
+                    if ob == 27 && next + 1 < n && (b[next + 1] as i64) == 92 { next = next + 2; break; }
+                    next = next + 1;
+                }
             }
         } else if v < 128 {
+            after_zwj = false;
+            ri_odd = false;
             if v >= 32 && v != 127 { cw = 1; }
         } else if v >= 192 {
             let len = seq_len(v);
@@ -189,7 +210,26 @@ fn scan(s: String, cols: i64, mode: i64) -> i64 {
                 cp = cp * 64 + ((b[i + (k as usize)] as i64) % 64);
                 k = k + 1;
             }
-            cw = cp_width(cp);
+            if cp == 8205 {
+                cw = 0;
+                after_zwj = true;
+                ri_odd = false;
+            } else if after_zwj {
+                cw = 0;
+                after_zwj = false;
+                ri_odd = false;
+            } else if cp >= 127462 && cp <= 127487 {
+                if ri_odd {
+                    cw = 0;
+                    ri_odd = false;
+                } else {
+                    cw = 2;
+                    ri_odd = true;
+                }
+            } else {
+                cw = cp_width(cp);
+                if cw > 0 { ri_odd = false; }
+            }
             next = i + (len as usize);
             if next > n { next = n; }
         }
@@ -644,27 +684,8 @@ pub fn table_col_clamp(w: i64) -> i64
     if w < 1 { 1 } else if w > 240 { 240 } else { w }
 }
 
-/// Strip ANSI SGR escape sequences (`ESC [ ... m`) and measure exact visible column width.
-pub fn visible_width_ansi(s: String) -> i64 {
-    let b = s.as_bytes();
-    let n = b.len();
-    let mut plain = String::new();
-    let mut i: usize = 0;
-    let mut start: usize = 0;
-    while i < n {
-        if (b[i] as i64) == 27 && i + 1 < n && (b[i + 1] as i64) == 91 {
-            if i > start { plain.push_str(s.slice(start, i)); }
-            i = i + 2;
-            while i < n && (b[i] as i64) != 109 { i = i + 1; }
-            if i < n { i = i + 1; }
-            start = i;
-        } else {
-            i = i + 1;
-        }
-    }
-    if n > start { plain.push_str(s.slice(start, n)); }
-    width_of(plain)
-}
+/// Measure exact visible column width ignoring ANSI CSI and OSC escape sequences.
+pub fn visible_width_ansi(s: String) -> i64 { scan(s, 0, 0) }
 
 /// Cut every row of a styled block to `cols` columns and keep its styling. The live area always goes through this: a row
 /// that wraps takes a line the next redraw does not know of, and every redraw then leaves a copy behind.
@@ -689,7 +710,7 @@ fn clip_ansi(s: String, cols: i64) -> String {
     let mut i: usize = 0;
     let mut start: usize = 0;
     while i <= n {
-        let esc = i + 1 < n && (b[i] as i64) == 27 && (b[i + 1] as i64) == 91;
+        let esc = i + 1 < n && (b[i] as i64) == 27 && ((b[i + 1] as i64) == 91 || (b[i + 1] as i64) == 93);
         if i == n || esc {
             if i > start && room > 0 {
                 let run = head_fit(s.slice(start,i),room);
@@ -700,9 +721,19 @@ fn clip_ansi(s: String, cols: i64) -> String {
             }
             if i == n { break; }
             let from = i;
+            let kind = b[i + 1] as i64;
             i = i + 2;
-            while i < n && (b[i] as i64) != 109 { i = i + 1; }
-            if i < n { i = i + 1; }
+            if kind == 91 {
+                while i < n && ((b[i] as i64) < 64 || (b[i] as i64) > 126) { i = i + 1; }
+                if i < n { i = i + 1; }
+            } else {
+                while i < n {
+                    let ob = b[i] as i64;
+                    if ob == 7 { i = i + 1; break; }
+                    if ob == 27 && i + 1 < n && (b[i + 1] as i64) == 92 { i = i + 2; break; }
+                    i = i + 1;
+                }
+            }
             out.push_str(s.slice(from,i));
             start = i;
         } else { i = i + 1; }
@@ -2617,4 +2648,15 @@ fn markdown_tables_render_and_wrap_inside_width() {
     assert_eq!(cells.len(), 2);
     assert_eq!(cells[0], "a | b");
     assert_eq!(cells[1], "c");
+}
+
+
+#[test]
+fn width_handles_emoji_clusters_and_ansi_osc() {
+    assert_eq!(width_of("👨‍👩‍👧"), 2);
+    assert_eq!(width_of("🇺🇸"), 2);
+    assert_eq!(width_of("👍🏽"), 2);
+    assert_eq!(visible_width_ansi("\x1b[38;2;100;120;140mhi\x1b[0m"), 2);
+    assert_eq!(visible_width_ansi("\x1b[1Khello\x1b]8;;https://example.com\x07link\x1b]8;;\x07"), 9);
+    assert_eq!(fit_rows("abcdef\r\nghi", 4), "abcd\r\nghi");
 }

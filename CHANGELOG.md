@@ -6,6 +6,7 @@ All notable changes to Gauss are documented in this file.
 
 ### Fixed
 - **Terminal:** no more tall blank gap above the Subagents and TODO boxes after live step rows shrink during a long turn.
+- **Terminal:** eliminate live-area flicker during streaming, wrapping output, resize replays, and box updates (in-place wrapped overwrites, smooth box anchoring across newlines, 40 FPS stream coalescing, and accurate emoji-cluster/CSI/OSC column widths).
 
 ## [2.2.1] - 2026-12-26
 
