@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.40] - 2026-12-25
+
+### Changed
+- **Built on Clack 0.10.0 (`clack/src/j.cl`)**; building from source now asks for Clack 0.10.0 or later.
+
 ## [2.1.39] - 2026-12-25
 
 ### Fixed
