@@ -2,12 +2,6 @@
 
 All notable changes to Gauss are documented in this file.
 
-## [Unreleased]
-
-### Fixed
-- **Terminal:** no more tall blank gap above the Subagents and TODO boxes after live step rows shrink during a long turn.
-- **Terminal:** eliminate live-area flicker during streaming, wrapping output, resize replays, and box updates (in-place wrapped overwrites, smooth box anchoring across newlines, 40 FPS stream coalescing, and accurate emoji-cluster/CSI/OSC column widths).
-
 ## [2.2.1] - 2026-12-26
 
 ### Added
@@ -16,6 +10,8 @@ All notable changes to Gauss are documented in this file.
 - **Clack and Clackium by default when available.** Gauss checks `PATH` once at startup. It prefers Clack for scripting and new CLIs, and Clackium for headless QA and extraction. `gauss doctor` shows both preferences. Set `clackFirst` or `clackiumFirst` to `false` to turn either off. The four tools are unchanged.
 
 ### Fixed
+- **Terminal:** no more tall blank gap above the Subagents and TODO boxes after live step rows shrink during a long turn.
+- **Terminal:** eliminate live-area flicker during streaming, wrapping output, resize replays, and box updates (in-place wrapped overwrites, smooth box anchoring across newlines, 40 FPS stream coalescing, and accurate emoji-cluster/CSI/OSC column widths).
 - **Long conversations:** retain recent follow-up requests when shortening a long tool loop. Keep them in order without carrying over obsolete reminders or orphaning tool results.
 - **Codex:** restore the per-conversation prompt-cache routing key across tool calls and resume.
 - **macOS startup and tool calls:** the 2.2.0 random-number helper called itself instead of `arc4random`. This build includes the correction.
