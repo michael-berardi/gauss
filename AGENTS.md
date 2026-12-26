@@ -10,4 +10,4 @@ Before committing, run the commands in [CONTRIBUTING.md](CONTRIBUTING.md#running
 
 ## Release files
 
-Build them with `scripts/build-release.sh <folder>` only (macOS arm64, Linux arm64 and x86_64 through `scripts/build-linux.sh`, which needs Docker), never by hand: it sets the oldest supported macOS, keeps paths of the build machine out of the binary, signs, and writes `SHA256SUMS`.
+Build them with `scripts/build-release.sh <folder>` only (macOS arm64, Linux arm64 and x86_64 through `scripts/build-linux.sh`, which needs Linack or Docker), never by hand: it sets the oldest supported macOS, keeps paths of the build machine out of the binary, signs, and writes `SHA256SUMS`.
