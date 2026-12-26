@@ -18,7 +18,7 @@ extern "C" { #[axiom] fn arc4random() -> u32; }
 extern "C" { #[axiom] fn getrandom(buf: &u32, len: usize, flags: u32) -> isize; }
 
 #[cfg(target_os = "macos")]
-fn rand_u32() -> u32 { rand_u32() }
+fn rand_u32() -> u32 { unsafe { arc4random() } }
 
 #[cfg(target_os = "linux")]
 fn rand_u32() -> u32 {
