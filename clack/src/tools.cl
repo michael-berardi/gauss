@@ -500,6 +500,13 @@ fn todo(root: &Json, args: &Json, result: &Json) {
 fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
     let mut op = j::text(args,"op");
     if op == "" { op = j::text(args,"action"); }
+    if op == "set" || op == "write" || op == "reset" || op == "overwrite" {
+        if args.get("phases").is_array() || args.get("todos").is_array() || args.get("list").is_array() || args.get("items").is_array() || args.get("tasks").is_array() {
+            op = String::from("replace");
+        } else {
+            op = String::from("update");
+        }
+    }
     if op == "" || op == "init" || op == "replace" {
         if args.get("tasks").is_array() && !args.get("items").is_array() { args.set("items",j::field(args,"tasks")); }
     }

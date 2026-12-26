@@ -340,6 +340,15 @@ fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json,
         i = i + 1;
     }
     if steers.len() > 0 { state.set("steers",j::arr()); }
+    let bmark = budget_mark(j::text(cfg,"bridge_cancel"));
+    if j::text(cfg,"bridge_cancel") != "" && std::fs::exists(bmark.clone()) {
+        let bread = std::fs::read_to_string(bmark.clone());
+        let _ = std::fs::remove_file(bmark);
+        if bread.is_ok() {
+            let bnote = bread.unwrap().trim_c();
+            if bnote != "" { shown.push_str(format!("\n\n{}",bnote)); }
+        }
+    }
     let result = j::obj();
     result.set("content",j::single(j::block(shown)));
     result.set("isError",j::flag(is_err));
@@ -360,6 +369,7 @@ fn call_worker(inbox: i64) -> i64 {
 
 // The file that says the user wrote and the model has not read it yet. It ends one wait for workers.
 pub fn typed_mark(cancel_file: String) -> String { format!("{}.typed",cancel_file) }
+pub fn budget_mark(cancel_file: String) -> String { format!("{}.budget",cancel_file) }
 
 fn cancel_marker(cfg: &Json, call: &Json) -> String {
     let base = j::text(cfg,"bridge_cancel");
@@ -701,9 +711,11 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                             let input = j::field(&ev,"input");
                             tui_chrome::tool_start(cfg,id.clone(),name.clone(),summary.clone());
                             let command = j::text(&input,"command");
-                            let did = store::preview(if name == "bash" && command != "" { command } else { summary },500);
+                            let did = store::preview(if name == "bash" && command != "" { command } else { summary.clone() },500);
                             j::put(bridge,format!("did-{}",id),did.clone());
                             agent::log_call(cfg,root,id.clone(),name.clone(),did,"");
+                            cfg.set("live_tool_calls",j::num(j::int(cfg,"live_tool_calls") + 1));
+                            agent::report_worker_progress(cfg,format!("{}: {}",name,store::preview(summary,80)),false);
                             ui_transcript::emit_tool_call(cfg,id,name,&input);
                         } else if kind == "tool_end" {
                             saw_tool = true;
@@ -727,7 +739,8 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                                 bridge.set("lists",lists);
                             }
                             let err_line = if is_err { tui_chrome::step_failure(content.clone(),120) } else { String::new() };
-                            tui_chrome::tool_end(cfg,id.clone(),name.clone(),summary,!is_err,elapsed_ms,err_line);
+                            tui_chrome::tool_end(cfg,id.clone(),name.clone(),summary.clone(),!is_err,elapsed_ms,err_line);
+                            agent::report_worker_progress(cfg,format!("{}: {}",name,store::preview(summary,80)),false);
                             let line = work_line(name.clone(),j::text(bridge,format!("did-{}",id)),content.clone());
                             keep_work(cfg,line.clone());
                             agent::log_call(cfg,root,id.clone(),name.clone(),"",line);
@@ -1101,6 +1114,14 @@ fn service_failure(state: &Json, said: String, used: i64) -> String {
     bare_warning(said)
 }
 
+// Generic mid-stream HTTP 400 ("Request contains an invalid argument.") during session/prompt:
+// distinct from setup/schema 400s (e.g. "no such field" or session/new failures), which still fail fast.
+fn mid_turn_invalid_arg(state: &Json, why: String) -> bool {
+    if !j::truth(state,"asked") || lasting(why.clone()) { return false; }
+    let low = why.to_lower();
+    low.contains("request contains an invalid argument") && !low.contains("no such field")
+}
+
 // Why a run of agy ended, when its last words or its error reply name a cause, and whether that passes by itself.
 fn note_cause(state: &Json) {
     let held = j::text(state,"warning");
@@ -1112,6 +1133,11 @@ fn note_cause(state: &Json) {
     if why != "" && passing(why.clone()) {
         state.set("broke",j::flag(true));
         state.set("answered",j::flag(true));
+        state.remove("gone");
+    } else if why != "" && mid_turn_invalid_arg(state,why.clone()) {
+        state.set("broke",j::flag(true));
+        state.set("answered",j::flag(true));
+        state.set("invalid_arg",j::flag(true));
         state.remove("gone");
     } else if lasting(why) { state.remove("broke"); }
 }
@@ -1414,7 +1440,9 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
         if switched && pass == 0 { pass = 1; continue; }
         pass = pass + 1;
     }
-    let mut blocks = if known != "" { j::single(j::block(GO_ON)) } else { format_prompt_blocks(msgs) };
+    let resume_note = if j::text(state,"resume_hint") != "" { j::text(state,"resume_hint") } else { GO_ON };
+    state.remove("resume_hint");
+    let mut blocks = if known != "" { j::single(j::block(resume_note)) } else { format_prompt_blocks(msgs) };
     let mut round: i64 = 0;
     while true {
         let prompt = j::obj();
@@ -1462,6 +1490,7 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
 }
 
 const GO_ON: String = "The connection to the model broke off there. Go on with the task from where it stopped. Check what your last call left behind and repeat nothing that is done.";
+const GO_ON_INVALID_ARG: String = "The previous step hit an Antigravity 400 INVALID_ARGUMENT (often caused by a very large or combined tool-call turn, such as todo + usap_subagents together). Go on from where work stopped without repeating completed calls; emit one smaller tool call at a time and keep per-task briefs concise (point workers to brief files on disk).";
 
 // After a break of the service: true when agy is to be started again. What was done stays: the same conversation is resumed when
 // it holds any work, and the bridge with its tools runs on. It is tried three times without a new call or word, and 20 times in all.
@@ -1469,6 +1498,7 @@ fn try_again(cfg: &Json, root: &Json, bridge: &Json, state: &Json) -> bool {
     note_cause(state);
     if !j::truth(state,"broke") || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return false; }
     let _ = drain_bridge(cfg,root,bridge);
+    let bad_arg = j::truth(state,"invalid_arg");
     let done = j::field(cfg,"work").len() as i64 + j::int(cfg,"work_dropped") + j::int(state,"words");
     if done > j::int(state,"done_before") { state.set("breaks",j::num(0)); }
     state.set("done_before",j::num(done));
@@ -1483,15 +1513,23 @@ fn try_again(cfg: &Json, root: &Json, bridge: &Json, state: &Json) -> bool {
     // A prompt that agy refused before the model saw it is asked again; one that went out is in the conversation.
     let before = j::text(state,"resume");
     let resume = if before != "" { before } else if j::truth(state,"asked") && (done > 0 || j::int(bridge,"running") > 0 || !failed_at_once) { j::text(state,"sid") } else { "" };
+    // A repeated mid-turn 400 INVALID_ARGUMENT (or one with no prior steps to resume) may mean the ACP trajectory itself is poisoned:
+    // hand off to a fresh ACP conversation with the recorded work log and split-call guidance.
+    if bad_arg && (breaks >= 2 || resume == "") {
+        state.set("gone",j::flag(true));
+        j::put(cfg,"go_hint",GO_ON_INVALID_ARG);
+        return false;
+    }
     let note = format!("Trying Antigravity again ({} of 3). {}",breaks,why);
     if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,note,"warning"); }
     else if !j::truth(cfg,"json") { std::io::eprintln(format!("gauss: {}",note)); }
     // Words without a call after them were cut off, so they are progress and no part of the answer.
     agent::step_begins(cfg,root,state,"");
     next_round(state);
-    let mut gone = "failed broke answered asked lost error_msg refused part".split(" ");
+    let mut gone = "failed broke answered asked lost error_msg refused part invalid_arg".split(" ");
     let mut i: usize = 0;
     while i < gone.len() { state.remove(gone[i].clone()); i = i + 1; }
+    if bad_arg { j::put(state,"resume_hint",GO_ON_INVALID_ARG); }
     j::put(state,"resume",resume);
     if j::text(state,"text") != "" { j::put(state,"text",format!("{}\n\n",j::text(state,"text"))); }
     // A silent service has been waited for; one that answers with an error needs a moment.
@@ -1602,4 +1640,10 @@ fn a_failure_of_the_service_is_known() {
     assert!(passing("failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"));
     assert!(!passing("Individual quota reached. Resets in 3h7m54s."));
     assert!(!passing("INVALID_ARGUMENT (code 400): no such field"));
+    let st_idle = j::obj();
+    assert!(!mid_turn_invalid_arg(&st_idle,"INVALID_ARGUMENT (code 400): Request contains an invalid argument."));
+    let st_asked = j::parse_json("{\"asked\":true}");
+    assert!(mid_turn_invalid_arg(&st_asked,"INVALID_ARGUMENT (code 400): Request contains an invalid argument."));
+    assert!(!mid_turn_invalid_arg(&st_asked,"INVALID_ARGUMENT (code 400): no such field"));
+    assert!(!mid_turn_invalid_arg(&st_asked,"Individual quota reached."));
 }

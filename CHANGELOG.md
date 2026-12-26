@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.1.39] - 2026-12-25
+
+### Fixed
+- **Automatic recovery from mid-turn Antigravity ACP `INVALID_ARGUMENT (code 400)` (`clack/src/agy.cl`, `clack/src/agent.cl`, `clack/src/request.cl`)**: when Antigravity returns a generic mid-stream `INVALID_ARGUMENT (code 400): Request contains an invalid argument.` during `session/prompt` (such as oversized combined `todo` + `usap_subagents` turns), Gauss now resumes the ACP session once with guidance to split large tool calls, and if that fails again or no steps were recorded, hands off cleanly to a fresh ACP conversation with the recorded work log instead of aborting the turn. Specific field/schema 400s and setup errors still fail fast.
+- **Live USAP worker progress in `usap_hub status` and `list` (`clack/src/agent.cl`, `clack/src/agy.cl`, `clack/src/claude_code.cl`, `clack/src/usap.cl`)**: USAP workers (`GAUSS_WORKER=1`) now stream throttled live progress heartbeats (`pid`, `turns`, `toolCalls`, `lastTool`, `updatedAt`, plus `maxTurns`) into the run state so parents can monitor running workers without polling `ps`/`lsof`.
+- **Incremental and per-worker `usap_hub wait`, plus newest-first `list` (`clack/src/usap.cl`, `clack/src/request.cl`)**: `usap_hub(action: "wait", worker: "<label>")` now validates the worker upfront, wakes as soon as that worker finishes, and returns its filtered result; `usap_hub(action: "wait", any: true)` wakes as soon as any additional worker finishes. `usap_hub(action: "list")` now sorts newest runs first and supports `activeOnly: true`.
+- **Proactive USAP worker turn-budget warnings (`clack/src/usap.cl`, `clack/src/claude_code.cl`, `clack/src/agy.cl`, `clack/src/agent.cl`)**: bounded workers (`maxTurns`) now receive their turn budget in the worker prompt and receive `[turn budget]` warnings at 3 turns and 1 turn remaining before hitting `--max-turns`.
+- **`todo` accepts `set` / `write` / `reset` aliases (`clack/src/tools.cl`)**: `todo({ action: "set", items|todos|phases: [...] })` now maps to `replace` (and single-item `set` maps to `update`) instead of rejecting with `there is no op "set"`.
+- **Built on Clack 0.9.1 (`clack/src/j.cl`)**.
+
 ## [2.1.38] - 2026-12-25
 
 ### Fixed

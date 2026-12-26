@@ -17,6 +17,27 @@ pub fn tally(cfg: &Json, requests: i64, calls: i64) {
     cfg.set("tool_calls",j::num(j::int(cfg,"tool_calls") + calls));
 }
 
+// Live heartbeat for USAP workers (--json with GAUSS_WORKER=1). Never printed for normal CLI --json runs.
+pub fn report_worker_progress(cfg: &Json, last_tool: String, force: bool) {
+    if j::env("GAUSS_WORKER") != "1" || !j::truth(cfg,"json") || j::truth(cfg,"rpc") { return; }
+    let now = std::time::unix_ms();
+    let prev_ms = j::int(cfg,"progress_ms");
+    let tool = if last_tool != "" { last_tool } else { j::text(cfg,"progress_tool") };
+    if !force && now - prev_ms < 1000 { return; }
+    if !force && now - prev_ms < 2000 && tool == j::text(cfg,"progress_tool") { return; }
+    cfg.set("progress_ms",j::num(now));
+    if tool != "" { j::put(cfg,"progress_tool",tool.clone()); }
+    let turns = if j::int(cfg,"live_turns") > j::int(cfg,"requests") { j::int(cfg,"live_turns") } else { j::int(cfg,"requests") };
+    let ev = j::parse_json("{\"workerProgress\":true}");
+    ev.set("pid",j::num(store::current_pid()));
+    ev.set("turns",j::num(turns));
+    let tcalls = if j::int(cfg,"live_tool_calls") > j::int(cfg,"tool_calls") { j::int(cfg,"live_tool_calls") } else { j::int(cfg,"tool_calls") };
+    ev.set("toolCalls",j::num(tcalls));
+    if tool != "" { j::put(&ev,"lastTool",tool); }
+    ev.set("updatedAt",j::num(now));
+    println!("{}",j::dump(&ev));
+}
+
 fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
     if j::truth(cfg,"json") {
         let info = j::obj();
@@ -505,8 +526,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     cfg.set("moves",j::num(0));
     cfg.set("auth_retried",j::flag(false));
     cfg.set("requests",j::num(0));
+    cfg.set("live_turns",j::num(0));
     cfg.set("tool_calls",j::num(0));
+    cfg.set("live_tool_calls",j::num(0));
     cfg.remove("turns_used");
+    report_worker_progress(cfg,"starting",true);
     let user_blocks = images::user_content_blocks(prompt.clone());
     worker_news(cfg,&msgs);
     msgs.push(j::message("user",user_blocks));
@@ -551,8 +575,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             cfg.remove("go_on");
             let from = if j::text(cfg,"go_from") != "" { j::text(cfg,"go_from") } else { "another login" };
             cfg.remove("go_from");
+            let hint = j::text(cfg,"go_hint");
+            cfg.remove("go_hint");
             keep_partial(cfg,&fitted,j::text(cfg,"partial"),"stopped by the provider",48000);
-            let go = j::message("user",j::single(j::block(format!("[same turn, {}] Go on with the work from where that run stopped. Check what its last call left behind and repeat nothing that is done.",from))));
+            let go_text = if hint != "" { format!("[same turn, {}] {}",from,hint) } else { format!("[same turn, {}] Go on with the work from where that run stopped. Check what its last call left behind and repeat nothing that is done.",from) };
+            let go = j::message("user",j::single(j::block(go_text)));
             go.set("interrupted",j::flag(true));
             fitted.push(go);
             let _ = inject_steering(cfg,&fitted);
@@ -617,8 +644,19 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             }
             tui_chrome::working(cfg,root,"running");
             if text.trim_c() != "" { log_text(cfg,"said",text.clone()); }
+            let first_name = if calls.len() > 0 { j::text(&j::item(&calls,0),"name") } else { String::new() };
+            cfg.set("live_turns",j::num(turn));
+            report_worker_progress(cfg,first_name,false);
             tools::execute(root,&calls,&fitted,cfg,serial);
             cfg.remove("bad_calls");
+            if own_loop && j::env("GAUSS_WORKER") == "1" && j::truth(cfg,"turns-given") && max >= 4 {
+                let rem = max - turn;
+                if rem == 3 {
+                    fitted.push(j::message("user",j::single(j::block(format!("[turn budget] 3 turns remaining ({}/{} used). Wrap up final checks and reserve your last turn for a concise final summary.",turn,max)))));
+                } else if rem == 1 {
+                    fitted.push(j::message("user",j::single(j::block(format!("[turn budget] Final turn ({}/{} used). Stop calling tools and return your concise final summary now.",turn,max)))));
+                }
+            }
             if tui_chrome::steer_cancelled(cfg) {
                 ui_transcript::emit_end(cfg,"aborted","");
                 finalize_turn(cfg,root,path,fitted,"aborted","");

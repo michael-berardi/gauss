@@ -570,8 +570,32 @@ fn note_usage(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, msg: &Json)
     if !gained { return; }
     let prompt = j::int(&counts,"input_tokens") + j::int(&counts,"cache_read_input_tokens") + j::int(&counts,"cache_creation_input_tokens");
     if prompt > 0 && (!known || j::text(state,"usage_last") == id) { state.set("contextTokens",j::num(prompt)); }
-    if id != "" { ids.set(id.clone(),counts); state.set("usage_ids",ids); }
-    if !known { j::put(state,"usage_last",id); }
+    let mut count_now: i64 = ids.len() as i64;
+    if id != "" {
+        ids.set(id.clone(),counts);
+        count_now = ids.len() as i64;
+        state.set("usage_ids",ids);
+    }
+    if !known && id != "" {
+        j::put(state,"usage_last",id);
+        cfg.set("live_turns",j::num(count_now));
+        agent::report_worker_progress(cfg,"",false);
+        if j::env("GAUSS_WORKER") == "1" && j::truth(cfg,"turns-given") {
+            let max_t = core::turns(j::int(cfg,"max-turns"));
+            let cfile = j::text(state,"cancel_file");
+            if max_t >= 4 && cfile != "" {
+                let rem = max_t - count_now;
+                if rem <= 1 && !j::truth(state,"budget_warn_1") {
+                    state.set("budget_warn_1",j::flag(true));
+                    state.set("budget_warn_3",j::flag(true));
+                    let _ = std::fs::write_atomic(agy::budget_mark(cfile),format!("[turn budget] Final turn ({}/{} used). Stop starting new work and return your concise final summary now.",count_now,max_t));
+                } else if rem <= 3 && !j::truth(state,"budget_warn_3") {
+                    state.set("budget_warn_3",j::flag(true));
+                    let _ = std::fs::write_atomic(agy::budget_mark(cfile),format!("[turn budget] {} turns remaining ({}/{} used). Wrap up final checks and reserve your last turn for a concise final summary.",rem,count_now,max_t));
+                }
+            }
+        }
+    }
     if j::truth(cfg,"tui") {
         tui_chrome::sync_live_usage(cfg,base_ui,state);
         store::write_meta(cfg,root,"running");
@@ -781,7 +805,7 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
     let mcp_path = std::path::join(tmp_dir.clone(),"mcp.json");
     let sys_path = std::path::join(tmp_dir.clone(),"system.txt");
     let cancel_file = std::path::join(tmp_dir.clone(),"bridge.cancel");
-    let bridge = agy::bridge_start(cfg,root,cancel_file);
+    let bridge = agy::bridge_start(cfg,root,cancel_file.clone());
     if !bridge.has("server") {
         std::fs::remove_dir_all(tmp_dir);
         out.set("ok", j::flag(false));
@@ -809,6 +833,7 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
         return out;
     }
     let state = j::parse_json("{\"order\":[],\"sent\":[],\"taken\":[]}");
+    j::put(&state,"cancel_file",cancel_file);
     state.set("list_open",j::num(tools::open_count(&j::field(root,"todos"))));
     let pending = j::arr();
     if live {

@@ -513,6 +513,8 @@ fn update_worker(job: &Json, status: String, output: String) {
                 while k < keys.len() { j::put(&row,keys[k].clone(),j::text(job,keys[k].clone())); k = k + 1; }
                 if job.has("tried") { row.set("tried",j::field(job,"tried")); }
                 if job.has("used") { row.set("usage",j::field(job,"used")); }
+                if j::int(job,"final_turns") > 0 { row.set("turns",j::num(j::int(job,"final_turns"))); }
+                if j::int(job,"final_tool_calls") > 0 { row.set("toolCalls",j::num(j::int(job,"final_tool_calls"))); }
                 j::put(&row,"status",status.clone());
                 j::put(&row,"output",kept_output(path.clone(),i as i64,output.clone()));
             }
@@ -618,6 +620,40 @@ fn update_worker(job: &Json, status: String, output: String) {
     }
 }
 
+fn update_worker_progress(job: &Json, prog: &Json) {
+    let lock = j::int(job,"state-lock");
+    let path = j::text(job,"file");
+    std::sync::mutex_lock(lock);
+    let run = read_state(path.clone());
+    if j::text(&run,"state") == "running" {
+        let workers = j::field(&run,"workers");
+        let mut next = j::arr();
+        let mut changed = false;
+        let mut i: usize = 0;
+        while i < workers.len() {
+            let row = j::item(&workers,i);
+            if (i as i64) == j::int(job,"index") && j::text(&row,"status") == "running" {
+                let wpid = j::int(prog,"pid");
+                if wpid > 0 { row.set("pid",j::num(wpid)); }
+                if prog.has("turns") { row.set("turns",j::num(j::int(prog,"turns"))); }
+                if prog.has("toolCalls") { row.set("toolCalls",j::num(j::int(prog,"toolCalls"))); }
+                let lt = j::text(prog,"lastTool");
+                if lt != "" { j::put(&row,"lastTool",lt); }
+                let upd = j::int(prog,"updatedAt");
+                row.set("updatedAt",j::num(if upd > 0 { upd } else { std::time::unix_ms() }));
+                changed = true;
+            }
+            next.push(row);
+            i = i + 1;
+        }
+        if changed {
+            run.set("workers",next);
+            let _ = save_state(path,&run);
+        }
+    }
+    std::sync::mutex_unlock(lock);
+}
+
 fn active(job: &Json) -> bool {
     let run = read_state(j::text(job,"file"));
     j::text(&run,"state") == "running" && !std::fs::exists(j::text(job,"stop"))
@@ -692,6 +728,8 @@ fn run_worker(first: &Json) {
         let res = attempt(&job);
         // A route that gave up halfway was paid for as well.
         if res.has("used") { spent = add_cost(&spent,&j::field(&res,"used")); job.set("used",j::copy(&spent)); }
+        if j::int(&res,"turns") > 0 { job.set("final_turns",j::num(j::int(&res,"turns"))); }
+        if j::int(&res,"toolCalls") > 0 { job.set("final_tool_calls",j::num(j::int(&res,"toolCalls"))); }
         let why = j::text(&res,"why");
         let left = j::field(&job,"next");
         if j::text(&res,"status") != "failed" || !left.is_array() || left.len() == 0 || !hands_over(&res) || !active(&job) {
@@ -773,6 +811,9 @@ fn attempt(job: &Json) -> Json {
     let mut verdict = String::new();
     let mut said = String::new();
     let mut json_turns: i64 = 0;
+    let mut json_tool_calls: i64 = 0;
+    let mut last_prog_ms: i64 = 0;
+    let mut had_pid = false;
     let mut raw_output = String::new();
     let mut empty: i64 = 0;
     let start = std::time::unix_ms();
@@ -798,6 +839,8 @@ fn attempt(job: &Json) -> Json {
                         j::put(&res,"verdict",verdict);
                     }
                     if used.has("output") { res.set("used",used); }
+                    if json_turns > 0 { res.set("turns",j::num(json_turns)); }
+                    if json_tool_calls > 0 { res.set("toolCalls",j::num(json_tool_calls)); }
                     return res;
                 }
                 let trimmed = line.trim_c();
@@ -812,8 +855,19 @@ fn attempt(job: &Json) -> Json {
                             if response.has("turns") { json_turns = j::int(&response,"turns"); }
                             // One turn on a Claude login is many requests, and the limit counts those.
                             if j::int(&response,"requests") > json_turns { json_turns = j::int(&response,"requests"); }
+                            if j::int(&response,"toolCalls") > json_tool_calls { json_tool_calls = j::int(&response,"toolCalls"); }
                             let err_field = j::text(&response,"error");
                             if err_field != "" { raw_output = append_raw_line(raw_output, err_field); }
+                        } else if response.is_object() && j::truth(&response,"workerProgress") {
+                            if j::int(&response,"turns") > json_turns { json_turns = j::int(&response,"turns"); }
+                            if j::int(&response,"toolCalls") > json_tool_calls { json_tool_calls = j::int(&response,"toolCalls"); }
+                            let now = std::time::unix_ms();
+                            let first_pid = !had_pid && j::int(&response,"pid") > 0;
+                            if first_pid || now - last_prog_ms >= 2000 {
+                                if first_pid { had_pid = true; }
+                                last_prog_ms = now;
+                                update_worker_progress(job,&response);
+                            }
                         } else if response.is_object() && j::truth(&response,"workerFailed") {
                             used = cost_of(&j::field(&response,"usage"));
                             verdict = j::text(&response,"verdict");
@@ -1008,13 +1062,50 @@ fn error(result: &Json, msg: String) {
     result.set("is_error",j::flag(true));
 }
 
-fn wait_run(cfg: &Json, path: String, seconds: i64) -> Json {
+fn is_terminal_status(st: String) -> bool {
+    st != "" && st != "running" && st != "queued" && st != "waiting"
+}
+
+fn terminal_labels(run: &Json) -> String {
+    let workers = j::field(run,"workers");
+    let mut out = String::from("|");
+    let mut i: usize = 0;
+    while workers.is_array() && i < workers.len() {
+        let w = j::item(&workers,i);
+        if is_terminal_status(j::text(&w,"status")) {
+            out.push_str(format!("{}|",j::text(&w,"label")));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn has_new_terminal(run: &Json, before: String) -> bool {
+    let workers = j::field(run,"workers");
+    let mut i: usize = 0;
+    while workers.is_array() && i < workers.len() {
+        let w = j::item(&workers,i);
+        if is_terminal_status(j::text(&w,"status")) && !before.contains(format!("|{}|",j::text(&w,"label"))) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn wait_run(cfg: &Json, path: String, seconds: i64, target_worker: String, wake_on_any: bool) -> Json {
     let start = std::time::unix_ms();
     let mut run = read_state(path.clone());
+    let before_done = if wake_on_any { terminal_labels(&run) } else { String::new() };
     let poll_ui = j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode");
     let cancel_file = j::text(cfg,"bridge_cancel");
     let own_cancel = j::text(cfg,"call_cancel");
     while j::text(&run,"state") == "running" && std::time::unix_ms() - start < seconds * 1000 {
+        if target_worker != "" {
+            let st = find_worker_status(&j::field(&run,"workers"),target_worker.clone());
+            if st == "" || is_terminal_status(st) { break; }
+        }
+        if wake_on_any && has_new_terminal(&run,before_done.clone()) { break; }
         if cancel_file != "" && std::fs::exists(cancel_file.clone()) { break; }
         if own_cancel != "" && std::fs::exists(own_cancel.clone()) { break; }
         if !parent_alive() { break; }
@@ -1236,7 +1327,7 @@ fn take_route(job: &Json, route: &Json) {
 // Fields of other harnesses' worker tools. A parent that sent one must not believe it holds here.
 fn ignored_fields(args: &Json, tasks: &Json) -> Json {
     let seen = j::arr();
-    let known = "|goal|tasks|tasksJson|workers|workersJson|background|constraints|label|name|id|task|prompt|instructions|brief|description|kind|cwd|provider|model|effort|maxTurns|configDir|config-dir|baseUrl|base-url|ownedPaths|readPaths|dependsOn|action|op|runId|worker|timeout_s|timeoutSeconds|timeoutMs|";
+    let known = "|goal|tasks|tasksJson|workers|workersJson|background|constraints|label|name|id|task|prompt|instructions|brief|description|kind|cwd|provider|model|effort|maxTurns|configDir|config-dir|baseUrl|base-url|ownedPaths|readPaths|dependsOn|action|op|runId|worker|timeout_s|timeoutSeconds|timeoutMs|any|until|waitFor|activeOnly|state|";
     let mut had = String::from("|");
     let mut i: usize = 0;
     while i <= tasks.len() {
@@ -1289,7 +1380,7 @@ fn format_help(cfg: &Json) -> String {
         format!("No worker kinds in {}; workers default to this session's provider/model ({}/{}).",config::config_path(),j::text(cfg,"provider"),j::text(cfg,"model"))
     };
     format!(
-        "USAP subagents usage:\n- usap_subagents({{ goal, tasks: [{{ label?, task, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, ownedPaths?, readPaths?, dependsOn? }}], background?, constraints?, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, tasksJson? }})\n- Single-worker shorthand: usap_subagents({{ task, label?, goal?, ... }}); workers/workersJson are aliases for tasks/tasksJson.\n- Run-level kind/provider/model/effort/configDir/baseUrl/cwd/maxTurns apply as defaults for every task unless overridden per task.\n- usap_hub({{ action: \"list\"|\"status\"|\"wait\"|\"cancel\"|\"help\", runId?, worker?, timeout_s? }}) (aliases: ls/runs -> list; get/inspect/check/poll/tail/logs/output/results -> status; await/join -> wait; stop/abort/kill -> cancel; routes/models/usage/? -> help).\n- {}\n- Supported providers: {}.",
+        "USAP subagents usage:\n- usap_subagents({{ goal, tasks: [{{ label?, task, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, ownedPaths?, readPaths?, dependsOn? }}], background?, constraints?, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, tasksJson? }})\n- Single-worker shorthand: usap_subagents({{ task, label?, goal?, ... }}); workers/workersJson are aliases for tasks/tasksJson.\n- Run-level kind/provider/model/effort/configDir/baseUrl/cwd/maxTurns apply as defaults for every task unless overridden per task.\n- usap_hub({{ action: \"list\"|\"status\"|\"wait\"|\"cancel\"|\"help\", runId?, worker?, any?, activeOnly?, timeout_s? }}) (aliases: ls/runs -> list; get/inspect/check/poll/tail/logs/output/results -> status; await/join -> wait; stop/abort/kill -> cancel; routes/models/usage/? -> help; pass worker or any:true on wait to wake on a single worker).\n- {}\n- Supported providers: {}.",
         route_line,
         config::providers().replace("|",", ")
     )
@@ -1438,6 +1529,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         let paths = j::field(&eff_task,"ownedPaths");
         let rpaths = j::field(&eff_task,"readPaths");
         let mut prompt = format!("You are a bounded parallel worker. Parent owns final integration.\nGoal: {}\nWorker label: {}\n",j::text(args,"goal"),label);
+        if j::truth(&job,"turns-given") { prompt.push_str(format!("Turn budget: {} turns (reserve your final 2 turns for verification, push/cleanup if requested, and a concise final summary).\n",core::turns(turns))); }
         if paths.is_array() && paths.len() > 0 { prompt.push_str(format!("Owned paths (only modify files within these paths): {}\n",j::dump(&paths))); }
         if rpaths.is_array() && rpaths.len() > 0 { prompt.push_str(format!("Read-only paths: {}\n",j::dump(&rpaths))); }
         if rules != "" { prompt.push_str(format!("Constraints: {}\n",rules)); }
@@ -1460,6 +1552,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         j::put(&row,"model",wmodel);
         j::put(&row,"effort",weffort);
         row.set("wave",j::num(wave));
+        if j::truth(&job,"turns-given") { row.set("maxTurns",j::num(core::turns(turns))); }
         if deps_json.len() > 0 { row.set("dependsOn",deps_json.clone()); }
         if np_json.len() > 0 { row.set("ownedPaths",np_json); }
         row.set("startedAt",j::num(std::time::unix_ms()));
@@ -1509,7 +1602,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         once_whole(cfg,&snap,"");
         j::put(result,"content",j::dump(&snap));
     } else {
-        let done = wait_run(cfg,file,tools::longest_call(j::text(cfg,"provider")));
+        let done = wait_run(cfg,file,tools::longest_call(j::text(cfg,"provider")),"",false);
         once_whole(cfg,&done,"");
         j::put(result,"content",j::dump(&done));
     }
@@ -1607,8 +1700,17 @@ fn brief_run(run: &Json) -> Json {
     while workers.is_array() && i < workers.len() {
         let w = j::item(&workers,i);
         let row = j::obj();
+        let st = j::text(&w,"status");
         j::put(&row,"label",j::text(&w,"label"));
-        j::put(&row,"status",j::text(&w,"status"));
+        j::put(&row,"status",st.clone());
+        if st == "running" {
+            if j::int(&w,"pid") > 0 { row.set("pid",j::num(j::int(&w,"pid"))); }
+            if w.has("turns") { row.set("turns",j::num(j::int(&w,"turns"))); }
+            if w.has("toolCalls") { row.set("toolCalls",j::num(j::int(&w,"toolCalls"))); }
+            if j::int(&w,"maxTurns") > 0 { row.set("maxTurns",j::num(j::int(&w,"maxTurns"))); }
+            if j::text(&w,"lastTool") != "" { j::put(&row,"lastTool",j::text(&w,"lastTool")); }
+            if j::int(&w,"updatedAt") > 0 { row.set("updatedAt",j::num(j::int(&w,"updatedAt"))); }
+        }
         rows.push(row);
         i = i + 1;
     }
@@ -1650,21 +1752,51 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     let runs = j::arr();
     let mut file = String::new();
     let mut latest_name = String::new();
+    let active_only = j::truth(args,"activeOnly");
+    let state_filter = j::text(args,"state").trim_c().to_lowercase();
     let entries = std::fs::read_dir(j::text(cfg,"run-dir"));
     if entries.is_ok() {
-        let names: Vec<String> = entries.unwrap();
+        let raw_names: Vec<String> = entries.unwrap();
+        let mut names: Vec<String> = Vec::new();
+        let mut ri: usize = 0;
+        while ri < raw_names.len() {
+            let rn = raw_names[ri].clone();
+            if rn.starts_with("usap-") && rn.ends_with(".json") && !rn.ends_with(".jobs.json") {
+                names.push(rn);
+            }
+            ri = ri + 1;
+        }
+        // Sort newest run first (run IDs embed unix_ms).
+        let mut si: usize = 0;
+        while si < names.len() {
+            let mut best = si;
+            let mut sj = si + 1;
+            while sj < names.len() {
+                if names[sj] > names[best] { best = sj; }
+                sj = sj + 1;
+            }
+            if best != si {
+                let tmp = names[si].clone();
+                names[si] = names[best].clone();
+                names[best] = tmp;
+            }
+            si = si + 1;
+        }
         let mut i: usize = 0;
         while i < names.len() {
             let name = names[i].clone();
-            if name.starts_with("usap-") && name.ends_with(".json") && !name.ends_with(".jobs.json") {
-                let path = std::path::join(j::text(cfg,"run-dir"),name.clone());
-                if action == "list" { runs.push(brief_run(&read_state(path.clone()))); }
-                if id != "" {
-                    if name == format!("{}.json",id) { file = path; }
-                } else if latest_name == "" || name > latest_name {
-                    latest_name = name;
-                    file = path;
-                }
+            let path = std::path::join(j::text(cfg,"run-dir"),name.clone());
+            if action == "list" {
+                let st_obj = read_state(path.clone());
+                let st_str = j::text(&st_obj,"state");
+                let keep = (!active_only || st_str == "running") && (state_filter == "" || st_str == state_filter);
+                if keep { runs.push(brief_run(&st_obj)); }
+            }
+            if id != "" {
+                if name == format!("{}.json",id) { file = path; }
+            } else if latest_name == "" || name > latest_name {
+                latest_name = name;
+                file = path;
             }
             i = i + 1;
         }
@@ -1698,8 +1830,17 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         if timeout > most { timeout = most; }
         if timeout < 0 { timeout = 0; }
     }
-    let run = wait_run(cfg,file,timeout);
-    if action == "status" && worker_filter != "" {
+    if action == "wait" && worker_filter != "" {
+        let initial = read_state(file.clone());
+        if find_worker_status(&j::field(&initial,"workers"),worker_filter.clone()) == "" {
+            error(result,format!("usap_hub: unknown worker {}",worker_filter));
+            return;
+        }
+    }
+    let wake_on_any = action == "wait" && (j::truth(args,"any") || j::text(args,"until") == "any" || j::text(args,"waitFor") == "any");
+    let wait_worker = if action == "wait" { worker_filter.clone() } else { String::new() };
+    let run = wait_run(cfg,file,timeout,wait_worker,wake_on_any);
+    if (action == "status" || action == "wait") && worker_filter != "" {
         filter_worker_result(&run,worker_filter.clone(),result);
         // Given whole just now, so it counts as shown. The others stay as they are.
         if !j::truth(result,"is_error") {
