@@ -142,6 +142,64 @@ pub fn apply_file_defaults(cfg: &Json) {
     if mo > 0 && j::int(cfg, "max-output") <= 0 { cfg.set("max-output", j::num(mo)); }
     let mt = j::int(&f, "maxTurns");
     if mt > 0 { cfg.set("max-turns", j::num(mt)); cfg.set("turns-given", j::flag(true)); }
+    let inst = j::text(&f, "instructions");
+    if inst != "" && j::text(cfg, "instructions") == "" {
+        j::put(cfg, "instructions", inst);
+    }
+}
+
+fn any_glob_match(pat: &Json, value: String) -> bool {
+    if pat.is_str() {
+        let s = pat.as_str().unwrap_or("");
+        return s != "" && glob_match(s, value);
+    }
+    if pat.is_array() {
+        let mut i: usize = 0;
+        while i < pat.len() {
+            let item = j::item(pat, i);
+            if item.is_str() {
+                let s = item.as_str().unwrap_or("");
+                if s != "" && glob_match(s, value.clone()) { return true; }
+            }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+/// Non-blocking tool-result hints from `bashHints` in `config.json` matching `cmd`, or "".
+/// Read each time so edits take effect immediately for running sessions and helpers.
+pub fn bash_hints(cmd: String) -> String {
+    if cmd == "" { return ""; }
+    let file = load_file();
+    if !file.has("bashHints") { return ""; }
+    let list = j::field(&file, "bashHints");
+    if !list.is_array() { return ""; }
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < list.len() {
+        let entry = j::item(&list, i);
+        if entry.is_object() {
+            let hint = j::text(&entry, "hint");
+            let pat = j::field(&entry, "match");
+            let skip = j::field(&entry, "unless");
+            if hint != "" && any_glob_match(&pat, cmd.clone()) && !any_glob_match(&skip, cmd.clone()) {
+                let mut dup = false;
+                let mut k: usize = 0;
+                while k < seen.len() {
+                    if seen[k] == hint { dup = true; break; }
+                    k = k + 1;
+                }
+                if !dup {
+                    seen.push(hint.clone());
+                    out.push_str(format!("\n[hint] {}", hint));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
 }
 
 // One provider under both of its names. `openai` and `openai-codex` are not: they sign in differently.
@@ -471,4 +529,23 @@ fn test_config_helpers() {
     let sp2 = split_provider_model("claude-sonnet-5-5");
     assert_eq!(sp2[0], "");
     assert_eq!(sp2[1], "claude-sonnet-5-5");
+}
+
+#[test]
+fn test_bash_hints_and_instructions_defaults() {
+    let prev = j::env("GAUSS_CONFIG_DIR");
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-hints-test-{}", std::time::unix_ms()));
+    std::fs::create_dir_all(dir.clone()).unwrap();
+    let p = std::path::join(dir.clone(), "config.json");
+    let body = "{\"instructions\":\"Prefer tool-x for scripts.\",\"bashHints\":[{\"match\":[\"*legacy-run -c*\",\"*legacy-run <<*\"],\"unless\":\"*--keep-legacy*\",\"hint\":\"Use modern-run instead.\"},{\"match\":\"*legacy-run -c*\",\"unless\":\"*--keep-legacy*\",\"hint\":\"Use modern-run instead.\"}]}";
+    std::fs::write_atomic(p, body.to_string()).unwrap();
+    std::env::set_var("GAUSS_CONFIG_DIR", dir.clone());
+    let cfg = j::obj();
+    apply_file_defaults(&cfg);
+    assert_eq!(j::text(&cfg, "instructions"), "Prefer tool-x for scripts.");
+    assert_eq!(bash_hints("legacy-run -c 'x'".to_string()), "\n[hint] Use modern-run instead.");
+    assert_eq!(bash_hints("legacy-run -c 'x' --keep-legacy".to_string()), "");
+    assert_eq!(bash_hints("echo hello".to_string()), "");
+    std::env::set_var("GAUSS_CONFIG_DIR", prev);
+    let _ = std::fs::remove_dir_all(dir);
 }

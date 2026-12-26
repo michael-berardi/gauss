@@ -117,6 +117,21 @@ The model keeps its plan with `todo`. A turn that would end while items are open
 
 `match` ignores case, `*` matches any run of characters, and it is tried on `provider/model` and on `model` alone (`acme/*` blocks a whole provider). `reason` is optional. A blocked route is refused at start and resume, on `/model` and for every helper, with the reason and the file's path. A list of the wrong shape stops Gauss from starting. With `claude-code` or `agy` and no model given, that program picks one, so only a ban on the whole provider applies. It guards against mistakes, not against a command that edits the file.
 
+## Instructions and bash hints
+
+`config.json` can append standing instructions to Gauss's system prompt (loaded once per session, cache-stable across turns and helpers) and attach non-blocking `[hint]` lines to matching `bash` tool results:
+
+```json
+{
+  "instructions": "Prefer tool-x for inline scripts.",
+  "bashHints": [
+    { "match": ["*old-tool -c*", "*old-tool <<*"], "unless": "*--keep-old*", "hint": "Use tool-x instead." }
+  ]
+}
+```
+
+`match` and optional `unless` accept a string or array of case-insensitive `*` globs. When omitted, Gauss sends zero extra prompt bytes.
+
 ## Scripts
 
 ```sh

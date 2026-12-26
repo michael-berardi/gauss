@@ -997,6 +997,12 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
                 bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t,longest_call(j::text(cfg,"provider")));
+                let hint = config::bash_hints(command(&args));
+                if hint != "" {
+                    let mut body = j::text(&result,"content");
+                    body.push_str(hint);
+                    j::put(&result,"content",body);
+                }
             } else {
                 j::put(&result,"content","bash: process batch failed to return output\n[exit 1]");
                 result.set("is_error",j::flag(true));
@@ -1173,4 +1179,26 @@ fn binary_non_utf8_bash_output_never_crashes() {
     assert!(txt.contains("ok-after-bin"));
     assert!(txt.contains("�"));
     assert!(txt.contains("[exit 0]"));
+}
+
+#[test]
+fn bash_hints_append_to_matching_tool_results() {
+    let prev = j::env("GAUSS_CONFIG_DIR");
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-tool-hints-{}", std::time::unix_ms()));
+    std::fs::create_dir_all(dir.clone()).unwrap();
+    let body = "{\"bashHints\":[{\"match\":\"*echo trigger*\",\"hint\":\"Try the faster tool.\"}]}";
+    std::fs::write_atomic(std::path::join(dir.clone(), "config.json"), body.to_string()).unwrap();
+    std::env::set_var("GAUSS_CONFIG_DIR", dir.clone());
+    let cfg = j::obj();
+    j::put(&cfg, "cwd", "/tmp");
+    cfg.set("max-parallel", j::num(1));
+    let root = j::parse_json("{\"todos\":[]}");
+    let calls = j::parse_json("[{\"id\":\"h1\",\"name\":\"bash\",\"input\":{\"command\":\"echo trigger\"}},{\"id\":\"h2\",\"name\":\"bash\",\"input\":{\"command\":\"echo plain\"}}]");
+    let msgs = j::arr();
+    execute(&root, &calls, &msgs, &cfg, 1);
+    std::env::set_var("GAUSS_CONFIG_DIR", prev);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(msgs.len(), 2);
+    assert!(j::text(&j::item(&msgs, 0), "content").ends_with("[exit 0]\n[hint] Try the faster tool."));
+    assert!(j::text(&j::item(&msgs, 1), "content").ends_with("[exit 0]"));
 }

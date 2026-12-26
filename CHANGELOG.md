@@ -4,6 +4,9 @@ All notable changes to Gauss are documented in this file.
 
 ## [2.2.0] - 2026-12-26
 
+### Added
+- **Optional `instructions` and `bashHints` in `config.json` (`clack/src/config.cl`, `clack/src/request.cl`, `clack/src/tools.cl`)**: `instructions` appends cache-stable standing instructions to Gauss's core system prompt across every provider and USAP worker; `bashHints` appends deduplicated non-blocking `[hint]` lines to matching `bash` results using case-insensitive `*` globs (`match` and optional `unless`). Stock configs without these keys add zero prompt bytes.
+
 ### Removed
 - **The Node.js version and the `gauss-harness` package** (`src/`, `bin/`, `package.json` and their tests). Gauss is now one native program, built with Clack 0.10.0.
 - **Windows** and Macs without Apple silicon: there is no native build for them. Stay on 2.1.40 there.
