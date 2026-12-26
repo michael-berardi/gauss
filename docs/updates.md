@@ -3,7 +3,7 @@
 
 - **When the notice comes**: a session shows what the last check found and then, once a day, starts the next check as a process of its own. A new release is therefore mentioned from the next session on, for at most one session a day.
 - **What an update replaces**: one file, `~/.local/bin/gauss`, in one step. The version before it stays beside it as `gauss.previous` until the next update; one that no longer starts is not kept, so the way back always works. An update never replaces a newer version that was installed meanwhile. A download is started once with `--version` before it is installed, so a program that cannot run on this computer never replaces one that can.
-- **Automatic updates** run right after the daily check. Open sessions keep the version they started with.
+- **Automatic updates** run right after the daily check. After a successful install, saved interactive sessions running the installed binary reload it at the next safe pause. No open command or helper is stopped.
 
 Gauss notifies interactive terminal users when a newer stable release is available and makes updating a single step. Automatic updates are opt-in and off by default.
 
@@ -17,7 +17,7 @@ Gauss notifies interactive terminal users when a newer stable release is availab
 
 ## In a session
 
-`/update` only looks. Install in a terminal with `gauss update`.
+`/update` only looks. Install in a terminal with `gauss update`. For a manual replacement or a local build, use `/reload` or Ctrl-R inside Gauss.
 
 ## Commands
 

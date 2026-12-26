@@ -2,6 +2,21 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.2.1] - 2026-12-26
+
+### Added
+- **Reload in this terminal** with `/reload` or Ctrl-R. Saved sessions pick up an updater install automatically at a safe pause, without repeating commands or stopping helpers. A direct provider can resume after a tool batch; external CLIs finish their turn first.
+- **Visual resume:** `/resume`, `/continue` and startup show the conversation, steps, task list and usage. A bounded, private screen snapshot preserves presentation without adding to model input.
+- **Clack and Clackium by default when available.** Gauss checks `PATH` once at startup. It prefers Clack for scripting and new CLIs, and Clackium for headless QA and extraction. `gauss doctor` shows both preferences. Set `clackFirst` or `clackiumFirst` to `false` to turn either off. The four tools are unchanged.
+
+### Fixed
+- **macOS startup and tool calls:** the 2.2.0 random-number helper called itself instead of `arc4random`. This build includes the correction.
+- **Antigravity:** when an answer reports only resource tools instead of `gauss-tools` and no Gauss tool has run, reconnect once with the original request. A second failure is reported as an error rather than success. Failed agent setup also cleans up its temporary directory.
+- **To-dos:** accept `tasks` within a phase and `ids` for batch changes. Direct API step summaries now show `action` as well as `op`.
+- **Worker runs:** shorter IDs are easier to copy. Unknown IDs return up to three recent IDs without acting on a guess. Old IDs still work.
+- **Terminal:** keep the input line on screen between turns. Match bash hints against the original command, and stop suggesting a higher timeout at the limit.
+- **Direct API connections:** show the transport error when the connection fails before any response headers arrive.
+
 ## [2.2.0] - 2026-12-26
 
 ### Added

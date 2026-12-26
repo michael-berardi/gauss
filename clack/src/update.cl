@@ -178,7 +178,7 @@ pub fn check_note() -> String {
     if rel.has("error") { return format!("Could not check for updates: {}.", j::text(&rel, "error")); }
     let latest = j::text(&rel, "version");
     if !newer(latest.clone()) { return format!("Gauss {} is up to date.", j::version()); }
-    format!("Gauss {} is available (you have {}). Run `gauss update` in a terminal; this session keeps its version.", latest, j::version())
+    format!("Gauss {} is available (you have {}). Run `gauss update` in a terminal, then /reload here.", latest, j::version())
 }
 
 fn day() -> i64 { 86400000 }
@@ -225,6 +225,16 @@ fn bin_dir() -> String {
     if explicit.starts_with("/") { explicit } else { std::path::join(std::env::current_dir(), explicit) }
 }
 
+pub fn replacement(cfg: &Json) -> String {
+    let bin = std::path::join(bin_dir(),"gauss");
+    if j::text(cfg,"self") != bin || homeless(bin.clone()) { return ""; }
+    let path = cache_path("installed-version");
+    if homeless(path.clone()) || !std::fs::is_file(path.clone()) || std::fs::file_size(path.clone()) > 48 { return ""; }
+    let ver = std::fs::read_to_string(path).unwrap_or("").trim();
+    if newer(ver.clone()) && installed_version() == ver { return ver; }
+    ""
+}
+
 fn installed_version() -> String {
     if homeless(bin_dir()) { return ""; }
     let mut args: Vec<String> = Vec::new();
@@ -245,11 +255,15 @@ fn install(latest: String) -> String {
     args.push(format!("{}/v{}", base_url, latest.clone()));
     args.push(format!("gauss-{}-{}.tar.gz", latest.clone(), platform));
     args.push(bin_dir());
-    args.push(latest);
+    args.push(latest.clone());
     // What it replaces is copied first, and that copy is looked at: another update at the same time then changes nothing in what is
     // kept. It is kept only when it runs, since a broken one is no way back, and a newer one is not replaced.
     let res = sh_run("set -eu; URL_BASE=\"$1\"; ASSET=\"$2\"; BIN_DIR=\"$3\"; WANT=\"gauss $4\"; WORK=$(mktemp -d); trap 'rm -rf \"$WORK\"; rm -f \"$BIN_DIR/.gauss.new.$$\" \"$BIN_DIR/.gauss.old.$$\"' EXIT; trap 'exit 1' HUP INT TERM; curl -fsSL \"$URL_BASE/SHA256SUMS\" -o \"$WORK/SHA256SUMS\"; EXPECTED=$(awk -v f=\"$ASSET\" '$2 == f || $2 == (\"*\" f) { print $1; exit }' \"$WORK/SHA256SUMS\"); [ -n \"$EXPECTED\" ] || { echo \"missing checksum for $ASSET\" >&2; exit 1; }; curl -fsSL \"$URL_BASE/$ASSET\" -o \"$WORK/$ASSET\"; if command -v shasum >/dev/null 2>&1; then ACTUAL=$(shasum -a 256 \"$WORK/$ASSET\" | awk '{print $1}'); else ACTUAL=$(sha256sum \"$WORK/$ASSET\" | awk '{print $1}'); fi; [ \"$ACTUAL\" = \"$EXPECTED\" ] || { echo \"checksum mismatch for $ASSET\" >&2; exit 1; }; mkdir -p \"$WORK/unpacked\" \"$BIN_DIR\"; for F in \"$BIN_DIR\"/.gauss.new.* \"$BIN_DIR\"/.gauss.old.*; do [ ! -e \"$F\" ] && [ ! -L \"$F\" ] || kill -0 \"${F##*.}\" 2>/dev/null || rm -f \"$F\" || true; done; tar -xzf \"$WORK/$ASSET\" -C \"$WORK/unpacked\"; SRC=\"$WORK/unpacked/gauss\"; [ -f \"$SRC\" ] || SRC=\"$WORK/unpacked/bin/gauss\"; [ -f \"$SRC\" ] || { echo \"archive missing gauss binary\" >&2; exit 1; }; chmod 755 \"$SRC\"; GOT=$(\"$SRC\" --version 2>&1) || GOT=\"${GOT:-nothing}\"; [ \"$GOT\" = \"$WANT\" ] || { echo \"the downloaded program does not start here as $WANT, so the installed one stays: $GOT\" >&2; exit 1; }; cp \"$SRC\" \"$BIN_DIR/.gauss.new.$$\"; chmod 755 \"$BIN_DIR/.gauss.new.$$\"; OLD=\"$BIN_DIR/gauss\"; COPY=\"$BIN_DIR/.gauss.old.$$\"; HAD=\"\"; N=0; while [ -f \"$OLD\" ]; do rm -f \"$COPY\"; cp -pP \"$OLD\" \"$COPY\"; HAD=$(\"$COPY\" --version 2>/dev/null) || HAD=\"\"; if cmp -s \"$OLD\" \"$COPY\"; then break; fi; N=$((N + 1)); [ $N -lt 9 ] || { echo \"$OLD keeps changing\" >&2; exit 1; }; done; case \"$HAD\" in \"$WANT\"|\"\") ;; *) case \"${HAD#gauss }\" in *[!0-9.]*) ;; *) if [ \"$(printf '%s\\n' \"$HAD\" \"$WANT\" | sort -V | tail -n 1)\" = \"$HAD\" ]; then echo \"$HAD is installed already, and it is newer\" >&2; exit 1; fi ;; esac; mv -f \"$COPY\" \"$BIN_DIR/gauss.previous\" ;; esac; mv -f \"$BIN_DIR/.gauss.new.$$\" \"$OLD\"; ln -sfn \"$OLD\" \"$BIN_DIR/gauss-agy\"; ln -sfn \"$OLD\" \"$BIN_DIR/gauss-claude\"", args, 120000);
-    if res.ok { return ""; }
+    if res.ok {
+        let marker = cache_path("installed-version");
+        if !homeless(marker.clone()) { let _ = store::replace_private(marker,latest); }
+        return "";
+    }
     let why = tui::sanitize(res.stderr_str.trim());
     if why != "" { why } else { String::from("it took longer than two minutes") }
 }
@@ -265,6 +279,8 @@ fn roll_back(as_json: bool) {
     let res = sh_run("set -eu; B=\"$1\"; G=\"$B/gauss\"; P=\"$B/gauss.previous\"; MINE=\"$B/.gauss.new.$$\"; COPY=\"$B/.gauss.old.$$\"; none() { echo \"there is no earlier version in $B\" >&2; exit 1; }; changed() { echo \"another command just changed the Gauss in $B, so this one did nothing\" >&2; exit 1; }; trap 'rm -f \"$MINE\" \"$COPY\"' EXIT; trap 'exit 1' HUP INT TERM; [ -f \"$P\" ] || none; cp -pP \"$P\" \"$MINE\"; \"$MINE\" --version >/dev/null 2>&1 || { echo \"$P does not start\" >&2; exit 1; }; KEEP=0; HAD=\"\"; if [ -f \"$G\" ]; then cp -pP \"$G\" \"$COPY\"; if HAD=$(\"$COPY\" --version 2>/dev/null); then KEEP=1; else HAD=\"\"; fi; fi; case \"$HAD\" in \"gauss \"*) HAD=\"${HAD#gauss }\" ;; *) HAD=\"\" ;; esac; [ \"$HAD\" = \"$2\" ] || changed; if [ -f \"$COPY\" ]; then ! cmp -s \"$MINE\" \"$COPY\" || none; cmp -s \"$G\" \"$COPY\" || changed; fi; cmp -s \"$P\" \"$MINE\" || changed; mv -f \"$MINE\" \"$G\"; if [ $KEEP = 1 ]; then mv -f \"$COPY\" \"$P\"; else rm -f \"$P\"; fi", args, 30000);
     if !res.ok { j::fatal(format!("update: {}", tui::sanitize(res.stderr_str.trim()))); }
     let now = installed_version();
+    let marker = cache_path("installed-version");
+    if !homeless(marker.clone()) { let _ = std::fs::remove_file(marker); }
     // Neither a notice nor an automatic update brings back what was just left.
     if stable(from.clone()) && !homeless(config::config_path()) { save_setting("skippedVersion", j::strval(from.clone())); }
     if as_json {

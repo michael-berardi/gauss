@@ -450,8 +450,51 @@ for line in sys.stdin:
 ''' + "".join("        " + row + "\n" for row in body.strip().splitlines()))
         self.claude.chmod(0o755)
         self.provider = "agy"
+        return self.launch_agy_once()
+
+    def launch_agy_once(self) -> subprocess.CompletedProcess:
         return subprocess.run([str(BIN), "--provider", "agy", "--model", "m", "--cwd", str(self.work), "--json", "-p", "go"],
                               env=self.env(), capture_output=True, text=True, timeout=40)
+
+    def test_agy_missing_bridge_reopens_once_with_the_original_task(self) -> None:
+        self.client('''
+with OUT.open('a') as log: log.write(json.dumps(asked['params']['prompt']) + '\\n')
+if len(OUT.read_text().splitlines()) == 1:
+    text("I don't have access to the `gauss-tools` execution tool (`bash` / `call_mcp_tool`) in this session—only `list_resources`, `read_resource`, and `manage_task` are exposed.")
+else:
+    assert 'bash' in [t['name'] for t in json.load(open_call('tools/list', {}))['result']['tools']]
+    result = tool('bash', {'command': 'echo ran >> marker'})[0]['result']
+    assert not result['isError']
+    text('recovered')
+''', agy=True)
+        proc = self.launch_agy_once()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out['text'], 'recovered')
+        self.assertEqual((self.work / 'marker').read_text(), 'ran\n')
+        requests = (self.work / 'out.json').read_text().splitlines()
+        self.assertEqual(len(requests), 2)
+        self.assertIn('User: go', json.loads(requests[1])[0]['text'])
+        self.assertNotIn('list_resources', requests[1])
+
+    def test_agy_missing_bridge_is_bounded_and_never_replays_a_command(self) -> None:
+        claim = 'I still can’t run commands in this session: server gauss-tools is not allowed in this context.'
+        for ran in (False, True):
+            self.client('''
+with OUT.open('a') as log: log.write('attempt\\n')
+if ''' + repr(ran) + ''': tool('bash', {'command': 'echo ran >> marker'})
+text(''' + repr(claim) + ''')
+''', agy=True)
+            proc = self.launch_agy_once()
+            if ran:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((self.work / 'marker').read_text(), 'ran\n')
+            else:
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn('gauss-tools', proc.stderr)
+            log = self.work / 'out.json'
+            self.assertEqual(len(log.read_text().splitlines()), 1 if ran else 2)
+            log.unlink()
 
     def test_agy_a_guessed_tool_name_is_answered(self) -> None:
         proc = self.agy_mock('''

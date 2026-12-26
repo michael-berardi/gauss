@@ -412,6 +412,40 @@ def test_doctor(c):
     return 'doctor --json exits 0 with provider readiness for all 7 providers'
 
 
+def test_native_defaults(c):
+    work = c.workdir('native-defaults')
+    cfg = work / 'config.json'
+    env = c.env(PATH=os.pathsep.join([str(work), '/usr/bin', '/bin']), GAUSS_CONFIG_DIR=work)
+    for tool in ('clack', 'clackium'):
+        (work / tool).write_text('#!/bin/sh\ntouch "' + str(work / 'probed') + '"\n')
+        (work / tool).chmod(0o600)
+
+    def prompt(script, web, **settings):
+        cfg.write_text(json.dumps(settings))
+        info = json.loads(c.invoke('doctor', '--json', env=env).stdout)
+        assert (info['clackFirst'], info['clackiumFirst']) == (script, web), info
+        _, bodies = c.api('anthropic', anthropic(('bash', dict(command='echo ok'))), anthropic('done'),
+                          work=work, flags=['--no-persist'], env=env)
+        assert bodies[0]['system'] == bodies[1]['system'] and len(bodies[0]['system']) == 1
+        text = bodies[0]['system'][0]['text']
+        assert text.count('`clack -e`') == int(script) and text.count('`clackium`') == int(web), text
+        assert '[hint]' not in tool_results(bodies[1]['messages'][-1])[0]['content']
+        return text
+
+    base = prompt(False, False)
+    (work / 'clack').chmod(0o700)
+    prompt(True, False)
+    (work / 'clackium').chmod(0o700)
+    both = prompt(True, True)
+    assert 0 < len(both) - len(base) <= 150
+    assert prompt(False, True, clackFirst=False, instructions='Project rule.').endswith('\nProject rule.')
+    assert prompt(False, False, clackFirst=False, clackiumFirst=False) == base
+    env['GAUSS_WORKER'] = '1'
+    assert 'usap_subagents' not in prompt(True, False, clackiumFirst=False)
+    assert not (work / 'probed').exists()
+    return f'Clack/Clackium: independent PATH detection, opt-outs and worker defaults, {len(both)-len(base)} bytes together'
+
+
 def test_anthropic(c):
     work = c.workdir('anthropic')
     session = work / 'session.json'
@@ -702,6 +736,7 @@ def test_usap(c):
         assert (work / f'usap-{w["label"]}.txt').read_text().strip() == f'{w["label"]}-ran'
     assert [r['runId'] for r in seen['list']] == [dispatch['runId']], seen['list']
     assert seen['unknown']['is_error'] is True and 'unknown runId' in seen['unknown']['content'], seen['unknown']
+    assert dispatch['runId'] in seen['unknown']['content']
     assert sorted((w[0], w[1]) for w in seen['workers']) == [(l, t) for l in ('w1', 'w2', 'w3') for t in (0, 1)], seen['workers']
     brief = [w[2] for w in seen['workers'] if w[0] == 'w3'][0]
     assert 'Goal: e2e fan-out' in brief and 'say gamma' in brief and 'docs/' in brief, brief
@@ -904,7 +939,7 @@ def test_update_check_and_install(c):
     return 'update --check (0/10), checksum fail-closed, and atomic install + symlinks verified'
 
 
-TESTS = [test_version_and_help, test_doctor, test_ctx, test_anthropic, test_openai_responses, test_openai_chat,
+TESTS = [test_version_and_help, test_doctor, test_native_defaults, test_ctx, test_anthropic, test_openai_responses, test_openai_chat,
          test_gemini, test_openai_codex, test_claude_code, test_agy, test_parallel_bash, test_todo_finish_guard,
          test_usap, test_rpc, test_symlink_dispatch, test_update_check_and_install]
 

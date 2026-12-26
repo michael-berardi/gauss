@@ -98,6 +98,8 @@ pub fn doctor(cfg: &Json) {
     j::put(&info,"version",format!("gauss {}",j::version()));
     j::put(&info,"runtime",format!("clack {}",j::clack_version()));
     j::put(&info,"ultracompress",j::text(cfg,"ultracompress"));
+    info.set("clackFirst", j::field(cfg,"clackFirst"));
+    info.set("clackiumFirst", j::field(cfg,"clackiumFirst"));
     let auth = codex_auth::read_auth();
     let providers = j::obj();
     providers.set("anthropic",j::flag(j::env("ANTHROPIC_API_KEY") != ""));
@@ -110,6 +112,7 @@ pub fn doctor(cfg: &Json) {
     info.set("providers",j::copy(&providers));
     if j::truth(cfg,"json") { println!("{}",j::dump(&info)); return; }
     println!("gauss {} · clack {}",j::version(),j::clack_version());
+    println!("Clack first: {} · Clackium first: {}",j::truth(cfg,"clackFirst"),j::truth(cfg,"clackiumFirst"));
     println!("Provider credentials / CLI availability:");
     let names = "anthropic openai openai-chat gemini openai-codex claude-code agy".split(" ");
     let mut i: usize = 0;

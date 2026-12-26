@@ -10,6 +10,8 @@ What the README leaves out.
 - [Helpers](#helpers)
 - [To-do list and finish guard](#to-do-list-and-finish-guard)
 - [Blocked models](#blocked-models)
+- [Clack and Clackium defaults](#clack-and-clackium-defaults)
+- [Instructions and bash hints](#instructions-and-bash-hints)
 - [Scripts](#scripts)
 - [How Gauss keeps the prompt small](#how-gauss-keeps-the-prompt-small)
 - [Build from source](#build-from-source)
@@ -54,7 +56,7 @@ With `claude-code`, Claude Code also loads your own `CLAUDE.md`, memory, plugins
 
 ## In a session
 
-`/help` lists the commands, among them `/new`, `/resume`, `/model`, `/thinking`, `/context`, `/compact`, `/copy`, `/export`, `/update` and `/clear`. Escape stops the work; what was done so far stays in the conversation.
+`/help` lists the commands, among them `/new`, `/resume`, `/continue`, `/reload`, `/model`, `/thinking`, `/context`, `/compact`, `/copy`, `/export`, `/update` and `/clear`. Escape stops the work; what was done so far stays in the conversation.
 
 You can write while Gauss works. The model gets your message with the next result, so a command that is running ends first. A wait for helpers ends at once.
 
@@ -63,6 +65,10 @@ On a light background set `GAUSS_THEME=light`. Gauss finds that out by itself wh
 ## Sessions
 
 Every conversation is saved under `~/.local/share/gauss/sessions/`. `gauss --continue` opens the last one, `gauss --resume <id>` a certain one, and `gauss sessions` lists them. `--no-persist` saves nothing.
+
+**Reload without leaving the terminal.** Press **Ctrl-R** or enter `/reload` to pick up the installed binary. Gauss keeps the same process ID, working folder, session, model, effort and editor. A running command finishes first. Direct API sessions can continue between tool batches, without repeating the command or adding a prompt. For Claude Code and Antigravity, which own the live provider stream, Gauss waits for the turn to end. It also waits for background helpers. No reload runs for `--no-persist` sessions.
+
+**Return to what you were looking at.** `/resume <id>` and `--resume <id>` restore the visible exchange and steps, not a message count. `/continue` opens the most recent other conversation. A private screen snapshot beside the transcript keeps the latest 600 entries within 512 KiB, including step timings and expanded panels. It never enters the model's context. Older sessions are redrawn from saved messages and tool summaries, without timings that were never recorded.
 
 Gauss also writes each step as it happens. After a crash or a power cut, `--resume` brings those steps back and says which command was still running.
 
@@ -117,6 +123,21 @@ The model keeps its plan with `todo`. A turn that would end while items are open
 
 `match` ignores case, `*` matches any run of characters, and it is tried on `provider/model` and on `model` alone (`acme/*` blocks a whole provider). `reason` is optional. A blocked route is refused at start and resume, on `/model` and for every helper, with the reason and the file's path. A list of the wrong shape stops Gauss from starting. With `claude-code` or `agy` and no model given, that program picks one, so only a ban on the whole provider applies. It guards against mistakes, not against a command that edits the file.
 
+## Clack and Clackium defaults
+
+Gauss is written in Clack. The `clack` and `clackium` commands are optional. At startup, Gauss looks for each executable in the absolute directories on `PATH`, without running it. `gauss doctor` shows which preferences are active.
+
+- With `clack`, Gauss defaults to Clack for scripting, data transforms and new CLI tools. Use `clack -e` for short scripts or `clack run file.cl` for longer ones.
+- With `clackium`, Gauss defaults to headless web QA, screenshots, accessibility audits and extraction through Clackium.
+
+These are preferences, not restrictions. An existing project can still use its own tools. Each preference adds one short clause to the cached instructions for all providers and helpers. An absent tool adds nothing. There are no extra tool schemas or repeated reminders. Remove any equivalent local `instructions` or `bashHints` if you no longer need them.
+
+To opt out of either preference, set its key to `false` in `config.json` and start a new Gauss process:
+
+```json
+{ "clackFirst": false, "clackiumFirst": false }
+```
+
 ## Instructions and bash hints
 
 `config.json` can append standing instructions to Gauss's system prompt (loaded once per session, cache-stable across turns and helpers) and attach non-blocking `[hint]` lines to matching `bash` tool results:
@@ -130,7 +151,7 @@ The model keeps its plan with `todo`. A turn that would end while items are open
 }
 ```
 
-`match` and optional `unless` accept a string or array of case-insensitive `*` globs. When omitted, Gauss sends zero extra prompt bytes.
+`match` and optional `unless` accept a string or array of case-insensitive `*` globs. These match the original command, not the wrapper Gauss uses to run it. Custom instructions and hints add nothing when omitted.
 
 ## Scripts
 

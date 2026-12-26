@@ -18,6 +18,7 @@ export GAUSS_BIN="$bin"
 python3 tests/integration.py "$bin"
 python3 tests/test_tui_pty.py "$bin"
 python3 tests/test_live_chrome.py "$bin"
+python3 tests/test_reload.py --bin "$bin"
 python3 tests/test_v213_parity.py "$bin"
 python3 tests/test_v2113_fixes.py "$bin"
 for name in v217_dag_ultraplan v218_tables v219_paste_hold_delete v2114_fixes v2117_fixes; do python3 "tests/test_$name.py"; done

@@ -1,5 +1,6 @@
 use crate::j::Blank;
 mod images;
+mod reload;
 mod config;
 mod ui_transcript;
 mod update;
@@ -251,6 +252,7 @@ fn main() {
         j::put(&cfg, "model", route[1].clone());
     }
     j::put(&cfg, "first-provider", j::text(&cfg, "provider"));
+    reload::take_handoff(&cfg);
     config::find_address(&cfg);
     j::put(&cfg, "ultracompress", compress::discover());
     if j::truth(&cfg, "update") { update::run(&cfg); return; }
@@ -262,7 +264,7 @@ fn main() {
     // Looked at before it is read: what changes in between is seen as a change.
     store::note_saved(&cfg);
     let root = store::load(j::text(&cfg, "session"));
-    let kept = agent::recover(&cfg, &root);
+    let kept = if cfg.has("checkpoint") { -1 } else { agent::recover(&cfg, &root) };
     cfg.set("recovered", j::num(kept));
     ui_transcript::open_log(&cfg, &j::field(&root, "messages"));
     cfg.set("ui", store::saved_usage(&root));
@@ -271,7 +273,7 @@ fn main() {
         store::save(sess_path, &root);
         store::note_saved(&cfg);
     }
-    store::write_meta(&cfg, &root, "idle");
+    store::write_meta(&cfg, &root, if cfg.has("checkpoint") { "running" } else { "idle" });
     usap::init(&cfg, args[0].clone());
     if j::truth(&cfg, "rpc") {
         compress::rpc_loop(&cfg, &root);
@@ -293,25 +295,28 @@ fn main() {
 }
 
 fn interactive(cfg: &Json, root: &Json) {
-    let history = j::arr();
+    let history = if cfg.get("input_history").is_array() { j::field(cfg,"input_history") } else { j::arr() };
+    cfg.remove("input_history");
     let init_msgs = j::field(root, "messages");
     let tty_tui = tui::is_interactive() && !j::truth(cfg, "json");
     if tty_tui {
         cfg.set("tui", j::flag(true));
         if std::term::raw_enter() { cfg.set("session_raw", j::flag(true)); }
-        tui_chrome::start_screen(cfg,false);
-        if init_msgs.len() > 0 {
-            let st = store::stats(&init_msgs);
-            tui_chrome::render_note(cfg,
-                format!("Resumed session ({} messages, ~{} tok).", j::int(&st, "messages"), tui_chrome::fmt_tokens(j::int(&st, "tokens"))),
-                "muted"
-            );
-        }
-        let news = update::notice(cfg);
+        let hot = j::truth(cfg,"redraw");
+        if hot || init_msgs.len() > 0 { tui_chrome::restore_screen(cfg,root); }
+        else { tui_chrome::start_screen(cfg,false); }
+        let news = if hot { String::new() } else { update::notice(cfg) };
         if news != "" { tui_chrome::render_note(cfg, news, "muted"); }
         if j::int(cfg, "recovered") >= 0 { tui_chrome::render_note(cfg, agent::recovered_note(j::int(cfg, "recovered")), "warning"); }
     }
     while true {
+        if tty_tui && cfg.has("checkpoint") {
+            agent::run_prompt(cfg,root,"");
+            tui_chrome::save_screen(cfg);
+        }
+        if tty_tui && reload::requested(cfg) && !reload::busy(cfg) {
+            reload::attempt(cfg,&history);
+        }
         let line_opt = if tty_tui {
             tui_chrome::prompt_composer(cfg, root, &history)
         } else {
@@ -325,6 +330,11 @@ fn interactive(cfg: &Json, root: &Json) {
                 cfg.set("on_screen", j::flag(false));
                 if trimmed == "" { continue; }
                 if tty_tui {
+                    if trimmed.to_lower() == "/reload" {
+                        cfg.set("reload_pending",j::flag(true));
+                        if reload::busy(cfg) { tui_chrome::render_note(cfg,"Reload queued until helpers finish.","muted"); }
+                        continue;
+                    }
                     let action = tui_chrome::handle_slash(cfg, root, trimmed.clone());
                     if action == 2 { break; }
                     if action == 1 { continue; }
@@ -333,10 +343,11 @@ fn interactive(cfg: &Json, root: &Json) {
                     break;
                 }
                 agent::run_prompt(cfg, root, line);
+                if tty_tui { tui_chrome::save_screen(cfg); }
             }
             None => { break; }
         }
     }
-    if tty_tui { tui_chrome::end_screen(cfg); }
+    if tty_tui { tui_chrome::end_screen(cfg); tui_chrome::save_screen(cfg); }
     if j::truth(cfg, "session_raw") { let _ = tui::hold_terminal(); std::term::raw_exit(); }
 }

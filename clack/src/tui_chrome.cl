@@ -1166,7 +1166,7 @@ pub fn status_band_text(model: String, effort: String, phase: String, elapsed_ms
 // ---- 8. Slash command catalog, live menu & Tab completion ----
 
 fn slash_catalog() -> Json {
-    j::parse_json("[[\"/help\",\"show commands and keys\"],[\"/new\",\"start a new session\"],[\"/resume\",\"resume a saved session: /resume [id]\"],[\"/model\",\"show or switch: /model [<provider>] <model> [effort]\"],[\"/thinking\",\"set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]\"],[\"/session\",\"show session info, usage and transcript path\"],[\"/context\",\"context, cache, account and transcript path\"],[\"/compact\",\"deterministic compaction now (no model call)\"],[\"/copy\",\"copy the last assistant reply to the clipboard\"],[\"/export\",\"export the conversation to Markdown\"],[\"/update\",\"check for a newer Gauss release\"],[\"/clear\",\"clear the current conversation\"],[\"/quit\",\"exit\"]]")
+    j::parse_json("[[\"/help\",\"show commands and keys\"],[\"/new\",\"start a new session\"],[\"/resume\",\"resume a saved session: /resume [id]\"],[\"/model\",\"show or switch: /model [<provider>] <model> [effort]\"],[\"/thinking\",\"set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]\"],[\"/session\",\"show session info, usage and transcript path\"],[\"/context\",\"context, cache, account and transcript path\"],[\"/compact\",\"deterministic compaction now (no model call)\"],[\"/copy\",\"copy the last assistant reply to the clipboard\"],[\"/continue\",\"go on with the most recent other session\"],[\"/export\",\"export the conversation to Markdown\"],[\"/reload\",\"load the installed Gauss in this terminal\"],[\"/update\",\"check for a newer Gauss release\"],[\"/clear\",\"clear the current conversation\"],[\"/quit\",\"exit\"]]")
 }
 
 fn thinking_levels() -> Vec<String> {
@@ -1424,8 +1424,11 @@ fn flush_rows(cfg: &Json) {
 fn present_rows(cfg: &Json) {
     if j::int(cfg,"frame_hold") > 0 || j::text(cfg,"pending_rows") == "" { return; }
     let steer = j::field(cfg,"steer");
-    if steer.is_object() && j::truth(&steer,"raw") && j::int(cfg,"live_rows") > 0 { render_composer_block(cfg,&steer,""); }
-    else { flush_rows(cfg); }
+    if j::int(cfg,"live_rows") > 0 && j::truth(&steer,"raw") { render_composer_block(cfg,&steer,""); }
+    else if j::int(cfg,"live_rows") > 0 && j::truth(cfg,"session_raw") {
+        // An idle submission or slash command replaces the old input with an empty editor.
+        render_composer_block(cfg,&j::obj(),"");
+    } else { flush_rows(cfg); }
 }
 
 fn has_wrapping_row(rows: String, cols: i64) -> bool {
@@ -1481,6 +1484,395 @@ pub fn start_screen(cfg: &Json, reset: bool) {
     cfg.set("draw_cols",j::num(cols));
     cfg.set("draw_rows",j::num(terminal_height()));
     emit(cfg,format!("{}\x1b[?2026h\x1b[?25l{}\r\n\r\n\x1b[?2026l",tui_mode_enter(),header_row(cols,tui::use_color())));
+}
+
+// ---- 9b. The screen of a saved conversation ----
+// A resumed conversation looks as it did. Beside the transcript lies a small copy of the display log, for the screen only: the
+// model never reads it. Without one, or for messages that came after it, the rows are made from the transcript itself.
+
+const SCREEN_ENTRIES: usize = 600;
+const SCREEN_BYTES: usize = 524288;
+const SCREEN_CALLS: usize = 400;
+
+fn screen_file(session: String) -> String { if session == "" { session } else { format!("{}.screen.json",session) } }
+
+// Names one message, so that the copy knows which part of the transcript it shows.
+fn message_mark(msg: &Json) -> String {
+    let raw = j::dump(msg);
+    let b = raw.as_bytes();
+    let mut sum: i64 = 7;
+    let mut i: usize = 0;
+    while i < b.len() { sum = (sum * 131 + (b[i] as i64)) % 1000000007; i = i + 1; }
+    format!("{}-{}",raw.len(),sum)
+}
+
+// Only what the log draws, each part cut to a size a screen can use. An entry of another kind comes back empty.
+fn screen_entry(entry: &Json) -> Json {
+    let out = j::obj();
+    let kind = j::text(entry,"kind");
+    let text = j::text(entry,"text");
+    if kind == "burst" {
+        let calls = j::field(entry,"calls");
+        if !calls.is_array() || calls.len() == 0 { return out; }
+        let kept = j::arr();
+        let mut i: usize = if calls.len() > SCREEN_CALLS { calls.len() - SCREEN_CALLS } else { 0 };
+        while i < calls.len() {
+            let c = j::item(&calls,i);
+            kept.push(shown_call("",j::text(&c,"name"),j::text(&c,"summary"),true,j::truth(&c,"ok"),j::int(&c,"ms"),j::text(&c,"err")));
+            i = i + 1;
+        }
+        out.set("calls",kept);
+        out.set("expanded",j::flag(j::truth(entry,"expanded")));
+    } else if kind == "tool" {
+        j::put(&out,"name",j::text(entry,"name"));
+        out.set("ok",j::flag(j::truth(entry,"ok")));
+        out.set("ms",j::num(j::int(entry,"ms")));
+        j::put(&out,"err",store::preview(j::text(entry,"err"),400));
+    } else if kind == "note" { j::put(&out,"tone",j::text(entry,"tone")); }
+    else if (kind != "user" && kind != "assistant") || text == "" { return out; }
+    if kind != "burst" { j::put(&out,"text",store::preview(text,SCREEN_BYTES / 4)); }
+    j::put(&out,"kind",kind);
+    out
+}
+
+fn shown_call(id: String, name: String, summary: String, done: bool, ok: bool, ms: i64, err: String) -> Json {
+    let c = j::obj();
+    if id != "" { j::put(&c,"id",id); }
+    j::put(&c,"name",store::preview(name,100));
+    j::put(&c,"summary",store::preview(summary,400));
+    c.set("done",j::flag(done));
+    c.set("ok",j::flag(ok));
+    c.set("ms",j::num(ms));
+    j::put(&c,"err",store::preview(err,400));
+    c
+}
+
+// The newest entries that fit. Each start shows hints such as the update notice again, so of equal ones the last stays.
+fn newest_entries(log: &Json) -> Json {
+    let back = j::arr();
+    let hints = j::obj();
+    let mut bytes: usize = 0;
+    let mut cut = false;
+    let mut i = log.len();
+    while i > 0 && !cut {
+        i = i - 1;
+        let entry = screen_entry(&j::item(log,i));
+        if !entry.has("kind") { continue; }
+        if j::text(&entry,"kind") == "note" && j::text(&entry,"tone") == "muted" {
+            let said = j::text(&entry,"text");
+            if hints.has(said.clone()) { continue; }
+            hints.set(said,j::flag(true));
+        }
+        bytes = bytes + j::dump(&entry).len();
+        if bytes > SCREEN_BYTES || back.len() >= SCREEN_ENTRIES { cut = true; } else { back.push(entry); }
+    }
+    let entries = j::arr();
+    i = back.len();
+    while i > 0 { i = i - 1; entries.push(j::item(&back,i)); }
+    let out = j::obj();
+    out.set("entries",entries);
+    out.set("cut",j::flag(cut));
+    out
+}
+
+// Empty when there is no such copy, or the file is something else.
+fn read_screen(path: String) -> Json {
+    if path == "" || !std::fs::is_file(path.clone()) || std::fs::file_size(path.clone()) > 4194304 { return j::obj(); }
+    let raw = std::fs::read_to_string(path);
+    if raw.is_err() { return j::obj(); }
+    let parsed = std::json::parse(raw.unwrap());
+    if parsed.is_err() { return j::obj(); }
+    let snap: Json = parsed.unwrap();
+    if snap.is_object() && j::text(&snap,"kind") == "gauss-screen" && snap.get("entries").is_array() { snap } else { j::obj() }
+}
+
+// The messages of a saved conversation; not an array when the file cannot be read as one.
+fn saved_messages(path: String) -> Json {
+    let raw = std::fs::read_to_string(path);
+    if raw.is_err() { return j::obj(); }
+    let parsed = std::json::parse(raw.unwrap());
+    if parsed.is_err() { return j::obj(); }
+    let root: Json = parsed.unwrap();
+    if root.is_object() { j::field(&root,"messages") } else { j::obj() }
+}
+
+/// Keeps what the log shows, beside the transcript and only for its owner. Call it when a turn has ended and when Gauss ends.
+/// A copy that cannot be written costs looks only: the transcript still has the conversation.
+pub fn save_screen(cfg: &Json) {
+    let session = j::text(cfg,"session");
+    // After another Gauss went on with the conversation, this screen no longer shows all of it.
+    if !j::truth(cfg,"tui") || session == "" || store::changed_by_another(cfg) { return; }
+    let path = screen_file(session.clone());
+    if std::fs::exists(path.clone()) && !read_screen(path.clone()).has("kind") { return; }
+    let msgs = saved_messages(session);
+    if !msgs.is_array() { return; }
+    // Nothing of a cleared conversation stays behind.
+    if msgs.len() == 0 { let _ = std::fs::remove_file(path); return; }
+    let snap = newest_entries(&j::field(cfg,"display_log"));
+    j::put(&snap,"kind","gauss-screen");
+    j::put(&snap,"mark",message_mark(&j::item(&msgs,msgs.len() - 1)));
+    j::put(&snap,"phase",j::text(cfg,"phase"));
+    snap.set("elapsed",j::num(j::int(cfg,"elapsed")));
+    snap.set("todo_expanded",j::flag(j::truth(cfg,"todo_expanded")));
+    snap.set("usap_expanded",j::flag(j::truth(cfg,"usap_expanded")));
+    let _ = store::replace_private(path,j::dump(&snap));
+}
+
+// How many messages the copy shows. The search starts at the end, because compaction takes messages out before it.
+fn messages_shown(snap: &Json, msgs: &Json) -> usize {
+    let mark = j::text(snap,"mark");
+    let mut i = if mark == "" { 0 } else { msgs.len() };
+    while i > 0 && message_mark(&j::item(msgs,i - 1)) != mark { i = i - 1; }
+    i
+}
+
+fn push_said(out: &Json, said: String) {
+    if said.trim_c() == "" { return; }
+    let entry = j::obj();
+    j::put(&entry,"kind","assistant");
+    j::put(&entry,"text",said);
+    out.push(entry);
+}
+
+fn push_burst(out: &Json, calls: &Json) {
+    if calls.len() == 0 { return; }
+    let done = j::arr();
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let c = j::item(calls,i);
+        if !j::truth(&c,"done") {
+            c.set("done",j::flag(true));
+            c.set("ok",j::flag(false));
+            j::put(&c,"err","no result");
+        }
+        done.push(c);
+        i = i + 1;
+    }
+    let entry = j::obj();
+    j::put(&entry,"kind","burst");
+    entry.set("calls",done);
+    entry.set("expanded",j::flag(false));
+    out.push(entry);
+}
+
+// The calls with the result of one of them filled in.
+fn with_result(calls: &Json, msg: &Json) -> Json {
+    let out = j::arr();
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < calls.len() {
+        let c = j::item(calls,i);
+        if !found && !j::truth(&c,"done") && j::text(&c,"id") == j::text(msg,"tool_use_id") {
+            let failed = j::truth(msg,"is_error");
+            c.set("done",j::flag(true));
+            c.set("ok",j::flag(!failed));
+            if failed { j::put(&c,"err",step_failure(j::plain(&j::blocks(msg)),120)); }
+            found = true;
+        }
+        out.push(c);
+        i = i + 1;
+    }
+    out
+}
+
+fn logged_call(name: String, did: String, result: String) -> Json {
+    let mut failed = result.starts_with("Not run: ") || result.starts_with("no result: ");
+    let lines = result.split("\n");
+    let mut i: usize = 0;
+    while name == "bash" && i < lines.len() {
+        if lines[i].starts_with("[exit ") { failed = lines[i] != "[exit 0]"; }
+        i = i + 1;
+    }
+    let summary = if name == "bash" { tui::summarize_shell_cmd(did,80) } else { did };
+    shown_call("",name,summary,true,!failed,0,if failed { step_failure(result,120) } else { String::new() })
+}
+
+// A claude-code or agy run keeps its calls as text, see agy::work_line: "- name: what", "  => result", further lines indented.
+fn logged_calls(log: String) -> Json {
+    let out = j::arr();
+    let lines = log.split("\n");
+    let mut name = String::new();
+    let mut did = String::new();
+    let mut result = String::new();
+    let mut in_result = false;
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let line = lines[i].clone();
+        i = i + 1;
+        let colon = line.find(": ");
+        if line.starts_with("- ") && colon > 2 {
+            if name != "" { out.push(logged_call(name,did,result)); }
+            name = line.slice(2,colon as usize);
+            did = line.slice((colon as usize) + 2,line.len());
+            result = "";
+            in_result = false;
+        } else if name != "" && !in_result && line.starts_with("  => ") {
+            result = line.slice(5,line.len());
+            in_result = true;
+        } else if name != "" && in_result { result.push_str(format!("\n{}",line.trim_c())); }
+        else if name != "" { did.push_str(format!("\n{}",line.trim_c())); }
+    }
+    if name != "" { out.push(logged_call(name,did,result)); }
+    out
+}
+
+fn typed_text(msg: &Json) -> String {
+    let blocks = j::blocks(msg);
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        let b = j::item(&blocks,i);
+        if j::text(&b,"type") == "text" { out.push_str(j::text(&b,"text")); }
+        i = i + 1;
+    }
+    out
+}
+
+// The rows of a conversation from one message on. What Gauss itself told the model, progress notes and thoughts were never on
+// screen, so they are left out here too.
+fn conversation_entries(msgs: &Json, from: usize) -> Json {
+    let out = j::arr();
+    let mut calls = j::arr();
+    let mut said = String::new();
+    let mut goes_on = false;
+    let mut i = from;
+    while i < msgs.len() {
+        let msg = j::item(msgs,i);
+        i = i + 1;
+        let role = j::text(&msg,"role");
+        if role == "tool" { calls = with_result(&calls,&msg); continue; }
+        if role != "user" && role != "assistant" { continue; }
+        let text = typed_text(&msg);
+        let mut ran = j::arr();
+        if role == "user" {
+            if text.starts_with("[output limit]") { goes_on = true; continue; }
+            if text.starts_with("[finish guard]") || text.starts_with("[turn budget]") { continue; }
+            if j::truth(&msg,"interrupted") {
+                if !text.starts_with("[interrupted turn]") { continue; }
+                ran = logged_calls(text.clone());
+            }
+        } else { ran = logged_calls(j::text(&msg,"steps")); }
+        if role == "assistant" && goes_on && calls.len() == 0 && ran.len() == 0 { said.push_str(text); }
+        else if role == "user" || ran.len() > 0 || text.trim_c() != "" {
+            push_said(&out,said);
+            push_burst(&out,&calls);
+            push_burst(&out,&ran);
+            said = "";
+            calls = j::arr();
+            if role == "assistant" { said = text; }
+            else if !j::truth(&msg,"interrupted") {
+                let entry = j::obj();
+                j::put(&entry,"kind","user");
+                j::put(&entry,"text",images::labelled(text.trim_c()));
+                out.push(entry);
+            }
+        }
+        goes_on = false;
+        let blocks = j::blocks(&msg);
+        let mut n: usize = 0;
+        while role == "assistant" && n < blocks.len() {
+            let b = j::item(&blocks,n);
+            n = n + 1;
+            if j::text(&b,"type") != "tool_use" { continue; }
+            push_said(&out,said);
+            said = "";
+            let name = j::text(&b,"name");
+            calls.push(shown_call(j::text(&b,"id"),name.clone(),tools::tool_summary(name,&j::field(&b,"input")),false,false,0,""));
+        }
+    }
+    push_said(&out,said);
+    push_burst(&out,&calls);
+    out
+}
+
+/// Starts the screen with the saved conversation on it, instead of `start_screen`. It is printed below what the terminal shows;
+/// with "redraw" set in cfg the next frame clears the screen first and draws it there.
+pub fn restore_screen(cfg: &Json, root: &Json) {
+    let redraw = j::truth(cfg,"redraw");
+    cfg.set("redraw",j::flag(false));
+    let msgs = j::field(root,"messages");
+    let snap = read_screen(screen_file(j::text(cfg,"session")));
+    let shown = messages_shown(&snap,&msgs);
+    let all = if shown > 0 { j::field(&snap,"entries") } else { j::arr() };
+    let later = conversation_entries(&msgs,shown);
+    let mut i: usize = 0;
+    while i < later.len() { all.push(j::item(&later,i)); i = i + 1; }
+    let kept = newest_entries(&all);
+    let mut log = j::field(&kept,"entries");
+    if j::truth(&kept,"cut") || (shown > 0 && j::truth(&snap,"cut")) {
+        let note = j::parse_json("{\"kind\":\"note\",\"tone\":\"muted\",\"text\":\"Earlier messages are not shown.\"}");
+        let rest = log;
+        log = j::single(note);
+        i = 0;
+        while i < rest.len() { log.push(j::item(&rest,i)); i = i + 1; }
+    }
+    let rev = j::int(cfg,"log_rev");
+    start_screen(cfg,redraw);
+    cfg.set("display_log",log.clone());
+    cfg.set("log_rev",j::num(rev + 1));
+    cfg.remove("hit_cache");
+    cfg.set("ui",store::saved_usage(root));
+    cfg.set("live_todos",j::field(root,"todos"));
+    cfg.set("todo_expanded",j::flag(shown > 0 && j::truth(&snap,"todo_expanded")));
+    cfg.set("usap_expanded",j::flag(shown > 0 && j::truth(&snap,"usap_expanded")));
+    cfg.set("elapsed",j::num(0));
+    let phase = j::text(&snap,"phase");
+    if shown > 0 && shown == msgs.len() && (phase == "complete" || phase == "stopped" || phase == "error") {
+        j::put(cfg,"phase",phase);
+        cfg.set("elapsed",j::num(j::int(&snap,"elapsed")));
+    }
+    if redraw || log.len() == 0 { return; }
+    let cols = tui::term_width();
+    let color = tui::use_color();
+    let mut rows = String::new();
+    i = 0;
+    while i < log.len() {
+        if i > 0 { rows.push_str("\n"); }
+        rows.push_str(entry_rows(&j::item(&log,i),cols,color));
+        i = i + 1;
+    }
+    queue_rows(cfg,rows);
+    present_rows(cfg);
+}
+
+// Takes up a saved conversation in this Gauss. The model gets its messages with the next turn; nothing is sent now.
+fn open_session(cfg: &Json, root: &Json, target: String) {
+    if !saved_messages(target.clone()).is_array() {
+        render_note(cfg,format!("Cannot read {}",target),"warning");
+        return;
+    }
+    save_screen(cfg);
+    j::put(cfg, "session", target.clone());
+    store::note_saved(cfg);
+    let loaded = store::load(target.clone());
+    config::export_session(target);
+    usap::use_session(cfg);
+    root.set("messages", j::field(&loaded, "messages"));
+    root.set("todos", j::field(&loaded, "todos"));
+    root.set("turn", j::num(j::int(&loaded, "turn")));
+    root.set("usage",j::field(&loaded,"usage"));
+    root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
+    let kept = agent::recover(cfg, root);
+    ui_transcript::start_over(cfg, &j::field(root, "messages"));
+    cfg.set("redraw",j::flag(true));
+    restore_screen(cfg,root);
+    store::write_meta(cfg, root, "idle");
+    if j::field(cfg,"display_log").len() == 0 { render_note(cfg,"This conversation has no messages yet.","muted"); }
+    if kept >= 0 { render_note(cfg, agent::recovered_note(kept), "warning"); }
+}
+
+// The newest saved conversation other than this one, or "".
+fn previous_session(cfg: &Json) -> String {
+    let ids = config::list_session_ids(200);
+    let mut i: usize = 0;
+    while i < ids.len() {
+        let path = config::resolve_session_path(ids[i].clone());
+        i = i + 1;
+        if path == "" || path == j::text(cfg,"session") { continue; }
+        let msgs = saved_messages(path.clone());
+        if msgs.is_array() && msgs.len() > 0 { return path; }
+    }
+    ""
 }
 
 pub fn end_screen(cfg: &Json) {
@@ -2422,6 +2814,7 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
         cur_row = j::int(&wrapped, "cur_row");
         x = j::int(&wrapped, "cur_col");
     }
+    let hint = if j::truth(cfg,"reload_pending") { String::from("Reload queued · waiting for a safe pause") } else { hint };
     let suggestions = slash_menu_rows(buf,j::text(cfg,"effort"),hint,cols,color);
     let mut below: i64 = 0;
     while below < (suggestions.len() as i64) && above + comp_rows + below < height {
@@ -2715,10 +3108,16 @@ pub fn process_input_controls(cfg: &Json, st: &Json, raw: String) -> String {
     out
 }
 
+fn request_reload(cfg: &Json) {
+    cfg.set("reload_pending",j::flag(true));
+    cfg.set("dirty",j::flag(true));
+}
+
 fn handle_midturn_shortcut(cfg: &Json, key: String) -> bool {
     let kb = key.as_bytes();
     if kb.len() != 1 { return false; }
     let code = kb[0] as i64;
+    if code == 18 { request_reload(cfg); return true; }
     if code == 15 {
         if cfg.get("burst_calls").is_array() && j::field(cfg, "burst_calls").len() >= 1 {
             cfg.set("live_burst_expanded", j::flag(!j::truth(cfg, "live_burst_expanded")));
@@ -2758,6 +3157,7 @@ fn submit_midturn(cfg: &Json, steer: &Json) {
     tui::editor_clear_input(steer);
     steer.set("done", j::num(0));
     if msg == "" { return; }
+    if msg.to_lower() == "/reload" { request_reload(cfg); return; }
     let q = j::field(steer, "queue");
     q.push(j::strval(msg.clone()));
     steer.set("queue", q);
@@ -2940,14 +3340,16 @@ pub fn end_turn_steering(cfg: &Json) {
     }
     if !cfg.has("steer") { release_frame(cfg); return; }
     let steer = j::field(cfg, "steer");
-    clear_working_banner(cfg);
-    release_frame(cfg);
     let mut final_phase = "complete";
     if j::truth(&steer,"cancel") || j::truth(cfg,"turn_limit") { final_phase = "stopped"; }
     if j::text(cfg,"phase") == "error" { final_phase = "error"; }
     j::put(cfg,"phase",final_phase);
     cfg.set("turn_limit",j::flag(false));
     cfg.set("elapsed",j::num(elapsed(cfg)));
+    // The interactive loop goes straight back to the same editor. Keep it on screen
+    // while committing the last rows; the next idle frame overwrites it in place.
+    if !j::truth(cfg,"session_raw") { clear_working_banner(cfg); }
+    release_frame(cfg);
     let leftover = j::text(&steer, "buf");
     if leftover != "" {
         j::put(cfg, "pending_draft", leftover);
@@ -3062,6 +3464,10 @@ fn restore_pending_draft(cfg: &Json, st: &Json) {
     if carried == "" { return; }
     st.set("buf", j::strval(carried.clone()));
     st.set("cur", j::num(carried.len() as i64));
+    if cfg.has("pending_cursor") {
+        st.set("cur",j::field(cfg,"pending_cursor"));
+        cfg.remove("pending_cursor");
+    }
     if cfg.get("pending_draft_pastes").is_object() {
         st.set("pastes", j::copy(&j::field(cfg, "pending_draft_pastes")));
         st.set("paste_seq", j::num(j::int(cfg, "pending_draft_paste_seq")));
@@ -3102,6 +3508,15 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
             if std::time::monotonic_ns() - began < 20000000 { idle = idle + 1; } else { idle = 0; }
             if idle >= 25 { st.set("done", j::num(3)); }
             let usap_runs_idle = usap::active_runs_snapshot(cfg);
+            if j::int(&st,"pasting") == 0 && j::text(&st,"carry") == "" && usap_runs_idle.len() == 0 && reload::requested(cfg) && !reload::busy(cfg) {
+                if j::text(&st,"buf") != "" {
+                    cfg.set("pending_draft",j::field(&st,"buf"));
+                    cfg.set("pending_draft_pastes",j::field(&st,"pastes"));
+                    cfg.set("pending_draft_paste_seq",j::field(&st,"paste_seq"));
+                    cfg.set("pending_cursor",j::field(&st,"cur"));
+                }
+                return Some(String::new());
+            }
             if resized(cfg) || usap_panel_sig(&usap_runs_idle) != j::text(cfg, "usap_sig") { render_composer_block(cfg,&st,hint.clone()); }
         } else {
             idle = 0;
@@ -3114,6 +3529,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
                 }
                 continue;
             }
+            if j::int(&st,"pasting") == 0 && key == "\x12" { request_reload(cfg); continue; }
             if j::int(&st, "pasting") == 0 && handle_composer_shortcut(cfg, &st, key.clone(), hint.clone()) { continue; }
             let kb = key.as_bytes();
             if j::int(&st, "pasting") == 0 && kb.len() == 1 && (kb[0] as i64) == 3 && j::text(&st, "buf") == "" {
@@ -3139,8 +3555,10 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
         }
     }
 
-    clear_working_banner(cfg);
-    if !j::truth(cfg, "session_raw") { std::term::raw_exit(); }
+    if !j::truth(cfg, "session_raw") {
+        clear_working_banner(cfg);
+        std::term::raw_exit();
+    }
     let done = j::int(&st, "done");
     if done == 3 { return None; }
     if j::int(&st, "has_unread") != 0 {
@@ -3218,7 +3636,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
             msg.push_str(format!("{}{}  {}", c, rep(" ", if 10 > (c.len() as i64) { 10 - (c.len() as i64) } else { 1 }), d));
             i = i + 1;
         }
-        msg.push_str("\nKeys: Tab complete · ↑/↓ history · Ctrl-C clear/exit · Ctrl-D exit");
+        msg.push_str("\nKeys: Tab complete · ↑/↓ history · Ctrl-R reload · Ctrl-C clear/exit · Ctrl-D exit");
         render_note(cfg, msg, "muted");
         return 1;
     }
@@ -3234,6 +3652,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         store::save(j::text(cfg, "session"), root);
         store::note_saved(cfg);
         store::write_meta(cfg, root, "idle");
+        save_screen(cfg);
         ui_transcript::start_over(cfg, &j::arr());
         render_note(cfg, "Conversation cleared.", "muted");
         return 1;
@@ -3241,6 +3660,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
 
     if low == "/new" {
         let new_path = format!("{}/{}-{}/transcript.json", config::sessions_root(), std::time::unix_ms(), std::time::monotonic_ns());
+        save_screen(cfg);
         if !j::truth(cfg, "no-persist") {
             j::put(cfg, "session", new_path.clone());
             config::export_session(new_path);
@@ -3283,25 +3703,14 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
             render_note(cfg, format!("Session not found: {}", arg), "warning");
             return 1;
         }
-        j::put(cfg, "session", target.clone());
-        store::note_saved(cfg);
-        let loaded = store::load(target.clone());
-        config::export_session(target);
-        usap::use_session(cfg);
-        root.set("messages", j::field(&loaded, "messages"));
-        root.set("todos", j::field(&loaded, "todos"));
-        root.set("turn", j::num(j::int(&loaded, "turn")));
-        root.set("usage",j::field(&loaded,"usage"));
-        root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
-        let kept = agent::recover(cfg, root);
-        ui_transcript::start_over(cfg, &j::field(root, "messages"));
-        let st = store::stats(&j::field(root, "messages"));
-        start_screen(cfg,true);
-        cfg.set("live_todos", j::field(root, "todos"));
-        cfg.set("ui", store::saved_usage(root));
-        store::write_meta(cfg, root, "idle");
-        render_note(cfg, format!("Resumed {} ({} messages, ~{} tok).", arg, j::int(&st, "messages"), fmt_tokens(j::int(&st, "tokens"))), "accent");
-        if kept >= 0 { render_note(cfg, agent::recovered_note(kept), "warning"); }
+        open_session(cfg,root,target);
+        return 1;
+    }
+
+    if low == "/continue" {
+        let target = previous_session(cfg);
+        if target == "" { render_note(cfg, "No other saved conversation found.", "muted"); }
+        else { open_session(cfg,root,target); }
         return 1;
     }
 
@@ -3793,6 +4202,25 @@ fn chrome_live_rows_are_drawn_over_in_place() {
 }
 
 #[test]
+fn chrome_session_keeps_the_composer_between_turns() {
+    let cfg = frame_test_cfg();
+    cfg.set("session_raw",j::flag(true));
+    stream_chunk(&cfg,"final line");
+    let _ = sent_frames(&cfg);
+    end_turn_steering(&cfg);
+    let end = sent_frames(&cfg);
+    assert_one_frame(&end);
+    assert!(end[0].contains("final line") && end[0].contains("Message"));
+    assert!(j::int(&cfg,"live_rows") > 0);
+    render_user(&cfg,"next request");
+    let next = sent_frames(&cfg);
+    assert_one_frame(&next);
+    assert!(next[0].contains("next request") && next[0].contains("Message"));
+    end_screen(&cfg);
+    assert_eq!(j::int(&cfg,"live_rows"),0);
+}
+
+#[test]
 fn chrome_stream_chunk_is_one_frame() {
     let cfg = frame_test_cfg();
     poll_steering(&cfg);
@@ -3817,7 +4245,7 @@ fn chrome_stream_chunk_is_one_frame() {
     stream_chunk(&cfg,format!("{}\n",rep("w",tui::term_width() + 5)));
     frames = sent_frames(&cfg);
     assert_one_frame(&frames);
-    // The end of the turn takes the composer away in the frame that holds the last rows.
+    // A standalone turn still clears the composer when returning terminal control.
     stream_chunk(&cfg,"last");
     let _ = sent_frames(&cfg);
     end_turn_steering(&cfg);
@@ -3825,4 +4253,145 @@ fn chrome_stream_chunk_is_one_frame() {
     assert_one_frame(&frames);
     assert!(frames[0].contains("last") && !frames[0].contains("Message"));
     assert_eq!(j::int(&cfg,"frame_hold"), 0);
+}
+
+fn screen_test_cfg(name: String) -> Json {
+    let cfg = frame_test_cfg();
+    j::put(&cfg,"session",std::path::join(std::env::temp_dir(),format!("gauss-screen-{}-{}.json",name,std::time::monotonic_ns())));
+    cfg
+}
+
+fn drop_screen_test(cfg: &Json) {
+    let _ = std::fs::remove_file(j::text(cfg,"session"));
+    let _ = std::fs::remove_file(screen_file(j::text(cfg,"session")));
+}
+
+#[test]
+fn screen_is_rebuilt_from_an_old_transcript() {
+    let msgs = j::parse_json(r#"[
+        {"role":"system","content":"SECRETRULES"},
+        {"role":"user","content":[{"type":"text","text":"first question"}]},
+        {"role":"assistant","content":[{"type":"thinking","text":"HIDDENTHOUGHT"},{"type":"text","text":"Looking."},{"type":"tool_use","id":"c","name":"bash","input":{"command":"ls"}},{"type":"tool_use","id":"d","name":"bash","input":{"command":"false"}}]},
+        {"role":"tool","tool_use_id":"c","name":"bash","content":"RAWOUTPUT\n[exit 0]","is_error":false},
+        {"role":"tool","tool_use_id":"d","name":"bash","content":"boom: No such file or directory\n[exit 1]","is_error":true},
+        {"role":"user","content":"[finish guard] You have open todos."},
+        {"role":"assistant","content":"half an ans"},
+        {"role":"user","content":"[output limit] Your reply was cut off there."},
+        {"role":"assistant","content":"wer"},
+        {"role":"user","content":"[workers] w1 still runs.","interrupted":true},
+        {"role":"user","content":"second question"},
+        {"role":"assistant","content":"Done.","notes":"HIDDENNOTE","steps":"\n- bash: make\n  all\n  => built\n     [exit 0]\n- bash: rm x\n  => rm: x: No such file or directory\n     [exit 1]"},
+        {"role":"user","content":"third question"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"todo","input":{"action":"init"}}]}
+    ]"#);
+    let log = conversation_entries(&msgs,0);
+    let mut kinds = String::new();
+    let mut i: usize = 0;
+    while i < log.len() { kinds.push_str(format!("{} ",j::text(&j::item(&log,i),"kind"))); i = i + 1; }
+    assert_eq!(kinds,"user assistant burst assistant user burst assistant user burst ");
+    let first = j::field(&j::item(&log,2),"calls");
+    assert!(first.len() == 2 && j::truth(&j::item(&first,0),"ok") && !j::truth(&j::item(&first,1),"ok"));
+    assert_eq!(j::text(&j::item(&first,1),"err"),"boom: No such file or directory");
+    assert_eq!(j::text(&j::item(&log,3),"text"),"half an answer");
+    let ran = j::field(&j::item(&log,5),"calls");
+    assert!(ran.len() == 2 && j::truth(&j::item(&ran,0),"ok") && !j::truth(&j::item(&ran,1),"ok"));
+    // A call that never got its result is not shown as done well.
+    assert_eq!(j::text(&j::item(&j::field(&j::item(&log,8),"calls"),0),"err"),"no result");
+    let all = j::dump(&log);
+    assert!(!all.contains("SECRETRULES") && !all.contains("HIDDEN") && !all.contains("RAWOUTPUT") && !all.contains("finish guard"));
+}
+
+#[test]
+fn screen_copy_comes_back_once_and_later_messages_follow() {
+    let cfg = screen_test_cfg("copy");
+    let root = j::parse_json(r#"{"version":1,"turn":1,"todos":[{"id":1,"text":"ship","status":"pending"}],"sessionUsage":{"input":1200,"contextTokens":900},"messages":[{"role":"user","content":"ask one"},{"role":"assistant","content":"answer one"}]}"#);
+    store::save(j::text(&cfg,"session"),&root);
+    store::note_saved(&cfg);
+    render_user(&cfg,"ask one");
+    render_note(&cfg,"a hint","muted");
+    cfg.set("burst_calls",j::parse_json(r#"[{"id":"x","name":"bash","summary":"ls","done":true,"ok":true,"ms":70,"err":""}]"#));
+    render_assistant(&cfg,"answer one");
+    render_note(&cfg,"a hint","muted");
+    j::put(&cfg,"phase","complete");
+    cfg.set("elapsed",j::num(4000));
+    let before = j::dump(&root);
+    save_screen(&cfg);
+    // The transcript is what the model reads; it stays as it was.
+    assert_eq!(j::dump(&store::load(j::text(&cfg,"session"))),before);
+
+    let next = frame_test_cfg();
+    j::put(&next,"session",j::text(&cfg,"session"));
+    restore_screen(&next,&root);
+    let shown = sent_frames(&next);
+    let all = shown.join("");
+    assert_eq!(all.split("ask one").len(),2);
+    assert_eq!(all.split("answer one").len(),2);
+    assert_eq!(all.split("a hint").len(),2);
+    assert!(!all.contains("Resumed") && !all.contains("\x1b[3J"));
+    let log = j::field(&next,"display_log");
+    assert_eq!(log.len(),4);
+    assert_eq!(j::int(&j::item(&j::field(&j::item(&log,1),"calls"),0),"ms"),70);
+    assert_eq!(j::text(&next,"phase"),"complete");
+    assert_eq!(j::int(&next,"elapsed"),4000);
+    assert_eq!(j::int(&j::field(&next,"ui"),"contextTokens"),900);
+    assert_eq!(j::field(&next,"live_todos").len(),1);
+    // The next frame draws the composer and not the conversation again.
+    render_composer_block(&next,&j::obj(),"");
+    assert!(!sent_frames(&next).join("").contains("ask one"));
+
+    // Messages from after the copy, also when compaction took earlier ones out.
+    root.set("messages",j::parse_json(r#"[{"role":"assistant","content":"answer one"},{"role":"user","content":"ask two"}]"#));
+    next.set("redraw",j::flag(true));
+    restore_screen(&next,&root);
+    assert_eq!(sent_frames(&next).len(),0);
+    assert_eq!(j::field(&next,"display_log").len(),5);
+    assert_eq!(j::text(&next,"phase"),"ready");
+    render_composer_block(&next,&j::obj(),"");
+    let again = sent_frames(&next);
+    assert_one_frame(&again);
+    assert_eq!(again[0].split("ask one").len(),2);
+    assert_eq!(again[0].split("ask two").len(),2);
+    drop_screen_test(&cfg);
+}
+
+#[test]
+fn screen_copy_is_bounded_and_leaves_other_files_alone() {
+    let cfg = screen_test_cfg("bound");
+    let log = j::arr();
+    let mut i: usize = 0;
+    while i < SCREEN_ENTRIES + 50 { log.push(j::parse_json(format!("{{\"kind\":\"user\",\"text\":\"m{}\",\"secret\":\"PRIVATE\"}}",i))); i = i + 1; }
+    let kept = newest_entries(&log);
+    assert_eq!(j::field(&kept,"entries").len(),SCREEN_ENTRIES);
+    assert!(j::truth(&kept,"cut") && j::dump(&kept).contains("\"m649\"") && !j::dump(&kept).contains("PRIVATE"));
+    cfg.set("display_log",log);
+    let root = j::parse_json(r#"{"version":1,"todos":[],"messages":[{"role":"user","content":"m"}]}"#);
+    let session = j::text(&cfg,"session");
+    let path = screen_file(session.clone());
+    store::save(session.clone(),&root);
+    store::note_saved(&cfg);
+    assert!(std::fs::write_atomic(path.clone(),"{\"mine\":true}").is_ok());
+    save_screen(&cfg);
+    assert_eq!(std::fs::read_to_string(path.clone()).unwrap(),"{\"mine\":true}");
+    let _ = std::fs::remove_file(path.clone());
+    save_screen(&cfg);
+    restore_screen(&cfg,&root);
+    let back = j::field(&cfg,"display_log");
+    assert_eq!(back.len(),SCREEN_ENTRIES + 1);
+    assert_eq!(j::text(&j::item(&back,0),"text"),"Earlier messages are not shown.");
+    // Another Gauss went on: its conversation is not this screen.
+    root.set("turn",j::num(9));
+    store::save(session.clone(),&root);
+    let _ = std::fs::remove_file(path.clone());
+    save_screen(&cfg);
+    assert!(!std::fs::exists(path.clone()));
+    store::note_saved(&cfg);
+    save_screen(&cfg);
+    assert!(std::fs::exists(path.clone()));
+    // A cleared conversation leaves no copy.
+    root.set("messages",j::arr());
+    store::save(session,&root);
+    store::note_saved(&cfg);
+    save_screen(&cfg);
+    assert!(!std::fs::exists(path));
+    drop_screen_test(&cfg);
 }

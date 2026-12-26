@@ -9,6 +9,8 @@ Gauss is a local, open-source coding-agent harness by Pareto Cybernetics. It is 
 
 3. **Installing updates**: Explicit update checks fetch current release information. A direct install, requested explicitly or enabled by opting in to automatic updates, fetches the release archive and `SHA256SUMS` from GitHub.
 
+Interactive sessions keep a private `<transcript>.screen.json` file with recent displayed text, tool summaries, errors and panel state for visual resume. This file stays local, is not model input, and is not created with `--no-persist`. Delete it together with its transcript.
+
 ## Credentials
 
 - Direct API providers can use the environment variable you configure (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `--api-key-env`).

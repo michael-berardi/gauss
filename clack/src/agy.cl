@@ -86,29 +86,6 @@ fn unknown_tool(name: String) -> String {
     format!("There is no tool named {}. The gauss-tools tools are: {}. Use bash to read, list, search or edit files.",tui::truncate(tui_chrome::clean_single(name),80),TOOL_NAMES)
 }
 
-fn summarize_call(name: String, args: &Json) -> String {
-    if name == "bash" {
-        let mut cmd = j::text(args,"command");
-        if cmd == "" { cmd = j::text(args,"cmd"); }
-        return tui::summarize_shell_cmd(cmd,80);
-    }
-    if name == "todo" {
-        let mut op = j::text(args,"op");
-        if op == "" { op = j::text(args,"action"); }
-        return op;
-    }
-    if name == "usap_subagents" {
-        let g = j::text(args,"goal");
-        if g != "" { return g; }
-        let a = j::text(args,"action");
-        if a != "" { return a; }
-        let l = j::text(args,"label");
-        if l != "" { return l; }
-        return j::text(args,"task");
-    }
-    j::text(args,"action")
-}
-
 // Everything except a declared tool call, which goes through the calls below.
 fn mcp(cfg: &Json, msg: &Json, most: i64) -> String {
     let method = j::text(msg,"method");
@@ -278,7 +255,7 @@ fn new_call(msg: &Json, fd: i64, streamed: bool, turn: i64) -> Json {
     call.set("turn",j::num(turn));
     j::put(&call,"callId",format!("mcp-{}",turn));
     j::put(&call,"name",name.clone());
-    j::put(&call,"summary",summarize_call(name,&args));
+    j::put(&call,"summary",tools::tool_summary(name,&args));
     call.set("input",args);
     call
 }
@@ -1552,13 +1529,27 @@ fn try_again(cfg: &Json, root: &Json, bridge: &Json, state: &Json) -> bool {
     stream::pause(cfg,wait)
 }
 
+// Some ACP sessions finish normally but expose only resource tools to the model.
+// Inspect the answer, never the user's prompt, a tool result or an ACP permission error.
+fn missing_bridge(answer: String) -> bool {
+    let s = store::preview(answer,600).trim_c().to_lower().replace("’","'").replace("`","");
+    if !s.contains("gauss-tools") && !s.contains("call_mcp_tool") { return false; }
+    if !s.starts_with("i ") && !s.starts_with("the server ") { return false; }
+    let limited = s.contains("list_resources") && (s.contains("read_resource") || s.contains("manage_task"));
+    let missing = limited || s.contains("server gauss-tools is not allowed in this context") || s.contains("unknown tool: \"call_mcp_tool\"");
+    missing && names_one(s,"i don't have access|i do not have access|i can't run|i still can't run|i cannot run|i have no shell|i can't access|i cannot access")
+}
+
 pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {
     // Launch from an isolated agent definition so agy never receives native
     // tools. The actual workspace travels separately in session/new.
     let dir = std::path::join(std::env::temp_dir(),format!("gauss-agy-{}",nonce()));
     let folder = std::path::join(dir.clone(),".agents/agents/gauss-bridge");
     let spec = "---\nname: gauss-bridge\ndescription: Gauss MCP bridge\ntools: []\nexcludeDefaultComponents: true\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: off\n---\nUse only the declared gauss-tools MCP tools. Never call native tools.\n";
-    if std::fs::create_dir_all(folder.clone()).is_err() || std::fs::write_atomic(std::path::join(folder,"agent.md"),spec).is_err() { return stream::provider_error(cfg,"agy: cannot create isolated agent"); }
+    if std::fs::create_dir_all(folder.clone()).is_err() || std::fs::write_atomic(std::path::join(folder,"agent.md"),spec).is_err() {
+        std::fs::remove_dir_all(dir);
+        return stream::provider_error(cfg,"agy: cannot create isolated agent");
+    }
     let bin = agy_bin();
     if bin.contains("/") && !std::fs::is_file(bin.clone()) { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,format!("agy binary not found: {}",bin)); }
     let stderr_path = std::path::join(dir.clone(),"agy.stderr");
@@ -1591,6 +1582,18 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     }
     let _ = bridge_end(&bridge,root,cfg);
     read_lists(&bridge,&state,true);
+    // Only after joining the bridge do we know even a late call didn't run. Reopen once
+    // with a new listener and ACP session, keeping the original input (including images).
+    if ok && j::int(cfg,"live_tool_calls") == 0 && missing_bridge(j::text(&state,"answer")) {
+        ok = false;
+        j::put(&state,"text","");
+        j::put(&state,"lost","Antigravity did not expose gauss-tools. No Gauss tool ran. Check the Antigravity connection and MCP permissions.");
+        if j::int(cfg,"moves") == 0 && !tui_chrome::steer_cancelled(cfg) && usap::parent_alive() {
+            state.set("gone",j::flag(true));
+            j::put(cfg,"go_hint","Continue the original request. Gauss reconnected its MCP server; use call_mcp_tool with ServerName=gauss-tools and ToolName=bash for shell commands.");
+            if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,"Antigravity could not see gauss-tools. Reconnecting once.","warning"); }
+        }
+    }
     if !ok { scan_transcript(&state); }
     tui_chrome::clear_active_tools(cfg);
     let mut detail = j::text(&state,"error_msg");

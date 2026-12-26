@@ -35,6 +35,18 @@ fn state_file(cfg: &Json, id: String) -> String {
     format!("{}/{}.json",j::text(cfg,"run-dir"),id)
 }
 
+// Dispatch is serialized within a conversation. Keep the sortable timestamp but drop the
+// second clock: copying two long numbers led to mixed-up IDs in status and wait calls.
+fn next_run_id(cfg: &Json, now: i64) -> String {
+    let mut stamp = now;
+    let mut id = format!("usap-{}",stamp);
+    while std::fs::exists(state_file(cfg,id.clone())) {
+        stamp = stamp + 1;
+        id = format!("usap-{}",stamp);
+    }
+    id
+}
+
 fn jobs_file_for(state_path: String) -> String {
     format!("{}.jobs.json",state_path)
 }
@@ -952,23 +964,10 @@ fn worker_loop(channel: i64) -> i64 {
     0
 }
 
-// Where the shell found a program that was started by its name alone. The working folder can hold a file of that name too, and
-// that one must never run in our place.
-fn on_path(name: String) -> String {
-    let dirs = j::env("PATH").split(":");
-    let mut i: usize = 0;
-    while i < dirs.len() {
-        let found = std::path::join(dirs[i].clone(),name.clone());
-        if dirs[i].starts_with("/") && store::can_run(found.clone()) { return found; }
-        i = i + 1;
-    }
-    ""
-}
-
 // A single bounded queue across *all* background runs in this session.
 pub fn init(cfg: &Json, argv0: String) {
     let mut bin = j::env("GAUSS_SELF_BIN");
-    if bin == "" { bin = if argv0.contains("/") { argv0 } else { on_path(argv0) }; }
+    if bin == "" { bin = if argv0.contains("/") { argv0 } else { config::on_path(argv0) }; }
     if std::fs::is_file(bin.clone()) { bin = std::fs::canonicalize(bin); }
     else if j::env("GAUSS_SELF_BIN") == "" { bin = std::path::join(std::env::home_dir(),".local/bin/gauss"); }
     j::put(cfg,"self",bin);
@@ -1002,6 +1001,9 @@ pub fn init(cfg: &Json, argv0: String) {
 pub fn use_session(cfg: &Json) {
     if j::truth(cfg,"no-persist") { return; }
     let dir = format!("{}.usap",j::text(cfg,"session"));
+    let dirs = if cfg.get("past-runs").is_array() { j::field(cfg,"past-runs") } else { j::arr() };
+    if active_runs_snapshot(cfg).len() > 0 { dirs.push(j::strval(j::text(cfg,"run-dir"))); }
+    cfg.set("past-runs",dirs);
     j::put(cfg,"run-dir",dir.clone());
     end_runs(cfg,dir,true);
     cfg.set("kinds",offer());
@@ -1470,7 +1472,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
     let active_conflict = check_active_runs_overlap(cfg,&norm_paths,&tasks);
     if active_conflict != "" { error(result,active_conflict); return; }
 
-    let id = format!("usap-{}-{}",std::time::unix_ms(),std::time::monotonic_ns());
+    let id = next_run_id(cfg,std::time::unix_ms());
     let file = state_file(cfg,id.clone());
     let run = j::obj();
     j::put(&run,"runId",id);
@@ -1751,7 +1753,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     let worker_filter = j::text(args,"worker");
     let runs = j::arr();
     let mut file = String::new();
-    let mut latest_name = String::new();
+    let mut recent = String::new();
     let active_only = j::truth(args,"activeOnly");
     let state_filter = j::text(args,"state").trim_c().to_lowercase();
     let entries = std::fs::read_dir(j::text(cfg,"run-dir"));
@@ -1792,18 +1794,19 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
                 let keep = (!active_only || st_str == "running") && (state_filter == "" || st_str == state_filter);
                 if keep { runs.push(brief_run(&st_obj)); }
             }
+            // Never act on a near match, especially for cancel. Offer a bounded correction instead.
             if id != "" {
                 if name == format!("{}.json",id) { file = path; }
-            } else if latest_name == "" || name > latest_name {
-                latest_name = name;
-                file = path;
-            }
+                if i < 3 { recent.push_str(format!(" {}",name.slice(0,name.len() - 5))); }
+            } else if i == 0 { file = path; }
             i = i + 1;
         }
     }
     if action == "list" { j::put(result,"content",j::dump(&runs)); return; }
     if file == "" {
-        error(result,if id == "" { "usap_hub: this conversation has no runs yet" } else { "usap_hub: unknown runId. A run belongs to the conversation that started it; action list shows the runs of this one." });
+        if id == "" { error(result,"usap_hub: this conversation has no runs yet"); }
+        else if recent == "" { error(result,"usap_hub: unknown runId. This conversation has no runs yet."); }
+        else { error(result,format!("usap_hub: unknown runId. Recent IDs here (newest first): {}. Use action list for all runs.",recent.trim_c())); }
         return;
     }
     if action == "cancel" {
@@ -1926,6 +1929,26 @@ pub fn open_runs(cfg: &Json, once: String) -> String {
     std::sync::channel_send(cell,j::dump(&shown));
     std::sync::mutex_unlock(lock);
     out
+}
+
+#[test]
+fn short_ids_do_not_collide_or_retarget_a_mistyped_cancel() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-id-test-{}",std::time::monotonic_ns()));
+    std::fs::create_dir_all(dir.clone()).unwrap();
+    let cfg = j::obj();
+    j::put(&cfg,"run-dir",dir.clone());
+    let id = next_run_id(&cfg,12345);
+    assert_eq!(id,"usap-12345");
+    let file = state_file(&cfg,id);
+    let saved = j::parse_json(r#"{"runId":"usap-12345","state":"running"}"#);
+    assert!(save_state(file.clone(),&saved));
+    assert_eq!(next_run_id(&cfg,12345),"usap-12346");
+    let result = j::obj();
+    hub(&cfg,&j::parse_json(r#"{"action":"cancel","runId":"usap-1234"}"#),&result);
+    assert!(j::truth(&result,"is_error"));
+    assert!(j::text(&result,"content").contains("usap-12345"));
+    assert_eq!(j::text(&read_state(file),"state"),"running");
+    std::fs::remove_dir_all(dir);
 }
 
 #[test]

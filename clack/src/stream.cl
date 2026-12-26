@@ -439,7 +439,12 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     let status = std::http::sse_status(sse);
     let error = std::http::sse_error(sse);
     std::http::sse_close(sse);
-    if status <= 0 { state.set("retry",j::flag(true)); return format!("{}: no reply from the server",provider); }
+    if status <= 0 {
+        state.set("retry",j::flag(true));
+        let detail = hide_keys(hide_own_key(error.clone(),j::text(cfg,"api-key")));
+        if detail != "" { return format!("{}: no reply from the server: {}",provider,detail); }
+        return format!("{}: no reply from the server",provider);
+    }
     let failed = check_status(provider.clone(),status);
     if failed != "" { state.set("retry",j::flag(status >= 500)); return failed; }
     if error != "" { state.set("retry",j::flag(true)); return format!("{}: stream transport failed: {}",provider,hide_keys(tui::truncate(error.trim_c(),160))); }

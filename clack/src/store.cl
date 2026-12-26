@@ -652,3 +652,12 @@ fn a_cut_never_parts_an_interrupted_turn_from_its_request() {
     assert_eq!(turn_start(&log,6,0),6);
     assert_eq!(turn_start(&log,4,3),3);
 }
+
+// execv leaves the same process holding the on-disk turn lock. A normal
+// resume (or a different process) must never continue a saved command batch.
+pub fn reattach_turn(cfg: &Json, path: String) -> bool {
+    let lock = lock_path_for(path);
+    if lock == "" || number_in(lock.clone(),"pid") != current_pid() { return false; }
+    j::put(cfg,"turn_lock_path",lock);
+    true
+}

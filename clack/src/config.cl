@@ -118,6 +118,19 @@ pub fn route_refusal(provider: String, model: String) -> String {
     refusal
 }
 
+// Where the shell found a program that was started by its name alone. The working folder can hold a file of that name too, and
+// that one must never run in our place.
+pub fn on_path(name: String) -> String {
+    let dirs = j::env("PATH").split(":");
+    let mut i: usize = 0;
+    while i < dirs.len() {
+        let found = std::path::join(dirs[i].clone(),name.clone());
+        if dirs[i].starts_with("/") && store::can_run(found.clone()) { return found; }
+        i = i + 1;
+    }
+    ""
+}
+
 pub fn apply_file_defaults(cfg: &Json) {
     let f = load_file();
     cfg.set("rates", j::field(&f, "rates"));
@@ -142,6 +155,9 @@ pub fn apply_file_defaults(cfg: &Json) {
     if mo > 0 && j::int(cfg, "max-output") <= 0 { cfg.set("max-output", j::num(mo)); }
     let mt = j::int(&f, "maxTurns");
     if mt > 0 { cfg.set("max-turns", j::num(mt)); cfg.set("turns-given", j::flag(true)); }
+    // Detect once per process, never execute a probe or change the prompt between requests.
+    cfg.set("clackFirst", j::flag((!f.has("clackFirst") || j::truth(&f,"clackFirst")) && on_path("clack") != ""));
+    cfg.set("clackiumFirst", j::flag((!f.has("clackiumFirst") || j::truth(&f,"clackiumFirst")) && on_path("clackium") != ""));
     let inst = j::text(&f, "instructions");
     if inst != "" && j::text(cfg, "instructions") == "" {
         j::put(cfg, "instructions", inst);

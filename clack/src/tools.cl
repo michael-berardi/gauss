@@ -223,6 +223,11 @@ fn same_plan_items(cur: &Json, cand: &Json) -> bool {
     true
 }
 
+fn phase_items(ph: &Json) -> Json {
+    if ph.get("items").is_array() { return j::field(ph,"items"); }
+    j::field(ph,"tasks")
+}
+
 fn todo_replace_phases(root: &Json, phases: &Json, auto_activate: bool, result: &Json) {
     let mut replaced = j::arr();
     let cap: usize = 200;
@@ -232,7 +237,7 @@ fn todo_replace_phases(root: &Json, phases: &Json, auto_activate: bool, result: 
         let mut ptitle = j::text(&ph,"title");
         if ptitle == "" { ptitle = j::text(&ph,"name"); }
         if ptitle == "" { ptitle = j::text(&ph,"phase"); }
-        let items = j::field(&ph,"items");
+        let items = phase_items(&ph);
         if items.is_array() {
             let mut ii: usize = 0;
             while ii < items.len() && replaced.len() < cap {
@@ -514,8 +519,9 @@ fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
     if args.get("items").is_array() && !args.get("phases").is_array() && !args.get("todos").is_array() && !args.get("list").is_array() {
         // Phases under the wrong name, and titles without an op: they start the list, or go on it when there is one.
         let first = j::item(&j::field(args,"items"),0);
-        if op == "" { op = if first.get("items").is_array() || j::field(root,"todos").len() == 0 { "init" } else { "add" }; }
-        if (op == "replace" || op == "init") && first.get("items").is_array() { args.set("phases",j::field(args,"items")); }
+        let phased = phase_items(&first).is_array();
+        if op == "" { op = if phased || j::field(root,"todos").len() == 0 { "init" } else { "add" }; }
+        if (op == "replace" || op == "init") && phased { args.set("phases",j::field(args,"items")); }
     }
     // A plain list of titles starts a list too.
     if (op == "replace" || op == "init") && args.get("items").is_array() && !args.get("phases").is_array() && !args.get("todos").is_array() && !args.get("list").is_array() {
@@ -531,6 +537,19 @@ fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
     while oi < other.len() && !args.get("items").is_array() && op != "clear" && op != "list" && op != "view" {
         if args.get(other[oi].clone()).is_array() { args.set("items",j::field(args,other[oi].clone())); }
         oi = oi + 1;
+    }
+    // ids is a batch of IDs only, never a list of titles or tasks to create.
+    if is_mut_op(op.clone()) && !args.get("items").is_array() && args.get("ids").is_array() {
+        let ids = j::field(args,"ids");
+        let items = j::arr();
+        let mut i: usize = 0;
+        while i < ids.len() {
+            let item = j::obj();
+            item.set("id",j::item(&ids,i));
+            items.push(item);
+            i = i + 1;
+        }
+        args.set("items",items);
     }
     let mut cur = j::field(root,"todos");
     let reason = j::text(args,"reason");
@@ -595,9 +614,15 @@ fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
     }
     op
 }
+
+fn raw_command(args: &Json) -> String {
+    let cmd = j::text(args,"command");
+    if cmd == "" { return j::text(args,"cmd"); }
+    cmd
+}
+
 fn command(args: &Json) -> String {
-    let mut cmd = j::text(args,"command");
-    if cmd == "" { cmd = j::text(args,"cmd"); }
+    let cmd = raw_command(args);
     if cmd.trim_c() == "" { return ""; }
     // run_batch invokes /bin/sh without redirecting stdin; detach from any parent TTY via </dev/null
     // so child commands never see isatty(0)==true or steal raw-mode TUI keystrokes, while heredocs
@@ -694,7 +719,8 @@ fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize,
     let code = j::int(out,"exit_code");
     if !ok && code == -1 && raw.contains("process timeout exceeded") {
         let secs: i64 = if timeout_ms > 0 { (timeout_ms + 999) / 1000 } else { 120 };
-        body.push_str(format!("\n[timeout {}s · killed; raise timeout_s (max {}s) or run long jobs detached (`nohup CMD </dev/null > LOG 2>&1 & echo $!`) and poll LOG/PID]",secs,most));
+        let raise = if secs < most { format!("raise timeout_s (max {}s) or ",most) } else { String::new() };
+        body.push_str(format!("\n[timeout {}s · killed; {}run long jobs detached (`nohup CMD </dev/null > LOG 2>&1 & echo $!`) and poll LOG/PID]",secs,raise));
     }
     body.push_str(format!("\n[exit {}]",code));
     result.set("is_error",j::flag(!ok));
@@ -876,8 +902,7 @@ fn shell_quote(raw: String) -> String {
 fn gate_refusal(cfg: &Json, args: &Json) -> String {
     let gate = j::env("GAUSS_TOOL_GATE");
     if gate == "" { return ""; }
-    let mut cmd = j::text(args,"command");
-    if cmd == "" { cmd = j::text(args,"cmd"); }
+    let cmd = raw_command(args);
     let cwd = j::text(cfg,"cwd");
     let job = j::obj();
     j::put(&job,"cmd",format!("exec {} tool-gate bash {} {}",shell_quote(gate),shell_quote(cmd),shell_quote(cwd.clone())));
@@ -898,9 +923,16 @@ fn stopped(cfg: &Json) -> bool {
     j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode") && tui_chrome::steer_cancelled(cfg)
 }
 
-fn tool_summary(name: String, args: &Json) -> String {
-    if name == "bash" { return tui::summarize_shell_cmd(j::text(args,"command"),80); }
-    if name == "todo" { return j::text(args,"op"); }
+pub fn tool_summary(name: String, args: &Json) -> String {
+    if name == "bash" {
+        let cmd = raw_command(args);
+        return tui::summarize_shell_cmd(cmd,80);
+    }
+    if name == "todo" {
+        let mut op = j::text(args,"op");
+        if op == "" { op = j::text(args,"action"); }
+        return op;
+    }
     if name == "usap_subagents" {
         let g = j::text(args,"goal");
         if g != "" { return g; }
@@ -997,7 +1029,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
                 bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t,longest_call(j::text(cfg,"provider")));
-                let hint = config::bash_hints(command(&args));
+                let hint = config::bash_hints(raw_command(&args));
                 if hint != "" {
                     let mut body = j::text(&result,"content");
                     body.push_str(hint);
@@ -1019,6 +1051,26 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         msgs.push(result);
         i = i + 1;
     }
+}
+
+#[test]
+fn phase_tasks_and_bulk_ids() {
+    let root = j::parse_json(r#"{"todos":[]}"#);
+    let init = j::parse_json(r#"{"action":"init","phases":[{"name":"Check","tasks":["one",{"text":"two"}]},{"title":"Ship","items":["three"]}]}"#);
+    let result = j::obj();
+    todo(&root,&init,&result);
+    assert!(!j::truth(&result,"is_error"));
+    assert_eq!(tool_summary("todo",&init),"init");
+    let tasks = j::field(&root,"todos");
+    assert_eq!(tasks.len(),3);
+    assert_eq!(j::text(&j::item(&tasks,1),"phase"),"Check");
+    let bad = j::obj();
+    todo(&root,&j::parse_json(r#"{"action":"done","ids":[1,99]}"#),&bad);
+    assert!(j::truth(&bad,"is_error"));
+    assert_eq!(open_count(&j::field(&root,"todos")),3);
+    todo(&root,&j::parse_json(r#"{"action":"done","ids":[1,"2"]}"#),&result);
+    assert_eq!(open_count(&j::field(&root,"todos")),1);
+    assert_eq!(j::int(&j::parse_json(j::text(&result,"content")),"done"),2);
 }
 
 #[test]
@@ -1124,6 +1176,8 @@ fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     assert!(tc.contains("process timeout exceeded"));
     assert!(tc.contains("[timeout 120s · killed;"));
     assert!(tc.contains("nohup CMD </dev/null"));
+    bash_result(&tres, &tout, "", 2, 0, 170000, 170);
+    assert!(!j::text(&tres,"content").contains("raise timeout_s"));
 }
 
 #[test]
@@ -1186,7 +1240,7 @@ fn bash_hints_append_to_matching_tool_results() {
     let prev = j::env("GAUSS_CONFIG_DIR");
     let dir = std::path::join(std::env::temp_dir(), format!("gauss-tool-hints-{}", std::time::unix_ms()));
     std::fs::create_dir_all(dir.clone()).unwrap();
-    let body = "{\"bashHints\":[{\"match\":\"*echo trigger*\",\"hint\":\"Try the faster tool.\"}]}";
+    let body = "{\"bashHints\":[{\"match\":\"echo trigger\",\"hint\":\"Try the faster tool.\"}]}";
     std::fs::write_atomic(std::path::join(dir.clone(), "config.json"), body.to_string()).unwrap();
     std::env::set_var("GAUSS_CONFIG_DIR", dir.clone());
     let cfg = j::obj();

@@ -502,7 +502,10 @@ fn tell_parent(cfg: &Json, usage: &Json, said: String) {
 }
 
 pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
-    if !store::acquire_turn_lock(cfg) {
+    let checkpoint = j::field(cfg,"checkpoint");
+    let resume = checkpoint.is_object();
+    cfg.remove("checkpoint");
+    if !resume && !store::acquire_turn_lock(cfg) {
         let busy_msg = "session is already running in another Gauss process";
         if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,busy_msg,"error"); return; }
         fail(busy_msg);
@@ -531,20 +534,31 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     cfg.set("live_tool_calls",j::num(0));
     cfg.remove("turns_used");
     report_worker_progress(cfg,"starting",true);
-    let user_blocks = images::user_content_blocks(prompt.clone());
-    worker_news(cfg,&msgs);
-    msgs.push(j::message("user",user_blocks));
-    ui_transcript::emit_user(cfg,prompt);
+    if !resume {
+        let user_blocks = images::user_content_blocks(prompt.clone());
+        worker_news(cfg,&msgs);
+        msgs.push(j::message("user",user_blocks));
+        ui_transcript::emit_user(cfg,prompt);
+    } else {
+        cfg.set("tool_calls",j::field(&checkpoint,"tool_calls"));
+        cfg.set("requests",j::field(&checkpoint,"requests"));
+    }
     tui_chrome::begin_turn_steering(cfg);
     store::write_meta(cfg,root,"running");
-    let usage = j::obj();
+    let usage = if resume { j::field(root,"usage") } else { j::obj() };
+    if resume { cfg.set("started",j::field(&checkpoint,"started")); }
+    run_steps(cfg,root,msgs,usage,path,checkpoint);
+}
+
+fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, checkpoint: Json) {
+    let mut msgs = initial;
     let max = core::turns(j::int(cfg,"max-turns"));
-    let mut turn: i64 = 0;
+    let mut turn = j::int(&checkpoint,"turn");
     // What a reply said before the output limit cut it off, and how often it went on since.
     let mut earlier = String::new();
     let mut pieces: i64 = 0;
     let mut latest = String::new();
-    let mut calls_home: i64 = 0;
+    let mut calls_home = j::int(&checkpoint,"calls_home");
     let own_loop = j::text(cfg,"provider") != "claude-code" && j::text(cfg,"provider") != "agy";
     while turn < max {
         if !usap::parent_alive() {
@@ -665,6 +679,11 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
             }
             // Without a step left to answer it, a new message stays in line and starts the next turn.
             if turn < max { let _ = inject_steering(cfg,&fitted); }
+            // The whole tool batch is durable before exec. There is no live provider stream
+            // or command here, and continuation consumes neither a user message nor a turn.
+            if own_loop && turn < max && reload::requested(cfg) && !reload::busy(cfg) && !tui_chrome::steer_cancelled(cfg) {
+                reload::between_steps(cfg,root,&fitted,&usage,turn,calls_home);
+            }
         } else {
             if turn < max && inject_steering(cfg,&fitted) {
                 earlier = "";

@@ -130,7 +130,7 @@ fn same_chat(cfg: &Json, file: String) -> bool {
         cut = shown && j::text(&j::field(&row, "message"), "stopReason") == "";
     }
     cfg.set("ui_transcript", st);
-    if cut && !store::busy_elsewhere(j::text(cfg, "session")) { emit_end(cfg, "aborted", ""); }
+    if cut && !cfg.has("checkpoint") && !store::busy_elsewhere(j::text(cfg, "session")) { emit_end(cfg, "aborted", ""); }
     true
 }
 

@@ -108,7 +108,8 @@ def test_parallel():
     assert server.requests[0][1]['x-api-key'] == 'local'
     assert bodies[0]['system'][0]['cache_control']['type'] == 'ephemeral'
     system = bodies[0]['system'][0]['text']
-    assert 'Every bash call starts in ' + str(work) in system and 'Prefer Clack' not in system
+    assert 'Every bash call starts in ' + str(work) in system
+    assert bodies[1]['system'] == bodies[0]['system']
     assert 'reply with just the result, in one sentence unless more is asked for' in system, 'a one-shot run'
     assert [t['name'] for t in bodies[0]['tools']] == ['bash', 'todo', 'usap_subagents', 'usap_hub']
     results = bodies[1]['messages'][-1]['content']
@@ -182,6 +183,8 @@ def test_gemini():
 
 
 def test_misc():
+    err, _, _ = run('openai', 0, flags=['--no-persist'], ok=False)
+    assert 'no reply from the server: ' in err, err
     for status in (429,503):
         err, _, _ = run('anthropic',status,flags=['--no-persist'],ok=False)
         assert f'HTTP {status}' in err,err
