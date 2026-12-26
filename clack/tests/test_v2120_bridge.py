@@ -1157,6 +1157,9 @@ def another(): Path("more").write_text("1"); return next_input()
         try:
             self.opened(master)
             os.write(master, b"go\r")
+            # Drain the PTY like a real terminal. A full output buffer can block
+            # the initial paint before the request even leaves the process.
+            self.pump(master, 8, lambda: bool(select.select([server], [], [], 0)[0]))
             server.settimeout(8)
             conn, _ = server.accept()
             self.addCleanup(conn.close)

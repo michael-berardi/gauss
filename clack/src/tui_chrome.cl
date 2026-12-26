@@ -1746,7 +1746,7 @@ fn conversation_entries(msgs: &Json, from: usize) -> Json {
         let mut ran = j::arr();
         if role == "user" {
             if text.starts_with("[output limit]") { goes_on = true; continue; }
-            if text.starts_with("[finish guard]") || text.starts_with("[turn budget]") { continue; }
+            if store::reminder(text.clone()) { continue; }
             if j::truth(&msg,"interrupted") {
                 if !text.starts_with("[interrupted turn]") { continue; }
                 ran = logged_calls(text.clone());
@@ -1852,6 +1852,7 @@ fn open_session(cfg: &Json, root: &Json, target: String) {
     root.set("turn", j::num(j::int(&loaded, "turn")));
     root.set("usage",j::field(&loaded,"usage"));
     root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
+    root.set("codexCacheKey",j::field(&loaded,"codexCacheKey"));
     let kept = agent::recover(cfg, root);
     ui_transcript::start_over(cfg, &j::field(root, "messages"));
     cfg.set("redraw",j::flag(true));
@@ -3645,6 +3646,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         root.set("messages", j::arr());
         root.set("todos", j::arr());
         root.set("turn", j::num(0));
+        root.remove("codexCacheKey");
         root.set("sessionUsage",j::obj());
         root.set("usage",j::obj());
         cfg.set("live_todos", j::arr());
@@ -3669,6 +3671,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         root.set("messages", j::arr());
         root.set("todos", j::arr());
         root.set("turn", j::num(0));
+        root.remove("codexCacheKey");
         root.set("sessionUsage",j::obj());
         root.set("usage",j::obj());
         cfg.set("live_todos", j::arr());

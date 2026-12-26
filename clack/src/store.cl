@@ -551,7 +551,55 @@ pub fn turn_start(msgs: &Json, from: usize, head: usize) -> usize {
     cut
 }
 
-pub fn compact(msgs: &Json) -> Json {
+// Older transcripts include automatic reminders in the user role. They are
+// not requests to repeat after the work that prompted them has been removed.
+pub fn reminder(text: String) -> bool {
+    text.starts_with("[finish guard] You have open todos.") || text.starts_with("[finish guard] Your workers are not finished with:")
+        || text.starts_with("[turn budget] 3 turns remaining") || text.starts_with("[turn budget] Final turn")
+        || text.starts_with("[output limit] Your reply was cut off there.") || text.starts_with("[compacted: UltraCompress]\n")
+}
+
+pub fn request_text(m: &Json) -> String {
+    if j::text(m,"role") != "user" || j::truth(m,"interrupted") { return ""; }
+    let text = j::plain(&j::blocks(m));
+    if reminder(text.clone()) { return ""; }
+    text
+}
+
+// Keep recent instructions, not the tool batches between them. Text includes
+// original attachment paths; don't load old images back into the context.
+// Use at most a quarter of the estimated input budget, capped at 64 KiB.
+pub fn keep_requests(out: &Json, msgs: &Json, from: usize, cut: usize, limit: i64) {
+    let mut room = (if limit > 65536 { 65536 } else { limit }) as usize;
+    let cap = room / 4;
+    let recent = j::arr();
+    let mut i = cut;
+    while i > from && room > 256 {
+        i = i - 1;
+        let text = request_text(&j::item(msgs,i));
+        if text == "" { continue; }
+        let max = if room < cap { room } else { cap };
+        let m = j::message("user",j::single(j::block(text.clone())));
+        m.set("earlier",j::flag(true));
+        let mut bytes = j::dump(&m).len() + 1;
+        // Quoted code and control characters can expand considerably in JSON.
+        let mut half = (max - 128) / 2;
+        if half > text.len() / 3 { half = text.len() / 3; }
+        while bytes > max && half > 0 {
+            let shorter = format!("{}\n[shortened]\n{}",preview(text.clone(),half),tail_preview(text.clone(),half));
+            m.set("content",j::single(j::block(shorter)));
+            bytes = j::dump(&m).len() + 1;
+            half = half / 2;
+        }
+        if bytes > max { continue; }
+        recent.push(m);
+        room = room - bytes;
+    }
+    i = recent.len();
+    while i > 0 { i = i - 1; out.push(j::item(&recent,i)); }
+}
+
+pub fn compact(msgs: &Json, limit: i64) -> Json {
     let n = msgs.len();
     let mut head: usize = 0;
     while head < n && role_at(msgs,head) == "system" { head = head + 1; }
@@ -565,6 +613,7 @@ pub fn compact(msgs: &Json) -> Json {
     let kept = j::arr();
     let mut i: usize = 0;
     while i < n {
+        if i == cut { keep_requests(&kept,msgs,head,cut,limit); }
         if i < head || i >= cut || role_at(msgs,i) == "system" { kept.push(j::item(&cleaned,i)); }
         i = i + 1;
     }
@@ -575,7 +624,7 @@ pub fn fit(msgs: &Json, context: i64) -> Json {
     let size = core::window(context);
     if size >= 8192 && size <= 2000000 {
         let max = core::budget(size,4096);
-        if estimate(j::dump(msgs).len() as i64) > max { return compact(msgs); }
+        if estimate(j::dump(msgs).len() as i64) > max { return compact(msgs,max); }
     }
     j::copy(msgs)
 }
@@ -585,7 +634,7 @@ pub fn inspect(op: String, path: String) {
     let root = load(path.clone());
     let msgs = j::field(&root,"messages");
     if op == "prune" { root.set("messages",prune(&msgs)); }
-    else if op == "compact" { root.set("messages",compact(&msgs)); }
+    else if op == "compact" { root.set("messages",compact(&msgs,65536)); }
     else if op != "stat" { j::fatal("expected ctx stat, prune or compact"); }
     if op != "stat" { save(path,&root); }
     let result = j::field(&root,"messages");

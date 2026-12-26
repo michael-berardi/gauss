@@ -41,8 +41,10 @@ d = os.environ['MOCK_CLAUDE_DIR']
 prompt = sys.stdin.read()
 log = os.path.join(d, 'calls.jsonl')
 n = sum(1 for _ in open(log)) if os.path.exists(log) else 0
+a = sys.argv
+system = open(a[a.index('--system-prompt-file') + 1]).read() if '--system-prompt-file' in a else ''
 with open(log, 'a') as f:
-    f.write(json.dumps(dict(argv=sys.argv[1:], stdin=prompt,
+    f.write(json.dumps(dict(argv=sys.argv[1:], stdin=prompt, system=system,
                             config_dir=os.environ.get('CLAUDE_CONFIG_DIR', ''))) + '\n')
 script = json.load(open(os.path.join(d, 'script.json')))
 step = script[min(n, len(script) - 1)]
@@ -437,13 +439,52 @@ def test_native_defaults(c):
     prompt(True, False)
     (work / 'clackium').chmod(0o700)
     both = prompt(True, True)
-    assert 0 < len(both) - len(base) <= 150
+    assert 0 < len(both) - len(base) <= 120
     assert prompt(False, True, clackFirst=False, instructions='Project rule.').endswith('\nProject rule.')
     assert prompt(False, False, clackFirst=False, clackiumFirst=False) == base
     env['GAUSS_WORKER'] = '1'
     assert 'usap_subagents' not in prompt(True, False, clackiumFirst=False)
+    del env['GAUSS_WORKER']
+
+    def once(text, on):
+        assert text.count('`clack -e`') == int(on) and text.count('`clackium`') == int(on), text
+
+    direct = {
+        'anthropic': (anthropic(('bash', dict(command='echo ok'))), anthropic('done'),
+                      lambda b: b['system'][0]['text']),
+        'openai': (responses_call('echo ok'), responses_text('done'), lambda b: b['instructions']),
+        'openai-codex': (responses_call('echo ok'), responses_text('done'), lambda b: b['instructions']),
+        'openai-chat': ([chat_delta(tool_calls=[dict(index=0, id='c1', function=dict(
+            name='bash', arguments='{"command":"echo ok"}'))]), '[DONE]'], [chat_delta(content='done'), '[DONE]'],
+            lambda b: b['messages'][0]['content']),
+        'gemini': ([gemini_chunk(dict(functionCall=dict(name='bash', args=dict(command='echo ok'))))],
+                   [gemini_chunk(dict(text='done'))], lambda b: b['systemInstruction']['parts'][0]['text']),
+    }
+    for on in (True, False):
+        cfg.write_text(json.dumps({} if on else dict(clackFirst=False, clackiumFirst=False)))
+        for provider, (call, reply, system) in direct.items():
+            _, bodies = c.api(provider, call, reply, work=work, flags=['--no-persist'], env=env,
+                              key=provider != 'openai-codex')
+            assert system(bodies[0]) == system(bodies[1]), provider
+            once(system(bodies[0]), on)
+
+        c.serve()
+        c.set_claude(claude_events(('mcp__gauss-tools__bash', dict(command='echo ok'))), claude_events('done'))
+        c.invoke('--provider', 'claude-code', '--model', 'mock', '--cwd', work, '--no-persist', '-p', 'x', env=env)
+        first, second = (call['system'] for call in c.claude_calls())
+        assert first == second
+        once(first, on)
+
+        systems = []
+        for _ in range(2):
+            c.set_agy('done', 'echo ok')
+            c.invoke('--provider', 'agy', '--model', 'mock', '--cwd', work, '--no-persist', '-p', 'x', env=env)
+            systems.append(c.agy_log()['session_new']['_meta']['antigravity']['systemPrompt']['append'])
+        assert systems[0] == systems[1]
+        once(systems[0], on)
     assert not (work / 'probed').exists()
-    return f'Clack/Clackium: independent PATH detection, opt-outs and worker defaults, {len(both)-len(base)} bytes together'
+    return (f'Clack/Clackium: PATH detection, opt-outs, worker defaults, once and stable on all 7 providers, '
+            f'{len(both)-len(base)} bytes together')
 
 
 def test_anthropic(c):

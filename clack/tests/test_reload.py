@@ -184,6 +184,33 @@ def test_reload_idle():
         pane.close()
 
 
+def test_reload_worker_news():
+    pane = Pane()
+    try:
+        pane.start()
+        pane.submit('FIRSTQ')
+        pane.expect('FIRSTANSWER')
+        pid = int(pane.tmux('display-message', '-p', '-t', 't', '#{pane_pid}'))
+        # A worker finished after the answer, just before the queued reload.
+        folder = os.path.join(pane.sessions, os.listdir(pane.sessions)[0], 'transcript.json.usap')
+        os.makedirs(folder, exist_ok=True)
+        run = dict(runId='usap-123', state='completed', goal='review', pid=pid,
+                   startedAt=int(time.time() * 1000), workers=[dict(label='one', status='completed', output='ok')])
+        with open(os.path.join(folder, 'usap-123.json'), 'w') as f:
+            json.dump(run, f)
+        for _ in range(2):  # first reload preserves unread, next preserves the receipt
+            since = pane.mark()
+            pane.submit('/reload')
+            pane.redrawn(since, 'FIRSTQ', 'FIRSTANSWER')
+            count = len(pane.requests())
+            pane.submit('NEXTQ')
+            wait_for(lambda: len(pane.requests()) > count, 'next prompt', dump=pane.screen)
+            sent = json.dumps(pane.requests()[-1]['messages'])
+            assert sent.count('has finished, not read yet: one') == 1, sent
+    finally:
+        pane.close()
+
+
 def test_ctrl_r_preserves_draft_and_pid():
     pane = Pane()
     try:
@@ -246,6 +273,7 @@ def main():
         ("/resume shows the saved conversation", lambda: test_resume(True)),
         ("/reload after a completed turn restores the conversation", test_reload_idle),
         ("/reload during a command waits for it", test_reload_waits_for_command),
+        ("/reload carries worker news and read receipts", test_reload_worker_news),
         ("Ctrl-R keeps the draft and PID", test_ctrl_r_preserves_draft_and_pid),
     ):
         try:

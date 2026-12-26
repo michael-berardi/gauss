@@ -39,7 +39,7 @@ pub fn replace(binary: String, args: Vec<String>) -> bool {
 // Only a running TUI creates this one-exec record. Never read instructions, a
 // command or an instruction to continue work from a saved conversation.
 const HANDOFF: String = "GAUSS_RELOAD_ONCE";
-const FIELDS: String = "first-provider fg_pushes fg_reminded pending_draft pending_draft_pastes pending_draft_paste_seq pending_cursor pending_input";
+const FIELDS: String = "began first-provider fg_pushes fg_reminded pending_draft pending_draft_pastes pending_draft_paste_seq pending_cursor pending_input";
 
 fn copy_fields(from: &Json, into: &Json, fields: String) {
     for key in fields.split(" ") {
@@ -58,6 +58,7 @@ pub fn take_handoff(cfg: &Json) {
     let path = j::text(cfg,"resume");
     if path == "" || path != j::text(&saved,"session") { return; }
     copy_fields(&saved,cfg,FIELDS);
+    if saved.get("shown").is_object() { cfg.set("reload_shown",j::field(&saved,"shown")); }
     if saved.get("input_history").is_array() { cfg.set("input_history",j::field(&saved,"input_history")); }
     if saved.get("queue").is_array() {
         let st = j::obj();
@@ -92,9 +93,7 @@ pub fn requested(cfg: &Json) -> bool {
     let now = std::time::monotonic_ns() / 1000000000;
     if now == j::int(cfg,"reload_poll") { return false; }
     cfg.set("reload_poll",j::num(now));
-    let latest = update::replacement(cfg);
-    if latest == "" || j::text(cfg,"reload_seen") == latest { return false; }
-    j::put(cfg,"reload_seen",latest);
+    if update::replacement(cfg) == "" { return false; }
     cfg.set("reload_pending",j::flag(true));
     true
 }
@@ -145,6 +144,7 @@ fn swap(cfg: &Json, history: &Json, checkpoint: &Json) -> String {
     saved.set("pid",j::num(store::current_pid()));
     j::put(&saved,"session",path);
     copy_fields(cfg,&saved,FIELDS);
+    saved.set("shown",usap::seen_results(cfg));
     if checkpoint.is_object() { saved.set("checkpoint",j::copy(checkpoint)); }
     saved.set("queue",j::field(&j::field(cfg,"steer"),"queue"));
     if j::dump(history).len() < 32768 { saved.set("input_history",j::copy(history)); }

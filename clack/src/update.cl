@@ -231,7 +231,9 @@ pub fn replacement(cfg: &Json) -> String {
     let path = cache_path("installed-version");
     if homeless(path.clone()) || !std::fs::is_file(path.clone()) || std::fs::file_size(path.clone()) > 48 { return ""; }
     let ver = std::fs::read_to_string(path).unwrap_or("").trim();
-    if newer(ver.clone()) && installed_version() == ver { return ver; }
+    if ver == j::text(cfg,"reload_seen") || !newer(ver.clone()) { return ""; }
+    j::put(cfg,"reload_seen",ver.clone());
+    if installed_version() == ver { return ver; }
     ""
 }
 

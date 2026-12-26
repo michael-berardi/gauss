@@ -28,7 +28,7 @@ pub fn discover() -> String {
 // The native `ultracompress compact` protocol accepts a bare message array
 // on stdin. Keep its cut aligned with the first retained user turn; never
 // strand a tool result or promote a generated summary to system authority.
-fn external(cfg: &Json, msgs: &Json) -> Json {
+fn external(cfg: &Json, msgs: &Json, limit: i64) -> Json {
     let bin = j::text(cfg,"ultracompress");
     if bin == "" || msgs.len() == 0 { return j::arr(); }
     // write_atomic creates a private 0600 file. A timeout also bounds hooks
@@ -61,6 +61,7 @@ fn external(cfg: &Json, msgs: &Json) -> Json {
             if (n as i64) == cut {
                 let text = format!("[compacted: UltraCompress]\n{}",summary);
                 compacted.push(j::message("user",j::single(j::block(text))));
+                store::keep_requests(&compacted,msgs,0,n,limit);
             }
             if (n as i64) >= cut || j::text(&m,"role") == "system" { compacted.push(m); }
             n = n + 1;
@@ -76,6 +77,18 @@ fn external(cfg: &Json, msgs: &Json) -> Json {
         if j::text(&m,"role") == "" || !m.has("content") { return j::arr(); }
         i = i + 1;
     }
+    // A hook returning a replacement history must retain the requests in
+    // order. Otherwise use the bounded built-in compactor instead.
+    i = 0;
+    let mut at: usize = 0;
+    while i < msgs.len() {
+        let text = store::request_text(&j::item(msgs,i));
+        i = i + 1;
+        if text == "" { continue; }
+        while at < next.len() && store::request_text(&j::item(&next,at)) != text { at = at + 1; }
+        if at == next.len() { return j::arr(); }
+        at = at + 1;
+    }
     next
 }
 
@@ -83,11 +96,11 @@ pub fn fit_context(cfg: &Json, msgs: &Json, force: bool) -> Json {
     let context = j::int(cfg,"context");
     let limit = core::window(context) - 4096;
     if force || store::estimate(j::dump(msgs).len() as i64) > limit {
-        let next = external(cfg,msgs);
+        let next = external(cfg,msgs,limit);
         if next.len() > 0 {
             if force || store::estimate(j::dump(&next).len() as i64) <= limit { return next; }
         }
-        if force { return store::compact(msgs); }
+        if force { return store::compact(msgs,limit); }
         return store::fit(msgs,context);
     }
     j::copy(msgs)

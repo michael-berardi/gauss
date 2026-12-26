@@ -14,7 +14,7 @@ Interactive sessions keep a private `<transcript>.screen.json` file with recent 
 ## Credentials
 
 - Direct API providers can use the environment variable you configure (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `--api-key-env`).
-- The `openai-codex` provider reads the access token of the Codex CLI's sign-in (`$CODEX_HOME/auth.json`, by default `~/.codex`) and sends it to the ChatGPT Codex backend. Codex owns login and refresh.
+- The `openai-codex` provider reads the access token of the Codex CLI's sign-in (`$CODEX_HOME/auth.json`, by default `~/.codex`) and sends it to the ChatGPT Codex backend. Codex owns login and refresh. Gauss sends a random per-conversation UUID as a prompt-cache routing hint, saved with the conversation for resume. It is not the transcript path or an account identifier.
 - The `claude-code` and `agy` compatibility shims delegate authentication to the official `claude` and `agy` CLIs and **never read, copy, or store** their credential files.
 
 ## Local files and retention

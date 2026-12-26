@@ -964,6 +964,18 @@ fn worker_loop(channel: i64) -> i64 {
     0
 }
 
+// The new process needs the read receipts, not the old channel or worker output.
+// Return the cell intact in case the reload cannot proceed.
+pub fn seen_results(cfg: &Json) -> Json {
+    let lock = j::int(cfg,"state-lock");
+    let cell = j::int(cfg,"shown-ch");
+    std::sync::mutex_lock(lock);
+    let raw = std::sync::channel_try_recv(cell).unwrap_or("{}");
+    std::sync::channel_send(cell,raw.clone());
+    std::sync::mutex_unlock(lock);
+    j::parse_json(raw)
+}
+
 // A single bounded queue across *all* background runs in this session.
 pub fn init(cfg: &Json, argv0: String) {
     let mut bin = j::env("GAUSS_SELF_BIN");
@@ -981,6 +993,10 @@ pub fn init(cfg: &Json, argv0: String) {
     cfg.set("queue",j::num(queue));
     let shown = std::sync::channel_new();
     cfg.set("shown-ch",j::num(shown));
+    if cfg.has("reload_shown") {
+        std::sync::channel_send(shown,j::dump(&j::field(cfg,"reload_shown")));
+        cfg.remove("reload_shown");
+    }
     let threads = j::arr();
     if j::env("GAUSS_WORKER") != "1" {
         let limit = core::parallel(j::int(cfg,"max-workers"),32);
@@ -992,7 +1008,7 @@ pub fn init(cfg: &Json, argv0: String) {
         }
     }
     cfg.set("threads",threads);
-    cfg.set("began",j::num(std::time::unix_ms()));
+    if !cfg.has("began") { cfg.set("began",j::num(std::time::unix_ms())); }
     end_runs(cfg,dir,true);
     cfg.set("kinds",offer());
 }

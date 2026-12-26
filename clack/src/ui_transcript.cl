@@ -17,12 +17,15 @@ fn hex_id() -> String {
     out
 }
 
-fn valid_uuid(id: String) -> bool {
+pub fn valid_uuid(id: String) -> bool {
     if id.len() != 36 { return false; }
-    let allowed = "0123456789abcdefABCDEF-";
+    let bytes = id.as_bytes();
     let mut i: usize = 0;
     while i < 36 {
-        if !allowed.contains(id.slice(i, i + 1)) { return false; }
+        let b = bytes[i];
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false; }
+        } else if !((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { return false; }
         i = i + 1;
     }
     true
@@ -171,7 +174,7 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
         } else if role == "user" && !j::truth(&msg, "interrupted") {
             let said = j::plain(&blocks);
             // Gauss wrote that one, not the user.
-            if said != "" && !said.starts_with("[finish guard]") && !said.starts_with("[output limit]") { body.push_str(message_line(&st, &user_msg(said), at)); ended = false; }
+            if said != "" && !store::reminder(said.clone()) { body.push_str(message_line(&st, &user_msg(said), at)); ended = false; }
         }
         i = i + 1;
     }

@@ -115,7 +115,7 @@ pub fn recover(cfg: &Json, root: &Json) -> i64 {
 fn catch_up(cfg: &Json, root: &Json) -> i64 {
     store::note_saved(cfg);
     let now = store::load(j::text(cfg,"session"));
-    let mut keys = "messages todos turn usage sessionUsage".split(" ");
+    let mut keys = "messages todos turn usage sessionUsage codexCacheKey".split(" ");
     let mut k: usize = 0;
     while k < keys.len() {
         if now.has(keys[k].clone()) { root.set(keys[k].clone(),j::field(&now,keys[k].clone())); } else { root.remove(keys[k].clone()); }
@@ -386,7 +386,11 @@ fn with_notes(msgs: &Json) -> Json {
         i = i + 1;
         let notes = j::text(&m,"notes");
         let steps = j::text(&m,"steps");
-        let before = if notes != "" { format!("{}\n\n",notes) } else if j::text(&m,"role") == "user" { log.clone() } else { String::new() };
+        // Mark the group only in model input. The transcript keeps the user's
+        // actual words, and repeated compaction cannot stack the preamble.
+        let prior = j::truth(&m,"earlier") && (i == 1 || !j::truth(&j::item(msgs,i - 2),"earlier"));
+        let before = if prior { String::from("[Earlier requests; intervening work omitted. Check progress before repeating anything.]\n") }
+            else if notes != "" { format!("{}\n\n",notes) } else if j::text(&m,"role") == "user" { log.clone() } else { String::new() };
         if before != "" {
             let content = j::single(j::block(before));
             let blocks = j::blocks(&m);
@@ -526,6 +530,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
         }
     }
     cfg.set("delivered",j::arr());
+    if j::text(cfg,"provider") == "openai-codex" { codex_auth::cache_key(cfg,root); }
     cfg.set("moves",j::num(0));
     cfg.set("auth_retried",j::flag(false));
     cfg.set("requests",j::num(0));

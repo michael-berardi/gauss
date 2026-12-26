@@ -146,6 +146,46 @@ def test_todos_and_store():
     print('PASS todo + finish guard + saved output + ctx stat/prune/compact')
 
 
+def test_compaction_preserves_requests():
+    path = work / 'long-turn.json'
+    def user(text, **fields):
+        return dict(role='user', content=[dict(type='text', text=text)], **fields)
+    def step(i):
+        return [dict(role='assistant', content=[dict(type='tool_use', name='bash', id=str(i), input={})]),
+                dict(role='tool', tool_use_id=str(i), name='bash', content='output ' * 1000)]
+    history = [user('first request'), *step(0), user('keep BLUE'), *step(1),
+               user('[finish guard] You have open todos. old'), user('worker news', interrupted=True),
+               user('code A ' + '\"\n' * 8000 + ' tail A'), user('code B ' + '\033' * 5000 + ' tail B'),
+               user('start paste ' + '🙂' * 5000 + ' end paste'), user('keep RED')]
+    for i in range(2, 10):
+        history += step(i)
+    # Native fallback; a summary ending at the newest user message; an invalid
+    # mid-call cut; and a replacement array that silently loses earlier requests.
+    for result in (None, dict(summary='summary ok', stats=dict(summarized_messages=len(history))),
+                   dict(summary='bad cut', stats=dict(summarized_messages=len(history)-1)), [user('hello')]):
+        path.write_text(json.dumps(dict(messages=history)))
+        hook = fixture_bin('compress', 'print(' + repr(json.dumps(result)) + ')') if result else '/nonexistent'
+        with patch.dict(os.environ, GAUSS_ULTRACOMPRESS_BIN=hook):
+            _, bodies, _ = run('anthropic', anthropic('reply'), flags=['--session', str(path), '--context-window', '8192'])
+        sent = json.dumps(bodies[0]['messages'], ensure_ascii=False)
+        assert sent.count('Earlier requests;') == 1 and 'bad cut' not in sent, sent[:250]
+        assert ('summary ok' in sent) == (isinstance(result, dict) and result['summary'] == 'summary ok')
+        for t in ('first request','keep BLUE','code A','tail A','code B','tail B','start paste','end paste','keep RED','hello'):
+            assert sent.count(t) == 1, (t, sent[:250])
+        assert '[shortened]' in sent and 'worker news' not in sent and 'open todos' not in sent
+        assert sent.index('keep BLUE') < sent.index('keep RED') < sent.index('hello')
+        for _ in range(2):
+            saved = json.loads(path.read_text())
+            saved['messages'] += step(10) + step(11) + step(12)
+            path.write_text(json.dumps(saved))
+            invoke('ctx','compact',str(path))
+            msgs = json.loads(path.read_text())['messages']
+            assert all(json.dumps(msgs).count(t) == 1 for t in ('keep BLUE','keep RED'))
+            assert [m['tool_use_id'] for m in msgs if m['role']=='tool'] == ['11','12']
+            assert [m['content'][0]['id'] for m in msgs if m['role']=='assistant'] == ['11','12']
+    print('PASS follow-up requests survive automatic, external and repeated compaction')
+
+
 def test_openai():
     delta = lambda **kv: dict(choices=[dict(delta=kv)])
     out, bodies, _ = run('openai-chat', [
@@ -164,6 +204,7 @@ def test_openai():
         dict(type='response.function_call_arguments.delta',output_index=0,delta='{"command":"echo response"}'),done],
         [dict(type='response.output_text.delta',delta='responded'),done],flags=['--no-persist','--json'])
     assert server.requests[0][0] == '/responses'
+    assert 'prompt_cache_key' not in bodies[0] and 'session-id' not in server.requests[0][1]
     assert json.loads(out)['text'] == 'responded' and json.loads(out)['usage']['output'] == 6
     result = bodies[1]['input'][-1]
     assert result['call_id'] == 'callme' and result['output'].startswith('response\n'),result
@@ -387,7 +428,21 @@ def test_codex_rpc():
     assert server.requests[0][1]['ChatGPT-Account-Id'] == 'acct'
     assert bodies[0]['reasoning']['effort'] == 'high' and bodies[0]['store'] is False
     assert all(t['type']=='function' for t in bodies[0]['tools'])
-    print('PASS Codex OAuth + Responses SSE and JSON-RPC lifecycle')
+    ephemeral = bodies[0]['prompt_cache_key']
+    assert server.requests[0][1]['session-id'] == ephemeral
+    with patch.dict(os.environ, GAUSS_CODEX_AUTH_PATH=str(auth)):
+        def key(path):
+            reply = [dict(type='response.output_text.delta', delta='ok'), dict(type='response.completed', response={})]
+            _, batch, _ = run('openai-codex', reply, flags=['--session', str(path)])
+            value = batch[0]['prompt_cache_key']
+            assert re.fullmatch('[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', value)
+            assert server.requests[0][1]['session-id'] == value
+            return value
+        first = work / 'cache-key.json'
+        first.write_text(json.dumps(dict(messages=[], codexCacheKey='x' * 31 + '\r\nBad')))
+        saved = key(first)
+        assert key(first) == saved and key(work / 'other.json') != saved != ephemeral
+    print('PASS Codex OAuth + Responses SSE, session-scoped cache key and JSON-RPC lifecycle')
 
 
 def test_claude():
@@ -483,6 +538,7 @@ if __name__ == '__main__':
             test_parallel()
             test_a_long_conversation_is_sent_at_once()
             test_todos_and_store()
+            test_compaction_preserves_requests()
             test_openai()
             test_gemini()
             test_misc()

@@ -72,7 +72,7 @@ Every conversation is saved under `~/.local/share/gauss/sessions/`. `gauss --con
 
 Gauss also writes each step as it happens. After a crash or a power cut, `--resume` brings those steps back and says which command was still running.
 
-A conversation is one JSON file, and the model may shorten it itself. `gauss ctx stat`, `gauss ctx prune` and `gauss ctx compact` do that from the shell. When a conversation outgrows the model's window, Gauss shortens old command output without asking a model.
+A conversation is one JSON file, and the model may shorten it itself. `gauss ctx stat`, `gauss ctx prune` and `gauss ctx compact` do that from the shell. When a conversation outgrows the model's window, Gauss shortens old command output without asking a model. It keeps recent follow-up requests in order, without replaying old attachments. This uses at most 64 KiB and less in small windows; long pastes can be shortened and older requests dropped.
 
 ## Commands the model runs
 
