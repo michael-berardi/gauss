@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
-"""Gauss v2.0.0 benchmark: native Clack `gauss` vs the Node `gauss`.
-
-Measures, with local fixtures only (no provider is contacted, HOME is a temp directory):
-  * binary size        native executable vs Node entry + JS sources, Node runtime listed apart
-  * --version startup  median wall time of a fresh process, 15 repetitions
-  * peak RSS           /usr/bin/time -l (macOS) or -v (Linux), for --version and for one tool turn
-  * tool turn latency  median wall time of a full mock-SSE turn, 10 repetitions:
-                       request 1 -> tool_use bash `echo bench-tool`, request 2 -> final text
+"""Benchmark of the native `gauss` with local fixtures only (no provider is contacted, HOME is a temp directory):
+binary size, --version startup, peak RSS, and the latency of a full mock tool turn.
 
 Usage:
-    bench_v2.py [--bin PATH] [--node-bin PATH] [--reps-startup 15] [--reps-turn 10]
-                [--fastest] [--skip-node] [--json OUT.json]
+    bench_v2.py [--bin PATH] [--reps-startup 15] [--reps-turn 10] [--fastest] [--json OUT.json]
 
-Exit status: 0 measured, 1 the native tool turn failed, 2 the native binary is missing.
-A Node measurement that cannot run is reported as n/a with the reason, never guessed.
+Exit status: 0 measured, 1 the tool turn failed, 2 the binary is missing.
 """
 import argparse
 import json
@@ -30,9 +22,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
 DEFAULT_BIN = str(Path(__file__).resolve().parent.parent / '.clack-out' / 'gauss')
-DEFAULT_NODE_BIN = str(REPO / 'bin' / 'gauss')
 SECRET_ENV = ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR')
 ANSWER = 'bench-done'
 
@@ -173,32 +163,13 @@ def fmt_ms(row, key='median_ms'):
     return f'{row[key]:.1f} ms' if row and key in row else 'n/a'
 
 
-def node_runtime_bytes(node_exe):
-    """Size of the Node runtime: the executable plus a shared libnode when it is split out
-    (Homebrew ships a small launcher linked against libnode)."""
-    exe = Path(node_exe).resolve()
-    total = exe.stat().st_size
-    seen = set()
-    for lib_dir in (exe.parent.parent / 'lib', exe.parent):
-        if not lib_dir.is_dir():
-            continue
-        for lib in lib_dir.glob('libnode*'):
-            real = lib.resolve()
-            if real.is_file() and real not in seen:
-                seen.add(real)
-                total += real.stat().st_size
-    return total
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--bin', default=DEFAULT_BIN, help=f'native gauss (default {DEFAULT_BIN})')
-    ap.add_argument('--node-bin', default=DEFAULT_NODE_BIN, help=f'Node gauss entry script (default {DEFAULT_NODE_BIN})')
     ap.add_argument('--reps-startup', type=int, default=15)
     ap.add_argument('--reps-turn', type=int, default=10)
     ap.add_argument('--fastest', action='store_true',
                     help='show the fastest run of each side instead of the median, for a computer that is doing other work')
-    ap.add_argument('--skip-node', action='store_true', help='measure the native binary only')
     ap.add_argument('--json', dest='json_out', help='also write the results to this JSON file')
     opts = ap.parse_args()
     if opts.reps_startup < 1 or opts.reps_turn < 1:
@@ -208,16 +179,6 @@ def main():
     if not native.is_file() or not os.access(native, os.X_OK):
         print(f'bench_v2: native binary not found or not executable: {native}', file=sys.stderr)
         return 2
-    node_entry = Path(opts.node_bin).expanduser().resolve()
-    node_exe = shutil.which('node')
-    node_skip = ''
-    if opts.skip_node:
-        node_skip = 'skipped (--skip-node)'
-    elif not node_entry.is_file():
-        node_skip = f'Node entry not found: {node_entry}'
-    elif not node_exe:
-        node_skip = '`node` is not on PATH'
-
     root = Path(tempfile.mkdtemp(prefix='gauss-bench-v2-')).resolve()
     work = root / 'work'
     home = root / 'home'
@@ -231,7 +192,7 @@ def main():
     url = f'http://127.0.0.1:{server.server_port}'
     env = clean_env(home)
     results = dict(host=dict(system=platform.system(), machine=platform.machine(), python=platform.python_version()),
-                   native=dict(path=str(native)), node=dict(path=str(node_entry)))
+                   native=dict(path=str(native)))
     try:
         # ---- native ----
         n = results['native']
@@ -244,78 +205,27 @@ def main():
         n['turn'] = bench_turn(n_cmd, n_turn, env, work, opts.reps_turn, server)
         n['rss_turn_bytes'], n['rss_turn_note'] = peak_rss_bytes(n_cmd + n_turn, env, work)
 
-        # ---- node ----
-        d = results['node']
-        if node_skip:
-            d['skipped'] = node_skip
-        else:
-            repo = node_entry.parent.parent
-            d['node'] = subprocess.run([node_exe, '--version'], capture_output=True, text=True).stdout.strip()
-            d['entry_bytes'] = node_entry.stat().st_size
-            d['source_bytes'] = d['entry_bytes'] + (tree_size(repo / 'src', {'.js', '.mjs', '.cjs', '.json'}) if (repo / 'src').is_dir() else 0)
-            d['node_modules_bytes'] = tree_size(repo / 'node_modules', {'.js', '.mjs', '.cjs', '.json', '.node'}) if (repo / 'node_modules').is_dir() else 0
-            d['size_bytes'] = d['source_bytes'] + d['node_modules_bytes']
-            d['runtime_bytes'] = node_runtime_bytes(node_exe)
-            d_cmd = [node_exe, str(node_entry)]
-            d_turn = ['--provider', 'anthropic', '--base-url', url, '--model', 'mock', '--no-session', '--bare',
-                      '--no-snapshot', '--no-meter', '--no-finish-guard', '-p', 'run the benchmark tool']
-            d['startup'] = bench_startup(d_cmd, env, work, opts.reps_startup, '.')
-            d['rss_version_bytes'], d['rss_version_note'] = peak_rss_bytes(d_cmd + ['--version'], env, work)
-            d['turn'] = bench_turn(d_cmd, d_turn, env, work, opts.reps_turn, server)
-            if 'error' in d['turn']:
-                d['rss_turn_bytes'], d['rss_turn_note'] = None, 'tool turn did not complete'
-            else:
-                d['rss_turn_bytes'], d['rss_turn_note'] = peak_rss_bytes(d_cmd + d_turn, env, work)
     finally:
         server.shutdown()
         server.server_close()
         shutil.rmtree(root, ignore_errors=True)
 
-    n, d = results['native'], results['node']
-    have_node = 'skipped' not in d
-
+    n = results['native']
     stat, word = ('min_ms', 'fastest') if opts.fastest else ('median_ms', 'median')
-
-    def speed(key):
-        a, b = n.get(key, {}), d.get(key, {}) if have_node else {}
-        if stat in a and stat in b and a[stat] > 0:
-            return f'{b[stat] / a[stat]:.1f}x faster'
-        return ''
-
-    def smaller(a, b):
-        return f'{b / a:.1f}x smaller' if a and b else ''
-
-    both = lambda key: (n.get(key), d.get(key) if have_node else None)
-    with_runtime = (d.get('size_bytes') or 0) + (d.get('runtime_bytes') or 0) if have_node else None
-    rows = [('size, runtime included', fmt_bytes(n['size_bytes'], 1000), fmt_bytes(with_runtime, 1000), smaller(n['size_bytes'], with_runtime))]
-    for key, label, reps in (('startup', 'startup', opts.reps_startup), ('turn', 'tool turn', opts.reps_turn)):
-        rows.append((f'{label} ({word} of {reps})', fmt_ms(n[key], stat), fmt_ms(d.get(key), stat) if have_node else 'n/a', speed(key)))
-    for key, label in (('rss_version_bytes', 'peak memory, startup'), ('rss_turn_bytes', 'peak memory, tool turn')):
-        a, b = both(key)
-        rows.append((label, fmt_bytes(a), fmt_bytes(b), smaller(a, b)))
-    head = ('', 'native', 'Node', 'native is')
-    widths = [max(len(r[i]) for r in rows + [head]) for i in range(4)]
-    line = lambda r: '  '.join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip()
-    print(f'gauss bench v2 · {results["host"]["system"]} {results["host"]["machine"]}')
     # A shared table names no home folder.
-    short = lambda path: str(path).replace(str(Path.home()), '~', 1)
-    print(f'  native: {short(native)} ({n["startup"].get("version", "?")})')
-    print(f'  node:   {short(node_entry)} ({d.get("startup", {}).get("version", "?")}, node {d.get("node", "?")})' if have_node else f'  node:   {d["skipped"]}')
-    print()
-    print(line(head))
-    print(line(tuple('-' * w for w in widths)))
-    for r in rows:
-        print(line(r))
-    notes = []
-    for side, data in (('native', n), ('node', d if have_node else {})):
-        for key in ('startup', 'turn'):
-            if 'error' in data.get(key, {}):
-                notes.append(f'{side} {key}: {data[key]["error"]}')
-        for key in ('rss_version_note', 'rss_turn_note'):
-            if data.get(key):
-                notes.append(f'{side} {key[:-5]}: {data[key]}')
-    for note in notes:
-        print(f'note: {note}')
+    print(f'gauss bench v2 · {results["host"]["system"]} {results["host"]["machine"]}')
+    print(f'  binary: {str(native).replace(str(Path.home()), "~", 1)} ({n["startup"].get("version", "?")})')
+    print(f'  size: {fmt_bytes(n["size_bytes"], 1000)}')
+    print(f'  startup ({word} of {opts.reps_startup}): {fmt_ms(n["startup"], stat)}')
+    print(f'  tool turn ({word} of {opts.reps_turn}): {fmt_ms(n["turn"], stat)}')
+    print(f'  peak memory, startup: {fmt_bytes(n["rss_version_bytes"])}')
+    print(f'  peak memory, tool turn: {fmt_bytes(n["rss_turn_bytes"])}')
+    for key in ('startup', 'turn'):
+        if 'error' in n[key]:
+            print(f'note: {key}: {n[key]["error"]}')
+    for key in ('rss_version_note', 'rss_turn_note'):
+        if n.get(key):
+            print(f'note: {key[:-5]}: {n[key]}')
     if opts.json_out:
         Path(opts.json_out).write_text(json.dumps(results, indent=2) + '\n')
         print(f'wrote {opts.json_out}')

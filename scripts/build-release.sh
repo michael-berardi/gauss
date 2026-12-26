@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds the files of a release from the committed tree into <folder>; publishes nothing.
+# SKIP_LINUX=1 leaves out the Linux programs, for a trial: such a folder is not a release.
 #   GAUSS_SIGN_IDENTITY="Developer ID Application: ..." scripts/build-release.sh <folder>
 #   scripts/build-release.sh --check <binary>     only the checks a Mac binary has to pass
 # 2.1.22 was built by hand without the target below, and started on macOS 27 only.
@@ -27,8 +28,9 @@ mkdir -p "$1"
 OUT=$(cd "$1" && pwd)
 cd "$(dirname "$0")/.."
 [ -z "$(git status --porcelain)" ] || fail "commit your changes first"
-VERSION=$(sed -n 's/^ *"version": "\(.*\)",*$/\1/p' package.json)
-for f in clack.toml clack/clack.toml clack/src/j.cl; do
+VERSION=$(sed -n 's/^version = "\([0-9.]*\)".*/\1/p' clack.toml | head -n 1)
+[ -n "$VERSION" ] || fail "cannot read the version from clack.toml"
+for f in clack/clack.toml clack/src/j.cl; do
   grep -qF "\"$VERSION\"" "$f" || fail "$f is not at $VERSION"
 done
 CLACK_IS=$(clack --version | sed 's/^clack //')
@@ -51,6 +53,17 @@ check "$WORK/gauss.signed"
 mkdir "$WORK/pack"
 mv "$WORK/gauss.signed" "$WORK/pack/gauss"
 COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "$WORK/pack" -czf "$OUT/$BINARY" gauss
-cp scripts/install.sh scripts/install.ps1 "$OUT/"
-(cd "$OUT" && shasum -a 256 "$BINARY" "$SOURCE" install.sh install.ps1 > SHA256SUMS)
+LINUX=""
+if [ "${SKIP_LINUX:-}" != 1 ]; then
+  scripts/build-linux.sh "$WORK/linux"
+  for arch in arm64 x86_64; do
+    name="gauss-$VERSION-linux-$arch.tar.gz"
+    COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "$WORK/linux/$arch" -czf "$OUT/$name" gauss
+    LINUX="$LINUX $name"
+  done
+fi
+cp scripts/install.sh "$OUT/"
+# shellcheck disable=SC2086
+(cd "$OUT" && shasum -a 256 "$BINARY" $LINUX "$SOURCE" install.sh > SHA256SUMS)
+[ "${SKIP_LINUX:-}" != 1 ] || echo "SKIP_LINUX=1: a trial without Linux programs, do not publish it"
 echo "gauss $VERSION from $(git rev-parse --short HEAD) is in $OUT"

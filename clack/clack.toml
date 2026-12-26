@@ -1,4 +1,4 @@
 [package]
 name = "gauss"
-version = "2.1.40"
+version = "2.2.0"
 edition = "2026"

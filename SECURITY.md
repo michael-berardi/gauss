@@ -5,8 +5,8 @@
 Gauss executes shell commands locally with your user account's permissions and has **no built-in sandbox or interactive command approval prompt**.
 
 - Treat untrusted repositories as hostile code: run Gauss inside a container or VM whenever working on untrusted code.
-- Repository instruction and skill files (`AGENTS.md`, `CLAUDE.md`, `.claude/skills/`, `.gemini/skills/`) are never loaded unless you explicitly trust the directory with `gauss trust <dir>` (and are always disabled under `--bare`).
-- Loopback servers (`claude-code` turn-relay and `agy` HTTP MCP bridge) bind strictly to `127.0.0.1` on ephemeral ports, reject browser `Origin` headers, and authenticate MCP requests using a per-session 32-byte random Bearer token compared in constant time via SHA-256 + `crypto.timingSafeEqual`.
+- Gauss does not load a project's instruction or skill files itself; with `--provider claude-code`, Claude Code loads its own.
+- Loopback servers (`claude-code` turn-relay and `agy` HTTP MCP bridge) bind strictly to `127.0.0.1` on ephemeral ports and authenticate MCP requests with a random per-session Bearer token.
 - Release archives are verified against `SHA256SUMS` before atomic replacement.
 
 ## Reporting a vulnerability

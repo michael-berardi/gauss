@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Counts what each agent sent before the user's first word: count.py <folder of server.mjs>. Needs tiktoken."""
+"""Counts what each agent sent before the user's first word: count.py <folder of server.py>. Needs tiktoken."""
 import glob, json, re, sys
 import tiktoken
 

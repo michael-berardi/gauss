@@ -16,7 +16,7 @@ The intervals are from ParetoBench 0.10.0, which does not count repeats of one t
 
 **Hard tasks.** The 15 tasks of ParetoBench's hard set (programs that hang, long builds, huge output, long specifications, broken merges), twice each, with Gauss 2.1.31. On Sonnet 5.6 Gauss solved 29 of 30 and Claude Code 30 of 30; Gauss cost 0.63 (0.51 to 0.74) times as much. On Haiku 5.5 Gauss solved 26 of 30 and Claude Code 29 of 30, at 0.72 (0.54 to 0.88) times the cost. Two repeats are too few to rank them on ability. [Every miss is explained](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md#hard-tasks).
 
-The run below used 0.11.3, the Node.js version. It charged cache writes at the five-minute price, so its costs cannot be compared with the table above.
+The run below used 0.11.3, the former Node.js version. It charged cache writes at the five-minute price, so its costs cannot be compared with the table above.
 
 ## Size, start and memory of the native program (2.1.27)
 
@@ -28,9 +28,7 @@ The run below used 0.11.3, the Node.js version. It charged cache writes at the f
 | Peak memory (`--version`) | 38.6 MB | 6.0 MB | 6.4× smaller |
 | Peak memory (tool turn) | 54.2 MB | 9.1 MB | 6.0× smaller |
 
-Both sides are release 2.1.27 with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py --fastest --reps-startup 150 --reps-turn 40`, three times in a row. The Mac was doing other work, so the times are the fastest runs, not medians; memory is the median of the three. The native program is the signed release build (`1,198,624` bytes).
-
-The Node.js package replaced 117 packages (118.1 MB) in [Carl](https://github.com/michael-berardi/carl) with one of 0.29 MB.
+Both sides are release 2.1.27 (the last comparison; the Node.js version is gone since 2.2.0) with default settings, measured on macOS arm64 against a local mock provider with `clack/tests/bench_v2.py --fastest --reps-startup 150 --reps-turn 40`, three times in a row. The Mac was doing other work, so the times are the fastest runs, not medians; memory is the median of the three. The native program is the signed release build (`1,198,624` bytes).
 
 ## Gauss 0.11.3 · verified 20-task Sonnet 5.5 run (2026-12-14)
 
@@ -43,7 +41,7 @@ Paired, interleaved A/B comparison across all 20 ParetoBench tasks (`t1`–`t8`,
 - **Claude Code CLI**: `2.1.346` (shared subscription login via `CLAUDE_CONFIG_DIR`, no credentials recorded)
 - **Model & effort**: `claude-sonnet-5-5` at `medium` effort
 - **Task suite**: `../paretobench/tasks` (20 tasks: `t1`–`t8`, `h1`–`h12`)
-- **Runner**: `scripts/bench-vs-pi.mjs` (`--timeout-ms 180000`, `--arms gauss,pi`)
+- **Runner**: `scripts/bench-vs-pi.mjs` (in the Git history before 2.2.0) (`--timeout-ms 180000`, `--arms gauss,pi`)
 - **Estimated list rates** (per million tokens, independent of subscription): `$2.00` uncached input, `$2.50` cache write, `$0.10` cache read, `$10.00` output
 
 ### Summary
@@ -134,4 +132,4 @@ The archived run directory belonged to the Gauss `v0.6.0` worktree (`3a2a32d`) w
 
 ## Collecting new evidence
 
-Use released, stock tools and record the exact versions, model, working directory, port and credential setup without recording credentials. Document any required changes to defaults. Run the whole paired suite and retain each checker verdict. Pass the native binary with `--gauss-bin`; without it the runner tests the Node.js version. For a stock comparison, use a Claude Code login folder without personal settings. With a fresh `--out` path, `scripts/bench-vs-pi.mjs` journals each result to `<out>.jsonl` and writes the summary only at completion. Only a successful checker printing JSON `true` counts as a pass.
+Use released, stock tools and record the exact versions, model, working directory, port and credential setup without recording credentials. Document any required changes to defaults. Run the whole paired suite and retain each checker verdict. Scripts that ran the runs above are in the Git history before 2.2.0; new runs use [ParetoBench](https://github.com/michael-berardi/paretobench). Only a successful checker printing JSON `true` counts as a pass.

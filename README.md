@@ -1,90 +1,74 @@
 # Gauss
 
-Same model. Half the bill. A native open-source coding agent built for the AI logins and models you already pay for.
+Same model. Smaller bill. Gauss is an open-source coding agent for your terminal that works with the AI model and the login you already have.
 
-**53–58% lower cost** at a **100% solve rate** across Claude Sonnet, Claude Haiku, and DeepSeek V4.1 Flash. **9.6× fewer prompt tokens** before your first word. **1.2 MB native binary** vs. 324 MB for Claude Code.
+[Website](https://paretocybernetics.com/projects/gauss/) · [Guide](docs/guide.md) · [Benchmarks](docs/benchmarks.md) · [Releases](https://github.com/michael-berardi/gauss/releases) · [Changelog](CHANGELOG.md)
 
-[Website](https://paretocybernetics.com/projects/gauss/) · [Benchmarks](docs/benchmarks.md) · [First-Request Audit](docs/first-request.md) · [Guide](docs/guide.md) · [Releases](https://github.com/michael-berardi/gauss/releases) · [Changelog](CHANGELOG.md)
+Before you type a word, a coding agent sends the model its own instructions and tools, and it carries them through every step. You pay for that. Gauss sends the least of the eight agents we measured:
 
-Every time you send a message, coding agents ship their own instructions and tool schemas — and re-bill you for them on every turn. Gauss sends fewer instructions and tools with each request. On 20 short coding tasks, every tested harness solved every run.
+| | Tokens sent before your first word |
+|---|---:|
+| **Gauss** | **1,289** |
+| Pi | 1,467 |
+| OpenCode | 6,958 |
+| Oh My Pi | 9,307 |
+| Codex | 10,234 |
+| Hermes Agent | 10,949 |
+| Crush | 12,240 |
+| Claude Code | 12,330 |
 
-## Benchmarks
-
-### 1. Same 100% solve rate, half the cost (ParetoBench, December 23, 2026)
-
-20 coding tasks with hidden deterministic checkers, paired by task and repeat. Every harness solved 100% of runs; costs are list token prices:
-
-| Model | Baseline | Gauss / run | Baseline / run | Cheaper in |
-|---|---|---:|---:|---:|
-| Claude Sonnet 5.6 (3×) | Claude Code 2.1.357 | **$0.0120** (**53% less**) | $0.0256 | **58/60** |
-| Claude Haiku 5.5 (3×) | Claude Code 2.1.357 | **$0.0012** (**55% less**) | $0.0026 | **58/60** |
-| DeepSeek V4.1 Flash (2×) | DeepSeek Harness 0.3.0 | **$0.00042** (**58% less**) | $0.00099 | **40/40** |
-
-### 2. Lowest first-request token overhead across 8 coding agents
-
-Tokens sent to the model in an empty project before your first prompt ([full method](docs/first-request.md)):
-
-| Agent | First-request tokens | Overhead vs. Gauss |
-|---|---:|---:|
-| **Gauss 2.1.32** | **1,289** | **1.0×** |
-| Pi 1.11.0 | 1,467 | 1.1× |
-| OpenCode 1.19.6 | 6,958 | 5.4× |
-| Codex 0.180.0 | 10,234 | 7.9× |
-| Claude Code 2.1.357 | 12,330 | **9.6×** |
-
-### 3. Native Clack footprint (macOS arm64)
-
-- **1.2 MB native binary** vs. 42.7 MB with Node.js (**35× smaller**) — **3.1 ms startup** (16× faster) and **6.0 MB peak RAM** (6.4× leaner).
-
-On ParetoBench's 15 hard tasks (2 repeats), Gauss solved 29/30 vs. Claude Code's 30/30 on Sonnet 5.6 at **0.63× the cost**. [All results, confidence intervals, and raw data](docs/benchmarks.md) · [ParetoBench results](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md)
-
-## Why Gauss
-
-- **Use the logins you already pay for:** Works with Claude Code, ChatGPT/Codex, and Google Antigravity subscriptions, direct API keys (Anthropic, OpenAI, Google), or local models. Zero vendor lock-in.
-- **Parallel tool execution:** Runs independent shell calls concurrently rather than waiting one by one (serial when using a Claude Code login).
-- **Automatic account failover:** Rotate across multiple Claude logins mid-session on Apple silicon when one hits a rate limit.
-- **Built-in zero-LLM compaction:** Long sessions compact locally in milliseconds via [UltraCompress](https://github.com/michael-berardi/ultracompress) — zero extra model calls, full searchable history.
-- **Parallel subagents and finish guard:** Fan out up to 8 concurrent workers on Apple silicon (4 elsewhere) and automatically prompt the agent to finish open tasks before stopping.
-- **Scriptable everywhere:** Emit structured JSON, act as a drop-in CLI replacement, or embed inside Node.js workflows.
+[How we measured](docs/first-request.md). Less does not mean worse: on 20 small coding tasks with the same model, Gauss and Claude Code both got every one right, and Gauss cost 53% less. [See the numbers](#what-it-costs)
 
 ## Install
 
-macOS (Apple silicon macOS 14+ gets the native binary; other platforms install the Node.js 22+ build) and Linux:
+On Macs with Apple silicon (macOS 14 or newer) and on Linux (arm64 and x86_64):
 
 ```sh
 curl -fsSL https://github.com/michael-berardi/gauss/releases/latest/download/install.sh | sh
 ```
 
-Windows (PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/michael-berardi/gauss/main/scripts/install.ps1 | iex
-```
-
-Add `~/.local/bin` (macOS/Linux) or `%LOCALAPPDATA%\Gauss\bin` (Windows) to your `PATH`.
+You get one program in `~/.local/bin`, with nothing else to install.
 
 ## First use
 
-Gauss never defaults to a hidden provider or model. Point it at any provider you have configured (for example, your existing Claude Code login):
+Gauss never picks a provider or a model for you. If you have Claude Code installed and signed in, open a project and run this with the name of a Claude model in place of MODEL:
 
 ```sh
 gauss --provider claude-code --model MODEL
 ```
 
-See the [Quick Start guide](docs/guide.md#quick-start) for ChatGPT/Codex, Antigravity, API keys, and local models.
+You can also use an API key from Anthropic, OpenAI or Google, your ChatGPT plan, Google's Antigravity, or a model running on your own computer. The [guide](docs/guide.md#quick-start) has the command for each one.
 
-## Compatibility and limitations
+## What it does
 
-- Gauss executes commands with your own user permissions and has no built-in OS sandbox. Run untrusted code inside a container or VM. See [Security](SECURITY.md).
-- Short-task benchmarks measure token efficiency on self-contained tasks; real-world savings vary with repository size and custom project instructions.
+- **Runs commands side by side.** When the model asks for several at once, Gauss starts them together. With a Claude Code login they run one at a time.
+- **Goes on when a plan runs out.** With several Claude logins, the next one takes over in the middle of the work.
+- **Keeps long sessions going.** Old command output is shortened on your computer when space runs out, without another model call.
+- **Shares work between helpers.** By default, up to eight can run at once. You can give each one its own files, but nothing locks them in.
+- **Finishes the list.** If the agent stops with open tasks, Gauss reminds it to finish them.
+- **Fits your scripts.** It can return one JSON result, or stand in for the Claude Code or Antigravity command.
+
+## What it costs
+
+We gave three agents the same 20 small coding tasks, three times each, on Claude Sonnet 5.6. All three solved every task.
+
+- **Gauss 2.1.32** cost $0.0120 per task, 53% less than Claude Code.
+- **Steak Pi 0.54.9** cost $0.0168, 34% less.
+- **Claude Code 2.1.357** cost $0.0256.
+
+Measured on December 23, 2026 with [ParetoBench](https://github.com/michael-berardi/paretobench). Costs are list prices for the tokens used, not a bill. The tasks are short, so this does not tell you how the agents compare on a large project. [All results](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md)
+
+## Before you use it
+
+Gauss runs commands with your permissions and has no sandbox. Use a container or a virtual machine for code you do not trust. [Security](SECURITY.md)
 
 ## Privacy
 
-- Gauss collects zero telemetry and requires no Gauss account.
-- Prompts, files, and command output go strictly to the model provider you choose.
-- At startup, Gauss checks GitHub Releases at most once a day for a newer version; disable with `GAUSS_NO_UPDATE_CHECK=1`.
-- Every network call and local file is documented in [PRIVACY.md](PRIVACY.md).
+- Gauss collects nothing about you or your work.
+- Your prompts, files and command output go only to the model provider you choose.
+- When you start a session, Gauss asks GitHub at most once a day whether a new version exists. Set `GAUSS_NO_UPDATE_CHECK=1` to stop it.
+- [PRIVACY.md](PRIVACY.md) lists everything that is sent or stored.
 
 ## License
 
-[MIT](LICENSE). Built at [Pareto Cybernetics](https://paretocybernetics.com/projects/gauss/).
+[MIT](LICENSE). Gauss is part of [Pareto Cybernetics](https://paretocybernetics.com/projects/gauss/).

@@ -1,6 +1,6 @@
 # Guide
 
-What the README leaves out. It describes the native program, which runs on Macs with Apple silicon. Everywhere else you get the Node.js version: most of this holds there too, and [its differences](#nodejs-version) are listed below.
+What the README leaves out.
 
 - [Quick start](#quick-start)
 - [Sign-ins and limits](#sign-ins-and-limits)
@@ -12,8 +12,6 @@ What the README leaves out. It describes the native program, which runs on Macs 
 - [Blocked models](#blocked-models)
 - [Scripts](#scripts)
 - [How Gauss keeps the prompt small](#how-gauss-keeps-the-prompt-small)
-- [Node.js version](#nodejs-version)
-- [Node.js package](#nodejs-package)
 - [Build from source](#build-from-source)
 
 More pages: [benchmarks](benchmarks.md), [compatibility with Claude Code and Antigravity](compatibility.md), [updates](updates.md).
@@ -107,7 +105,7 @@ The first route does the work. When it cannot, because its limit is used up, its
 
 ## To-do list and finish guard
 
-The model keeps its plan with `todo`. A turn that would end while items are open gets another step, as long as the turn limit (`--max-turns`) allows; after three such steps in which the unfinished list did not change (carried across turns of the session in native Gauss), the turn ends. A task marked blocked may wait when its reason names something only you can give (a sign-in, an approval, a payment) or a limit with the time it ends. Hosts of the Node.js package can tune this: `GaussAgent` takes `finishGuard` and, for a host's own task list, `getTodos`.
+The model keeps its plan with `todo`. A turn that would end while items are open gets another step, as long as the turn limit (`--max-turns`) allows; after three such steps in which the unfinished list did not change (carried across turns of the session), the turn ends. A task marked blocked may wait when its reason names something only you can give (a sign-in, an approval, a payment) or a limit with the time it ends.
 
 ## Blocked models
 
@@ -117,7 +115,7 @@ The model keeps its plan with `todo`. A turn that would end while items are open
 { "blockedModels": [ { "match": "acme/*-mini", "reason": "No plan left; use model-y" } ] }
 ```
 
-`match` ignores case, `*` matches any run of characters, and it is tried on `provider/model` and on `model` alone (`acme/*` blocks a whole provider). `reason` is optional. A blocked route is refused at start and resume, on `/model` and for every helper, with the reason and the file's path. A list of the wrong shape stops Gauss from starting. With `claude-code` or `agy` and no model given, that program picks one, so only a ban on the whole provider applies. The check covers both command lines, not hosts that build their own `GaussAgent`. It guards against mistakes, not against a command that edits the file.
+`match` ignores case, `*` matches any run of characters, and it is tried on `provider/model` and on `model` alone (`acme/*` blocks a whole provider). `reason` is optional. A blocked route is refused at start and resume, on `/model` and for every helper, with the reason and the file's path. A list of the wrong shape stops Gauss from starting. With `claude-code` or `agy` and no model given, that program picks one, so only a ban on the whole provider applies. It guards against mistakes, not against a command that edits the file.
 
 ## Scripts
 
@@ -140,40 +138,13 @@ gauss-agy -p "Summarize repo architecture" --model <model-id> --output-format js
 - Long command output is cut in the middle and saved whole beside the conversation.
 - `bash` asks for a command and nothing else. Microsoft's FreeHand, whose idea of one shell tool inspired Gauss, also wants a description with every call.
 
-## Node.js version
-
-It runs on Linux, Windows and Macs without Apple silicon, and needs Node.js 22 or later. It differs in this:
-
-- `gauss config` prints the settings, and `gauss config path` the path of the file.
-- One JSON result is `--output-format json`, and `--no-session` saves nothing. `--config-dir`, `--tool-gate`, `--max-workers` and `--rpc` do not exist.
-- A model must be named, also with `claude-code` and `agy`.
-- `openai` also works with a ChatGPT sign-in when no key is set.
-- The to-do list and helpers exist only in a session at a terminal. A run with `-p` has only `bash`.
-- It goes on with another Claude sign-in only before the first words of an answer. It turns Claude Code's hooks off and does not load your `CLAUDE.md`.
-- It saves a conversation after each step too, but after a crash it does not say which command was still running.
-- It loads a project's `AGENTS.md`, `CLAUDE.md` and skills when you trust the folder with `gauss trust`.
-- Helpers work four at a time unless the model asks for more, up to 12, and one call may start any number of them. They have no `dependsOn`, and overlapping `ownedPaths` are not refused. A wait for helpers takes two minutes at most and does not end when you write.
-- A command may take as long as the model asks for, up to a day, or 170 seconds with `agy`.
-- `gauss models` and `gauss usage` show the models and the quota of an Antigravity sign-in.
-
-## Node.js package
-
-`gauss-harness` in `src/` is the same agent as a library for Node.js 22 or later, without dependencies: your own tools, parallel tool calls, hooks (`beforeToolCall`, `afterToolResult`, `transformContext`, `resolveTurn`), shortening of long conversations, and replay of a provider's reasoning blocks. [Carl](https://github.com/michael-berardi/carl) is built on it. On systems without a native build it is also the command line.
-
 ## Build from source
 
-The Node.js version runs from a checkout:
+Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.0 or later:
 
 ```sh
 git clone https://github.com/michael-berardi/gauss.git
 cd gauss
-./bin/gauss --version
-npm test
-```
-
-The native program needs [Clack](https://github.com/michael-berardi/clack) 0.10.0 or later:
-
-```sh
 clack verify .
 clack test .
 clack build --release -o clack/build/gauss .

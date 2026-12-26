@@ -1,10 +1,10 @@
-node_modules/
 .DS_Store
 *.log
 dist/
-coverage/
 .gauss-bench/
 *.tgz
 .clack-out/
 __pycache__/
 *.pyc
+build/
+.linux-build.*/

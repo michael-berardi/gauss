@@ -68,7 +68,7 @@ fn detect_platform() -> String {
     res.stdout_str.trim()
 }
 
-// The settings and the note of the last check are the ones of the Node.js package, in the same two files.
+// The settings and the note of the last check are kept in the two files that earlier releases used.
 fn cache_path(name: String) -> String {
     let explicit = j::env("GAUSS_CACHE_DIR").trim();
     if explicit != "" { return std::path::join(explicit, name); }

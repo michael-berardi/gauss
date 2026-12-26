@@ -1,4 +1,0 @@
-#!/usr/bin/env node
-import { runMain } from "../src/cli.js";
-
-await runMain(process.argv.slice(2), { name: "gauss-claude", compatMode: "claude" });

@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.2.0] - 2026-12-26
+
+### Removed
+- **The Node.js version and the `gauss-harness` package** (`src/`, `bin/`, `package.json` and their tests). Gauss is now one native program, built with Clack 0.10.0.
+- **Windows** and Macs without Apple silicon: there is no native build for them. Stay on 2.1.40 there.
+
+### Changed
+- Releases carry native programs for macOS (Apple silicon) and Linux (arm64, x86_64); `install.sh` installs only those.
+- A program that used `gauss-harness` as a library runs the `gauss` command instead (`--json`, `--rpc`).
+
 ## [2.1.40] - 2026-12-25
 
 ### Changed

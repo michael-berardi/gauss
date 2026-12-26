@@ -1,4 +1,4 @@
-pub fn version() -> String { "2.1.40" }
+pub fn version() -> String { "2.2.0" }
 // The Clack release this binary is built with; test_gauss_clack.sh fails when it differs from the compiler.
 pub fn clack_version() -> String { "0.10.0" }
 pub fn strval(s: String) -> Json { std::Json::str(s) }
@@ -66,7 +66,7 @@ pub fn plain(parts: &Json) -> String {
     out
 }
 
-// Blank space is ASCII's here, as before Clack 0.8.0, whose trim also takes U+00A0, U+3000 and the like: they are part of a
+// Blank space is ASCII's here, not the Unicode kind: trim() also takes U+00A0, U+3000 and the like: they are part of a
 // reply, a message, a task or a file name.
 fn ascii_blank(c: char) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
 pub trait Blank { fn trim_c(&self) -> String; }
