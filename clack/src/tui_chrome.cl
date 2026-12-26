@@ -1372,6 +1372,8 @@ fn frame_start(cfg: &Json, cols: i64, height: i64) -> String {
     let up = j::int(cfg,"cursor_row");
     if j::int(cfg,"draw_cols") != cols || j::int(cfg,"draw_rows") != height {
         out.push_str(replay(cfg,cols,height));
+        // The log it replays has the waiting rows already.
+        j::put(cfg,"pending_rows","");
     } else if rows > 0 {
         if up > 0 { out.push_str(format!("\x1b[{}A",up)); }
         out.push_str("\r\x1b[2K");
@@ -1383,6 +1385,76 @@ fn frame_start(cfg: &Json, cols: i64, height: i64) -> String {
     cfg.set("draw_cols",j::num(cols));
     cfg.set("draw_rows",j::num(height));
     cfg.set("live_rows",j::num(0));
+    j::put(cfg,"live_frame","");
+    out
+}
+
+// ---- One frame per update ----
+// Rows for the log wait in `pending_rows` and go out in the same write as the composer below them,
+// so the composer is never off the screen between two writes.
+
+fn emit(cfg: &Json, frame: String) {
+    let sink = j::field(cfg,"frame_sink");
+    if sink.is_array() { sink.push(j::strval(frame)); cfg.set("frame_sink",sink); return; }
+    std::io::eprint(frame);
+}
+
+fn hold_frame(cfg: &Json) { cfg.set("frame_hold",j::num(j::int(cfg,"frame_hold") + 1)); }
+
+fn release_frame(cfg: &Json) {
+    cfg.set("frame_hold",j::num(j::int(cfg,"frame_hold") - 1));
+    present_rows(cfg);
+}
+
+fn queue_rows(cfg: &Json, rendered: String) {
+    let mut rows = j::text(cfg,"pending_rows");
+    rows.push_str(rendered);
+    rows.push_str("\n");
+    j::put(cfg,"pending_rows",rows);
+}
+
+fn flush_rows(cfg: &Json) {
+    let mut frame = frame_start(cfg,tui::term_width(),terminal_height());
+    frame.push_str(j::text(cfg,"pending_rows").replace("\n","\r\n"));
+    j::put(cfg,"pending_rows","");
+    frame.push_str("\x1b[?2026l");
+    emit(cfg,frame);
+}
+
+fn present_rows(cfg: &Json) {
+    if j::int(cfg,"frame_hold") > 0 || j::text(cfg,"pending_rows") == "" { return; }
+    let steer = j::field(cfg,"steer");
+    if steer.is_object() && j::truth(&steer,"raw") && j::int(cfg,"live_rows") > 0 { render_composer_block(cfg,&steer,""); }
+    else { flush_rows(cfg); }
+}
+
+fn has_wrapping_row(rows: String, cols: i64) -> bool {
+    let lines = rows.split("\n");
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if tui::visible_width_ansi(lines[i].clone()) > cols { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// Draws over the old rows instead of blanking them first. The cursor starts on the first old row and ends on the last new one.
+fn overwrite_rows(block: String, old_rows: i64, cols: i64) -> String {
+    let lines = block.replace("\r\n","\n").split("\n");
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let line = lines[i].clone();
+        if i > 0 { out.push_str("\r\n"); } else { out.push_str("\r"); }
+        // A tab skips cells without writing them.
+        let tab = line.contains("\t");
+        if tab { out.push_str("\x1b[2K"); }
+        out.push_str(line.clone());
+        // After a full row the cursor still stands on the last cell, and erasing would take that cell.
+        if !tab && tui::visible_width_ansi(line) < cols { out.push_str("\x1b[K"); }
+        i = i + 1;
+    }
+    if (lines.len() as i64) < old_rows { out.push_str("\r\n\x1b[0J\x1b[1A"); }
     out
 }
 
@@ -1390,6 +1462,8 @@ pub fn start_screen(cfg: &Json, reset: bool) {
     cfg.set("display_log",j::arr());
     cfg.set("ui",j::obj());
     cfg.set("live_rows",j::num(0));
+    j::put(cfg,"live_frame","");
+    j::put(cfg,"pending_rows","");
     cfg.set("active_tools",j::arr());
     cfg.set("burst_calls",j::arr());
     j::put(cfg,"live_stream","");
@@ -1406,17 +1480,19 @@ pub fn start_screen(cfg: &Json, reset: bool) {
     let cols = tui::term_width();
     cfg.set("draw_cols",j::num(cols));
     cfg.set("draw_rows",j::num(terminal_height()));
-    std::io::eprint(format!("{}\x1b[?2026h\x1b[?25l{}\r\n\r\n\x1b[?2026l",tui_mode_enter(),header_row(cols,tui::use_color())));
+    emit(cfg,format!("{}\x1b[?2026h\x1b[?25l{}\r\n\r\n\x1b[?2026l",tui_mode_enter(),header_row(cols,tui::use_color())));
 }
 
 pub fn end_screen(cfg: &Json) {
     if !j::truth(cfg,"tui") { return; }
+    hold_frame(cfg);
     finish_burst(cfg);
     if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
         flush_stream_partial(cfg, true);
     }
     clear_working_banner(cfg);
-    std::io::eprint(tui_mode_exit());
+    release_frame(cfg);
+    emit(cfg,tui_mode_exit());
 }
 
 pub fn render_user(cfg: &Json, text: String) {
@@ -1425,12 +1501,7 @@ pub fn render_user(cfg: &Json, text: String) {
 }
 
 fn commit_raw_row(cfg: &Json, rendered: String) {
-    if !j::truth(cfg,"tui") { return; }
-    let cols = tui::term_width();
-    let mut frame = frame_start(cfg,cols,terminal_height());
-    frame.push_str(rendered.replace("\n","\r\n"));
-    frame.push_str("\r\n\x1b[?2026l");
-    std::io::eprint(frame);
+    if j::truth(cfg,"tui") { queue_rows(cfg,rendered); }
 }
 
 fn append_stream_log_line(cfg: &Json, line: String) {
@@ -1582,6 +1653,7 @@ fn drain_stream_lines(cfg: &Json, raw: String) -> String {
 
 pub fn stream_chunk(cfg: &Json, chunk: String) {
     if !j::truth(cfg,"tui") || chunk == "" { return; }
+    hold_frame(cfg);
     finish_burst_if_idle(cfg);
     let mut pending = j::text(cfg,"live_stream");
     pending.push_str(chunk.replace("\r\n","\n").replace("\r","\n"));
@@ -1591,6 +1663,7 @@ pub fn stream_chunk(cfg: &Json, chunk: String) {
     j::put(cfg,"phase","responding");
     cfg.set("dirty",j::flag(true));
     poll_steering(cfg);
+    release_frame(cfg);
 }
 
 pub fn clear_live_stream(cfg: &Json) {
@@ -1602,6 +1675,7 @@ pub fn clear_live_stream(cfg: &Json) {
 
 pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
     if !j::truth(cfg,"tui") { return; }
+    hold_frame(cfg);
     if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
         flush_stream_partial(cfg, false);
     }
@@ -1620,6 +1694,7 @@ pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
     j::put(cfg,"phase","running");
     cfg.set("dirty",j::flag(true));
     poll_steering(cfg);
+    release_frame(cfg);
 }
 
 pub fn tool_end(cfg: &Json, id: String, name: String, summary: String, ok: bool, elapsed_ms: i64, err_line: String) {
@@ -1662,9 +1737,11 @@ pub fn tool_end(cfg: &Json, id: String, name: String, summary: String, ok: bool,
 }
 
 pub fn clear_active_tools(cfg: &Json) {
+    hold_frame(cfg);
     finish_burst(cfg);
     cfg.set("active_tools",j::arr());
     cfg.set("burst_calls",j::arr());
+    release_frame(cfg);
 }
 
 pub fn sync_live_usage(cfg: &Json, base_ui: &Json, step: &Json) {
@@ -1692,20 +1769,17 @@ pub fn sync_live_usage(cfg: &Json, base_ui: &Json, step: &Json) {
 
 fn commit(cfg: &Json, entry: Json) {
     if !j::truth(cfg,"tui") { return; }
-    let cols = tui::term_width();
-    let mut frame = frame_start(cfg,cols,terminal_height());
-    let rows = entry_rows(&entry,cols,tui::use_color());
-    frame.push_str(rows.replace("\n","\r\n"));
-    frame.push_str("\r\n\x1b[?2026l");
-    std::io::eprint(frame);
+    queue_rows(cfg,entry_rows(&entry,tui::term_width(),tui::use_color()));
     let log = j::field(cfg,"display_log");
     log.push(entry);
     cfg.set("display_log",log);
     cfg.set("log_rev", j::num(j::int(cfg, "log_rev") + 1));
+    present_rows(cfg);
 }
 
 fn flush_stream_partial(cfg: &Json, add_gap: bool) {
     if !j::truth(cfg,"tui") { return; }
+    hold_frame(cfg);
     let raw = j::text(cfg,"live_stream").replace("\r\n","\n").replace("\r","\n");
     let pending = drain_stream_lines(cfg, raw);
     let cols = tui::term_width();
@@ -1732,15 +1806,18 @@ fn flush_stream_partial(cfg: &Json, add_gap: bool) {
     }
     cfg.set("stream_fence",j::flag(false));
     cfg.set("stream_log_idx",j::num(-1));
+    release_frame(cfg);
 }
 
 pub fn render_assistant(cfg: &Json, text: String) {
     if !j::truth(cfg,"tui") { return; }
+    hold_frame(cfg);
     finish_burst(cfg);
     let idx = if cfg.has("stream_log_idx") { j::int(cfg,"stream_log_idx") } else { -1 };
     if j::truth(cfg,"streamed_any") || idx >= 0 || j::text(cfg,"live_stream") != "" {
         flush_stream_partial(cfg, true);
         cfg.set("streamed_any",j::flag(false));
+        release_frame(cfg);
         return;
     }
     j::put(cfg,"live_stream","");
@@ -1748,6 +1825,7 @@ pub fn render_assistant(cfg: &Json, text: String) {
     j::put(&entry,"kind","assistant");
     j::put(&entry,"text",text);
     commit(cfg,entry);
+    release_frame(cfg);
 }
 
 fn usage_metrics(cfg: &Json) -> Json {
@@ -2318,23 +2396,28 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let height = terminal_height();
     let buf = j::text(st,"buf");
     let cur = j::int(st,"cur") as usize;
-    let mut frame = frame_start(cfg,cols,height);
+    // A new size replays the log. A log row that wraps cannot be drawn over row by row.
+    let redraw = resized(cfg) || has_wrapping_row(j::text(cfg,"pending_rows"),cols);
+    let mut frame = if redraw { frame_start(cfg,cols,height) } else { String::from("\x1b[?2026h\x1b[?25l") };
+    let old_rows = j::int(cfg,"live_rows");
+    let old_cursor = j::int(cfg,"cursor_row");
+    let mut live = String::new();
     let metrics = usage_metrics(cfg);
     let band = status_band_text(j::text(cfg,"model"),j::text(cfg,"effort"),j::text(cfg,"phase"),j::int(cfg,"elapsed"),&metrics,cols,color);
     let band_count: i64 = if band.contains("\n") { 2 } else { 1 };
     let top = composer_above(cfg,cols,height,band,band_count,color);
-    frame.push_str(tui::fit_rows(j::text(&top,"body"),cols));
+    live.push_str(tui::fit_rows(j::text(&top,"body"),cols));
     let above = j::int(&top,"rows");
     let mut comp_rows: i64 = 1;
     let mut cur_row: i64 = 0;
     let mut x: i64 = 3;
     if buf == "" {
-        frame.push_str(empty_composer_line(color));
+        live.push_str(empty_composer_line(color));
     } else {
         let pastes = j::field(st, "pastes");
         let max_comp = if height - above > 1 { height - above } else { 1 };
         let wrapped = composer_wrap_rows(buf.clone(), cur, &pastes, cols, max_comp, color);
-        frame.push_str(j::text(&wrapped, "body"));
+        live.push_str(j::text(&wrapped, "body"));
         comp_rows = j::int(&wrapped, "rows");
         cur_row = j::int(&wrapped, "cur_row");
         x = j::int(&wrapped, "cur_col");
@@ -2342,25 +2425,36 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let suggestions = slash_menu_rows(buf,j::text(cfg,"effort"),hint,cols,color);
     let mut below: i64 = 0;
     while below < (suggestions.len() as i64) && above + comp_rows + below < height {
-        frame.push_str(format!("\r\n{}",tui::fit_rows(suggestions[below as usize].clone(),cols)));
+        live.push_str(format!("\r\n{}",tui::fit_rows(suggestions[below as usize].clone(),cols)));
         below = below + 1;
     }
     let live_phys = above + comp_rows + below;
     update_hit_spans(cfg, &top, cols, height, live_phys, color);
     let up_from_bottom = (comp_rows - 1 - cur_row) + below;
-    if up_from_bottom > 0 { frame.push_str(format!("\x1b[{}A",up_from_bottom)); }
     let show_cur = if j::truth(cfg, "unfocused") { "\x1b[?25l" } else { "\x1b[?25h" };
+    let rows = j::text(cfg,"pending_rows");
+    let drawn = format!("{} {} {} {} {}\n{}",cols,height,above + cur_row,x,show_cur,live);
+    if old_rows > 0 && rows == "" && drawn == j::text(cfg,"live_frame") { return; }
+    if old_rows > 0 {
+        if old_cursor > 0 { frame.push_str(format!("\x1b[{}A",old_cursor)); }
+        frame.push_str(overwrite_rows(format!("{}{}",rows,live),old_rows,cols));
+    } else {
+        frame.push_str(rows.replace("\n","\r\n"));
+        frame.push_str(live);
+    }
+    if up_from_bottom > 0 { frame.push_str(format!("\x1b[{}A",up_from_bottom)); }
     if x > 0 { frame.push_str(format!("\r\x1b[{}C{}\x1b[?2026l",x,show_cur)); }
     else { frame.push_str(format!("\r{}\x1b[?2026l",show_cur)); }
-    std::io::eprint(frame);
+    emit(cfg,frame);
+    j::put(cfg,"pending_rows","");
+    j::put(cfg,"live_frame",drawn);
     cfg.set("cursor_row",j::num(above + cur_row));
     cfg.set("live_rows",j::num(live_phys));
 }
 
 pub fn clear_working_banner(cfg: &Json) {
-    if !j::truth(cfg,"tui") || j::int(cfg,"live_rows") == 0 { return; }
-    let frame = frame_start(cfg,tui::term_width(),terminal_height());
-    std::io::eprint(format!("{}\x1b[?2026l",frame));
+    if !j::truth(cfg,"tui") || (j::int(cfg,"live_rows") == 0 && j::text(cfg,"pending_rows") == "") { return; }
+    flush_rows(cfg);
 }
 
 fn elapsed(cfg: &Json) -> i64 { std::time::monotonic_ns() / 1000000 - j::int(cfg,"started") }
@@ -2544,11 +2638,8 @@ pub fn process_input_controls(cfg: &Json, st: &Json, raw: String) -> String {
             let now_unfocused = pfx == 79;
             if j::truth(cfg, "unfocused") != now_unfocused {
                 cfg.set("unfocused", j::flag(now_unfocused));
-                if now_unfocused {
-                    if j::truth(cfg, "tui") { std::io::eprint("\x1b[?25l"); }
-                } else {
-                    cfg.set("dirty", j::flag(true));
-                }
+                // The next frame hides or shows the cursor.
+                cfg.set("dirty", j::flag(true));
             }
             i = i + 3;
             continue;
@@ -2700,6 +2791,7 @@ pub fn poll_steering(cfg: &Json) {
     let empty_hist = j::arr();
     let ours = tui::hold_terminal();
     let mut reads: i64 = 0;
+    hold_frame(cfg);
     while ours && reads < 64 {
         let mut key = String::new();
         if j::int(&steer, "has_unread") != 0 {
@@ -2789,8 +2881,9 @@ pub fn poll_steering(cfg: &Json) {
             render_note(cfg,"Interrupt requested — stopping after current step.","warning");
         }
     }
+    cfg.set("frame_hold",j::num(j::int(cfg,"frame_hold") - 1));
     let now = elapsed(cfg);
-    if reads > 0 || j::truth(cfg,"dirty") || j::int(cfg,"elapsed") / 1000 != now / 1000 || resized(cfg) {
+    if reads > 0 || j::text(cfg,"pending_rows") != "" || j::truth(cfg,"dirty") || j::int(cfg,"elapsed") / 1000 != now / 1000 || resized(cfg) {
         cfg.set("elapsed",j::num(now));
         cfg.set("dirty",j::flag(false));
         render_composer_block(cfg,&steer,"");
@@ -2840,13 +2933,15 @@ pub fn steer_cancelled(cfg: &Json) -> bool {
 
 pub fn end_turn_steering(cfg: &Json) {
     if !j::truth(cfg,"tui") { return; }
+    hold_frame(cfg);
     clear_active_tools(cfg);
     if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
         flush_stream_partial(cfg, true);
     }
-    if !cfg.has("steer") { return; }
+    if !cfg.has("steer") { release_frame(cfg); return; }
     let steer = j::field(cfg, "steer");
     clear_working_banner(cfg);
+    release_frame(cfg);
     let mut final_phase = "complete";
     if j::truth(&steer,"cancel") || j::truth(cfg,"turn_limit") { final_phase = "stopped"; }
     if j::text(cfg,"phase") == "error" { final_phase = "error"; }
@@ -3618,4 +3713,116 @@ fn chrome_live_steps_fit_every_pane() {
     let cfg = j::obj();
     cfg.set("burst_calls",j::parse_json(sets[0].clone()));
     assert!(active_tool_rows(&cfg,66,40,false)[0].ends_with("… failed"));
+}
+
+fn frame_test_cfg() -> Json {
+    let cfg = j::obj();
+    cfg.set("tui",j::flag(true));
+    start_screen(&cfg,true);
+    cfg.set("draw_cols",j::num(tui::term_width()));
+    cfg.set("draw_rows",j::num(terminal_height()));
+    cfg.set("started",j::num(std::time::monotonic_ns() / 1000000));
+    j::put(&cfg,"model","m");
+    j::put(&cfg,"phase","responding");
+    let steer = tui::editor_state(&j::arr());
+    steer.set("raw",j::flag(true));
+    cfg.set("steer",steer);
+    cfg.set("frame_sink",j::arr());
+    cfg
+}
+
+fn sent_frames(cfg: &Json) -> Vec<String> {
+    let sink = j::field(cfg,"frame_sink");
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < sink.len() { out.push(j::item(&sink,i).as_str()); i = i + 1; }
+    cfg.set("frame_sink",j::arr());
+    out
+}
+
+fn assert_one_frame(frames: &Vec<String>) {
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].split("\x1b[?2026h").len(), 2);
+    assert_eq!(frames[0].split("\x1b[?2026l").len(), 2);
+    assert!(frames[0].starts_with("\x1b[?2026h\x1b[?25l") && frames[0].ends_with("\x1b[?2026l"));
+}
+
+#[test]
+fn chrome_same_frame_is_not_sent_again() {
+    let cfg = frame_test_cfg();
+    let st = j::field(&cfg,"steer");
+    render_composer_block(&cfg,&st,"");
+    assert_one_frame(&sent_frames(&cfg));
+    render_composer_block(&cfg,&st,"");
+    assert_eq!(sent_frames(&cfg).len(), 0);
+    // Only the cursor changes: out of focus, and back.
+    let _ = process_input_controls(&cfg,&st,"\x1b[O");
+    assert_eq!(sent_frames(&cfg).len(), 0);
+    assert!(j::truth(&cfg,"dirty"));
+    render_composer_block(&cfg,&st,"");
+    let blur = sent_frames(&cfg);
+    assert_one_frame(&blur);
+    assert!(!blur[0].contains("\x1b[?25h"));
+    let _ = process_input_controls(&cfg,&st,"\x1b[I");
+    render_composer_block(&cfg,&st,"");
+    assert!(sent_frames(&cfg)[0].ends_with("\x1b[?25h\x1b[?2026l"));
+    // A cleared composer is drawn again.
+    clear_working_banner(&cfg);
+    render_composer_block(&cfg,&st,"");
+    assert_eq!(sent_frames(&cfg).len(), 2);
+}
+
+#[test]
+fn chrome_live_rows_are_drawn_over_in_place() {
+    let cfg = frame_test_cfg();
+    let st = j::field(&cfg,"steer");
+    render_composer_block(&cfg,&st,"");
+    let _ = sent_frames(&cfg);
+    render_composer_block(&cfg,&st,"a hint");
+    let grown = sent_frames(&cfg);
+    assert_one_frame(&grown);
+    assert!(grown[0].contains("a hint") && grown[0].contains("\x1b[K"));
+    assert!(!grown[0].contains("\x1b[2K") && !grown[0].contains("\x1b[0J"));
+    render_composer_block(&cfg,&st,"");
+    let shrunk = sent_frames(&cfg);
+    assert_one_frame(&shrunk);
+    assert!(!shrunk[0].contains("\x1b[2K") && shrunk[0].contains("\r\n\x1b[0J\x1b[1A"));
+    // A full row keeps its last cell; a tab leaves no old text under it.
+    assert_eq!(overwrite_rows("abcd\r\nab",2,4), "\rabcd\r\nab\x1b[K");
+    assert_eq!(overwrite_rows("a\tb",1,20), "\r\x1b[2Ka\tb");
+}
+
+#[test]
+fn chrome_stream_chunk_is_one_frame() {
+    let cfg = frame_test_cfg();
+    poll_steering(&cfg);
+    cfg.set("dirty",j::flag(true));
+    let _ = sent_frames(&cfg);
+    stream_chunk(&cfg,"one\ntwo\n| a | b |\n|---|---|\n| 1 | 2 |\nthree\npart");
+    let mut frames = sent_frames(&cfg);
+    assert_one_frame(&frames);
+    assert!(frames[0].contains("one") && frames[0].contains("two") && frames[0].contains("three") && frames[0].contains("part") && frames[0].contains("Message"));
+    assert_eq!(j::text(&cfg,"pending_rows"), "");
+    // A burst, the rest of the reply and its gap leave together, with the composer.
+    cfg.set("burst_calls",j::parse_json("[{\"name\":\"bash\",\"summary\":\"ls\",\"done\":true,\"ok\":true,\"ms\":5,\"err\":\"\"}]"));
+    render_assistant(&cfg,"part");
+    frames = sent_frames(&cfg);
+    assert_one_frame(&frames);
+    assert!(frames[0].contains("part") && frames[0].contains("Message"));
+    render_note(&cfg,"a note","muted");
+    frames = sent_frames(&cfg);
+    assert_one_frame(&frames);
+    assert!(frames[0].contains("a note") && frames[0].contains("Message"));
+    // A row that wraps is not drawn over row by row.
+    stream_chunk(&cfg,format!("{}\n",rep("w",tui::term_width() + 5)));
+    frames = sent_frames(&cfg);
+    assert_one_frame(&frames);
+    // The end of the turn takes the composer away in the frame that holds the last rows.
+    stream_chunk(&cfg,"last");
+    let _ = sent_frames(&cfg);
+    end_turn_steering(&cfg);
+    frames = sent_frames(&cfg);
+    assert_one_frame(&frames);
+    assert!(frames[0].contains("last") && !frames[0].contains("Message"));
+    assert_eq!(j::int(&cfg,"frame_hold"), 0);
 }

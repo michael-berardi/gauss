@@ -10,15 +10,28 @@ struct SendTimeout { seconds: i64, micros: i64 }
 extern "C" {
     #[axiom] fn getsockname(fd: i32, buf: &AddressPrefix, len: &u32) -> i32;
     #[axiom] fn poll(fd: &PollFd, n: usize, ms: i32) -> i32;
-    #[axiom] fn arc4random() -> u32;
     #[axiom] fn setsockopt(fd: i32, level: i32, name: i32, value: &SendTimeout, len: u32) -> i32;
+}
+#[cfg(target_os = "macos")]
+extern "C" { #[axiom] fn arc4random() -> u32; }
+#[cfg(target_os = "linux")]
+extern "C" { #[axiom] fn getrandom(buf: &u32, len: usize, flags: u32) -> isize; }
+
+#[cfg(target_os = "macos")]
+fn rand_u32() -> u32 { rand_u32() }
+
+#[cfg(target_os = "linux")]
+fn rand_u32() -> u32 {
+    let r: u32 = 0;
+    let _ = unsafe { getrandom(&r, 4, 0) };
+    r
 }
 
 pub fn nonce() -> String {
     let mut s = String::new();
     let mut n: i64 = 0;
     while n < 5 {
-        let r = unsafe { arc4random() };
+        let r = rand_u32();
         s.push_str(format!("{}-",r));
         n = n + 1;
     }
@@ -562,7 +575,7 @@ pub fn uuid() -> String {
     let mut i: i64 = 0;
     while i < 32 {
         if i == 8 || i == 12 || i == 16 || i == 20 { out.push_str("-"); }
-        let r = unsafe { arc4random() };
+        let r = rand_u32();
         let mut v = ((r as i64) % 16 + 16) % 16;
         if i == 12 { v = 4; }
         if i == 16 { v = 8 + v % 4; }
