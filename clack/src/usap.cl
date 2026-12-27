@@ -991,6 +991,7 @@ pub fn init(cfg: &Json, argv0: String) {
     j::put(cfg,"self",bin);
     let mut dir = format!("{}.usap",j::text(cfg,"session"));
     if j::truth(cfg,"no-persist") { dir = format!("{}/gauss-{}",std::env::temp_dir(),agy::nonce()); }
+    if j::text(cfg,"mcp-dir") != "" { dir = j::text(cfg,"mcp-dir"); }
     j::put(cfg,"run-dir",dir.clone());
     j::put(cfg,"stop",format!("{}/.stop-{}",dir,std::time::monotonic_ns()));
     cfg.set("pipe-lock",j::num(std::sync::mutex_new()));
@@ -1055,9 +1056,65 @@ fn end_runs(cfg: &Json, dir: String, orphans: bool) {
             j::put(&run,"note","Gauss or the computer stopped while this ran. Check what the workers left behind before starting them again.");
             let _ = std::fs::remove_file(jobs_file_for(full.clone()));
         }
-        cancel_run_workers(&run);
+        if j::truth(cfg,"mcp") { interrupt_run(&run); } else { cancel_run_workers(&run); }
         let _ = save_state(full,&run);
     }
+}
+
+// A server whose client went away has not cancelled anything: its runs were interrupted.
+fn interrupt_run(state: &Json) {
+    j::put(state,"state","interrupted");
+    if !state.has("note") { j::put(state,"note","The server stopped while this ran. Check what the workers left behind before starting them again."); }
+    let workers = j::field(state,"workers");
+    let next = j::arr();
+    let mut i: usize = 0;
+    while i < workers.len() {
+        let w = j::item(&workers,i);
+        let st = j::text(&w,"status");
+        if st == "running" || st == "queued" || st == "waiting" {
+            j::put(&w,"status","interrupted");
+            w.set("endedAt",j::num(std::time::unix_ms()));
+        }
+        next.push(w);
+        i = i + 1;
+    }
+    state.set("workers",next);
+}
+
+// Marks the runs of this process before their workers are told to stop, so that stopping is not recorded as failing.
+pub fn interrupt_runs(cfg: &Json) {
+    let runs = active_runs_snapshot(cfg);
+    let lock = j::int(cfg,"state-lock");
+    let mut i: usize = 0;
+    while i < runs.len() {
+        let seen = j::item(&runs,i);
+        i = i + 1;
+        if j::int(&seen,"pid") != store::current_pid() { continue; }
+        let file = state_file(cfg,j::text(&seen,"runId"));
+        std::sync::mutex_lock(lock);
+        let run = read_state(file.clone());
+        if j::text(&run,"state") == "running" {
+            interrupt_run(&run);
+            let _ = save_state(file.clone(),&run);
+            let _ = std::fs::remove_file(jobs_file_for(file));
+        }
+        std::sync::mutex_unlock(lock);
+    }
+}
+
+pub fn run_snapshot(cfg: &Json, id: String) -> Json { read_state(state_file(cfg,id)) }
+
+// Whether a finished worker of this run has not been given to the model yet.
+pub fn unread(cfg: &Json, run: &Json) -> bool {
+    let shown = seen_results(cfg);
+    let workers = j::field(run,"workers");
+    let mut i: usize = 0;
+    while workers.is_array() && i < workers.len() {
+        let w = j::item(&workers,i);
+        if finished(&w) && !shown.has(format!("{}/{}",j::text(run,"runId"),j::text(&w,"label"))) { return true; }
+        i = i + 1;
+    }
+    false
 }
 
 pub fn shutdown(cfg: &Json) {

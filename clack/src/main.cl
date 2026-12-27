@@ -9,6 +9,8 @@ mod tui;
 mod tui_chrome;
 mod j;
 mod usap;
+mod mcp;
+mod input;
 mod agy;
 mod claude_code;
 mod codex_auth;
@@ -52,6 +54,7 @@ fn usage() {
     println!("gauss {} — native coding agent (runs model-provided Bash commands)", j::version());
     println!("Usage: gauss --provider <anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy> --model <id> [options]");
     println!("       gauss ctx stat|prune|compact [path]");
+    println!("       gauss mcp [--session <id>] [--data <dir>]   MCP server with usap_subagents and usap_hub");
     println!("       gauss sessions | config | doctor [--json] | update [--check|--skip|--rollback|--auto on|off|status]");
     println!("  -p, --prompt <text>         Run once (alias: --print; reads stdin if omitted)");
     println!("  -m, --model <id>            Model id (or <provider>/<model> shorthand)");
@@ -197,6 +200,12 @@ fn main() {
     let args = std::env::args();
     let mut i: usize = 1;
     let cfg = defaults();
+    if args.len() > 1 && args[1] == "mcp" {
+        survive_broken_pipes();
+        config::find_address(&cfg);
+        mcp::run(&cfg,args);
+        return;
+    }
     let bin = std::path::file_name(args[0].clone());
     if bin == "gauss-agy" { option(&cfg, "--provider", "agy"); }
     if bin == "gauss-claude" { option(&cfg, "--provider", "claude-code"); }

@@ -19,4 +19,5 @@ clack test
 python3 tests/e2e_v2.py --bin .clack-out/gauss
 python3 tests/test_v217_dag_ultraplan.py
 python3 tests/test_neutrality.py
+python3 tests/test_mcp.py
 ```

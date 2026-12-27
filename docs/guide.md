@@ -109,6 +109,19 @@ A route is `provider/model`, with `@effort` if you want one, or an object with `
 
 The first route does the work. When it cannot, because its limit is used up, its sign-in or key is missing or refused, it does not offer the model or it is overloaded (HTTP 401, 402, 403, 404, 429, 503 and 529), the next one takes over and the run says what was tried. A task that fails for another reason fails. A model the task names itself is used as named; if it stands in one of your lists, the routes after it take over the same way. A task that names only a provider gets the first route of that provider in your lists. Blocked models are left out.
 
+## gauss mcp
+
+`gauss mcp` lets another agent program hand work to Gauss workers. It speaks the Model Context Protocol (2024-11-05 and newer) on stdin and stdout and offers only `usap_subagents` and `usap_hub`, as in a session: [worker kinds](#helpers), provider and model overrides, `configDir`, background runs, `dependsOn`, `ownedPaths`, blocked models and the same errors. Register it as a stdio server with the command `gauss` and the argument `mcp`.
+
+| Option | Effect |
+|---|---|
+| `--session <id>` | Keeps runs under this id; a restarted server with the same id sees them. Without it each start gets a new id. |
+| `--data <dir>` | Where runs are kept. Default: `mcp/` beside the sessions folder. |
+| `--events <file>` | Appends `{"at","runId","runIds","state","text"}` as one line when a run that was still working at its reply has finished and was not read with `usap_hub`. |
+| `-C <dir>` | Working directory of the workers. |
+
+Workers without a `kind` use the `default` kind, else `provider` and `model` from `config.json`. One call waits for at most 600 seconds. Cancelling a foreground dispatch cancels its run. When the client closes stdin, the server stops its workers and marks their runs `interrupted`; if the server is killed, its workers stop by themselves and the next start with the same id marks the runs.
+
 ## To-do list and finish guard
 
 The model keeps its plan with `todo`. A turn that would end while items are open gets another step, as long as the turn limit (`--max-turns`) allows; after three such steps in which the unfinished list did not change (carried across turns of the session), the turn ends. A task marked blocked may wait when its reason names something only you can give (a sign-in, an approval, a payment) or a limit with the time it ends.

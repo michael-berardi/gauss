@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.0] - 2026-12-27
+
+### Added
+- **`gauss mcp`:** an MCP server on stdio that gives another agent program `usap_subagents` and `usap_hub`, with the same schemas, worker kinds and engine as a Gauss session. `--session <id>` keeps runs across a restart, `--data <dir>` chooses where, and `--events <file>` records background runs that finish. Closing the server stops its workers and marks their runs `interrupted`. See [the guide](docs/guide.md#gauss-mcp).
+
 ## [2.2.4] - 2026-12-26
 
 ### Changed

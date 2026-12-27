@@ -48,6 +48,8 @@ You can also use an API key from Anthropic, OpenAI or Google, your ChatGPT plan,
 - **Finishes the list.** If the agent stops with open tasks, Gauss reminds it to finish them.
 - **Fits your scripts.** It can return one JSON result, or stand in for the Claude Code or Antigravity command.
 
+`gauss mcp` gives other agent programs the same [subagents over MCP](docs/guide.md#gauss-mcp).
+
 ## What it costs
 
 We gave three agents the same 20 small coding tasks, three times each, on Claude Sonnet 5.6. All three solved every task.
