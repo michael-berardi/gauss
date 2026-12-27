@@ -123,7 +123,7 @@ def pty_check(env, provider):
         assert '\x1b[3C\x1b[?25h\x1b[?2026l' in raw
         os.write(master, b'hello\r')
         live = read(master, 1.23)
-        assert '◆ thinking 1s' in plain(live), repr(live)
+        assert 'thinking 1s' in plain(live) and '◆ thinking' not in plain(live), repr(live)
         assert '\x1b[?2026h\x1b[?25l' in live and '\x1b[3C\x1b[?25h' in live
         os.write(master, b'guide')
         echo = read(master, .19)
@@ -155,7 +155,7 @@ def tmux_check(env, size, model, server):
     def look(expected):
         screen = tm('capture-pane','-p','-S','-')
         assert expected in screen, (expected,screen)
-        assert screen.count('◆ GAUSS') == screen.count('╰─ ') == screen.count('◫') == 1, screen
+        assert screen.count('GAUSS') == screen.count('╰─ ') == screen.count('◫') == 1 and '◆ GAUSS' not in screen, screen
         assert ' · ◫' not in screen and ' ·  · ' not in screen, screen
         x,y,w = map(int,tm('display-message','-p','#{cursor_x} #{cursor_y} #{pane_width}').split())
         visible = tm('capture-pane','-p').splitlines()
@@ -188,14 +188,14 @@ def tmux_check(env, size, model, server):
         for width in (50,100,60,80):
             assert resize(width,'● ready').count('Message')==1
         tm('send-keys','first test','Enter')
-        snap('◆ thinking 1s',10)
+        snap('thinking 1s',10)
         tm('send-keys','guide')
         mid = snap('╰─ guide',4)
         print('tmux working:',mid.rstrip(),sep='\n')
         resize(50,'╰─ guide')
         tm('send-keys','C-u')
         held['thinking'].set()
-        snap('◆ responding',10)
+        snap('responding',10)
         held['responding'].set()
         done = snap('✓ complete',10)
         for expected in ('15%/1.05M','163k tok','89% cache','$0.163','Clean answer'):

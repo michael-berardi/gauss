@@ -157,7 +157,7 @@ def run_suite():
         # 1. Fresh launch MUST ignore inherited GAUSS_TRANSCRIPT & render clean truecolor chrome
         s1 = read_for(master, 0.7)
         p1 = strip_ansi(s1)
-        assert "◆ GAUSS" in p1, f"Missing header:\n{p1}"
+        assert "GAUSS" in p1 and "◆ GAUSS" not in p1, f"Missing header:\n{p1}"
         assert "OLD STALE TODO" not in p1, f"BUG: inherited GAUSS_TRANSCRIPT hijacked fresh launch!\n{p1}"
         assert "Resumed session" not in p1, f"BUG: fresh launch resumed inherited GAUSS_TRANSCRIPT!\n{p1}"
         assert "◫ 0%/1M" in p1, f"Missing fresh 0%/1M meter:\n{p1}"
@@ -170,7 +170,7 @@ def run_suite():
         assert "/help" in p2 and "/model" in p2, f"Missing slash menu:\n{p2}"
         os.write(master, b"th\t medium\r")
         p3 = strip_ansi(read_for(master, 0.5))
-        assert "Thinking effort set to medium." in p3 and "◆ claude-sonnet-5-5 · medium" in p3
+        assert "Thinking effort set to medium." in p3 and "claude-sonnet-5-5 · medium" in p3 and "◆ claude-sonnet-5-5" not in p3
         print("PASS 2/7: live slash menu, Tab completion, and live effort update")
 
         # 3. Real turn -> raised user band, tool burst, themed Markdown, rounded TODO box, cache %

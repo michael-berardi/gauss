@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.2.4] - 2026-12-26
+
+### Changed
+- **TUI chrome:** remove the leading `◆` diamond prefix from the top `GAUSS` header, the model name in the status band, and the bottom active-phase indicator (`thinking` / `running` / `responding`).
+
 ## [2.2.3] - 2026-12-26
 
 ### Fixed

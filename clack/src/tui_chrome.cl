@@ -1,5 +1,5 @@
-// Node-Gauss-identical TUI chrome: muted neutral truecolor/256 palette, `◆ GAUSS` header,
-// raised user message band, `◆ model · effort ━━━━──── ◫ pct%/ctx · tok · cache` status band,
+// Node-Gauss-identical TUI chrome: muted neutral truecolor/256 palette, `GAUSS` header,
+// raised user message band, `model · effort ━━━━──── ◫ pct%/ctx · tok · cache` status band,
 // rounded TODO box, synchronized `╰─  Message` composer, slash-command suggestions & handlers.
 use crate::j::Blank;
 
@@ -187,8 +187,8 @@ pub fn clamp_pct(num: i64, den: i64) -> i64
 
 pub fn header_row(width: i64, color: bool) -> String {
     let w = if width < 16 { 16 } else { width };
-    let left_plain = "◆ GAUSS";
-    let left_styled = format!("{}{}", p_style("◆ ", "accent", false, color), p_style("GAUSS", "bright", true, color));
+    let left_plain = "GAUSS";
+    let left_styled = p_style("GAUSS", "bright", true, color);
     let mut hints = "";
     if w >= 64 { hints = "/ commands · /model · /context"; }
     else if w >= 40 { hints = "/ · /model · /context"; }
@@ -1080,7 +1080,7 @@ fn clamp_cols(n: i64) -> i64 {
 }
 
 fn band_left(mname: String, eff: String, st: String, tone: String, el: String, color: bool) -> String {
-    let mut styled = format!("{}{}", p_style("◆ ", "accent", true, color), p_style(mname, "text", true, color));
+    let mut styled = p_style(mname, "text", true, color);
     if eff != "" {
         styled.push_str(format!("{}{}", p_style(" · ", "dim", true, color), p_style(eff, "text", true, color)));
     }
@@ -1096,7 +1096,7 @@ fn identity(model: String, effort: String, phase: String, ms: i64, w: i64, color
     let mut tone: String = "success";
     let mut el = String::new();
     if phase == "thinking" || phase == "responding" || phase == "running" {
-        st = format!("◆ {}", phase);
+        st = phase;
         tone = "accent";
         el = fmt_elapsed_short(ms);
     } else if phase == "complete" {
@@ -1110,7 +1110,7 @@ fn identity(model: String, effort: String, phase: String, ms: i64, w: i64, color
     if tui::width_of(body.clone()) <= w { return body; }
     let mut status = st;
     if el != "" { status.push_str(format!(" {}",el)); }
-    let budget = w - tui::width_of(status.clone()) - 5;
+    let budget = w - tui::width_of(status.clone()) - 3;
     if budget < 3 { return p_style(tui::truncate(status,w),tone,true,color); }
     if budget < tui::width_of(eff.clone()) + 5 { eff = ""; }
     let extra = if eff == "" { 0 } else { 1 + tui::width_of(eff.clone()) };
@@ -3992,7 +3992,8 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
 #[test]
 fn chrome_header_and_user_band() {
     let h80 = header_row(80, false);
-    assert!(h80.starts_with("◆ GAUSS"));
+    assert!(h80.starts_with("GAUSS"));
+    assert!(!h80.contains("◆"));
     assert!(h80.ends_with("/ commands · /model · /context"));
     assert_eq!(tui::width_of(h80), 80);
 
@@ -4011,7 +4012,8 @@ fn chrome_status_band_and_meter() {
     let b = status_band_text("claude-sonnet-5-5", "high", "complete", 2000, &m, 100, false);
     assert!(b.contains("✓ complete 2s"));
     assert!(b.contains("$2.712"));
-    assert!(b.starts_with("◆ claude-sonnet-5-5 · high"));
+    assert!(b.starts_with("claude-sonnet-5-5 · high"));
+    assert!(!b.contains("◆"));
     assert!(b.contains("━"));
     assert!(b.contains("─"));
     assert!(b.contains("◫ 3%/1M"));
@@ -4028,7 +4030,8 @@ fn chrome_status_band_and_meter() {
     }
     let narrow = status_band_text("very-long-model-identifier-v9", "high", "thinking", 4000, &m, 36, false);
     let rows = narrow.split("\n");
-    assert!(rows[0].contains("◆ thinking 4s"));
+    assert!(rows[0].contains("thinking 4s"));
+    assert!(!rows[0].contains("◆"));
     assert!(tui::width_of(rows[0].clone()) <= 36);
     assert!(tui::width_of(rows[1].clone()) <= 36);
 }
