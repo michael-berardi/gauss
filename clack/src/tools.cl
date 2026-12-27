@@ -621,13 +621,18 @@ fn raw_command(args: &Json) -> String {
     cmd
 }
 
-fn command(args: &Json) -> String {
-    let cmd = raw_command(args);
-    if cmd.trim_c() == "" { return ""; }
-    // run_batch invokes /bin/sh without redirecting stdin; detach from any parent TTY via </dev/null
-    // so child commands never see isatty(0)==true or steal raw-mode TUI keystrokes, while heredocs
-    // inside -c still override fd 0 for their target command.
-    format!("exec /bin/bash --noprofile --norc -c '{}' </dev/null",cmd.replace("'","'\\''"))
+fn use_pipes(cfg: &Json) -> bool {
+    j::text(cfg,"bridge_cancel") != "" || j::env("GAUSS_WORKER") == "1"
+}
+
+fn command(cfg: &Json, args: &Json) -> String {
+    // Worker and bridge shells already go through spawn_pipe. For run_batch,
+    // redirect stdin before the exec; heredocs can still override it in bash.
+    let bin = j::text(cfg,"shell-bin");
+    let prefix = if bin != "" && !use_pipes(cfg) {
+        format!("{} --batch-shell ",shell_quote(bin))
+    } else { String::new() };
+    format!("exec {}/bin/bash --noprofile --norc -c {} </dev/null",prefix,shell_quote(raw_command(args)))
 }
 
 // Replace invalid UTF-8 byte sequences and NUL bytes with U+FFFD (�) in O(N) time
@@ -776,7 +781,7 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let mut unstarted = String::new();
     let mut unsaved = false;
     let mut gone: i64 = 0;
-    let started = std::time::unix_ms();
+    let started = std::time::monotonic_ns();
     while !std::fs::exists(done_path.clone()) {
         if keys {
             tui_chrome::poll_steering(cfg);
@@ -790,7 +795,7 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
             killed = true;
             break;
         }
-        if timeout_ms > 0 && std::time::unix_ms() - started >= timeout_ms {
+        if timeout_ms > 0 && (std::time::monotonic_ns() - started) / 1000000 >= timeout_ms {
             timed_out = true;
             killed = true;
             break;
@@ -840,7 +845,7 @@ fn job_worker(inbox: i64) -> i64 {
     let cfg = j::parse_json(std::sync::channel_recv(inbox).unwrap());
     let job = j::parse_json(std::sync::channel_recv(inbox).unwrap());
     let done = std::sync::channel_recv(inbox).unwrap().parse_i64().unwrap_or(-1);
-    std::sync::channel_send(done,run_cancellable_job(&cfg,&job,""));
+    std::sync::channel_send(done,run_cancellable_job(&cfg,&job,j::text(&cfg,"bridge_cancel")));
     0
 }
 
@@ -880,7 +885,7 @@ fn run_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
         let job = j::item(jobs,0);
         return run_cancellable_job(cfg,&job,cancel_file);
     }
-    if j::env("GAUSS_WORKER") == "1" { return run_worker_jobs(cfg,jobs,limit); }
+    if use_pipes(cfg) { return run_worker_jobs(cfg,jobs,limit); }
     if !j::truth(cfg,"tui") { return std::process::run_batch(j::dump(jobs),limit); }
     let inbox = std::sync::channel_new();
     let events = std::sync::channel_new();
@@ -987,12 +992,12 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             let summary = store::preview(tool_summary(name.clone(),&args),80);
             agent::report_worker_progress(cfg,if summary == "" { name } else { format!("{}: {}",name,summary) },true);
         }
-        let is_bash = j::text(&call,"name") == "bash" && command(&args) != "";
+        let is_bash = j::text(&call,"name") == "bash" && raw_command(&args).trim_c() != "";
         let bad = j::text(&j::field(cfg,"bad_calls"),j::text(&call,"id"));
         refused.push(if bad != "" { bad } else if is_bash && !stopped(cfg) { gate_refusal(cfg,&args) } else { String::new() });
         if is_bash && refused[i] == "" {
             let job = j::obj();
-            j::put(&job,"cmd",command(&args));
+            j::put(&job,"cmd",command(cfg,&args));
             j::put(&job,"cwd",j::text(cfg,"cwd"));
             job.set("timeout_ms",j::num(time_limit(&args,j::text(cfg,"provider"))));
             jobs.push(job);
@@ -1030,7 +1035,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         } else if halted || (name != "bash" && stopped(cfg)) {
             j::put(&result,"content","Not run: the user stopped the turn");
             result.set("is_error",j::flag(true));
-        } else if name == "bash" && command(&args) != "" {
+        } else if name == "bash" && raw_command(&args).trim_c() != "" {
             if n < results.len() {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
@@ -1146,7 +1151,8 @@ fn lifecycle() {
 #[test]
 fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     let args = j::parse_json("{\"command\":\"test ! -t 0 && echo NOT_TTY\"}");
-    let wrapped = command(&args);
+    assert_eq!(time_limit(&j::parse_json(r#"{"timeout_s":420}"#),"claude-code"),420000);
+    let wrapped = command(&j::obj(),&args);
     assert!(wrapped.ends_with(" </dev/null"));
 
     let mut big = String::from("HEAD_START\n");

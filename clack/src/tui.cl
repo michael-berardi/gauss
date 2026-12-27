@@ -74,10 +74,9 @@ fn words(first: i64) -> Words {
     Words { a:first, b:0, c:0, d:0, e:0, f:0, g:0, h:0, i:0, j:0, k:0, l:0, m:0, n:0, o:0, p:0 }
 }
 
-/// Call before reading keys. The commands Gauss runs share its terminal, and an interactive shell among them (`zsh -ic`)
-/// makes itself the owner. Killed, it never gives the terminal back: every read of Gauss then fails and no key arrives.
-/// False when a shell put Gauss in the background: the shell keeps the terminal, and reading keys would look like their end.
-pub fn hold_terminal() -> bool {
+/// A program that explicitly took the terminal may have moved the cursor and changed its mode.
+/// False when a shell put Gauss in the background: the shell keeps the terminal.
+pub fn hold_terminal(cfg: &Json) -> bool {
     let ours = unsafe { getpgrp() };
     let owner = unsafe { tcgetpgrp(0) };
     if owner < 0 || owner == ours { return true; }
@@ -90,6 +89,7 @@ pub fn hold_terminal() -> bool {
     let _ = unsafe { sigprocmask(if mac { 1 } else { 0 },&block,&last) };
     let taken = unsafe { tcsetpgrp(0,ours) } == 0;
     if taken {
+        cfg.set("draw_cols",jnum(0)); // replay from home, not relative to a stale cursor
         // Entering raw mode drops the keys that wait, so only when the command left another mode (ICANON).
         let mode = words(0);
         let known = unsafe { tcgetattr(0,&mode) } == 0;
@@ -2174,7 +2174,7 @@ fn edit_loop(label: String, history: &Json) -> Json {
     let mut idle: i64 = 0;
     while jint(&st,"done") == 0 {
         let began = std::time::monotonic_ns();
-        if !hold_terminal() { std::time::sleep_ms(100); continue; }
+        if !hold_terminal(&st) { std::time::sleep_ms(100); continue; }
         let key = std::term::read_key(100);
         if key.len() == 0 {
             // A timeout takes ~100 ms. An instant empty read means stdin hit EOF or hung up;

@@ -31,6 +31,8 @@ You get one program in `~/.local/bin`, with nothing else to install. If you have
 
 ## First use
 
+Run `gauss` to open a fresh chat with the provider, model and effort you last used in the terminal. On first use, choose one with `/model <provider> <model> [effort]`.
+
 Gauss never picks a provider or a model for you. If you have Claude Code installed and signed in, open a project and run this with the name of a Claude model in place of MODEL:
 
 ```sh

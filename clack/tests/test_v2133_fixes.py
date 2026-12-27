@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gauss 2.1.33: a command that takes the terminal and does not give it back leaves the keyboard with Gauss; an attached image shows once."""
 import argparse
+import json
 import shlex
 import subprocess
 import sys
@@ -13,11 +14,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_v2120_bridge as v20
 import test_v2126_fixes as v26
 
-# What `zsh -ic` does inside another shell: a group of its own that makes itself the owner of the terminal.
+# A sibling (not a Gauss tool) can still take the pane's controlling terminal.
 # LEAVE: the mode of the terminal it leaves; STAY: how long it lives on.
 THIEF = '''
 import os, signal, sys, termios, time
-if os.fork(): os.wait() if sys.argv[2] == "0" else None; sys.exit()
+for _ in range(500):
+    if os.path.exists("steal"): break
+    time.sleep(.02)
+else: sys.exit()
 os.setpgid(0, 0); signal.signal(signal.SIGTTOU, signal.SIG_IGN)
 tty = os.open("/dev/tty", os.O_RDWR); os.tcsetpgrp(tty, os.getpgrp())
 if sys.argv[1] == "cooked":
@@ -37,11 +41,16 @@ done("Finished.")
 class Fixes(v26.Fixes):
     def gauss(self, client: str, thief: str, shell: bool = False) -> None:
         (self.work / "thief.py").write_text(THIEF)
-        self.client(client.replace("%s", f"{sys.executable} thief.py {thief}"))
+        self.client(client.replace("%s", "touch steal"))
         env = self.env()
         keep = ("HOME", "PATH", "TMPDIR", "GAUSS_SESSIONS_DIR", "GAUSS_CLAUDE_BIN", "GAUSS_AGY_BIN", "GAUSS_CLAUDE_ACCOUNT_ROUTER", *self.extra)
         gauss = shlex.join(["env", "-i", "TERM=tmux-256color", "LANG=en_US.UTF-8", "GAUSS_NO_UPDATE_CHECK=1", *(f"{k}={env[k]}" for k in keep if k in env),
                             str(v20.BIN), "--provider", "claude-code", "--model", "claude-opus-5-6", "--cwd", str(self.work)])
+        if "%s" in client:
+            (self.work / "steal").unlink(missing_ok=True)
+            # Start in the same session, before the child is isolated, and wait for the tool's signal.
+            script = f"cd {shlex.quote(str(self.work))}; {shlex.quote(sys.executable)} thief.py {thief} & exec {gauss}"
+            gauss = shlex.join(["/bin/sh", "-c", script])
         self.tmux = ["tmux", "-L", f"gauss-{uuid.uuid4().hex[:8]}", "-f", "/dev/null"]
         self.addCleanup(subprocess.run, [*self.tmux, "kill-server"], capture_output=True)
         subprocess.run([*self.tmux, "new-session", "-d", "-s", "g", "-x", "90", "-y", "36", "env PS1='shell> ' bash --norc --noprofile -i" if shell else gauss], check=True)
@@ -67,6 +76,57 @@ class Fixes(v26.Fixes):
     def taken(self) -> None:
         self.until((self.work / "taken").exists, "command that took the terminal")
         time.sleep(0.3)
+
+    def test_noisy_descendant_and_timeout(self) -> None:
+        # The mock CLI and a nested tool both try to bypass stderr. An unrelated
+        # writer can still disturb the cached cursor: Ctrl-L must replay the draft.
+        (self.work / "noise").write_text("""#!/bin/sh
+if (echo EXTERNAL_LEAK >/dev/tty) 2>/dev/null; then echo leaked; else echo isolated; fi
+echo captured-stderr >&2
+""")
+        self.gauss(v26.LOGIN + r'''
+try: tty = os.open("/dev/tty", os.O_WRONLY)
+except OSError: pass
+else: Path("provider-leaked").touch(); os.write(tty, b"PROVIDER_LEAK\n"); os.close(tty)
+def bash(cmd, limit):
+    return tool("bash", {"command": cmd, "timeout_ms": limit})[0]["result"]["content"][0]["text"]
+OUT.write_text(json.dumps([bash("sh noise; (sleep 3; touch late) & wait", 2000), bash("echo recovered", 5000)]))
+done("Finished.")
+''', "")
+        subprocess.run([*self.tmux, "resize-window", "-t", "g", "-x", "65"], check=True)
+        runs = next((self.tmp / "sessions").glob("*/transcript.json")).parent / "transcript.json.usap"
+        runs.mkdir(exist_ok=True)
+        workers = [dict(label=f"helper-{n}", model="m", status="running", startedAt=int(time.time()*1000)) for n in range(4)]
+        (runs / "usap-1.json").write_text(json.dumps(dict(runId="usap-1", state="running", workers=workers)))
+        self.keys("go", "Enter")
+        self.seen("Running")
+        self.seen("4 working")
+        self.keys("draft text")
+        self.seen("draft text")
+        device = subprocess.check_output([*self.tmux, "display-message", "-p", "-t", "g", "#{pane_tty}"], text=True).strip()
+        with open(device, "w") as pane:
+            pane.write("\r\nforeign line\r\n" * 3)
+        self.seen("foreign line")
+        self.keys("C-l")
+        self.until(lambda: "foreign line" not in self.screen(), "repaint")
+        for _ in range(2):
+            shown = self.screen()
+            self.assertEqual(shown.count("Running"), 1, shown)
+            self.assertEqual(shown.count("Subagents"), 1, shown)
+            self.assertEqual(shown.count("helper-"), 3, shown)
+            self.assertEqual(shown.count("draft text"), 1, shown)
+            time.sleep(0.55)
+        self.seen("Finished.")
+        self.assertFalse((self.work / "provider-leaked").exists())
+        self.assertNotIn("_LEAK", self.screen())
+        self.assertNotIn("captured-stderr", self.screen())
+        failed, ok = self.result()
+        self.assertIn("isolated", failed)
+        self.assertIn("captured-stderr", failed)
+        self.assertIn("[timeout 2s · killed;", failed)
+        self.assertIn("recovered", ok)
+        time.sleep(1.3)
+        self.assertFalse((self.work / "late").exists())
 
     def test_keys_arrive_while_a_command_runs(self) -> None:
         for shell in (False, True):
@@ -98,7 +158,7 @@ class Fixes(v26.Fixes):
                     self.assertIn("╰─", self.screen())
 
     def test_a_shell_that_took_the_terminal_back_keeps_it(self) -> None:
-        self.gauss(IDLE, "raw 0", True)
+        self.gauss(v26.LOGIN + 'done("Finished.")\n', "", True)
         group = subprocess.run([*self.tmux, "display-message", "-p", "-t", "g", "#{pane_pid}"], capture_output=True, text=True).stdout.strip()
         rows = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout.split("\n")
         child = next(row.split()[0] for row in rows if row.split()[1:] == [group])

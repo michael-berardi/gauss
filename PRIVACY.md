@@ -23,6 +23,7 @@ All local state stays inside standard user directories with restrictive permissi
 
 | Path | Purpose | Cleanup / bound |
 |---|---|---|
+| `~/.config/gauss/last-route.json` | Last interactive provider, model, effort and whether a gateway or custom key variable is required. No secrets or URLs. | Skipped with `--no-persist`; replace with `{}` to reset |
 | `~/.config/gauss/config.json` | User settings (`provider`, `model`, `updates`) | User-managed; remove to reset |
 | `~/.local/share/gauss/sessions/<id>/` | Editable `transcript.json`, the steps of the answer in progress (`steps.jsonl`), command spillover logs | Skipped with `--no-persist`; safe to delete anytime |
 | `~/.cache/gauss/update-check.json` | Single small JSON file caching last release check timestamp | Overwritten atomically |

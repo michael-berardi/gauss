@@ -117,7 +117,15 @@ def test_pty_tty_detach_head_tail_timeout_and_recovery():
     )
     responses = [
         # 1. TTY check + heredoc check (runs inside a real PTY!)
-        make_anthropic_tool_sse("t1", "bash", {"command": "python3 -c 'import sys; print(\"ISATTY:\", sys.stdin.isatty())'\npython3 - <<'PY'\nprint('HEREDOC_OK')\nPY"}),
+        make_anthropic_tool_sse("t1", "bash", {"command": """python3 -c 'import sys; print("ISATTY:", sys.stdin.isatty())'
+python3 - <<'PY'
+import os
+print('HEREDOC_OK')
+try: fd = os.open('/dev/tty', os.O_WRONLY)
+except OSError: print('NO_CTTY')
+else: os.write(fd, b'OUT_OF_BAND')
+print('EXTRA_TTY:', any(os.isatty(i) for i in range(3, 128)))
+PY"""}),
         # 2. >20KB output failing command with error at tail
         make_anthropic_tool_sse("t2", "bash", {"command": big_cmd}),
         # 3. Timeout command
@@ -143,12 +151,15 @@ def test_pty_tty_detach_head_tail_timeout_and_recovery():
             # yet bash tool calls see isatty(0) == False!
             master_fd, slave_fd = pty.openpty()
             proc = subprocess.Popen(
-                [str(BIN), "--provider", "anthropic", "--model", "test-model", "--cwd", td, "--session", session_path],
+                # openpty alone does not assign a controlling terminal. Give Gauss
+                # one, plus a second inheritable descriptor to the same device.
+                [sys.executable, "-c", "import fcntl,os,sys,termios; fcntl.ioctl(0,termios.TIOCSCTTY,0); os.dup2(0,37); os.execv(sys.argv[1],sys.argv[1:])",
+                 str(BIN), "--provider", "anthropic", "--model", "test-model", "--cwd", td, "--session", session_path],
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
                 env=env,
-                close_fds=True,
+                close_fds=True, start_new_session=True,
             )
             os.close(slave_fd)
             buf = b""
@@ -194,6 +205,8 @@ def test_pty_tty_detach_head_tail_timeout_and_recovery():
 
             # 1. TTY detached + heredoc preserved
             assert "ISATTY: False" in results[0], f"Bash leaked parent PTY stdin! Got: {results[0]!r}"
+            assert "NO_CTTY" in results[0] and "EXTRA_TTY: False" in results[0], results[0]
+            assert b"OUT_OF_BAND" not in buf
             assert "HEREDOC_OK" in results[0], f"Heredoc broke! Got: {results[0]!r}"
 
             # 2. Smart head+tail truncation preserved both ends + saved file

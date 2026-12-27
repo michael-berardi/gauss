@@ -20,6 +20,8 @@ More pages: [benchmarks](benchmarks.md), [compatibility with Claude Code and Ant
 
 ## Quick start
 
+Run `gauss` by itself for a fresh chat. It remembers your last interactive provider, model and effort, including changes made with `/model` and `/thinking`. Environment overrides still apply. On first use, choose with `/model <provider> <model> [effort]`. If upgrading without a configured default, Gauss can recover the selection from the latest saved interactive session. It never resumes messages automatically. Configure custom gateways and credentials separately. Scripts and `--no-persist` sessions do not change the remembered selection.
+
 Gauss sets no default provider and no default model. Name them with flags, with `GAUSS_PROVIDER` and `GAUSS_MODEL`, or in `config.json` (`gauss config` prints its path):
 
 ```json
@@ -56,7 +58,7 @@ With `claude-code`, Claude Code also loads your own `CLAUDE.md`, memory, plugins
 
 ## In a session
 
-`/help` lists the commands, among them `/new`, `/resume`, `/continue`, `/reload`, `/model`, `/thinking`, `/context`, `/compact`, `/copy`, `/export`, `/update` and `/clear`. Escape stops the work; what was done so far stays in the conversation.
+`/help` lists the commands, among them `/new`, `/resume`, `/continue`, `/reload`, `/model`, `/thinking`, `/context`, `/compact`, `/copy`, `/export`, `/update` and `/clear`. Ctrl-L redraws the screen without dropping a draft or stopping a running command. Escape stops the work; what was done so far stays in the conversation.
 
 You can write while Gauss works. The model gets your message with the next result, so a command that is running ends first. A wait for helpers ends at once.
 
@@ -76,7 +78,7 @@ A conversation is one JSON file, and the model may shorten it itself. `gauss ctx
 
 ## Commands the model runs
 
-Commands start in the working folder with your permissions. Several in one step run side by side; with `claude-code`, Claude Code sends them one at a time.
+Commands start in the working folder with your permissions, without access to the controlling terminal through `/dev/tty`. This is not a sandbox. Several in one step run side by side; with `claude-code`, Claude Code sends them one at a time.
 
 A command may take 120 seconds unless the model asks for more: up to 600, or 170 with `agy`, which gives up on longer calls. Longer work runs in the background, and the model looks at its log.
 

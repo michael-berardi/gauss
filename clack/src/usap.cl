@@ -4,19 +4,21 @@
 // canonicalized disjoint ownedPaths enforcement + atomic run snapshots.
 use crate::j::Blank;
 
-// Runs a shell with `-c script ...`. A pipe does not carry stderr, so what the shell itself says would land on the screen of
-// Gauss: its errors start with $0, for a command that crashed or a full disk the whole text of the command. The script sends
-// the stderr of what it starts where it belongs.
+// The outer shell must not print $0 (which may be the full command) on the
+// terminal. Its script still redirects the program's stderr to the caller.
 pub fn spawn_pipe(cfg: &Json, program: String, args: Vec<String>, cwd: String) -> i64 {
+    let bin = j::text(cfg,"shell-bin");
     let mut quiet: Vec<String> = Vec::new();
+    if bin != "" { quiet.push("--pipe-shell"); quiet.push(program.clone()); }
     let mut i: usize = 0;
     while i < args.len() {
-        quiet.push(if i == 1 { format!("exec 2>/dev/null; {}",args[i]) } else { args[i].clone() });
+        // Standalone unit tests do not run the Gauss entry point.
+        quiet.push(if bin == "" && i == 1 { format!("exec 2>/dev/null; {}",args[i]) } else { args[i].clone() });
         i = i + 1;
     }
     let lock = j::int(cfg,"pipe-lock");
     std::sync::mutex_lock(lock);
-    let h = std::process::pipe_spawn(program,quiet,cwd);
+    let h = std::process::pipe_spawn(if bin == "" { program } else { bin },quiet,cwd);
     std::sync::mutex_unlock(lock);
     h
 }
@@ -1008,6 +1010,9 @@ pub fn seen_results(cfg: &Json) -> Json {
 
 // A single bounded queue across *all* background runs in this session.
 pub fn init(cfg: &Json, argv0: String) {
+    let shell_bin = shell::binary();
+    if shell_bin == "" { j::fatal("cannot locate Gauss to run isolated commands"); }
+    j::put(cfg,"shell-bin",shell_bin);
     let mut bin = j::env("GAUSS_SELF_BIN");
     if bin == "" { bin = if argv0.contains("/") { argv0 } else { config::on_path(argv0) }; }
     if std::fs::is_file(bin.clone()) { bin = std::fs::canonicalize(bin); }
@@ -1684,6 +1689,7 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         j::put(&job,"file",file.clone());
         j::put(&job,"stop",j::text(cfg,"stop"));
         j::put(&job,"bin",j::text(cfg,"self"));
+        job.set("shell-bin",j::field(cfg,"shell-bin"));
         job.set("index",j::num(i as i64));
         job.set("pipe-lock",j::field(cfg,"pipe-lock"));
         job.set("state-lock",j::field(cfg,"state-lock"));

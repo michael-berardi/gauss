@@ -1,5 +1,5 @@
 // Provider-neutral Gauss configuration loader, session discovery, and context-window helpers.
-// Zero built-in default models or providers: routes come only from CLI flags, env, or user config.json.
+// No built-in provider or model. A bare TUI can also reuse a previous selection.
 
 pub fn config_dir() -> String {
     let explicit = j::env("GAUSS_CONFIG_DIR");
@@ -83,8 +83,9 @@ pub fn export_session(path: String) {
     std::env::set_var("GAUSS_SESSION", if path == "" { "" } else { std::path::parent(path) });
 }
 
-pub fn load_file() -> Json {
-    let p = config_path();
+pub fn load_file() -> Json { read_object(config_path()) }
+
+fn read_object(p: String) -> Json {
     if !std::fs::is_file(p.clone()) { return j::obj(); }
     let r = std::fs::read_to_string(p);
     if r.is_err() { return j::obj(); }
@@ -93,6 +94,64 @@ pub fn load_file() -> Json {
     let v: Json = parsed.unwrap();
     if !v.is_object() { return j::obj(); }
     v
+}
+
+// Keep the terminal preference separate from config.json, sessions and worker routes.
+fn last_route() -> String { std::path::join(config_dir(),"last-route.json") }
+
+pub fn remember_route(cfg: &Json) {
+    if !j::truth(cfg,"tui") || j::truth(cfg,"no-persist") || cfg.has("route-error") || j::env("GAUSS_WORKER") == "1" { return; }
+    let path = last_route();
+    if !path.starts_with("/") { return; }
+    let saved = j::obj();
+    for key in "provider model effort".split(" ") { j::put(&saved,key.clone(),j::text(cfg,key)); }
+    // Remember that a gateway was required, not its URL (which can contain credentials).
+    if j::text(cfg,"base-url") != "" { saved.set("gateway",j::flag(true)); }
+    if j::text(cfg,"api-key-env") != "" { saved.set("custom-key",j::flag(true)); }
+    let _ = store::replace_private(path,j::dump(&saved));
+}
+
+// Older releases left a screen file for interactive sessions only. Inspect just
+// their metadata once, without sorting, loading prompts or reconciling live turns.
+fn previous_selection() -> Json {
+    let root = sessions_root();
+    let entries = std::fs::read_dir(root.clone());
+    let mut last = j::obj();
+    if entries.is_err() { return last; }
+    for id in entries.unwrap() {
+        let dir = std::path::join(root.clone(),id);
+        if !std::fs::is_file(std::path::join(dir.clone(),"transcript.json.screen.json")) { continue; }
+        let meta = read_object(std::path::join(dir,"meta.json"));
+        if j::int(&meta,"updatedAtMs") > j::int(&last,"updatedAtMs") && valid_selection(&meta) { last = meta; }
+    }
+    last
+}
+
+fn valid_selection(saved: &Json) -> bool {
+    let model = j::text(saved,"model");
+    let effort = j::text(saved,"effort");
+    known_provider(j::text(saved,"provider")) && saved.get("model").is_str()
+        && tui::sanitize(model.clone()) == model && tui::sanitize(effort.clone()) == effort
+}
+
+pub fn recall_route(cfg: &Json) {
+    let path = last_route();
+    if !path.starts_with("/") { return; }
+    let saved = if !std::fs::exists(path.clone()) && j::text(cfg,"provider") == "" && j::text(cfg,"model") == "" {
+        previous_selection()
+    } else { read_object(path) };
+    if !valid_selection(&saved) { return; }
+    let provider = j::text(&saved,"provider");
+    let model = j::text(&saved,"model");
+    // An environment override is explicit. Otherwise a later terminal choice
+    // takes precedence over file defaults, without editing config.json.
+    if j::env("GAUSS_PROVIDER") != "" && !one_provider(provider.clone(),j::env("GAUSS_PROVIDER")) { return; }
+    if j::env("GAUSS_MODEL") != "" && j::env("GAUSS_MODEL") != model { return; }
+    j::put(cfg,"provider",provider.clone());
+    j::put(cfg,"model",model);
+    if j::env("GAUSS_EFFORT") == "" && j::env("GAUSS_THINKING") == "" { j::put(cfg,"effort",j::text(&saved,"effort")); }
+    if j::truth(&saved,"gateway") { j::put(cfg,"needs-gateway",provider.clone()); }
+    if j::truth(&saved,"custom-key") { j::put(cfg,"needs-custom-key",provider); }
 }
 
 /// `*` matches any run of characters; case does not count.
@@ -319,6 +378,12 @@ pub fn find_address(cfg: &Json) {
 /// Reads the key or sign-in of the provider in use; the reason when there is none.
 pub fn sign_in(cfg: &Json) -> String {
     let provider = j::text(cfg, "provider");
+    if provider == j::text(cfg,"needs-gateway") && provider != "" && j::text(cfg,"base-url") == "" {
+        return "The previous gateway needs a baseUrl in config.json.";
+    }
+    if provider == j::text(cfg,"needs-custom-key") && provider != "" && j::text(cfg,"api-key-env") == "" {
+        return "The previous route needs apiKeyEnv in config.json.";
+    }
     if provider == "agy" || provider == "antigravity" || provider == "claude-code" { return ""; }
     if provider == "openai-codex" {
         let auth = codex_auth::read_auth();

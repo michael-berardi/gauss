@@ -1,6 +1,7 @@
 use crate::j::Blank;
 mod images;
 mod reload;
+mod shell;
 mod config;
 mod ui_transcript;
 mod update;
@@ -52,7 +53,8 @@ fn survive_broken_pipes() {
 
 fn usage() {
     println!("gauss {} — native coding agent (runs model-provided Bash commands)", j::version());
-    println!("Usage: gauss --provider <anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy> --model <id> [options]");
+    println!("Usage: gauss                     Open a new chat using the last terminal selection");
+    println!("       gauss --provider <anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy> --model <id> [options]");
     println!("       gauss ctx stat|prune|compact [path]");
     println!("       gauss mcp [--session <id>] [--data <dir>]   MCP server with usap_subagents and usap_hub");
     println!("       gauss sessions | config | doctor [--json] | update [--check|--skip|--rollback|--auto on|off|status]");
@@ -160,15 +162,21 @@ fn setup(cfg: &Json) {
     let provider = j::text(cfg, "provider");
     // Before any session file, request or child process. Workers are Gauss processes, so they refuse here too.
     let refusal = config::route_refusal(provider.clone(), j::text(cfg, "model"));
-    if refusal != "" { agent::fail(refusal); }
+    let bare = j::truth(cfg,"bare");
+    if refusal != "" && !bare { agent::fail(refusal.clone()); }
     workspace(cfg);
     if j::int(cfg, "context") <= 0 {
         cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
     }
-    if provider == "antigravity" { j::put(cfg, "provider", "agy"); return; }
+    if provider == "antigravity" { j::put(cfg, "provider", "agy"); }
     if provider == "" && j::truth(cfg, "rpc") { return; }
-    let missing = config::sign_in(cfg);
-    if missing != "" { agent::fail(missing); }
+    let missing = if refusal != "" { refusal }
+        else if bare && provider == "" { String::from("Choose a model to start.") }
+        else { config::sign_in(cfg) };
+    if missing != "" {
+        if !bare { agent::fail(missing.clone()); }
+        j::put(cfg,"route-error",format!("{} Use /model <provider> <model> [effort]",missing));
+    }
 }
 
 fn workspace(cfg: &Json) {
@@ -204,6 +212,10 @@ fn workspace(cfg: &Json) {
 
 fn main() {
     let args = std::env::args();
+    if args.len() > 1 && (args[1] == "--pipe-shell" || args[1] == "--batch-shell") {
+        shell::launch(args);
+        std::process::exit(126);
+    }
     let mut i: usize = 1;
     let cfg = defaults();
     if args.len() > 1 && args[1] == "mcp" {
@@ -270,6 +282,10 @@ fn main() {
         if named != "" { j::put(&cfg, "provider", named); }
         j::put(&cfg, "model", route[1].clone());
     }
+    if args.len() == 1 && bin != "gauss-agy" && bin != "gauss-claude" && tui::is_interactive() && j::env("GAUSS_WORKER") != "1" {
+        cfg.set("bare",j::flag(true));
+        config::recall_route(&cfg);
+    }
     j::put(&cfg, "first-provider", j::text(&cfg, "provider"));
     reload::take_handoff(&cfg);
     config::find_address(&cfg);
@@ -333,6 +349,8 @@ fn interactive(cfg: &Json, root: &Json) {
         let hot = j::truth(cfg,"redraw");
         if hot || init_msgs.len() > 0 { tui_chrome::restore_screen(cfg,root); }
         else { tui_chrome::start_screen(cfg,false); }
+        if cfg.has("route-error") { tui_chrome::render_note(cfg,j::text(cfg,"route-error"),"muted"); }
+        else { config::remember_route(cfg); }
         let news = if hot { String::new() } else { update::notice(cfg) };
         if news != "" { tui_chrome::render_note(cfg, news, "muted"); }
         if j::int(cfg, "recovered") >= 0 { tui_chrome::render_note(cfg, agent::recovered_note(j::int(cfg, "recovered")), "warning"); }
@@ -366,6 +384,7 @@ fn interactive(cfg: &Json, root: &Json) {
                     let action = tui_chrome::handle_slash(cfg, root, trimmed.clone());
                     if action == 2 { break; }
                     if action == 1 { continue; }
+                    if cfg.has("route-error") { tui_chrome::render_note(cfg,j::text(cfg,"route-error"),"warning"); continue; }
                     if !on_screen { tui_chrome::render_user(cfg,trimmed.clone()); }
                 } else if trimmed == "/exit" || trimmed == "/quit" {
                     break;
@@ -377,5 +396,5 @@ fn interactive(cfg: &Json, root: &Json) {
         }
     }
     if tty_tui { tui_chrome::end_screen(cfg); tui_chrome::save_screen(cfg); }
-    if j::truth(cfg, "session_raw") { let _ = tui::hold_terminal(); std::term::raw_exit(); }
+    if j::truth(cfg, "session_raw") { let _ = tui::hold_terminal(cfg); std::term::raw_exit(); }
 }

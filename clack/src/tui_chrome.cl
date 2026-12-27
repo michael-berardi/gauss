@@ -19,6 +19,7 @@ pub fn use_truecolor() -> bool {
 }
 
 fn fg_code(role: String, light: bool, tc: bool) -> String {
+    if role == "brand" { return if tc { "38;2;255;59;40" } else { "38;5;196" }; }
     if !light {
         if tc {
             if role == "bright" { return "38;2;236;238;241"; }
@@ -183,22 +184,14 @@ pub fn clamp_pct(num: i64, den: i64) -> i64
     if p < 0 { 0 } else if p > 100 { 100 } else { p }
 }
 
-// ---- 1. Header row (exact match to src/tui/app.js headerRows) ----
+// ---- 1. Header row ----
 
 pub fn header_row(width: i64, color: bool) -> String {
-    let w = if width < 16 { 16 } else { width };
-    let left_plain = "GAUSS";
-    let left_styled = p_style("GAUSS", "bright", true, color);
-    let mut hints = "";
-    if w >= 64 { hints = "/ commands · /model · /context"; }
-    else if w >= 40 { hints = "/ · /model · /context"; }
-    else if w >= 24 { hints = "/ · /model"; }
-    let lw = tui::width_of(left_plain);
-    let hw = tui::width_of(hints);
-    if hints != "" && w - lw - hw >= 2 {
-        return format!("{}{}{}", left_styled, rep(" ", w - lw - hw), p_style(hints, "dim", false, color));
-    }
-    left_styled
+    let left = p_style("GAUSS", "bright", true, color);
+    let brand = "PARETO CYBERNETICS";
+    let gap = width - tui::width_of("GAUSS") - tui::width_of(brand);
+    if gap < 2 { return left; }
+    format!("{}{}{}", left, rep(" ", gap), p_style(brand, "brand", false, color))
 }
 
 // ---- 2. Raised user message band (exact match to src/tui/app.js userRows) ----
@@ -1082,10 +1075,12 @@ fn clamp_cols(n: i64) -> i64 {
 fn band_left(mname: String, eff: String, st: String, tone: String, el: String, color: bool) -> String {
     let mut styled = p_style(mname, "text", true, color);
     if eff != "" {
-        styled.push_str(format!("{}{}", p_style(" · ", "dim", true, color), p_style(eff, "text", true, color)));
+        if styled != "" { styled.push_str(p_style(" · ", "dim", true, color)); }
+        styled.push_str(p_style(eff, "text", true, color));
     }
     if st != "" {
-        styled.push_str(format!("{}{}", p_style(" · ", "dim", true, color), p_style(st, tone, true, color)));
+        if styled != "" { styled.push_str(p_style(" · ", "dim", true, color)); }
+        styled.push_str(p_style(st, tone, true, color));
         if el != "" { styled.push_str(p_style(format!(" {}", el), "dim", false, color)); }
     }
     styled
@@ -3103,6 +3098,12 @@ fn dispatch_sgr_mouse(cfg: &Json, params: String, fin: i64) -> bool {
 /// replies before they reach the composer editor. Dispatches click & focus state changes on `cfg`
 /// and returns remaining keyboard/paste input bytes. Preserves partial escape tails in `st.ctrl_carry`.
 pub fn process_input_controls(cfg: &Json, st: &Json, raw: String) -> String {
+    // Ctrl-L also works while a tool runs. Keep the editor and pending drafts intact.
+    if raw == "\x0c" && j::int(st,"pasting") == 0 && j::text(st,"ctrl_carry") == "" {
+        cfg.set("draw_cols",j::num(0));
+        cfg.set("dirty",j::flag(true));
+        return "";
+    }
     let mut chunk = j::text(st, "ctrl_carry");
     j::put(st, "ctrl_carry", "");
     st.set("ctrl_carry_ts", j::num(0));
@@ -3295,7 +3296,7 @@ pub fn poll_steering(cfg: &Json) {
     let steer = j::field(cfg, "steer");
     if !j::truth(&steer, "raw") { return; }
     let empty_hist = j::arr();
-    let ours = tui::hold_terminal();
+    let ours = tui::hold_terminal(cfg);
     let mut reads: i64 = 0;
     hold_frame(cfg);
     while ours && reads < 64 {
@@ -3621,7 +3622,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
 
     while j::int(&st, "done") == 0 {
         let began = std::time::monotonic_ns();
-        if !tui::hold_terminal() { std::time::sleep_ms(100); continue; }
+        if !tui::hold_terminal(cfg) { std::time::sleep_ms(100); continue; }
         let key = std::term::read_key(100);
         if key.len() == 0 {
             if j::text(&st, "carry") == "\x1b" { st.set("carry", j::strval("")); }
@@ -3904,8 +3905,11 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
             render_note(cfg, refusal, "warning");
             return 1;
         }
+        if j::text(cfg,"first-provider") == "" { j::put(cfg,"first-provider",j::text(cfg,"provider")); }
         config::find_address(cfg);
         let missing = config::sign_in(cfg);
+        if missing != "" { j::put(cfg,"route-error",missing.clone()); }
+        else { cfg.remove("route-error"); config::remember_route(cfg); }
         if j::env("GAUSS_CONTEXT_WINDOW") == "" {
             cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
         }
@@ -3926,6 +3930,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         let lvl = arg.to_lower();
         if lvl == "off" || lvl == "minimal" || lvl == "low" || lvl == "medium" || lvl == "high" || lvl == "xhigh" || lvl == "max" {
             j::put(cfg, "effort", if lvl == "off" { "" } else { lvl.clone() });
+            config::remember_route(cfg);
             render_note(cfg, format!("Thinking effort set to {}.", lvl), "accent");
         } else {
             render_note(cfg, format!("Unknown effort '{}' (use off|minimal|low|medium|high|xhigh|max).", arg), "warning");
@@ -4048,11 +4053,16 @@ fn chrome_header_and_user_band() {
     let h80 = header_row(80, false);
     assert!(h80.starts_with("GAUSS"));
     assert!(!h80.contains("◆"));
-    assert!(h80.ends_with("/ commands · /model · /context"));
+    assert!(h80.ends_with("PARETO CYBERNETICS"));
     assert_eq!(tui::width_of(h80), 80);
 
     let h45 = header_row(45, false);
-    assert!(h45.ends_with("/ · /model · /context"));
+    assert!(h45.ends_with("PARETO CYBERNETICS"));
+    assert_eq!(header_row(24, false), "GAUSS");
+    assert_eq!(header_row(25, false), "GAUSS  PARETO CYBERNETICS");
+    assert_eq!(tui::visible_width_ansi(header_row(65, true)), 65);
+    assert_eq!(fg_code("brand", false, true), "38;2;255;59;40");
+    assert_eq!(fg_code("brand", true, false), "38;5;196");
     assert_eq!(tui::width_of(h45), 45);
 
     let ub = user_band_text("hello world", 40, false);
@@ -4675,7 +4685,8 @@ fn chrome_stationary_rows_are_not_repainted() {
     let moved = sent_frames(&cfg);
     assert_eq!(moved.len(),1);
     assert!(!moved[0].contains("draft") && !moved[0].contains("\x1b[K") && moved[0].contains("\x1b[6C"));
-    cfg.set("draw_cols",j::num(0));
+    assert_eq!(process_input_controls(&cfg,&st,"\x0c"),"");
+    assert!(resized(&cfg));
     render_composer_block(&cfg,&st,"");
     let replayed = sent_frames(&cfg);
     assert!(replayed[0].contains("TODO") && replayed[0].contains("draft"));

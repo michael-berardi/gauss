@@ -158,6 +158,7 @@ def run_suite():
         s1 = read_for(master, 0.7)
         p1 = strip_ansi(s1)
         assert "GAUSS" in p1 and "◆ GAUSS" not in p1, f"Missing header:\n{p1}"
+        assert "\x1b[38;2;255;59;40mPARETO CYBERNETICS\x1b[0m" in s1, s1
         assert "OLD STALE TODO" not in p1, f"BUG: inherited GAUSS_TRANSCRIPT hijacked fresh launch!\n{p1}"
         assert "Resumed session" not in p1, f"BUG: fresh launch resumed inherited GAUSS_TRANSCRIPT!\n{p1}"
         assert "◫ 0%/1M" in p1, f"Missing fresh 0%/1M meter:\n{p1}"
