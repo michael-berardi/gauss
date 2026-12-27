@@ -1886,7 +1886,7 @@ pub fn end_screen(cfg: &Json) {
     if !j::truth(cfg,"tui") { return; }
     hold_frame(cfg);
     finish_burst(cfg);
-    if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
+    if stream_pending(cfg) {
         flush_stream_partial(cfg, true);
     }
     clear_working_banner(cfg);
@@ -2073,6 +2073,11 @@ pub fn stream_chunk(cfg: &Json, chunk: String) {
     }
 }
 
+fn stream_pending(cfg: &Json) -> bool {
+    (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0)
+        || j::text(cfg,"live_stream") != "" || j::field(cfg,"stream_table").len() > 0
+}
+
 pub fn clear_live_stream(cfg: &Json) {
     j::put(cfg,"live_stream","");
     cfg.set("stream_fence",j::flag(false));
@@ -2083,7 +2088,7 @@ pub fn clear_live_stream(cfg: &Json) {
 pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
     if !j::truth(cfg,"tui") { return; }
     hold_frame(cfg);
-    if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
+    if stream_pending(cfg) {
         flush_stream_partial(cfg, false);
     }
     let calls = if cfg.get("burst_calls").is_array() { j::field(cfg,"burst_calls") } else { j::arr() };
@@ -2220,8 +2225,7 @@ pub fn render_assistant(cfg: &Json, text: String) {
     if !j::truth(cfg,"tui") { return; }
     hold_frame(cfg);
     finish_burst(cfg);
-    let idx = if cfg.has("stream_log_idx") { j::int(cfg,"stream_log_idx") } else { -1 };
-    if j::truth(cfg,"streamed_any") || idx >= 0 || j::text(cfg,"live_stream") != "" {
+    if j::truth(cfg,"streamed_any") || stream_pending(cfg) {
         flush_stream_partial(cfg, true);
         cfg.set("streamed_any",j::flag(false));
         release_frame(cfg);
@@ -2275,6 +2279,12 @@ fn live_stream_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
                 ti = ti + 1;
             }
             return out;
+        } else if tbl.len() == 1 {
+            // A possible header waits for its separator before we commit it.
+            let header = markdown_themed_line(j::item(&tbl,0).as_str(),cols,false,color);
+            let lines = header.split("\n");
+            let mut hi: usize = 0;
+            while hi < lines.len() && hi < 3 { out.push(lines[hi].clone()); hi = hi + 1; }
         }
     }
     let raw = j::text(cfg,"live_stream");
@@ -2580,7 +2590,9 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
         if j::int(&out,"rows") > 0 { append_blank_row(&out,band_count,live_height); }
         // The boxes keep their place while a step starts or ends, but only by a couple of rows: a long turn that
         // once showed a table or an opened step list must not leave a tall blank gap above them until the log moves.
-        if u_len + t_len > 0 {
+        // Without a panel the status and input rows need the same anchor:
+        // committing a newline must not pull them up and push them down again.
+        if u_len + t_len > 0 || phase == "responding" {
             let rev = j::int(cfg,"log_rev");
             let mut held = j::int(cfg,"held_rows");
             if j::int(cfg,"held_rev") != rev {
@@ -2814,6 +2826,32 @@ fn composer_wrap_rows(buf: String, cur_in: usize, pastes: &Json, cols: i64, max_
     composer_window_result(rows, cur_row, cur_col, max_rows)
 }
 
+// A multiplexer may not forward synchronized output. For a fixed layout,
+// move directly between the changed rows; never scroll across the bottom.
+fn move_rows(delta: i64) -> String {
+    if delta < 0 { return format!("\x1b[{}A",-delta); }
+    if delta > 0 { return format!("\x1b[{}B",delta); }
+    ""
+}
+
+fn patch_live_rows(before: String, after: String, cols: i64, old_cursor: i64, cursor: i64) -> String {
+    let old = before.replace("\r\n","\n").split("\n");
+    let next = after.replace("\r\n","\n").split("\n");
+    let mut pos = old_cursor;
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < next.len() {
+        if old[i] != next[i] {
+            out.push_str(move_rows(i as i64 - pos));
+            out.push_str(overwrite_rows(next[i].clone(),1,cols));
+            pos = i as i64;
+        }
+        i = i + 1;
+    }
+    out.push_str(move_rows(cursor - pos));
+    out
+}
+
 fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let color = tui::use_color();
     let cols = tui::term_width();
@@ -2821,7 +2859,7 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let buf = j::text(st,"buf");
     let cur = j::int(st,"cur") as usize;
     // Only a new terminal size replays the log; wrapped log rows overwrite in place.
-    let redraw = resized(cfg);
+    let redraw = j::int(cfg,"draw_cols") != cols || j::int(cfg,"draw_rows") != height;
     let mut frame = if redraw { frame_start(cfg,cols,height) } else { String::from("\x1b[?2026h\x1b[?25l") };
     let old_rows = j::int(cfg,"live_rows");
     let old_cursor = j::int(cfg,"cursor_row");
@@ -2858,9 +2896,20 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
     let up_from_bottom = (comp_rows - 1 - cur_row) + below;
     let show_cur = if j::truth(cfg, "unfocused") { "\x1b[?25l" } else { "\x1b[?25h" };
     let rows = j::text(cfg,"pending_rows");
-    let drawn = format!("{} {} {} {} {}\n{}",cols,height,above + cur_row,x,show_cur,live);
-    if old_rows > 0 && rows == "" && drawn == j::text(cfg,"live_frame") { return; }
-    if old_rows > 0 {
+    let previous = j::text(cfg,"live_frame");
+    let cursor = above + cur_row;
+    let stationary = old_rows > 0 && rows == "" && old_rows == live_phys;
+    let only_cursor = stationary && previous == live;
+    let moved = cursor != old_cursor || x != j::int(cfg,"cursor_col");
+    let focus_changed = j::truth(cfg,"unfocused") != j::truth(cfg,"drawn_unfocused");
+    if only_cursor {
+        if !moved && !focus_changed { return; }
+        // An arrow key should not make the hardware cursor blink off and on.
+        frame = String::from("\x1b[?2026h");
+        frame.push_str(move_rows(cursor - old_cursor));
+    } else if stationary {
+        frame.push_str(patch_live_rows(previous,live.clone(),cols,old_cursor,cursor));
+    } else if old_rows > 0 {
         if old_cursor > 0 { frame.push_str(format!("\x1b[{}A",old_cursor)); }
         frame.push_str(overwrite_rows(format!("{}{}",rows,live),old_rows,cols));
     } else if redraw {
@@ -2870,14 +2919,20 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
         cfg.set("replay_phys", j::num(-1));
     } else {
         frame.push_str(rows.replace("\n","\r\n"));
-        frame.push_str(live);
+        frame.push_str(live.clone());
     }
-    if up_from_bottom > 0 { frame.push_str(format!("\x1b[{}A",up_from_bottom)); }
-    if x > 0 { frame.push_str(format!("\r\x1b[{}C{}\x1b[?2026l",x,show_cur)); }
-    else { frame.push_str(format!("\r{}\x1b[?2026l",show_cur)); }
+    if !stationary { frame.push_str(move_rows(-up_from_bottom)); }
+    if !only_cursor || moved {
+        frame.push_str("\r");
+        if x > 0 { frame.push_str(format!("\x1b[{}C",x)); }
+    }
+    if !only_cursor || focus_changed { frame.push_str(show_cur); }
+    frame.push_str("\x1b[?2026l");
     emit(cfg,frame);
     j::put(cfg,"pending_rows","");
-    j::put(cfg,"live_frame",drawn);
+    j::put(cfg,"live_frame",live);
+    cfg.set("cursor_col",j::num(x));
+    cfg.set("drawn_unfocused",j::flag(j::truth(cfg,"unfocused")));
     cfg.set("last_draw_ms", j::num(std::time::monotonic_ns() / 1000000));
     j::put(cfg,"drawn_phase", j::text(cfg,"phase"));
     cfg.set("cursor_row",j::num(if above + cur_row < height { above + cur_row } else { height - 1 }));
@@ -3388,7 +3443,7 @@ pub fn end_turn_steering(cfg: &Json) {
     if !j::truth(cfg,"tui") { return; }
     hold_frame(cfg);
     clear_active_tools(cfg);
-    if (cfg.has("stream_log_idx") && j::int(cfg,"stream_log_idx") >= 0) || j::text(cfg,"live_stream") != "" {
+    if stream_pending(cfg) {
         flush_stream_partial(cfg, true);
     }
     if !cfg.has("steer") { release_frame(cfg); return; }
@@ -4246,7 +4301,8 @@ fn chrome_same_frame_is_not_sent_again() {
     assert!(j::truth(&cfg,"dirty"));
     render_composer_block(&cfg,&st,"");
     let blur = sent_frames(&cfg);
-    assert_one_frame(&blur);
+    assert_eq!(blur.len(),1);
+    assert_eq!(blur[0],"\x1b[?2026h\x1b[?25l\x1b[?2026l");
     assert!(!blur[0].contains("\x1b[?25h"));
     let _ = process_input_controls(&cfg,&st,"\x1b[I");
     render_composer_block(&cfg,&st,"");
@@ -4535,4 +4591,58 @@ fn wheel_reports_are_eaten_and_left_clicks_still_toggle() {
     assert!(!j::truth(&cfg, "todo_expanded"));
     assert_eq!(process_input_controls(&cfg, &st, "\x1b[<0;10;11M\x1b[<0;10;11m"), "");
     assert!(j::truth(&cfg, "todo_expanded"));
+}
+
+#[test]
+fn chrome_stationary_rows_are_not_repainted() {
+    let cfg = frame_test_cfg();
+    let st = j::field(&cfg,"steer");
+    cfg.set("live_todos",j::parse_json(r#"[{"content":"one","status":"pending"}]"#));
+    stream_chunk(&cfg,"first");
+    let initial = sent_frames(&cfg);
+    assert!(initial[0].contains("TODO") && initial[0].contains("Message"));
+    stream_chunk(&cfg," more");
+    let delta = sent_frames(&cfg);
+    assert_one_frame(&delta);
+    assert!(delta[0].contains("first more"));
+    assert!(!delta[0].contains("TODO") && !delta[0].contains("Message") && !delta[0].contains("responding"));
+    assert!(!delta[0].contains("\n"));
+    j::put(&st,"buf","draft");
+    st.set("cur",j::num(5));
+    render_composer_block(&cfg,&st,"");
+    let typed = sent_frames(&cfg);
+    assert_one_frame(&typed);
+    assert!(typed[0].contains("draft") && !typed[0].contains("first") && !typed[0].contains("TODO"));
+    st.set("cur",j::num(3));
+    render_composer_block(&cfg,&st,"");
+    let moved = sent_frames(&cfg);
+    assert_eq!(moved.len(),1);
+    assert!(!moved[0].contains("draft") && !moved[0].contains("\x1b[K") && moved[0].contains("\x1b[6C"));
+    cfg.set("draw_cols",j::num(0));
+    render_composer_block(&cfg,&st,"");
+    let replayed = sent_frames(&cfg);
+    assert!(replayed[0].contains("TODO") && replayed[0].contains("draft"));
+}
+
+#[test]
+fn chrome_streaming_newlines_keep_bare_status_anchored() {
+    let cfg = frame_test_cfg();
+    stream_chunk(&cfg,"partial");
+    let before = j::int(&cfg,"cursor_row");
+    stream_chunk(&cfg,"\n");
+    assert_eq!(j::int(&cfg,"cursor_row") + 1,before);
+    stream_chunk(&cfg,"next");
+    assert_eq!(j::int(&cfg,"cursor_row"),before);
+}
+
+#[test]
+fn chrome_table_header_does_not_disappear_or_leak_between_turns() {
+    let cfg = frame_test_cfg();
+    stream_chunk(&cfg,"| Name | Count |\n");
+    assert!(sent_frames(&cfg).join("").contains("Count"));
+    stream_chunk(&cfg,"| --- | --- |\n| alpha | 1 |\n");
+    let _ = sent_frames(&cfg);
+    tool_start(&cfg,"one","bash","ls");
+    assert!(j::field(&cfg,"stream_table").len() == 0);
+    assert!(j::dump(&j::field(&cfg,"display_log")).contains("alpha"));
 }

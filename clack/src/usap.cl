@@ -851,7 +851,9 @@ fn attempt(job: &Json) -> Json {
                     } else {
                         let err_out = if raw_output != "" { raw_output.clone() } else { json_output };
                         let hint = if j::truth(job,"provider-assumed") { format!(" (the task named model {} but no provider, so it ran on this session's provider, {})",j::text(job,"model"),j::text(job,"provider")) } else { String::new() };
-                        res = ended("failed",format!("{}{}{}",line,if err_out != "" { format!(" {}",err_out) } else { String::new() },hint),raw_output);
+                        // Partial progress is for the parent, never for deciding whether to change routes.
+                        let progress = if said != "" && !err_out.contains(said.clone()) { format!("\nThe last it said: {}",said) } else { String::new() };
+                        res = ended("failed",format!("{}{}{}{}",line,if err_out != "" { format!(" {}",err_out) } else { String::new() },hint,progress),raw_output);
                         j::put(&res,"verdict",verdict);
                     }
                     if used.has("output") { res.set("used",used); }
@@ -879,7 +881,7 @@ fn attempt(job: &Json) -> Json {
                             if j::int(&response,"toolCalls") > json_tool_calls { json_tool_calls = j::int(&response,"toolCalls"); }
                             let now = std::time::unix_ms();
                             let first_pid = !had_pid && j::int(&response,"pid") > 0;
-                            if first_pid || now - last_prog_ms >= 2000 {
+                            if first_pid || j::truth(&response,"force") || now - last_prog_ms >= 2000 {
                                 if first_pid { had_pid = true; }
                                 last_prog_ms = now;
                                 update_worker_progress(job,&response);

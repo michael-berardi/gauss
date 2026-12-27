@@ -2,6 +2,14 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.2.3] - 2026-12-26
+
+### Fixed
+- **Terminal:** repaint only changed live rows when the layout stays put. Moving the cursor or changing focus no longer redraws the panels, status bar and draft. Keep the input line steady across streamed newlines even without a task panel.
+- **Streamed tables:** keep the header visible while waiting for its separator, and commit pending tables before a tool or the end of a turn.
+- **Worker reports:** include the final turn, tool count and latest command even for fast calls. Preserve partial replies on failure without using their words to decide whether to retry another route.
+- **Toolchain:** built with Clack 0.10.2.
+
 ## [2.2.2] - 2026-12-26
 
 ### Fixed

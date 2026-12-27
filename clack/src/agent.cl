@@ -22,13 +22,16 @@ pub fn report_worker_progress(cfg: &Json, last_tool: String, force: bool) {
     if j::env("GAUSS_WORKER") != "1" || !j::truth(cfg,"json") || j::truth(cfg,"rpc") { return; }
     let now = std::time::unix_ms();
     let prev_ms = j::int(cfg,"progress_ms");
-    let tool = if last_tool != "" { last_tool } else { j::text(cfg,"progress_tool") };
+    // Throttle the heartbeat, not the record of the most recent call.
+    let previous = j::text(cfg,"progress_tool");
+    let tool = if last_tool != "" { last_tool } else { previous.clone() };
+    if tool != previous { j::put(cfg,"progress_tool",tool.clone()); }
     if !force && now - prev_ms < 1000 { return; }
-    if !force && now - prev_ms < 2000 && tool == j::text(cfg,"progress_tool") { return; }
+    if !force && now - prev_ms < 2000 && tool == previous { return; }
     cfg.set("progress_ms",j::num(now));
-    if tool != "" { j::put(cfg,"progress_tool",tool.clone()); }
     let turns = if j::int(cfg,"live_turns") > j::int(cfg,"requests") { j::int(cfg,"live_turns") } else { j::int(cfg,"requests") };
     let ev = j::parse_json("{\"workerProgress\":true}");
+    if force { ev.set("force",j::flag(true)); }
     ev.set("pid",j::num(store::current_pid()));
     ev.set("turns",j::num(turns));
     let tcalls = if j::int(cfg,"live_tool_calls") > j::int(cfg,"tool_calls") { j::int(cfg,"live_tool_calls") } else { j::int(cfg,"tool_calls") };
@@ -41,6 +44,7 @@ pub fn report_worker_progress(cfg: &Json, last_tool: String, force: bool) {
 fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
     if j::truth(cfg,"json") {
         let info = j::obj();
+        report_worker_progress(cfg,"",true);
         j::put(&info,"text",text);
         j::put(&info,"stopReason",reason);
         j::put(&info,"session",j::text(cfg,"session"));
@@ -498,6 +502,7 @@ fn workers_open(cfg: &Json, told: i64) -> String {
 fn tell_parent(cfg: &Json, usage: &Json, said: String) {
     if j::env("GAUSS_WORKER") != "1" || !j::truth(cfg,"json") || j::truth(cfg,"rpc") { return; }
     let info = j::parse_json("{\"workerFailed\":true}");
+    report_worker_progress(cfg,"",true);
     j::put(&info,"verdict",j::text(cfg,"verdict"));
     info.set("usage",j::copy(usage));
     let trimmed = said.trim_c();
@@ -585,6 +590,8 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
         store::write_meta(cfg,root,"running");
         let serial = j::int(root,"turn") + 1;
         forget_partial(cfg);
+        // External providers can run tools inside this step, before complete returns.
+        cfg.set("live_turns",j::num(turn));
         let blocks = stream::complete(cfg,root,&with_notes(&request_msgs),&usage,serial);
         let fitted = j::field(root,"messages");
         keep_delivered(cfg,&fitted);
@@ -664,7 +671,6 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             tui_chrome::working(cfg,root,"running");
             if text.trim_c() != "" { log_text(cfg,"said",text.clone()); }
             let first_name = if calls.len() > 0 { j::text(&j::item(&calls,0),"name") } else { String::new() };
-            cfg.set("live_turns",j::num(turn));
             report_worker_progress(cfg,first_name,false);
             tools::execute(root,&calls,&fitted,cfg,serial);
             cfg.remove("bad_calls");
