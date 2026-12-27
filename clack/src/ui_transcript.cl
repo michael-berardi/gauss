@@ -76,12 +76,65 @@ pub fn open_log(cfg: &Json, msgs: &Json) {
     if !same_chat(cfg, file) { start_over(cfg, msgs); }
 }
 
-// The saved conversation this terminal shows. A terminal that is opened again finds it here.
-fn conversation(cfg: &Json) -> String {
+fn canonical_session(cfg: &Json) -> String {
     let path = j::text(cfg, "session");
-    if std::path::file_name(path.clone()) != "transcript.json" { return ""; }
-    let id = std::path::file_name(std::path::parent(path));
-    if config::is_valid_session_id(id.clone()) { id } else { "" }
+    if path == "" { return ""; }
+    config::canon_path(path)
+}
+
+fn path_hash(s: String) -> String {
+    let digits = "0123456789abcdef";
+    let bytes = s.as_bytes();
+    let m1: i64 = 4294967291;
+    let m2: i64 = 4294967279;
+    let mut h1: i64 = 2166136261;
+    let mut h2: i64 = 16777619;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i] as i64;
+        h1 = (h1 * 131 + b + 1) % m1;
+        h2 = (h2 * 137 + b + 7) % m2;
+        i = i + 1;
+    }
+    let mut out = String::new();
+    let mut v = h1;
+    let mut k: i64 = 0;
+    while k < 8 {
+        let idx = (v % 16) as usize;
+        out.push_str(digits.slice(idx, idx + 1));
+        v = v / 16;
+        k = k + 1;
+    }
+    v = h2;
+    k = 0;
+    while k < 8 {
+        let idx = (v % 16) as usize;
+        out.push_str(digits.slice(idx, idx + 1));
+        v = v / 16;
+        k = k + 1;
+    }
+    out
+}
+
+fn is_canonical_session(canon: String) -> bool {
+    if canon == "" || std::path::file_name(canon.clone()) != "transcript.json" { return false; }
+    let parent = std::path::parent(canon);
+    let id = std::path::file_name(parent.clone());
+    if !config::is_valid_session_id(id) { return false; }
+    std::path::parent(parent) == config::canon_path(config::sessions_root())
+}
+
+// The saved conversation this terminal shows. A terminal that is opened again finds it here.
+// Canonical sessions under sessions_root() keep their bare session ID; external transcripts
+// include a stable hash of their canonical path so identical basenames under different roots never collide.
+fn conversation(cfg: &Json) -> String {
+    let canon = canonical_session(cfg);
+    if std::path::file_name(canon.clone()) != "transcript.json" { return ""; }
+    let parent = std::path::parent(canon.clone());
+    let id = std::path::file_name(parent.clone());
+    if !config::is_valid_session_id(id.clone()) { return ""; }
+    if std::path::parent(parent) == config::canon_path(config::sessions_root()) { return id; }
+    format!("{}:{}", id, path_hash(canon))
 }
 
 // The first line of a terminal file names this terminal and this conversation.
@@ -89,7 +142,15 @@ fn is_ours(cfg: &Json, st: &Json, line: String) -> bool {
     let head = std::json::parse(line);
     if head.is_err() { return false; }
     let known: Json = head.unwrap();
-    j::text(&known, "conversationId") == conversation(cfg) && j::text(&known, "id") == j::text(st, "id")
+    let chat = conversation(cfg);
+    if chat == "" || j::text(&known, "conversationId") != chat || j::text(&known, "id") != j::text(st, "id") {
+        return false;
+    }
+    let canon = canonical_session(cfg);
+    if known.has("conversationPath") {
+        return j::text(&known, "conversationPath") == canon;
+    }
+    is_canonical_session(canon)
 }
 
 // A conversation at a path of its own has no name, so its first line carries a mark that no other one has.
@@ -147,7 +208,13 @@ pub fn start_over(cfg: &Json, msgs: &Json) {
     j::put(&head, "id", j::text(&st, "id"));
     j::put(&head, "cwd", j::text(cfg, "cwd"));
     let chat = conversation(cfg);
-    if chat != "" { j::put(&head, "conversationId", chat); } else { j::put(&head, "mark", format!("{}-{}", store::current_pid(), hex_id())); }
+    let canon = canonical_session(cfg);
+    if chat != "" {
+        j::put(&head, "conversationId", chat);
+        j::put(&head, "conversationPath", canon);
+    } else {
+        j::put(&head, "mark", format!("{}-{}", store::current_pid(), hex_id()));
+    }
     j::put(&st, "head", j::dump(&head));
     j::put(&st, "last_id", "");
     st.remove("broken");
@@ -292,4 +359,41 @@ fn ui_transcript_uuid_validation() {
     assert!(valid_uuid("12345678-1234-1234-1234-123456789abc"));
     assert!(!valid_uuid("not-a-uuid"));
     assert!(!valid_uuid(""));
+}
+
+
+#[test]
+fn ui_transcript_distinct_roots_same_basename_do_not_collide() {
+    let prev = j::env("GAUSS_SESSIONS_DIR");
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-uitr-test-{}", std::time::monotonic_ns()));
+    let sroot = std::path::join(dir.clone(), "sessions");
+    let froot = std::path::join(dir.clone(), "fixture");
+    assert!(std::fs::create_dir_all(std::path::join(sroot.clone(), "old")).is_ok());
+    assert!(std::fs::create_dir_all(std::path::join(froot.clone(), "old")).is_ok());
+    std::env::set_var("GAUSS_SESSIONS_DIR", sroot.clone());
+    let s_path = std::path::join(std::path::join(sroot.clone(), "old"), "transcript.json");
+    let f_path = std::path::join(std::path::join(froot.clone(), "old"), "transcript.json");
+    let cfg_s = j::obj();
+    j::put(&cfg_s, "session", s_path.clone());
+    let cfg_f = j::obj();
+    j::put(&cfg_f, "session", f_path.clone());
+    // Canonical session keeps bare id; external fixture gets disambiguated id.
+    assert_eq!(conversation(&cfg_s), "old");
+    assert_ne!(conversation(&cfg_f), "old");
+    assert!(conversation(&cfg_f).starts_with("old:"));
+    let st = j::parse_json("{\"id\":\"12345678-1234-1234-1234-123456789abc\"}");
+    let head_s = j::obj();
+    j::put(&head_s, "type", "session");
+    j::put(&head_s, "id", "12345678-1234-1234-1234-123456789abc");
+    j::put(&head_s, "conversationId", conversation(&cfg_s));
+    j::put(&head_s, "conversationPath", canonical_session(&cfg_s));
+    let line_s = j::dump(&head_s);
+    assert!(is_ours(&cfg_s, &st, line_s.clone()));
+    assert!(!is_ours(&cfg_f, &st, line_s.clone()));
+    // Switching GAUSS_SESSIONS_DIR to froot makes f_path canonical ("old"), yet conversationPath still prevents collision!
+    std::env::set_var("GAUSS_SESSIONS_DIR", froot);
+    assert_eq!(conversation(&cfg_f), "old");
+    assert!(!is_ours(&cfg_f, &st, line_s));
+    std::env::set_var("GAUSS_SESSIONS_DIR", prev);
+    let _ = std::fs::remove_dir_all(dir);
 }

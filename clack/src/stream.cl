@@ -198,8 +198,9 @@ fn gemini(state: &Json, ev: &Json) -> String {
         }
         i = i + 1;
     }
-    note_limit(state,j::text(&first,"finishReason"));
-    if first.has("finishReason") || parts.len() > 0 { state.set("done",j::flag(true)); }
+    let reason = j::text(&first,"finishReason").trim_c();
+    note_limit(state,reason.clone());
+    if reason != "" && reason != "FINISH_REASON_UNSPECIFIED" { state.set("done",j::flag(true)); }
     text
 }
 
@@ -395,7 +396,7 @@ fn check_status(provider: String, status: i64) -> String {
     ""
 }
 
-// TUI requests run all blocking HTTP operations (including opening the stream
+// TUI and child worker requests run all blocking HTTP operations (including opening the stream
 // and the non-SSE fallback) off the terminal thread. Only strings cross threads.
 fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: i64) -> String {
     if j::truth(cfg,"unstreamed") { return unstreamed(cfg,msgs,state); }
@@ -403,6 +404,8 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     let body = request::payload(cfg,msgs,true);
     let sse = std::http::sse_open("POST",endpoint(cfg,true),headers(cfg,true),j::dump(&body),180000);
     if sse <= 0 { state.set("retry",j::flag(true)); return "could not open HTTP stream"; }
+    // The supervising thread can wake sse_next even when no more bytes arrive.
+    if events >= 0 { std::sync::channel_send(events,format!("sse:{}",sse)); }
     let mut text = String::new();
     let mut seen = false;
     let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui");
@@ -416,7 +419,10 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
             Some(raw) => {
                 let envelope = j::parse_json(raw);
                 let data = j::text(&envelope,"data");
-                if data == "[DONE]" { state.set("done",j::flag(true)); break; }
+                if data == "[DONE]" {
+                    if provider != "gemini" { state.set("done",j::flag(true)); }
+                    break;
+                }
                 if data.trim_c() != "" {
                     seen = true;
                     let parsed = std::json::parse(data);
@@ -427,7 +433,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
                     if j::truth(state,"failed") && !state.has("reason") { note_failure(cfg,state,&event); }
                     if emit && delta != "" { std::io::print(delta.clone()); std::io::flush(); }
                     if delta != "" {
-                        if events >= 0 { std::sync::channel_send(events,format!("delta:{}",delta)); }
+                        if events >= 0 && j::truth(cfg,"tui") { std::sync::channel_send(events,format!("delta:{}",delta)); }
                         if !state.has("text_seen") { state.set("text_seen",j::flag(true)); }
                     }
                     text.push_str(delta);
@@ -509,19 +515,24 @@ pub fn wait_worker_cancel(cfg: &Json, inbox: i64, events: i64, thread: i64, canc
     }
     let mut result = String::new();
     let mut sent_cancel = false;
+    let mut sse: i64 = 0;
     let mut since: i64 = 0;
     while true {
         tui_chrome::poll_steering(cfg);
-        if !sent_cancel && cancel_ch >= 0 && tui_chrome::steer_cancelled(cfg) {
+        if !sent_cancel && cancel_ch >= 0 && (tui_chrome::steer_cancelled(cfg) || !usap::parent_alive()) {
             std::sync::channel_send(cancel_ch, "1");
             sent_cancel = true;
             since = std::time::unix_ms();
         }
-        // A request waiting for a silent server sees the cancel only when that ends. It runs no tools, so leave it behind.
+        // Closing an SSE handle wakes blocked readers. A plain HTTP fallback has no handle;
+        // bound the wait for that thread too. Neither can run tools on its own.
+        if sent_cancel && sse > 0 { std::http::sse_close(sse); sse = 0; }
         if sent_cancel && std::time::unix_ms() - since > 1000 { return "{\"cancelled\":\"1\"}"; }
         match std::sync::channel_try_recv(events) {
             Some(msg) => {
-                if msg == "responding" {
+                if msg.starts_with("sse:") {
+                    sse = msg.slice(4,msg.len()).parse_i64().unwrap_or(0);
+                } else if msg == "responding" {
                     if !sent_cancel { tui_chrome::set_phase(cfg,"responding"); }
                 } else if msg.starts_with("delta:") {
                     if !sent_cancel { tui_chrome::stream_chunk(cfg,msg.slice(6,msg.len())); }
@@ -537,14 +548,14 @@ pub fn wait_worker_cancel(cfg: &Json, inbox: i64, events: i64, thread: i64, canc
     std::sync::channel_drop(inbox);
     std::sync::channel_drop(events);
     if cancel_ch >= 0 { std::sync::channel_drop(cancel_ch); }
-    result
+    if sent_cancel { String::from(r#"{"cancelled":"1"}"#) } else { result }
 }
 
 pub fn wait_worker(cfg: &Json, inbox: i64, events: i64, thread: i64) -> String {
     wait_worker_cancel(cfg,inbox,events,thread,-1)
 }
 
-fn interactive_http(cfg: &Json, msgs: &Json) -> Json {
+fn cancellable_http(cfg: &Json, msgs: &Json) -> Json {
     let inbox = std::sync::channel_new();
     let events = std::sync::channel_new();
     let cancel_ch = std::sync::channel_new();
@@ -588,7 +599,7 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
     cfg.set("unstreamed",j::flag(false));
     while true {
         state = j::parse_json("{\"order\":[]}");
-        if j::truth(cfg,"tui") { state = interactive_http(cfg,msgs); }
+        if j::truth(cfg,"tui") || j::env("GAUSS_WORKER") == "1" { state = cancellable_http(cfg,msgs); }
         else {
             let problem = http_response(cfg,msgs,&state,-1,-1);
             j::put(&state,"problem",problem);
@@ -697,4 +708,17 @@ pub fn provider_line(cfg: &Json, h: i64) -> Option<String> {
         }
     }
     None
+}
+
+#[test]
+fn gemini_parts_do_not_finish_a_reply() {
+    let state = j::parse_json(r#"{"order":[]}"#);
+    let part = j::parse_json(r#"{"candidates":[{"content":{"parts":[{"text":"partial"},{"functionCall":{"name":"bash","args":{}}}]}}]}"#);
+    assert_eq!(gemini(&state,&part),"partial");
+    assert_eq!(state.get("order").len(),1);
+    let _ = gemini(&state,&j::parse_json(r#"{"candidates":[{"finishReason":""}]}"#));
+    assert_eq!(settle("gemini",&state),"gemini incomplete response");
+    let _ = gemini(&state,&j::parse_json(r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#));
+    assert_eq!(settle("gemini",&state),"");
+    assert!(j::truth(&state,"limit"));
 }

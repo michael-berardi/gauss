@@ -2,7 +2,10 @@
 // the same engine as in a Gauss session. One JSON-RPC message per line; stdout carries nothing else.
 use crate::j::Blank;
 
-const VERSIONS: &str = "|2024-11-05|2025-03-26|2025-06-18|2025-11-25|";
+fn version(asked: String) -> String {
+    if asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18" { asked }
+    else { String::from("2025-11-25") }
+}
 
 pub fn usage() {
     println!("Usage: gauss mcp [--session <id>] [--data <dir>] [--events <file>] [-C <dir>]");
@@ -75,7 +78,14 @@ fn offered(cfg: &Json) -> Json {
     out
 }
 
-fn cancel_word(cfg: &Json) -> String { std::fs::read_to_string(j::text(cfg,"call_cancel")).unwrap_or("") }
+// Each request has one flag until join. A completed reply cannot be cancelled,
+// and neither cancellation nor shutdown leaves state behind for the next server.
+const OPEN: i64 = 0;
+const CANCEL: i64 = 1;
+const SHUTDOWN: i64 = 2;
+const ANSWERED: i64 = 3;
+
+fn claim(cancel: i64) -> bool { std::sync::atomic_cas(cancel,OPEN,ANSWERED,4) }
 
 // One tool call, on its own thread so that pings, status and cancels are answered while a wait goes on.
 fn call_worker(inbox: i64) -> i64 {
@@ -86,22 +96,14 @@ fn call_worker(inbox: i64) -> i64 {
     let name = j::text(&params,"name");
     let args = if params.has("arguments") { j::field(&params,"arguments") } else { j::obj() };
     let result = j::obj();
-    if name == "usap_hub" { usap::hub(&cfg,&args,&result); }
-    else {
-        // One dispatch at a time: each checks its ownedPaths against the runs already published.
-        let lock = j::int(&cfg,"dispatch-lock");
-        std::sync::mutex_lock(lock);
-        if cancel_word(&cfg) == "" { usap::dispatch(&cfg,&args,&result); }
-        std::sync::mutex_unlock(lock);
-    }
-    let run = std::json::parse(j::text(&result,"content"));
+    let cancel = j::int(&cfg,"mcp-cancel");
     let mut started = String::new();
-    if name == "usap_subagents" && run.is_ok() {
-        let run: Json = run.unwrap();
-        if run.is_object() && j::text(&run,"state") == "running" { started = j::text(&run,"runId"); }
+    if std::sync::atomic_load(cancel,4) == OPEN {
+        if name == "usap_hub" { usap::hub(&cfg,&args,&result); }
+        else { started = usap::dispatch(&cfg,&args,&result); }
     }
-    let cancelled = cancel_word(&cfg);
-    if cancelled == "" {
+    if claim(cancel) {
+        usap::commit_receipts(&cfg,&result);
         if started != "" { std::sync::channel_send(j::int(&cfg,"watch-ch"),started); }
         let answer = j::obj();
         answer.set("content",j::single(j::block(j::text(&result,"content"))));
@@ -109,14 +111,20 @@ fn call_worker(inbox: i64) -> i64 {
         let reply = agy::rpc_reply(&msg);
         reply.set("result",answer);
         send(j::int(&cfg,"out-lock"),&reply);
-    } else if cancelled == "1" && started != "" && !j::truth(&args,"background") {
+    } else if std::sync::atomic_load(cancel,4) == CANCEL && started != "" && !j::truth(&args,"background") {
         // The client gave up on a foreground run and never learned its id, so nothing of it goes on.
         let stop = j::obj();
         j::put(&stop,"action","cancel");
         j::put(&stop,"runId",started);
         usap::hub(&cfg,&stop,&j::obj());
-    } else if started != "" { std::sync::channel_send(j::int(&cfg,"watch-ch"),started); }
-    let _ = std::fs::remove_file(j::text(&cfg,"call_cancel"));
+    } else if started != "" {
+        std::sync::channel_send(j::int(&cfg,"watch-ch"),started);
+    } else {
+        let run_id = j::text(&result,"mcp_run_id");
+        if run_id != "" && (std::sync::atomic_load(cancel,4) == SHUTDOWN || j::truth(&args,"background")) {
+            std::sync::channel_send(j::int(&cfg,"watch-ch"),run_id);
+        }
+    }
     std::sync::channel_send(j::int(&job,"reply"),"done");
     0
 }
@@ -147,10 +155,11 @@ fn watch(inbox: i64) -> i64 {
     let file = j::text(&cfg,"events");
     let mut open: Vec<String> = Vec::new();
     let mut ended: Vec<i64> = Vec::new();
-    while std::sync::channel_try_recv(j::int(&cfg,"watch-stop")).is_none() {
+    while true {
+        let stopping = std::sync::channel_try_recv(j::int(&cfg,"watch-stop")).is_some();
         while true {
             match std::sync::channel_try_recv(j::int(&cfg,"watch-ch")) {
-                Some(id) => { open.push(id); ended.push(0); }
+                Some(id) => { if !open.contains(&id) { open.push(id); ended.push(0); } }
                 None => { break; }
             }
         }
@@ -164,12 +173,13 @@ fn watch(inbox: i64) -> i64 {
             let mut at = ended[i];
             if state != "running" && at == 0 { at = now; }
             // A wait that is under way reads the result first; a run the parent has read, stopped or lost is not told again.
-            if at == 0 || now - at < 1000 { left.push(open[i].clone()); since.push(at); }
+            if !stopping && (at == 0 || now - at < 1000) { left.push(open[i].clone()); since.push(at); }
             else if (state == "completed" || state == "failed") && usap::unread(&cfg,&run) && file != "" {
                 if std::fs::append_str(file.clone(),format!("{}\n",event(&run))).is_err() { std::io::eprintln(format!("gauss mcp: cannot write the events file {}",file)); }
             }
             i = i + 1;
         }
+        if stopping { break; }
         open = left;
         ended = since;
         std::time::sleep_ms(200);
@@ -177,10 +187,11 @@ fn watch(inbox: i64) -> i64 {
     0
 }
 
-struct Call { id: String, cancel: String, thread: i64, inbox: i64, reply: i64 }
+struct Call { id: String, cancel: i64, thread: i64, inbox: i64, reply: i64 }
 
 fn join_call(c: &Call) {
     std::thread::join(c.thread);
+    std::sync::atomic_drop(c.cancel);
     std::sync::channel_drop(c.inbox);
     std::sync::channel_drop(c.reply);
 }
@@ -189,7 +200,7 @@ fn reap(calls: Vec<Call>) -> Vec<Call> {
     let mut left: Vec<Call> = Vec::new();
     let mut i: usize = 0;
     while i < calls.len() {
-        let c = Call { id: calls[i].id.clone(), cancel: calls[i].cancel.clone(), thread: calls[i].thread, inbox: calls[i].inbox, reply: calls[i].reply };
+        let c = Call { id: calls[i].id.clone(), cancel: calls[i].cancel, thread: calls[i].thread, inbox: calls[i].inbox, reply: calls[i].reply };
         if std::sync::channel_try_recv(c.reply).is_some() { join_call(&c); } else { left.push(c); }
         i = i + 1;
     }
@@ -201,14 +212,12 @@ pub fn run(cfg: &Json, args: Vec<String>) {
     usap::init(cfg,args[0].clone());
     let out = std::sync::mutex_new();
     cfg.set("out-lock",j::num(out));
-    cfg.set("dispatch-lock",j::num(std::sync::mutex_new()));
     cfg.set("watch-ch",j::num(std::sync::channel_new()));
     cfg.set("watch-stop",j::num(std::sync::channel_new()));
     let watch_in = std::sync::channel_new();
     std::sync::channel_send(watch_in,j::dump(cfg));
     let watcher = std::thread::spawn(watch,watch_in);
     let mut calls: Vec<Call> = Vec::new();
-    let mut count: i64 = 0;
     let mut input = input::open();
     while true {
         let line = match input::next_line(&mut input) { Some(l) => l, None => { break; } };
@@ -220,19 +229,26 @@ pub fn run(cfg: &Json, args: Vec<String>) {
             continue;
         }
         let msg: Json = parsed.unwrap();
-        if !msg.is_object() {
-            send(out,&j::parse_json("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"send one JSON-RPC object per line\"}}"));
+        let id = j::field(&msg,"id");
+        let valid_id = id.is_str() || id.is_int() || id.is_float() || id.is_null();
+        if !msg.is_object() || j::text(&msg,"jsonrpc") != "2.0" || !valid_id || !msg.get("method").is_str() {
+            let bad = j::parse_json(r#"{"id":null}"#);
+            if msg.has("id") && valid_id { bad.set("id",id); }
+            refuse(out,&bad,-32600,"Invalid Request");
             continue;
         }
         let method = j::text(&msg,"method");
-        if method == "" { continue; }
         let params = j::field(&msg,"params");
+        if (msg.has("params") || method == "initialize" || method == "tools/call") && !params.is_object() {
+            if msg.has("id") { refuse(out,&msg,-32602,"params must be an object"); }
+            continue;
+        }
         if !msg.has("id") {
-            if method == "notifications/cancelled" {
+            if method == "notifications/cancelled" && params.has("requestId") {
                 let id = j::dump(&j::field(&params,"requestId"));
                 let mut i: usize = 0;
                 while i < calls.len() {
-                    if calls[i].id == id { let _ = std::fs::write_atomic(calls[i].cancel.clone(),"1"); }
+                    if calls[i].id == id { let _ = std::sync::atomic_cas(calls[i].cancel,OPEN,CANCEL,4); }
                     i = i + 1;
                 }
             }
@@ -242,7 +258,7 @@ pub fn run(cfg: &Json, args: Vec<String>) {
         if method == "initialize" {
             let asked = j::text(&params,"protocolVersion");
             let result = j::parse_json("{\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"gauss\"}}");
-            j::put(&result,"protocolVersion",if asked != "" && VERSIONS.contains(format!("|{}|",asked)) { asked } else { String::from("2025-11-25") });
+            j::put(&result,"protocolVersion",version(asked));
             let info = j::field(&result,"serverInfo");
             j::put(&info,"version",j::version());
             result.set("serverInfo",info);
@@ -260,10 +276,9 @@ pub fn run(cfg: &Json, args: Vec<String>) {
             let name = j::text(&params,"name");
             if name != "usap_subagents" && name != "usap_hub" { refuse(out,&msg,-32602,format!("unknown tool: {}; this server has usap_subagents and usap_hub",name)); continue; }
             if params.has("arguments") && !j::field(&params,"arguments").is_object() { refuse(out,&msg,-32602,format!("{} needs its arguments as a JSON object",name)); continue; }
-            count = count + 1;
-            let cancel = format!("{}/.cancel-{}-{}",j::text(cfg,"run-dir"),store::current_pid(),count);
+            let cancel = std::sync::atomic_new(OPEN);
             let own = j::copy(cfg);
-            j::put(&own,"call_cancel",cancel.clone());
+            own.set("mcp-cancel",j::num(cancel));
             let inbox = std::sync::channel_new();
             let done = std::sync::channel_new();
             let job = j::obj();
@@ -272,17 +287,23 @@ pub fn run(cfg: &Json, args: Vec<String>) {
             job.set("reply",j::num(done));
             std::sync::channel_send(inbox,j::dump(&job));
             let thread = std::thread::spawn(call_worker,inbox);
-            if thread < 1 { refuse(out,&msg,-32603,"could not start a thread for this call"); std::sync::channel_drop(inbox); std::sync::channel_drop(done); continue; }
+            if thread < 1 { std::sync::atomic_drop(cancel); refuse(out,&msg,-32603,"could not start a thread for this call"); std::sync::channel_drop(inbox); std::sync::channel_drop(done); continue; }
             calls.push(Call { id: j::dump(&j::field(&msg,"id")), cancel: cancel, thread: thread, inbox: inbox, reply: done });
         } else { refuse(out,&msg,-32601,format!("method not found: {}",method)); }
     }
     // The client has gone: end the waits, mark what still runs, then stop its workers.
+    calls = reap(calls);
     let mut i: usize = 0;
-    while i < calls.len() { let _ = std::fs::write_atomic(calls[i].cancel.clone(),"shutdown"); i = i + 1; }
+    while i < calls.len() { let _ = std::sync::atomic_cas(calls[i].cancel,OPEN,SHUTDOWN,4); i = i + 1; }
     i = 0;
     while i < calls.len() { join_call(&calls[i]); i = i + 1; }
+    // Freeze running snapshots before the final drain, including runs still in the wait grace period.
+    usap::interrupt_runs(cfg);
     std::sync::channel_send(j::int(cfg,"watch-stop"),"stop");
     std::thread::join(watcher);
-    usap::interrupt_runs(cfg);
+    std::sync::channel_drop(watch_in);
+    std::sync::channel_drop(j::int(cfg,"watch-stop"));
+    std::sync::channel_drop(j::int(cfg,"watch-ch"));
+    std::sync::mutex_drop(out);
     usap::shutdown(cfg);
 }

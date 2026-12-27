@@ -98,7 +98,7 @@ pub fn pid_alive(pid: i64) -> bool {
     unsafe { kill(pid as i32, 0) == 0 }
 }
 
-pub fn load(path: String) -> Json {
+fn load_inner(path: String, reconcile: bool) -> Json {
     if path == "" || !std::fs::exists(path.clone()) {
         return j::parse_json("{\"version\":1,\"messages\":[],\"todos\":[]}");
     }
@@ -110,12 +110,16 @@ pub fn load(path: String) -> Json {
     if !root.get("messages").is_array() { j::fatal("transcript must have a messages array"); }
     if !root.has("todos") { root.set("todos",j::arr()); }
     if !root.get("todos").is_array() { j::fatal("invalid todos array"); }
-    if is_dedicated_session_transcript(path.clone()) {
+    if reconcile && is_dedicated_session_transcript(path.clone()) {
         let _ = reconcile_dead_meta(std::path::join(std::path::parent(path),"meta.json"));
     }
     root.set("version",j::num(1));
     root
 }
+
+pub fn load(path: String) -> Json { load_inner(path,true) }
+
+pub fn load_readonly(path: String) -> Json { load_inner(path,false) }
 
 pub fn save(path: String, root: &Json) {
     if path == "" { return; }
@@ -228,6 +232,18 @@ pub fn reconcile_dead_meta(meta_path: String) -> bool {
     std::fs::write_atomic(meta_path,j::dump(&meta)).is_ok()
 }
 
+fn preserve_existing_aborted(meta_path: String, turn_state: String, cfg: &Json) -> bool {
+    if turn_state != "idle" || j::text(cfg,"turn_lock_path") != "" || j::truth(cfg,"meta_force") { return false; }
+    if !std::fs::is_file(meta_path.clone()) { return false; }
+    let raw = std::fs::read_to_string(meta_path);
+    if raw.is_err() { return false; }
+    let parsed = std::json::parse(raw.unwrap());
+    if parsed.is_err() { return false; }
+    let existing: Json = parsed.unwrap();
+    let st = j::text(&existing,"turnState");
+    st == "aborted" || st == "error" || st == "max_turns"
+}
+
 pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: String) {
     let path = j::text(cfg,"session");
     if !is_dedicated_session_transcript(path.clone()) { return; }
@@ -237,6 +253,8 @@ pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: St
     let my_pid = unsafe { getpid() } as i64;
     let meta_path = std::path::join(dir,"meta.json");
     if active_other_owner(meta_path.clone(),my_pid) { return; }
+    let _ = reconcile_dead_meta(meta_path.clone());
+    if preserve_existing_aborted(meta_path.clone(),turn_state.clone(),cfg) { return; }
     let meta = j::obj();
     j::put(&meta,"sessionId",sid);
     meta.set("pid",j::num(my_pid));
@@ -415,6 +433,12 @@ pub fn end_steps(cfg: &Json) {
     if path != "" { let _ = std::fs::remove_file(path); }
     j::put(cfg,"steps_file","");
     cfg.remove("steps_head");
+}
+
+pub fn discard_steps(cfg: &Json) {
+    end_steps(cfg);
+    let path = steps_path(j::text(cfg,"session"));
+    if path != "" { let _ = std::fs::remove_file(path); }
 }
 
 pub fn log_step(cfg: &Json, row: &Json) {
@@ -648,13 +672,25 @@ pub fn fit(msgs: &Json, context: i64) -> Json {
 }
 
 pub fn inspect(op: String, path: String) {
+    if op != "stat" && op != "prune" && op != "compact" { j::fatal("expected ctx stat, prune or compact"); }
     if path == "" || !std::fs::is_file(path.clone()) { j::fatal("ctx needs a transcript path or GAUSS_TRANSCRIPT"); }
-    let root = load(path.clone());
+    let canon = config::canon_path(path.clone());
+    let target = if canon != "" && std::fs::is_file(canon.clone()) { canon } else { path };
+    let lock_cfg = j::obj();
+    if op != "stat" {
+        j::put(&lock_cfg,"session",target.clone());
+        if !acquire_turn_lock(&lock_cfg) {
+            j::fatal("session is already running in another Gauss process");
+        }
+    }
+    let root = if op == "stat" { load_readonly(target.clone()) } else { load(target.clone()) };
     let msgs = j::field(&root,"messages");
     if op == "prune" { root.set("messages",prune(&msgs)); }
     else if op == "compact" { root.set("messages",compact(&msgs,65536)); }
-    else if op != "stat" { j::fatal("expected ctx stat, prune or compact"); }
-    if op != "stat" { save(path,&root); }
+    if op != "stat" {
+        save(target,&root);
+        release_turn_lock(&lock_cfg);
+    }
     let result = j::field(&root,"messages");
     let info = stats(&result);
     println!("{}",j::dump(&info));
@@ -757,7 +793,23 @@ fn a_dead_running_meta_is_reconciled() {
     assert!(std::fs::write_atomic(meta_path.clone(), dead).is_ok());
     let transcript = std::path::join(sdir, "transcript.json");
     assert!(std::fs::write_atomic(transcript.clone(), "{\"messages\":[]}").is_ok());
-    let _ = load(transcript);
-    assert!(std::fs::read_to_string(meta_path).unwrap().contains("aborted"));
+    let loaded = load(transcript.clone());
+    assert!(std::fs::read_to_string(meta_path.clone()).unwrap().contains("aborted"));
+    // Merely opening a reconciled dead session must not clobber aborted state or updatedAtMs.
+    let cfg = j::obj();
+    j::put(&cfg, "session", transcript);
+    j::put(&cfg, "cwd", "/tmp");
+    write_meta(&cfg, &loaded, "idle");
+    let kept = j::parse_json(std::fs::read_to_string(meta_path.clone()).unwrap());
+    assert_eq!(j::text(&kept, "turnState"), "aborted");
+    assert_eq!(j::int(&kept, "updatedAtMs"), 5);
+    assert_eq!(j::text(&kept, "errorMessage"), "process exited unexpectedly");
+    // Starting and finishing a real turn (with turn lock) updates metadata normally.
+    assert!(acquire_turn_lock(&cfg));
+    write_meta(&cfg, &loaded, "running");
+    assert_eq!(j::text(&j::parse_json(std::fs::read_to_string(meta_path.clone()).unwrap()), "turnState"), "running");
+    write_meta(&cfg, &loaded, "idle");
+    release_turn_lock(&cfg);
+    assert_eq!(j::text(&j::parse_json(std::fs::read_to_string(meta_path).unwrap()), "turnState"), "idle");
     let _ = std::fs::remove_dir_all(dir);
 }

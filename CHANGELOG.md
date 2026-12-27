@@ -2,6 +2,15 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.1] - 2026-12-27
+
+### Fixed
+- **Persistence & compaction:** `--no-persist` no longer writes or erases saved conversations across `/resume`, `/continue`, `/new`, `/clear`, or `sessions`; interactive `/compact`, RPC `compact`, persistent `/clear`, and `ctx prune`/`ctx compact` now acquire the turn lock, recover/catch up atomically under one lock, rebuild display history on divergent compaction, and update the context meter before saving.
+- **Streaming & providers:** Gemini SSE now requires `finishReason` before accepting text or tool calls (rejecting truncated streams on EOF); AGY quiet-time detection resets on unfinished JSONL line growth; direct API worker progress reports the latest tool and flushes its initial heartbeat.
+- **`gauss mcp` & subagents:** scrub `ULTRATERM_UI_TRANSCRIPT_FILE` / `ULTRATERM_UI_SESSION_ID` so MCP workers never overwrite coordinator UI transcripts; narrow foreground dispatch locking so independent background runs are not blocked; cancel only newly started runs on request cancellation; eliminate leaked/stale `.cancel-*` markers; deduplicate and drain `--events` on shutdown; enforce JSON-RPC 2.0 envelope and exact protocol-version validation; defer MCP read receipts until reply claim; resolve single-worker relative `cwd` once; deliver large worker prompts via private 0600 files instead of argv/`pipe_write`; terminate HTTP-blocked workers promptly on `SIGTERM`.
+- **Reload & paths:** symlink-safe session path canonicalization so relative `GAUSS_SESSIONS_DIR` survives `/new` + `/reload`; preserve editor history across between-step reloads; fix flag-parsing phase shift and failed-swap step journaling in `reload.cl`; disambiguate same-basename UI transcripts across roots; reject `.` / `..` session IDs and empty session roots; preserve reconciled dead-session metadata on idle open; render trailing partial rows during streaming tables.
+- **Toolchain:** built with Clack 0.10.4.
+
 ## [2.3.0] - 2026-12-27
 
 ### Added

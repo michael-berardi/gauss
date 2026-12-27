@@ -981,6 +981,12 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         let call = j::item(calls,i);
         let args = j::field(&call,"input");
         announce_start(cfg,&call,&args);
+        // Report the latest tool before waiting for the batch (which can take minutes).
+        if i + 1 == calls.len() && !j::truth(cfg,"bridge_mode") && j::env("GAUSS_WORKER") == "1" {
+            let name = j::text(&call,"name");
+            let summary = store::preview(tool_summary(name.clone(),&args),80);
+            agent::report_worker_progress(cfg,if summary == "" { name } else { format!("{}: {}",name,summary) },true);
+        }
         let is_bash = j::text(&call,"name") == "bash" && command(&args) != "";
         let bad = j::text(&j::field(cfg,"bad_calls"),j::text(&call,"id"));
         refused.push(if bad != "" { bad } else if is_bash && !stopped(cfg) { gate_refusal(cfg,&args) } else { String::new() });
@@ -1041,7 +1047,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             }
             n = n + 1;
         } else if name == "todo" { todo(root,&args,&result); }
-        else if name == "usap_subagents" { usap::dispatch(cfg,&args,&result); }
+        else if name == "usap_subagents" { let _ = usap::dispatch(cfg,&args,&result); }
         else if name == "usap_hub" { usap::hub(cfg,&args,&result); }
         else {
             j::put(&result,"content","unknown tool or missing command");

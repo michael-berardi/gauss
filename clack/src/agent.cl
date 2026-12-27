@@ -39,6 +39,7 @@ pub fn report_worker_progress(cfg: &Json, last_tool: String, force: bool) {
     if tool != "" { j::put(&ev,"lastTool",tool); }
     ev.set("updatedAt",j::num(now));
     println!("{}",j::dump(&ev));
+    std::io::flush();
 }
 
 fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
@@ -116,7 +117,7 @@ pub fn recover(cfg: &Json, root: &Json) -> i64 {
 
 // What the file holds counts, not what was read when Gauss started: another Gauss may have gone on with the conversation, or
 // brought its cut-off turn back. The caller holds the turn lock and knows that this Gauss is behind.
-fn catch_up(cfg: &Json, root: &Json) -> i64 {
+pub fn catch_up(cfg: &Json, root: &Json) -> i64 {
     store::note_saved(cfg);
     let now = store::load(j::text(cfg,"session"));
     let mut keys = "messages todos turn usage sessionUsage codexCacheKey".split(" ");
@@ -670,8 +671,6 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             }
             tui_chrome::working(cfg,root,"running");
             if text.trim_c() != "" { log_text(cfg,"said",text.clone()); }
-            let first_name = if calls.len() > 0 { j::text(&j::item(&calls,0),"name") } else { String::new() };
-            report_worker_progress(cfg,first_name,false);
             tools::execute(root,&calls,&fitted,cfg,serial);
             cfg.remove("bad_calls");
             if own_loop && j::env("GAUSS_WORKER") == "1" && j::truth(cfg,"turns-given") && max >= 4 {

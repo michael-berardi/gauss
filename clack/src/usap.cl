@@ -795,6 +795,18 @@ fn add_cost(a: &Json, b: &Json) -> Json {
 }
 
 fn attempt(job: &Json) -> Json {
+    let prompt = j::text(job,"prompt");
+    let use_file = prompt.len() > 65536;
+    let prompt_file = if use_file { format!("{}.prompt-{}",j::text(job,"file"),j::int(job,"index")) } else { String::new() };
+    if use_file && !store::replace_private(prompt_file.clone(),prompt) {
+        return ended("failed","could not write the private worker prompt file","");
+    }
+    let res = run_attempt(job,prompt_file.clone());
+    if prompt_file != "" { let _ = std::fs::remove_file(prompt_file); }
+    res
+}
+
+fn run_attempt(job: &Json, prompt_file: String) -> Json {
     let parent_pid = store::current_pid();
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
@@ -802,15 +814,22 @@ fn attempt(job: &Json) -> Json {
     let apart = if j::text(job,"apart") == "" { "-u GAUSS_WORKER_APART" }
         else if j::env("GAUSS_PROVIDER") != "" { "-u GAUSS_WORKER_KEY GAUSS_WORKER_APART=1" } // the variables name their provider
         else { "-u GAUSS_WORKER_KEY -u GAUSS_BASE_URL -u GAUSS_API_KEY_ENV GAUSS_WORKER_APART=1" };
-    argv.push(format!("env -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID {} GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", apart, parent_pid));
+    let use_file = prompt_file != "";
+    let cmd = if use_file {
+        format!("p=\"$1\"; shift; env -u ULTRATERM_UI_TRANSCRIPT_FILE -u ULTRATERM_UI_SESSION_ID -u ULTRATERM_MAIN_SCREEN -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID {} GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" < \"$p\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", apart, parent_pid)
+    } else {
+        format!("env -u ULTRATERM_UI_TRANSCRIPT_FILE -u ULTRATERM_UI_SESSION_ID -u ULTRATERM_MAIN_SCREEN -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID {} GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", apart, parent_pid)
+    };
+    argv.push(cmd);
     let halt = format!("{}.halt-{}",j::text(job,"file"),j::int(job,"index"));
     argv.push(halt.clone());
+    if use_file { argv.push(prompt_file); }
     argv.push(j::text(job,"bin"));
     argv.push("--json");
     argv.push("--no-persist");
     // Claude Code has no limit of its own, so a worker there gets one only when somebody asked for it.
     if j::truth(job,"turns-given") { argv.push("--max-turns"); argv.push(format!("{}",j::int(job,"turns"))); }
-    let fields = "provider model effort cwd base-url api-key-env config-dir prompt".split(" ");
+    let fields = "provider model effort cwd base-url api-key-env config-dir".split(" ");
     let mut i: usize = 0;
     while i < fields.len() {
         let key = fields[i].clone();
@@ -818,6 +837,11 @@ fn attempt(job: &Json) -> Json {
         if value != "" { argv.push(format!("--{}",key)); argv.push(value); }
         i = i + 1;
     }
+    // Keep ordinary launches compatible with worker wrappers. Large tasks exceed both
+    // per-argument and total exec limits; redirect stdin from a private 0600 file so a
+    // wrapper that never reads stdin can never deadlock the worker thread or shutdown.
+    if use_file { argv.push("--print"); }
+    else { argv.push("--prompt"); argv.push(j::text(job,"prompt")); }
     let h = spawn_pipe(job,"/bin/sh",argv,j::text(job,"cwd"));
     if h <= 0 { return ended("failed","could not start worker",""); }
     let mut used = j::obj();
@@ -996,6 +1020,7 @@ pub fn init(cfg: &Json, argv0: String) {
     j::put(cfg,"stop",format!("{}/.stop-{}",dir,std::time::monotonic_ns()));
     cfg.set("pipe-lock",j::num(std::sync::mutex_new()));
     cfg.set("state-lock",j::num(std::sync::mutex_new()));
+    cfg.set("dispatch-lock",j::num(std::sync::mutex_new()));
     let queue = std::sync::channel_new();
     cfg.set("queue",j::num(queue));
     let shown = std::sync::channel_new();
@@ -1057,7 +1082,14 @@ fn end_runs(cfg: &Json, dir: String, orphans: bool) {
             let _ = std::fs::remove_file(jobs_file_for(full.clone()));
         }
         if j::truth(cfg,"mcp") { interrupt_run(&run); } else { cancel_run_workers(&run); }
-        let _ = save_state(full,&run);
+        let _ = save_state(full.clone(),&run);
+        let workers = j::field(&run,"workers");
+        let mut wi: usize = 0;
+        while workers.is_array() && wi < workers.len() {
+            let _ = std::fs::remove_file(format!("{}.prompt-{}",full,wi));
+            let _ = std::fs::remove_file(format!("{}.halt-{}",full,wi));
+            wi = wi + 1;
+        }
     }
 }
 
@@ -1134,6 +1166,7 @@ pub fn shutdown(cfg: &Json) {
     std::sync::channel_drop(j::int(cfg,"shown-ch"));
     std::sync::mutex_drop(j::int(cfg,"pipe-lock"));
     std::sync::mutex_drop(j::int(cfg,"state-lock"));
+    std::sync::mutex_drop(j::int(cfg,"dispatch-lock"));
     std::fs::remove_file(j::text(cfg,"stop"));
     if j::truth(cfg,"no-persist") { std::fs::remove_dir_all(dir); }
 }
@@ -1174,21 +1207,27 @@ fn has_new_terminal(run: &Json, before: String) -> bool {
     false
 }
 
+// MCP calls share an in-memory flag with the server; only bridge calls use files.
+fn cancelled(cfg: &Json) -> bool {
+    if cfg.has("mcp-cancel") && std::sync::atomic_load(j::int(cfg,"mcp-cancel"),4) != 0 { return true; }
+    let own = j::text(cfg,"call_cancel");
+    let bridge = j::text(cfg,"bridge_cancel");
+    (own != "" && std::fs::exists(own)) || (bridge != "" && std::fs::exists(bridge))
+}
+
 fn wait_run(cfg: &Json, path: String, seconds: i64, target_worker: String, wake_on_any: bool) -> Json {
     let start = std::time::unix_ms();
     let mut run = read_state(path.clone());
     let before_done = if wake_on_any { terminal_labels(&run) } else { String::new() };
     let poll_ui = j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode");
     let cancel_file = j::text(cfg,"bridge_cancel");
-    let own_cancel = j::text(cfg,"call_cancel");
     while j::text(&run,"state") == "running" && std::time::unix_ms() - start < seconds * 1000 {
         if target_worker != "" {
             let st = find_worker_status(&j::field(&run,"workers"),target_worker.clone());
             if st == "" || is_terminal_status(st) { break; }
         }
         if wake_on_any && has_new_terminal(&run,before_done.clone()) { break; }
-        if cancel_file != "" && std::fs::exists(cancel_file.clone()) { break; }
-        if own_cancel != "" && std::fs::exists(own_cancel.clone()) { break; }
+        if cancelled(cfg) { break; }
         if !parent_alive() { break; }
         // The workers go on, and the model answers the user now. The mark stays until the model has the message.
         if cancel_file != "" && std::fs::exists(agy::typed_mark(cancel_file.clone())) { break; }
@@ -1511,14 +1550,43 @@ fn task_label(task: &Json, idx: usize) -> String {
     lbl
 }
 
-pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
+// Return an id only for a still-running run created by this request. A hub alias
+// can return exactly the same snapshot, but never owns that run.
+pub fn dispatch(cfg: &Json, args: &Json, result: &Json) -> String {
     let raw_action = first_str(j::text(args,"action"),j::text(args,"op"));
     let has_batch = args.has("tasks") || args.has("tasksJson") || args.has("workers") || args.has("workersJson");
     let has_single = task_brief(args).trim_c() != "";
     if raw_action != "" && !has_batch && !has_single {
         hub(cfg,args,result);
-        return;
+        return "";
     }
+    // Serialize overlap checks and publication, not the wait for worker results.
+    let lock = j::int(cfg,"dispatch-lock");
+    let run = j::obj();
+    std::sync::mutex_lock(lock);
+    if !cancelled(cfg) { publish(cfg,args,result,&run,has_single); }
+    std::sync::mutex_unlock(lock);
+    if j::truth(result,"is_error") || !run.has("runId") { return ""; }
+    let id = j::text(&run,"runId");
+    let file = state_file(cfg,id.clone());
+    let mut snap = run;
+    if j::truth(args,"background") {
+        // Give ready workers a brief moment to report immediate setup failures.
+        let start = std::time::unix_ms();
+        while std::time::unix_ms() - start < 300 && !cancelled(cfg) && parent_alive() {
+            std::time::sleep_ms(25);
+            let next = read_state(file.clone());
+            if next.has("state") { snap = next; }
+            if j::text(&snap,"state") != "running" { break; }
+        }
+    } else { snap = wait_run(cfg,file,tools::longest_call(j::text(cfg,"provider")),"",false); }
+    if j::truth(cfg,"mcp") { j::put(result,"mcp_run_id",id.clone()); }
+    once_whole(cfg,&snap,"",result);
+    j::put(result,"content",j::dump(&snap));
+    if j::text(&snap,"state") == "running" { id } else { String::new() }
+}
+
+fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool) {
     if cfg.get("threads").len() == 0 { error(result,"no workers available (nested delegation is disabled)"); return; }
     let mut tasks = j::field(args,"tasks");
     if !tasks.is_array() && args.has("workers") { tasks = j::field(args,"workers"); }
@@ -1529,7 +1597,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         tasks = parsed.unwrap();
     } else if !tasks.is_array() && has_single {
         let one = j::obj();
-        let copy_keys = "label name id task prompt instructions brief description kind cwd provider model effort maxTurns configDir config-dir baseUrl base-url ownedPaths readPaths dependsOn".split(" ");
+        let copy_keys = "label name id task prompt instructions brief description kind provider model effort maxTurns configDir config-dir baseUrl base-url ownedPaths readPaths dependsOn".split(" ");
         let mut ci: usize = 0;
         while ci < copy_keys.len() {
             let ck = copy_keys[ci].clone();
@@ -1553,10 +1621,9 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
 
     let id = next_run_id(cfg,std::time::unix_ms());
     let file = state_file(cfg,id.clone());
-    let run = j::obj();
-    j::put(&run,"runId",id);
-    j::put(&run,"goal",j::text(args,"goal"));
-    j::put(&run,"state","running");
+    j::put(run,"runId",id);
+    j::put(run,"goal",j::text(args,"goal"));
+    j::put(run,"state","running");
     run.set("pid",j::num(store::current_pid()));
     run.set("startedAt",j::num(std::time::unix_ms()));
     let odd = ignored_fields(args,&tasks);
@@ -1577,9 +1644,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         let eff_task = effective_task(args,&task);
         let brief = task_brief(&eff_task);
         if brief.trim_c() == "" { error(result,"each worker needs a task"); return; }
-        let mut cwd = expand_home(j::text(&eff_task,"cwd"));
-        if cwd == "" { cwd = default_cwd.clone(); }
-        if !cwd.starts_with("/") { cwd = std::path::join(default_cwd.clone(),cwd); }
+        let cwd = resolve_worker_cwd(&eff_task,default_cwd.clone());
         let label = task_label(&eff_task,i);
         if !std::fs::is_dir(cwd.clone()) { error(result,format!("worker {}: there is no folder {} (its cwd). No worker was started.",label,cwd)); return; }
         let wave = j::item(&waves,i).as_i64();
@@ -1653,7 +1718,7 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
             error(result,"cannot initialize deferred DAG worker jobs"); return;
         }
     }
-    if !save_state(file.clone(),&run) {
+    if !save_state(file.clone(),run) {
         if has_deferred { let _ = std::fs::remove_file(jobs_file_for(file.clone())); }
         error(result,"cannot initialize worker state"); return;
     }
@@ -1662,30 +1727,6 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) {
         let job = j::item(&ready_jobs,i);
         std::sync::channel_send(j::int(cfg,"queue"),j::dump(&job));
         i = i + 1;
-    }
-    if j::truth(args,"background") {
-        // Give ready workers a brief moment to start so immediate setup failures (missing key, bad route) report right away.
-        let mut snap = run;
-        if ready_jobs.len() > 0 {
-            let start = std::time::unix_ms();
-            let cancel_file = j::text(cfg,"bridge_cancel");
-            let own_cancel = j::text(cfg,"call_cancel");
-            while std::time::unix_ms() - start < 300 {
-                if cancel_file != "" && std::fs::exists(cancel_file.clone()) { break; }
-                if own_cancel != "" && std::fs::exists(own_cancel.clone()) { break; }
-                if !parent_alive() { break; }
-                std::time::sleep_ms(25);
-                let next_snap = read_state(file.clone());
-                if next_snap.has("state") { snap = next_snap; }
-                if j::text(&snap,"state") != "running" { break; }
-            }
-        }
-        once_whole(cfg,&snap,"");
-        j::put(result,"content",j::dump(&snap));
-    } else {
-        let done = wait_run(cfg,file,tools::longest_call(j::text(cfg,"provider")),"",false);
-        once_whole(cfg,&done,"");
-        j::put(result,"content",j::dump(&done));
     }
 }
 
@@ -1727,20 +1768,16 @@ fn first_chars(s: String, count: i64) -> String {
 
 // Every poll would repeat what each finished worker said. An output is given whole once; after that it is cut, except for the
 // worker asked for by name. The record sits in a channel, because calls of a bridge run on threads with a copy of cfg.
-fn once_whole(cfg: &Json, run: &Json, asked: String) {
+fn once_whole(cfg: &Json, run: &Json, asked: String, result: &Json) {
     let workers = j::field(run,"workers");
     if !workers.is_array() { return; }
     // A call that was stopped may never reach the model, so it shows nothing.
-    let mut lost = false;
-    let mut names = "call_cancel bridge_cancel".split(" ");
-    let mut n: usize = 0;
-    while n < names.len() {
-        let file = j::text(cfg,names[n].clone());
-        if file != "" && std::fs::exists(file) { lost = true; }
-        n = n + 1;
-    }
+    // For MCP calls, defer committing read receipts until the reply claim is won.
+    let lost = cancelled(cfg);
+    let defer = j::truth(cfg,"mcp");
     let lock = j::int(cfg,"state-lock");
     let cell = j::int(cfg,"shown-ch");
+    let pending = j::arr();
     std::sync::mutex_lock(lock);
     let held = std::sync::channel_try_recv(cell);
     let shown = if held.is_some() { j::parse_json(held.unwrap()) } else { j::obj() };
@@ -1758,12 +1795,34 @@ fn once_whole(cfg: &Json, run: &Json, asked: String) {
                     j::put(&w,"output",head);
                     j::put(&w,"outputShown",format!("cut here, shown before; usap_hub status with worker: {} gives it whole",label));
                 }
-            } else if !lost { shown.set(key,j::flag(true)); }
+            } else if !lost {
+                if defer { pending.push(j::strval(key)); }
+                else { shown.set(key,j::flag(true)); }
+            }
         }
         next.push(w);
         i = i + 1;
     }
     run.set("workers",next);
+    std::sync::channel_send(cell,j::dump(&shown));
+    std::sync::mutex_unlock(lock);
+    if defer && pending.len() > 0 { result.set("mcp_receipts",pending); }
+}
+
+pub fn commit_receipts(cfg: &Json, result: &Json) {
+    let pending = j::field(result,"mcp_receipts");
+    if !pending.is_array() || pending.len() == 0 { return; }
+    let lock = j::int(cfg,"state-lock");
+    let cell = j::int(cfg,"shown-ch");
+    std::sync::mutex_lock(lock);
+    let held = std::sync::channel_try_recv(cell);
+    let shown = if held.is_some() { j::parse_json(held.unwrap()) } else { j::obj() };
+    let mut i: usize = 0;
+    while i < pending.len() {
+        let key = pending.at(i).as_str();
+        if key != "" { shown.set(key,j::flag(true)); }
+        i = i + 1;
+    }
     std::sync::channel_send(cell,j::dump(&shown));
     std::sync::mutex_unlock(lock);
 }
@@ -1930,11 +1989,11 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
             let only = j::obj();
             j::put(&only,"runId",j::text(&one,"runId"));
             only.set("workers",j::single(j::field(&one,"worker")));
-            once_whole(cfg,&only,worker_filter);
+            once_whole(cfg,&only,worker_filter,result);
         }
         return;
     }
-    once_whole(cfg,&run,worker_filter);
+    once_whole(cfg,&run,worker_filter,result);
     j::put(result,"content",j::dump(&run));
 }
 
@@ -2129,4 +2188,56 @@ fn raw_output_keeps_its_first_and_last_lines() {
     assert!(std::fs::write_atomic(path.clone(), format!("{}{}", acc, huge)).is_ok());
     assert!(std::fs::read_to_string(path.clone()).is_ok());
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn mcp_receipts_defer_until_commit() {
+    let cfg = j::obj();
+    cfg.set("mcp", j::flag(true));
+    let lock = std::sync::mutex_new();
+    let cell = std::sync::channel_new();
+    let cancel = std::sync::atomic_new(0);
+    cfg.set("state-lock", j::num(lock));
+    cfg.set("shown-ch", j::num(cell));
+    cfg.set("mcp-cancel", j::num(cancel));
+
+    let long_out = "x".repeat(350);
+    let make_run = || {
+        let r = j::parse_json("{\"runId\":\"usap-1\",\"state\":\"completed\",\"workers\":[{\"label\":\"w1\",\"status\":\"completed\"}]}");
+        let ws = j::field(&r, "workers");
+        let w = j::item(&ws, 0);
+        j::put(&w, "output", long_out.clone());
+        let next = j::single(w);
+        r.set("workers", next);
+        r
+    };
+
+    // First call in MCP mode prepares mcp_receipts WITHOUT committing to shown-ch yet.
+    let run1 = make_run();
+    let res1 = j::obj();
+    once_whole(&cfg, &run1, "", &res1);
+    assert_eq!(j::text(&j::item(&j::field(&run1, "workers"), 0), "output"), long_out);
+    assert!(unread(&cfg, &run1));
+    assert_eq!(j::field(&res1, "mcp_receipts").len(), 1);
+
+    // If cancelled before reply claim (commit_receipts NOT called), run stays unread and next call gets full output.
+    let run2 = make_run();
+    let res2 = j::obj();
+    once_whole(&cfg, &run2, "", &res2);
+    assert_eq!(j::text(&j::item(&j::field(&run2, "workers"), 0), "output"), long_out);
+    assert!(!j::item(&j::field(&run2, "workers"), 0).has("outputShown"));
+    assert!(unread(&cfg, &run2));
+
+    // Once reply claim succeeds and commit_receipts runs, run is marked read and subsequent calls truncate.
+    commit_receipts(&cfg, &res2);
+    assert!(!unread(&cfg, &run2));
+    let run3 = make_run();
+    let res3 = j::obj();
+    once_whole(&cfg, &run3, "", &res3);
+    assert!(j::item(&j::field(&run3, "workers"), 0).has("outputShown"));
+    assert!(j::text(&j::item(&j::field(&run3, "workers"), 0), "output").len() < long_out.len());
+
+    std::sync::atomic_drop(cancel);
+    std::sync::channel_drop(cell);
+    std::sync::mutex_drop(lock);
 }

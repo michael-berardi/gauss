@@ -13,12 +13,68 @@ pub fn config_path() -> String {
     std::path::join(config_dir(), "config.json")
 }
 
+pub fn canon_path(path: String) -> String {
+    if path == "" { return ""; }
+    let raw = if path.starts_with("/") { path } else { std::path::join(std::env::current_dir(), path) };
+    if !raw.starts_with("/") { return ""; }
+    if std::fs::exists(raw.clone()) {
+        let resolved = std::fs::canonicalize(raw.clone());
+        if resolved != "" { return resolved; }
+    }
+    // Resolve existing prefixes component-by-component so symlinks are expanded before `..`.
+    // Refuse `..` traversal once we leave existing directories.
+    let parts = raw.split("/");
+    let mut cur = String::from("/");
+    let mut existing = true;
+    let mut tail: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let seg = parts[i].clone();
+        i = i + 1;
+        if seg == "" || seg == "." { continue; }
+        if existing {
+            if seg == ".." {
+                if !std::fs::is_dir(cur.clone()) { return ""; }
+                let next = if cur == "/" { String::from("/..") } else { format!("{}/..", cur) };
+                let c = std::fs::canonicalize(next);
+                if c != "" { cur = c; }
+                else { return ""; }
+            } else {
+                let next = if cur == "/" { format!("/{}", seg) } else { format!("{}/{}", cur, seg) };
+                if std::fs::exists(next.clone()) {
+                    let c = std::fs::canonicalize(next);
+                    if c != "" { cur = c; }
+                    else { existing = false; tail.push(seg); }
+                } else {
+                    existing = false;
+                    tail.push(seg);
+                }
+            }
+        } else {
+            if seg == ".." { return ""; }
+            tail.push(seg);
+        }
+    }
+    let mut out = cur;
+    let mut k: usize = 0;
+    while k < tail.len() {
+        if out == "/" { out = format!("/{}", tail[k]); }
+        else { out = format!("{}/{}", out, tail[k]); }
+        k = k + 1;
+    }
+    out
+}
+
+pub fn abs_path(path: String) -> String {
+    canon_path(path)
+}
+
 pub fn sessions_root() -> String {
     let explicit = j::env("GAUSS_SESSIONS_DIR");
-    if explicit != "" { return explicit; }
+    if explicit != "" { return abs_path(explicit); }
     let xdg = j::env("XDG_DATA_HOME");
-    if xdg != "" { return std::path::join(std::path::join(xdg, "gauss"), "sessions"); }
-    std::path::join(std::path::join(std::path::join(std::env::home_dir(), ".local"), "share"), "gauss/sessions")
+    if xdg != "" { return abs_path(std::path::join(std::path::join(xdg, "gauss"), "sessions")); }
+    abs_path(std::path::join(std::path::join(std::path::join(std::env::home_dir(), ".local"), "share"), "gauss/sessions"))
 }
 
 /// Commands find the running session here, never one inherited from the program that started Gauss.
@@ -322,7 +378,7 @@ pub fn default_context_window(model: String) -> i64
 pub fn is_valid_session_id(id: String) -> bool {
     let n = id.len() as i64;
     if n < 1 || n > 128 { return false; }
-    if id.contains("..") || id.contains("/") || id.contains("\\") { return false; }
+    if id == "." || id == ".." || id.contains("..") || id.contains("/") || id.contains("\\") { return false; }
     let allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-";
     let mut i: i64 = 0;
     while i < n {
@@ -334,10 +390,18 @@ pub fn is_valid_session_id(id: String) -> bool {
 
 pub fn resolve_session_path(id: String) -> String {
     if id == "" { return ""; }
-    if id.starts_with("/") && std::fs::is_file(id.clone()) { return id; }
+    if id.starts_with("/") && std::fs::is_file(id.clone()) {
+        let resolved = std::fs::canonicalize(id);
+        return if resolved != "" && std::fs::is_file(resolved.clone()) { resolved } else { String::new() };
+    }
     if !is_valid_session_id(id.clone()) { return ""; }
-    let candidate = std::path::join(std::path::join(sessions_root(), id), "transcript.json");
-    if std::fs::is_file(candidate.clone()) { return candidate; }
+    let root = sessions_root();
+    if root == "" { return ""; }
+    let candidate = std::path::join(std::path::join(root, id), "transcript.json");
+    if std::fs::is_file(candidate.clone()) {
+        let resolved = std::fs::canonicalize(candidate.clone());
+        return if resolved != "" && std::fs::is_file(resolved.clone()) { resolved } else { candidate };
+    }
     ""
 }
 
@@ -382,10 +446,10 @@ fn id_time_ms(name: String) -> i64 {
     0
 }
 
-fn session_updated_ms(dir: String, name: String) -> i64 {
+fn session_updated_ms(dir: String, name: String, reconcile: bool) -> i64 {
     let mp = std::path::join(dir, "meta.json");
     if std::fs::is_file(mp.clone()) {
-        let _ = store::reconcile_dead_meta(mp.clone());
+        if reconcile { let _ = store::reconcile_dead_meta(mp.clone()); }
         let raw = std::fs::read_to_string(mp);
         if raw.is_ok() {
             let parsed = std::json::parse(raw.unwrap());
@@ -411,7 +475,7 @@ fn session_has_messages(tr_path: String) -> bool {
     msgs.is_array() && msgs.len() > 0
 }
 
-pub fn list_session_ids(limit: i64) -> Vec<String> {
+fn list_session_ids_inner(limit: i64, reconcile: bool) -> Vec<String> {
     let root = sessions_root();
     let mut ids: Vec<String> = Vec::new();
     let mut times: Vec<i64> = Vec::new();
@@ -426,7 +490,7 @@ pub fn list_session_ids(limit: i64) -> Vec<String> {
             let tr = std::path::join(sdir.clone(), "transcript.json");
             if std::fs::is_file(tr) {
                 ids.push(name.clone());
-                times.push(session_updated_ms(sdir, name));
+                times.push(session_updated_ms(sdir, name, reconcile));
             }
         }
         i = i + 1;
@@ -461,6 +525,14 @@ pub fn list_session_ids(limit: i64) -> Vec<String> {
     out
 }
 
+pub fn list_session_ids(limit: i64) -> Vec<String> {
+    list_session_ids_inner(limit, true)
+}
+
+pub fn list_session_ids_readonly(limit: i64) -> Vec<String> {
+    list_session_ids_inner(limit, false)
+}
+
 pub fn latest_session_path() -> String {
     let root = sessions_root();
     let ids = list_session_ids(200);
@@ -474,8 +546,8 @@ pub fn latest_session_path() -> String {
     std::path::join(std::path::join(root, ids[0].clone()), "transcript.json")
 }
 
-pub fn print_sessions() {
-    let ids = list_session_ids(20);
+pub fn print_sessions(reconcile: bool) {
+    let ids = if reconcile { list_session_ids(20) } else { list_session_ids_readonly(20) };
     if ids.len() == 0 {
         println!("No saved sessions in {}", sessions_root());
         return;
@@ -540,6 +612,14 @@ fn test_config_helpers() {
     assert!(is_valid_session_id("20261220-abc123"));
     assert!(!is_valid_session_id("../etc/passwd"));
     assert!(!is_valid_session_id("a/b"));
+    assert!(!is_valid_session_id("."));
+    assert!(!is_valid_session_id(".."));
+    let prev_sessions = j::env("GAUSS_SESSIONS_DIR");
+    std::env::set_var("GAUSS_SESSIONS_DIR", "relative-sessions-dir");
+    let root_abs = sessions_root();
+    std::env::set_var("GAUSS_SESSIONS_DIR", prev_sessions);
+    assert!(root_abs.starts_with("/"));
+    assert!(root_abs.ends_with("/relative-sessions-dir"));
     let sp = split_provider_model("agy/gemini-4-neon");
     assert_eq!(sp[0], "agy");
     assert_eq!(sp[1], "gemini-4-neon");
@@ -564,5 +644,67 @@ fn test_bash_hints_and_instructions_defaults() {
     assert_eq!(bash_hints("legacy-run -c 'x' --keep-legacy".to_string()), "");
     assert_eq!(bash_hints("echo hello".to_string()), "");
     std::env::set_var("GAUSS_CONFIG_DIR", prev);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_canon_and_resolve_symlink_dotdot() {
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-canon-test-{}", std::time::monotonic_ns()));
+    let dir_a = std::path::join(dir.clone(), "a");
+    let dir_b = std::path::join(dir.clone(), "b");
+    let dir_b_sub = std::path::join(dir_b.clone(), "sub");
+    assert!(std::fs::create_dir_all(dir_a.clone()).is_ok());
+    assert!(std::fs::create_dir_all(dir_b_sub.clone()).is_ok());
+    let tr_a = std::path::join(dir_a.clone(), "transcript.json");
+    let tr_b = std::path::join(dir_b.clone(), "transcript.json");
+    assert!(std::fs::write_atomic(tr_a.clone(), "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"}]}").is_ok());
+    assert!(std::fs::write_atomic(tr_b.clone(), "{\"messages\":[{\"role\":\"user\",\"content\":\"B\"}]}").is_ok());
+    let link = std::path::join(dir_a.clone(), "link");
+    let mut ln_args: Vec<String> = Vec::new();
+    ln_args.push("-s");
+    ln_args.push(dir_b_sub.clone());
+    ln_args.push(link.clone());
+    let r = std::process::run_timeout("/bin/ln", ln_args, "/", 5000);
+    assert_eq!(r.code, 0);
+
+    let via_link_existing = format!("{}/../transcript.json", link);
+    let expected_b = std::fs::canonicalize(tr_b.clone());
+    let expected_a = std::fs::canonicalize(tr_a.clone());
+    assert_ne!(expected_a, expected_b);
+    // Symlink MUST be expanded before `..` in resolve_session_path, canon_path, and abs_path.
+    assert_eq!(resolve_session_path(via_link_existing.clone()), expected_b);
+    assert_eq!(canon_path(via_link_existing.clone()), expected_b);
+    assert_eq!(abs_path(via_link_existing), expected_b);
+
+    // Not-yet-existing path under symlink + `..` resolves through symlink target, not lexical parent.
+    let via_link_new = format!("{}/../new_dir/transcript.json", link);
+    let expected_new = format!("{}/new_dir/transcript.json", std::fs::canonicalize(dir_b.clone()));
+    assert_eq!(canon_path(via_link_new.clone()), expected_new);
+    assert_eq!(abs_path(via_link_new), expected_new);
+
+    // Refuse `..` traversal after a non-existent directory or a regular file.
+    assert_eq!(canon_path(format!("{}/missing/../transcript.json", dir_a)), "");
+    assert_eq!(canon_path(format!("{}/../other.json", tr_a)), "");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_list_session_ids_readonly_does_not_mutate_meta() {
+    let prev = j::env("GAUSS_SESSIONS_DIR");
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-ro-list-{}", std::time::monotonic_ns()));
+    let sdir = std::path::join(dir.clone(), "20261227000001-deadbeef");
+    assert!(std::fs::create_dir_all(sdir.clone()).is_ok());
+    assert!(std::fs::write_atomic(std::path::join(sdir.clone(), "transcript.json"), "{\"messages\":[]}").is_ok());
+    let mp = std::path::join(sdir.clone(), "meta.json");
+    let dead_meta = "{\"sessionId\":\"20261227000001-deadbeef\",\"pid\":99999999,\"turnState\":\"running\",\"updatedAtMs\":777}";
+    assert!(std::fs::write_atomic(mp.clone(), dead_meta).is_ok());
+    std::env::set_var("GAUSS_SESSIONS_DIR", dir.clone());
+    let ids = list_session_ids_readonly(10);
+    std::env::set_var("GAUSS_SESSIONS_DIR", prev);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0], "20261227000001-deadbeef");
+    // meta.json MUST NOT be mutated on disk in readonly mode.
+    assert_eq!(std::fs::read_to_string(mp).unwrap(), dead_meta);
     let _ = std::fs::remove_dir_all(dir);
 }

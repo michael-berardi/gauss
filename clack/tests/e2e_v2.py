@@ -214,7 +214,7 @@ def chat_delta(**kv):
 
 
 def gemini_chunk(part):
-    return dict(candidates=[dict(content=dict(parts=[part]))],
+    return dict(candidates=[dict(content=dict(parts=[part]), finishReason='STOP')],
                 usageMetadata=dict(promptTokenCount=5, candidatesTokenCount=3))
 
 

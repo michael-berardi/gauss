@@ -28,9 +28,15 @@ class Mock(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(body)
         said = json.dumps(body["messages"])
         ran = any(m.get("role") == "tool" for m in body["messages"])
-        if "HANG" in said and not ran:
+        if "BATCH" in said and not ran:
+            delta = {"tool_calls": [{"index": i, "id": f"c{i}", "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args)}}
+                for i, (name, args) in enumerate([("todo", {"op": "list"}), ("bash", {"command": "echo two"})])]}
+            finish = "tool_calls"
+        elif "HANG" in said and not ran:
             delta = {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {
                 "name": "bash", "arguments": json.dumps({"command": "echo $$ > hang.pid; exec sleep 60"})}}]}
             finish = "tool_calls"
@@ -41,6 +47,12 @@ class Mock(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if "HOLD_OPEN" in said:
+            self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n')
+            self.wfile.flush()
+            self.server.blocked.set()
+            self.server.release.wait(20)
+            return
         for item in (json.dumps({"choices": [{"index": 0, "delta": delta}]}),
                      json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}), "[DONE]"):
             self.wfile.write(f"data: {item}\n\n".encode())
@@ -112,6 +124,10 @@ class Mcp(unittest.TestCase):
         for folder in (self.work, config):
             folder.mkdir()
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+        self.server = server
+        server.requests = []
+        server.blocked, server.release = threading.Event(), threading.Event()
+        self.addCleanup(server.release.set)
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -149,6 +165,76 @@ class Mcp(unittest.TestCase):
         self.assertEqual([t["name"] for t in tools], ["usap_subagents", "usap_hub"])
         self.assertEqual(tools[0]["inputSchema"]["properties"]["tasks"]["items"]["properties"]["kind"]["enum"], ["default"])
 
+    def test_strict_envelopes(self):
+        client = Client(self)
+        ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        for bad in ({"id": 2, "method": "ping"}, {**ping, "jsonrpc": "1.0"},
+                    {"jsonrpc": "2.0", "id": 2}, {**ping, "method": 3},
+                    {**ping, "id": False}, {**ping, "id": []}, {**ping, "id": {}}):
+            client.write(bad)
+            response = json.loads(client.lines.get(timeout=3))
+            self.assertEqual(response["error"]["code"], -32600, bad)
+            self.assertEqual(response["id"], 2 if bad["id"] == 2 else None)
+        for params in ("oops", [], False, None):
+            client.write({**ping, "params": params})
+            self.assertEqual(client.reply(2, 3)["error"]["code"], -32602)
+        for ident in ("ok", 4.5, None):
+            client.write({**ping, "id": ident})
+            self.assertEqual(client.reply(ident, 3)["result"], {})
+        bogus = "2024-11-05|2025-03-26"
+        self.assertEqual(client.call("initialize", {"protocolVersion": bogus})["result"]["protocolVersion"], "2025-11-25")
+
+    def test_worker_never_opens_coordinator_ui_log(self):
+        log = self.tmp / "ui.jsonl"
+        log.write_text('{"original":true}\n')
+        self.env.update(ULTRATERM_UI_TRANSCRIPT_FILE=str(log), ULTRATERM_UI_SESSION_ID="12345678-1234-4abc-8abc-123456789abc")
+        run = Client(self).run(task="say")
+        self.assertEqual(run["state"], "completed", run)
+        self.assertEqual(log.read_text(), '{"original":true}\n')
+
+    def test_single_cwd_applies_once(self):
+        sub = self.work / "sub"
+        sub.mkdir()
+        client = Client(self)
+        for args in ({"task": "say", "ownedPaths": ["a"]}, {"tasks": [{"task": "say", "ownedPaths": ["a"]}]}):
+            run = client.run(cwd="sub", **args)
+            self.assertEqual(run["state"], "completed", run)
+            self.assertEqual(run["workers"][0]["ownedPaths"], [str(sub / "a")])
+
+    def test_large_task_reaches_worker_intact(self):
+        task = "x" * (1024 * 1024) + "\nend ☃\n"
+        run = Client(self).run(task=task)
+        self.assertEqual(run["state"], "completed", run)
+        content = self.server.requests[-1]["messages"][-1]["content"]
+        self.assertTrue(content.endswith(task), content[-100:])
+
+    def test_direct_worker_last_tool(self):
+        run = Client(self).run(task="BATCH")
+        self.assertEqual(run["state"], "completed", run)
+        row = run["workers"][0]
+        self.assertEqual((row["turns"], row["toolCalls"]), (2, 2))
+        self.assertIn("echo two", row["lastTool"])
+
+    def test_initial_heartbeat_and_termination_during_blocked_http(self):
+        client = Client(self)
+        run = client.run(task="HOLD_OPEN", background=True)
+        self.assertTrue(self.server.blocked.wait(3))
+        deadline = time.monotonic() + 1
+        while not run["workers"][0].get("pid") and time.monotonic() < deadline:
+            time.sleep(0.05)
+            run = client.run(action="status", runId=run["runId"])
+        row = run["workers"][0]
+        self.assertEqual(row.get("lastTool"), "starting", row)
+        worker = row["pid"]
+        group = os.getpgid(worker)
+        self.assertNotEqual(group, os.getpgrp())
+        client.proc.terminate()
+        client.proc.wait(3)
+        deadline = time.monotonic() + 3
+        while (alive(worker) or alive(-group)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive(worker) or alive(-group), "worker or shell still waiting for provider EOF")
+
     def test_foreground(self):
         client = Client(self)
         run = client.run(goal="g", tasks=[{"label": "a", "task": "say"}, {"label": "b", "task": "say", "dependsOn": ["a"]}])
@@ -172,6 +258,63 @@ class Mcp(unittest.TestCase):
         event = json.loads(events.read_text())
         self.assertEqual(event["runIds"], [other["runId"]])
         self.assertIn("mock report", event["text"])
+
+    def test_events_deduplicate_status_alias_and_drain_on_eof(self):
+        events = self.tmp / "events.jsonl"
+        client = Client(self, "--session", "events", "--events", str(events))
+        run = client.run(task="SLOW", background=True)
+        ident = run["runId"]
+        self.assertEqual(client.run(action="status", runId=ident)["state"], "running")
+        path = self.data / "events" / f"{ident}.json"
+        deadline = time.monotonic() + 10
+        while json.loads(path.read_text())["state"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        client.proc.stdin.close()
+        self.assertEqual(client.proc.wait(5), 0)
+        self.assertEqual([json.loads(line)["runId"] for line in events.read_text().splitlines()], [ident])
+
+    def test_eof_and_stale_cancel_marker(self):
+        client = Client(self, "--session", "stale")
+        client.call("ping")
+        folder = self.data / "stale"
+        stale = folder / f".cancel-{client.proc.pid}-1"
+        stale.write_text("shutdown")
+        ident = client.send("tools/call", {"name": "usap_hub", "arguments": {"action": "list"}})
+        self.assertFalse(client.reply(ident, 3)["result"]["isError"])
+        stale.unlink(missing_ok=True)
+        self.assertEqual(client.tool("usap_hub", action="list"), ("[]", False))
+        client.proc.stdin.close()
+        self.assertEqual(client.proc.wait(5), 0)
+        self.assertFalse(list(folder.glob(".cancel-*")))
+
+    def test_cancelling_wait_alias_does_not_cancel_existing_run(self):
+        client = Client(self)
+        run = client.run(task="HANG", background=True)
+        pid = self.hung()
+        waiting = client.send("tools/call", {"name": "usap_subagents", "arguments": {"action": "wait", "runId": run["runId"]}})
+        time.sleep(0.15)
+        client.write({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": waiting}})
+        time.sleep(0.2)
+        self.assertEqual(client.run(action="status", runId=run["runId"])["state"], "running")
+        self.assertTrue(alive(pid))
+        client.tool("usap_hub", action="cancel", runId=run["runId"])
+        self.gone(pid)
+        self.assertNotIn(waiting, client.held)
+
+    def test_dispatch_wait_does_not_block_publication(self):
+        client = Client(self)
+        first = client.send("tools/call", {"name": "usap_subagents", "arguments": {"task": "HANG", "ownedPaths": ["one"]}})
+        pid = self.hung()
+        for path, conflict in (("two", False), ("one", True)):
+            ident = client.send("tools/call", {"name": "usap_subagents", "arguments": {
+                "task": "say", "background": True, "ownedPaths": [path]}})
+            result = client.reply(ident, 3)["result"]
+            self.assertEqual(result["isError"], conflict, result)
+            if conflict:
+                self.assertIn("overlaps", result["content"][0]["text"])
+        self.assertTrue(alive(pid))
+        client.write({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": first}})
+        self.gone(pid)
 
     def test_cancel(self):
         client = Client(self)
@@ -246,6 +389,67 @@ class Mcp(unittest.TestCase):
         refused = subprocess.run([str(BIN), "mcp", "--session", "../x"], env=self.env, capture_output=True, text=True, timeout=10)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("invalid session id", refused.stderr)
+
+    def test_large_prompt_wrapper_never_reading_stdin_does_not_hang(self):
+        # A worker wrapper that never reads stdin must not deadlock pipe_write or MCP shutdown.
+        wrapper = self.tmp / "silent-wrapper"
+        wrapper.write_text("#!/bin/sh\necho $$ > silent.pid\nsleep 30\n")
+        wrapper.chmod(0o700)
+        prev = self.env.get("GAUSS_SELF_BIN")
+        self.env["GAUSS_SELF_BIN"] = str(wrapper)
+        try:
+            client = Client(self, "--session", "large-hang")
+            big_task = "Z" * 80000
+            ident = client.send("tools/call", {"name": "usap_subagents", "arguments": {"task": big_task}})
+            deadline = time.monotonic() + 10
+            pid_file = self.work / "silent.pid"
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), "wrapper never started (worker thread deadlocked before exec)")
+            # Ping must stay responsive and cancel must tear down promptly without hanging.
+            self.assertEqual(client.call("ping")["result"], {})
+            client.write({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": ident}})
+            self.gone(int(pid_file.read_text().strip()))
+            client.end()
+            leftover = list((self.data / "large-hang").glob("*.prompt-*"))
+            self.assertEqual(leftover, [], f"prompt files leaked: {leftover}")
+        finally:
+            if prev is None:
+                self.env.pop("GAUSS_SELF_BIN", None)
+            else:
+                self.env["GAUSS_SELF_BIN"] = prev
+
+    def test_large_prompt_delivered_via_private_file_and_cleaned(self):
+        wrapper = self.tmp / "echo-wrapper"
+        wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, stat, sys\n"
+            "st = os.fstat(0)\n"
+            "mode = stat.S_IMODE(st.st_mode)\n"
+            "data = sys.stdin.read()\n"
+            "print(json.dumps({'text': f'len={len(data)} mode={oct(mode)} has_head={\"HEADMARK\" in data} tail={data[-8:]}', 'stopReason': 'end_turn'}), flush=True)\n"
+        )
+        wrapper.chmod(0o700)
+        prev = self.env.get("GAUSS_SELF_BIN")
+        self.env["GAUSS_SELF_BIN"] = str(wrapper)
+        try:
+            client = Client(self, "--session", "large-ok")
+            big_task = "HEADMARK" + ("A" * 70000) + "TAILMARK"
+            run = client.run(task=big_task)
+            self.assertEqual(run["state"], "completed", run)
+            out = run["workers"][0]["output"]
+            self.assertIn("mode=0o600", out, out)
+            self.assertIn("has_head=True", out, out)
+            self.assertIn("tail=TAILMARK", out, out)
+            got_len = int(out.split("len=")[1].split()[0])
+            self.assertGreaterEqual(got_len, len(big_task), out)
+            leftover = list((self.data / "large-ok").glob("*.prompt-*"))
+            self.assertEqual(leftover, [], f"prompt files leaked after completion: {leftover}")
+        finally:
+            if prev is None:
+                self.env.pop("GAUSS_SELF_BIN", None)
+            else:
+                self.env["GAUSS_SELF_BIN"] = prev
 
 
 if __name__ == "__main__":

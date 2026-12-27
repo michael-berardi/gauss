@@ -59,7 +59,10 @@ pub fn take_handoff(cfg: &Json) {
     if path == "" || path != j::text(&saved,"session") { return; }
     copy_fields(&saved,cfg,FIELDS);
     if saved.get("shown").is_object() { cfg.set("reload_shown",j::field(&saved,"shown")); }
-    if saved.get("input_history").is_array() { cfg.set("input_history",j::field(&saved,"input_history")); }
+    if saved.get("input_history").is_array() {
+        cfg.set("input_history",j::field(&saved,"input_history"));
+        cfg.set("reload_history",j::field(&saved,"input_history"));
+    }
     if saved.get("queue").is_array() {
         let st = j::obj();
         st.set("queue",j::field(&saved,"queue"));
@@ -106,40 +109,72 @@ fn program() -> String {
     resolved
 }
 
+fn is_kept_value_flag(key: String) -> bool {
+    key == "--api-key" || key == "--api-key-env" || key == "--base-url" || key == "--api-base"
+        || key == "--config-dir" || key == "--tool-gate" || key.starts_with("--max-") || key == "--context-window"
+}
+
+fn is_dropped_value_flag(key: String) -> bool {
+    key == "--prompt" || key == "-p" || key == "-m" || key == "--model"
+        || key == "--thinking" || key == "--effort" || key == "-C" || key == "--cwd"
+        || key == "-r" || key == "--resume" || key == "--conversation"
+        || key == "--session-id" || key == "--session" || key == "--provider"
+        || key == "--output-format"
+}
+
 // Launch flags stay on their original provider. In particular a /model switch
 // must not hand the next provider the first one's key or endpoint.
-fn arguments(cfg: &Json) -> Vec<String> {
-    let args = std::env::args();
+fn arguments_from(args: &Vec<String>, cfg: &Json, session_path: String) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut i: usize = 1;
     while i < args.len() {
-        let key = args[i].clone();
+        let tok = args[i].clone();
         i += 1;
-        if key == "--continue" || key == "-c" { continue; }
-        if i == args.len() { break; }
-        if key == "--api-key" || key == "--api-key-env" || key == "--base-url" || key == "--api-base" || key == "--config-dir" || key == "--tool-gate" || key.starts_with("--max-") || key == "--context-window" {
-            out.push(key); out.push(args[i].clone());
+        let eq = tok.find("=");
+        if eq > 0 {
+            let key = tok.slice(0, eq as usize);
+            let val = tok.slice((eq + 1) as usize, tok.len());
+            if is_kept_value_flag(key.clone()) {
+                out.push(key);
+                out.push(val);
+            }
+            continue;
         }
-        i += 1;
+        if is_kept_value_flag(tok.clone()) {
+            if i < args.len() {
+                out.push(tok);
+                out.push(args[i].clone());
+                i += 1;
+            }
+            continue;
+        }
+        if is_dropped_value_flag(tok.clone()) {
+            if i < args.len() { i += 1; }
+            continue;
+        }
+        if (tok == "--print" || tok == "--auto") && i < args.len() && !args[i].starts_with("-") {
+            i += 1;
+        }
     }
     for k in "provider model effort cwd".split(" ") {
         out.push(format!("--{}",k)); out.push(j::text(cfg,k));
     }
-    out.push("--resume"); out.push(j::text(cfg,"session"));
+    out.push("--resume"); out.push(session_path);
     out
 }
 
 fn swap(cfg: &Json, history: &Json, checkpoint: &Json) -> String {
     cfg.remove("reload_pending");
-    let path = j::text(cfg,"session");
-    if path == "" { return "Reload needs a saved session; this one is in memory only."; }
+    let raw_path = j::text(cfg,"session");
+    if raw_path == "" { return "Reload needs a saved session; this one is in memory only."; }
+    let path = config::abs_path(raw_path);
     if !std::fs::is_file(path.clone()) || store::behind(cfg) || store::busy_elsewhere(path.clone()) { return "The session changed or is busy. Reload skipped."; }
     let bin = program();
     if bin == "" { return "Gauss is not executable. Keeping this session open."; }
     let mut probe: Vec<String> = Vec::new(); probe.push("--version");
     let check = std::process::run_timeout(bin.clone(),probe,"/",3000);
     if !check.ok || !check.stdout_str.starts_with("gauss ") { return "The new Gauss did not start. Keeping this version."; }
-    let args = arguments(cfg);
+    let args = arguments_from(&std::env::args(),cfg,path.clone());
     let saved = j::obj();
     saved.set("pid",j::num(store::current_pid()));
     j::put(&saved,"session",path);
@@ -168,6 +203,7 @@ fn swap(cfg: &Json, history: &Json, checkpoint: &Json) -> String {
 }
 
 pub fn attempt(cfg: &Json, history: &Json) {
+    cfg.set("reload_history",j::copy(history));
     let error = swap(cfg,history,&j::arr());
     tui_chrome::render_note(cfg,error,"warning");
 }
@@ -186,6 +222,45 @@ pub fn between_steps(cfg: &Json, root: &Json, msgs: &Json, usage: &Json, turn: i
     store::note_saved(cfg);
     store::end_steps(cfg);
     tui_chrome::finish_burst(cfg);
-    let error = swap(cfg,&j::arr(),&checkpoint);
+    let history = if cfg.get("reload_history").is_array() { j::field(cfg,"reload_history") } else { j::arr() };
+    let error = swap(cfg,&history,&checkpoint);
+    store::begin_steps(cfg,root);
     tui_chrome::render_note(cfg,error,"warning");
+}
+
+#[test]
+fn reload_arguments_no_phase_shift() {
+    let cfg = j::parse_json("{\"provider\":\"anthropic\",\"model\":\"m1\",\"effort\":\"high\",\"cwd\":\"/work\"}");
+    let mut argv: Vec<String> = Vec::new();
+    for a in "gauss --json --continue --max-turns=12 --model=old --base-url http://127.0.0.1:9 -r prev --context-window 128000".split(" ") {
+        argv.push(a);
+    }
+    let out = arguments_from(&argv, &cfg, "/abs/sessions/s1/transcript.json");
+    let joined = out.join(" ");
+    assert!(joined.contains("--max-turns 12"));
+    assert!(joined.contains("--base-url http://127.0.0.1:9"));
+    assert!(joined.contains("--context-window 128000"));
+    assert!(joined.contains("--provider anthropic"));
+    assert!(joined.contains("--model m1"));
+    assert!(joined.contains("--resume /abs/sessions/s1/transcript.json"));
+    assert!(!joined.contains("prev"));
+    assert!(!joined.contains("old"));
+}
+
+#[test]
+fn reload_between_steps_restores_journaling_on_failure() {
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-reload-steps-{}", std::time::monotonic_ns()));
+    let tpath = std::path::join(std::path::join(dir.clone(), "s1"), "transcript.json");
+    let cfg = j::parse_json("{\"tui\":false,\"steer\":{\"buf\":\"\",\"pasting\":0,\"queue\":[]}}");
+    j::put(&cfg, "session", tpath.clone());
+    let root = j::parse_json("{\"version\":1,\"turn\":1,\"messages\":[],\"todos\":[]}");
+    store::save(tpath.clone(), &root);
+    store::note_saved(&cfg);
+    store::begin_steps(&cfg, &root);
+    assert!(cfg.has("steps_head"));
+    // Force swap() to fail without exec by marking session busy/changed or using non-existent session after save:
+    // Actually in `clack test`, `program()` returns test binary which does not print "gauss " on --version, so swap() fails cleanly!
+    between_steps(&cfg, &root, &j::arr(), &j::obj(), 1, 0);
+    assert!(cfg.has("steps_head"));
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -933,7 +933,7 @@ fn planner_step(cursor: &Json, line: String) {
     cursor.set("contextTokens",j::num(used));
 }
 
-// True when more of the transcript was read: agy is at work, also when it sends nothing.
+// A growing unfinished record is activity too. Keep its size separate from the offset of parsed lines.
 fn scan_transcript(state: &Json) -> bool {
     let path = j::text(state,"transcript");
     if path == "" || !std::fs::is_file(path.clone()) { return false; }
@@ -941,14 +941,16 @@ fn scan_transcript(state: &Json) -> bool {
     let mut cursor = j::field(state,"cursor");
     let mut offset = j::int(&cursor,"offset");
     if size < offset { cursor = j::obj(); offset = 0; }
-    if size <= offset || size - offset > 67108864 { return false; }
-    let began = offset;
+    let grew = size > j::int(&cursor,"size");
+    cursor.set("size",j::num(size));
+    state.set("cursor",j::copy(&cursor));
+    if size <= offset || size - offset > 67108864 { return grew; }
     let mut args: Vec<String> = Vec::new();
     args.push("-c");
     args.push(format!("+{}",offset + 1));
     args.push(path);
     let result = std::process::run_timeout("/usr/bin/tail",args,"/",1500);
-    if result.code != 0 { return false; }
+    if result.code != 0 { return grew; }
     let lines = result.stdout.split("\n");
     let mut i: usize = 0;
     while i + 1 < lines.len() {
@@ -958,7 +960,7 @@ fn scan_transcript(state: &Json) -> bool {
     }
     cursor.set("offset",j::num(offset));
     state.set("cursor",cursor);
-    offset > began
+    grew
 }
 
 // `end` marks the totals of the finished run, where a reported zero is a count and replaces the live value.
@@ -1207,7 +1209,7 @@ fn acp_poll_line(cfg: &Json, root: &Json, bridge: &Json, state: &Json, base_ui: 
         tui_chrome::poll_steering(cfg);
         if tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return None; }
         let now = std::time::monotonic_ns();
-        if now - last_scan >= 1500000000 {
+        if now - last_scan >= 1500000000 || now - last_scan >= limit / 2 {
             last_scan = now;
             state.set("last_scan_ns",j::num(last_scan));
             if scan_transcript(state) { start = std::time::monotonic_ns(); }
@@ -1688,5 +1690,23 @@ fn a_growing_transcript_is_not_silence() {
     assert_eq!(j::text(&state,"lost"), "agy sent nothing for 2 seconds");
     std::process::pipe_kill(h);
     std::env::set_var("GAUSS_AGY_QUIET_MS", "");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn unfinished_record_counts_only_when_it_grows() {
+    let path = std::path::join(std::env::temp_dir(),format!("gauss-agy-growth-{}",std::time::monotonic_ns()));
+    let state = j::parse_json(r#"{"cursor":{}}"#);
+    j::put(&state,"transcript",path.clone());
+    assert!(std::fs::write_atomic(path.clone(),r#"{"type":"PLANNER_RESPONSE", "#).is_ok());
+    assert!(scan_transcript(&state));
+    assert!(!scan_transcript(&state));
+    assert!(std::fs::append_str(path.clone(),r#""output_tokens":7}"#).is_ok());
+    assert!(scan_transcript(&state));
+    assert_eq!(j::int(&j::field(&state,"cursor"),"offset"),0);
+    assert!(std::fs::append_str(path.clone(),"\n").is_ok());
+    assert!(scan_transcript(&state));
+    assert!(!scan_transcript(&state));
+    assert_eq!(j::int(&j::field(&state,"cursor"),"output"),7);
     let _ = std::fs::remove_file(path);
 }

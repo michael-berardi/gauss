@@ -212,7 +212,7 @@ def test_openai():
 
 
 def test_gemini():
-    chunk = lambda part: dict(candidates=[dict(content=dict(parts=[part]))],usageMetadata=dict(promptTokenCount=5,candidatesTokenCount=3))
+    chunk = lambda part: dict(candidates=[dict(content=dict(parts=[part]),finishReason='STOP')],usageMetadata=dict(promptTokenCount=5,candidatesTokenCount=3))
     out, bodies, _ = run('gemini', [chunk(dict(functionCall=dict(name='bash',args=dict(command='echo gem')),thoughtSignature='sig'))],
                           [chunk(dict(text='gemini!'))], flags=['--json','--no-persist'])
     assert server.requests[0][0] == '/models/mock:streamGenerateContent?alt=sse'

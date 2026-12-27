@@ -1607,7 +1607,7 @@ fn saved_messages(path: String) -> Json {
 pub fn save_screen(cfg: &Json) {
     let session = j::text(cfg,"session");
     // After another Gauss went on with the conversation, this screen no longer shows all of it.
-    if !j::truth(cfg,"tui") || session == "" || store::changed_by_another(cfg) { return; }
+    if !j::truth(cfg,"tui") || j::truth(cfg,"no-persist") || session == "" || store::changed_by_another(cfg) { return; }
     let path = screen_file(session.clone());
     if std::fs::exists(path.clone()) && !read_screen(path.clone()).has("kind") { return; }
     let msgs = saved_messages(session);
@@ -1847,35 +1847,48 @@ fn open_session(cfg: &Json, root: &Json, target: String) {
         render_note(cfg,format!("Cannot read {}",target),"warning");
         return;
     }
-    save_screen(cfg);
-    j::put(cfg, "session", target.clone());
-    store::note_saved(cfg);
-    let loaded = store::load(target.clone());
-    config::export_session(target);
-    usap::use_session(cfg);
+    let persist = !j::truth(cfg, "no-persist");
+    let loaded = if persist {
+        save_screen(cfg);
+        j::put(cfg, "session", target.clone());
+        cfg.remove("readonly_session");
+        store::note_saved(cfg);
+        let doc = store::load(target.clone());
+        config::export_session(target);
+        usap::use_session(cfg);
+        doc
+    } else {
+        j::put(cfg, "session", "");
+        j::put(cfg, "readonly_session", target.clone());
+        config::export_session("");
+        store::load_readonly(target)
+    };
     root.set("messages", j::field(&loaded, "messages"));
     root.set("todos", j::field(&loaded, "todos"));
     root.set("turn", j::num(j::int(&loaded, "turn")));
     root.set("usage",j::field(&loaded,"usage"));
     root.set("sessionUsage",j::field(&loaded,"sessionUsage"));
     root.set("codexCacheKey",j::field(&loaded,"codexCacheKey"));
-    let kept = agent::recover(cfg, root);
+    let kept = if persist { agent::recover(cfg, root) } else { -1 };
     ui_transcript::start_over(cfg, &j::field(root, "messages"));
     cfg.set("redraw",j::flag(true));
     restore_screen(cfg,root);
-    store::write_meta(cfg, root, "idle");
+    if persist { store::write_meta(cfg, root, "idle"); }
     if j::field(cfg,"display_log").len() == 0 { render_note(cfg,"This conversation has no messages yet.","muted"); }
     if kept >= 0 { render_note(cfg, agent::recovered_note(kept), "warning"); }
 }
 
 // The newest saved conversation other than this one, or "".
 fn previous_session(cfg: &Json) -> String {
-    let ids = config::list_session_ids(200);
+    let ids = if j::truth(cfg, "no-persist") { config::list_session_ids_readonly(200) } else { config::list_session_ids(200) };
+    let current = if j::text(cfg, "session") != "" { config::canon_path(j::text(cfg, "session")) }
+        else if j::text(cfg, "readonly_session") != "" { config::canon_path(j::text(cfg, "readonly_session")) }
+        else { String::new() };
     let mut i: usize = 0;
     while i < ids.len() {
         let path = config::resolve_session_path(ids[i].clone());
         i = i + 1;
-        if path == "" || path == j::text(cfg,"session") { continue; }
+        if path == "" || (current != "" && config::canon_path(path.clone()) == current) { continue; }
         let msgs = saved_messages(path.clone());
         if msgs.is_array() && msgs.len() > 0 { return path; }
     }
@@ -2278,7 +2291,6 @@ fn live_stream_rows(cfg: &Json, cols: i64, color: bool) -> Vec<String> {
                 out.push(lines[ti].clone());
                 ti = ti + 1;
             }
-            return out;
         } else if tbl.len() == 1 {
             // A possible header waits for its separator before we commit it.
             let header = markdown_themed_line(j::item(&tbl,0).as_str(),cols,false,color);
@@ -3587,6 +3599,7 @@ fn restore_pending_draft(cfg: &Json, st: &Json) {
 
 pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String> {
     let queued = take_queued_steer(cfg, history);
+    cfg.set("reload_history", j::copy(history));
     if queued != "" { cfg.set("on_screen", j::flag(true)); return Some(queued); }
     if !std::io::is_tty() { return std::io::read_line(); }
     if !tui::is_interactive() { return std::io::read_line(); }
@@ -3675,6 +3688,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
     }
     let expanded = tui::editor_submit_text(&st);
     tui::editor_push_history(history, &st);
+    cfg.set("reload_history", j::copy(history));
     Some(expanded)
 }
 
@@ -3750,6 +3764,12 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
     }
 
     if low == "/clear" {
+        let persist = !j::truth(cfg, "no-persist") && j::text(cfg, "session") != "";
+        if persist && !store::acquire_turn_lock(cfg) {
+            render_note(cfg, "session is already running in another Gauss process", "error");
+            return 1;
+        }
+        cfg.remove("readonly_session");
         root.set("messages", j::arr());
         root.set("todos", j::arr());
         root.set("turn", j::num(0));
@@ -3758,22 +3778,36 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         root.set("usage",j::obj());
         cfg.set("live_todos", j::arr());
         start_screen(cfg,true);
-        store::save(j::text(cfg, "session"), root);
-        store::note_saved(cfg);
-        store::write_meta(cfg, root, "idle");
-        save_screen(cfg);
+        if persist {
+            store::discard_steps(cfg);
+            store::save(j::text(cfg, "session"), root);
+            store::note_saved(cfg);
+            cfg.set("meta_force", j::flag(true));
+            store::write_meta(cfg, root, "idle");
+            cfg.remove("meta_force");
+            save_screen(cfg);
+            store::release_turn_lock(cfg);
+        }
         ui_transcript::start_over(cfg, &j::arr());
         render_note(cfg, "Conversation cleared.", "muted");
         return 1;
     }
 
     if low == "/new" {
-        let new_path = format!("{}/{}-{}/transcript.json", config::sessions_root(), std::time::unix_ms(), std::time::monotonic_ns());
-        save_screen(cfg);
-        if !j::truth(cfg, "no-persist") {
+        let persist = !j::truth(cfg, "no-persist");
+        cfg.remove("readonly_session");
+        if persist {
+            let sroot = config::sessions_root();
+            if sroot == "" { render_note(cfg, "Cannot start a new saved session: invalid sessions directory.", "error"); return 1; }
+            let new_path = config::abs_path(format!("{}/{}-{}/transcript.json", sroot, std::time::unix_ms(), std::time::monotonic_ns()));
+            if new_path == "" { render_note(cfg, "Cannot start a new saved session: invalid sessions path.", "error"); return 1; }
+            save_screen(cfg);
             j::put(cfg, "session", new_path.clone());
             config::export_session(new_path);
             usap::use_session(cfg);
+        } else {
+            j::put(cfg, "session", "");
+            config::export_session("");
         }
         root.set("messages", j::arr());
         root.set("todos", j::arr());
@@ -3783,9 +3817,11 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         root.set("usage",j::obj());
         cfg.set("live_todos", j::arr());
         start_screen(cfg,true);
-        store::save(j::text(cfg, "session"), root);
-        store::note_saved(cfg);
-        store::write_meta(cfg, root, "idle");
+        if persist {
+            store::save(j::text(cfg, "session"), root);
+            store::note_saved(cfg);
+            store::write_meta(cfg, root, "idle");
+        }
         ui_transcript::start_over(cfg, &j::arr());
         render_note(cfg, "Started a new session.", "muted");
         return 1;
@@ -3793,7 +3829,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
 
     if low == "/resume" {
         if arg == "" {
-            let ids = config::list_session_ids(10);
+            let ids = if j::truth(cfg, "no-persist") { config::list_session_ids_readonly(10) } else { config::list_session_ids(10) };
             if ids.len() == 0 {
                 render_note(cfg, "No saved sessions found.", "muted");
                 return 1;
@@ -3924,14 +3960,32 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
     }
 
     if low == "/compact" {
-        let msgs = j::field(root, "messages");
-        let before = store::stats(&msgs);
-        let pruned = store::prune(&msgs);
-        root.set("messages", pruned.clone());
-        store::save(j::text(cfg, "session"), root);
-        store::note_saved(cfg);
-        let after = store::stats(&pruned);
-        set_context(cfg,j::int(&after,"tokens"));
+        let res = compress::compact_session(cfg, root);
+        let err = j::text(&res, "error");
+        if err != "" {
+            render_note(cfg, err, "error");
+            return 1;
+        }
+        let before = j::field(&res, "before");
+        let after = j::field(&res, "after");
+        if j::truth(&res, "changed") {
+            let caught_msgs = if res.get("caught_up").is_array() { j::field(&res, "caught_up") } else { j::arr() };
+            let caught = conversation_entries(&caught_msgs, 0);
+            if j::truth(&res, "rebuilt") { cfg.set("display_log", j::arr()); }
+            let mut ei: usize = 0;
+            while ei < caught.len() {
+                let entry = j::item(&caught, ei);
+                if j::truth(cfg, "tui") { commit(cfg, entry); }
+                else {
+                    let log = if cfg.get("display_log").is_array() { j::field(cfg, "display_log") } else { j::arr() };
+                    log.push(entry);
+                    cfg.set("display_log", log);
+                }
+                ei = ei + 1;
+            }
+            let kept = j::int(&res, "kept");
+            render_note(cfg, if kept >= 0 { agent::recovered_note(kept) } else { format!("Another Gauss went on with this conversation. It has {} messages now.", j::int(&before, "messages")) }, "warning");
+        }
         render_note(cfg, format!(
             "Compacted context: ~{} → ~{} tok ({} messages).",
             fmt_tokens(j::int(&before, "tokens")),
@@ -4648,4 +4702,41 @@ fn chrome_table_header_does_not_disappear_or_leak_between_turns() {
     tool_start(&cfg,"one","bash","ls");
     assert!(j::field(&cfg,"stream_table").len() == 0);
     assert!(j::dump(&j::field(&cfg,"display_log")).contains("alpha"));
+}
+
+
+#[test]
+fn chrome_streaming_table_shows_trailing_partial_row() {
+    let cfg = frame_test_cfg();
+    stream_chunk(&cfg, "| Name | Count |\n| --- | --- |\n| alpha | 1 |\n");
+    let _ = sent_frames(&cfg);
+    stream_chunk(&cfg, "| beta | 2 |");
+    let rows = live_stream_rows(&cfg, 80, false);
+    let joined = rows.join("\n");
+    assert!(joined.contains("alpha"));
+    assert!(joined.contains("beta"));
+}
+
+#[test]
+fn chrome_no_persist_resume_and_new_never_clobber_saved_session() {
+    let prev = j::env("GAUSS_SESSIONS_DIR");
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-nopersist-test-{}", std::time::monotonic_ns()));
+    let sdir = std::path::join(dir.clone(), "old");
+    let tpath = std::path::join(sdir.clone(), "transcript.json");
+    let orig = "{\"version\":1,\"turn\":1,\"todos\":[],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"KEEP_ME\"}]}]}";
+    assert!(std::fs::create_dir_all(sdir).is_ok());
+    assert!(std::fs::write_atomic(tpath.clone(), orig).is_ok());
+    std::env::set_var("GAUSS_SESSIONS_DIR", dir.clone());
+    let cfg = j::parse_json("{\"tui\":false,\"no-persist\":true,\"session\":\"\",\"cwd\":\"/tmp\"}");
+    let root = j::parse_json("{\"version\":1,\"turn\":0,\"todos\":[],\"messages\":[]}");
+    assert_eq!(handle_slash(&cfg, &root, "/resume old"), 1);
+    assert_eq!(j::text(&cfg, "session"), "");
+    assert_eq!(j::field(&root, "messages").len(), 1);
+    assert_eq!(handle_slash(&cfg, &root, "/new"), 1);
+    assert_eq!(j::text(&cfg, "session"), "");
+    assert_eq!(j::field(&root, "messages").len(), 0);
+    assert_eq!(handle_slash(&cfg, &root, "/clear"), 1);
+    assert_eq!(std::fs::read_to_string(tpath).unwrap(), orig);
+    std::env::set_var("GAUSS_SESSIONS_DIR", prev);
+    let _ = std::fs::remove_dir_all(dir);
 }

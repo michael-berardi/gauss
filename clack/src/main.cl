@@ -177,21 +177,27 @@ fn workspace(cfg: &Json) {
     j::put(cfg, "cwd", std::fs::canonicalize(cwd));
     let mut path = j::text(cfg, "session");
     let resume = j::text(cfg, "resume");
-    if resume != "" {
-        let resolved = config::resolve_session_path(resume.clone());
-        if resolved == "" { agent::fail(format!("session not found: {}", resume)); }
-        path = resolved;
-    } else if j::truth(cfg, "continue") {
-        let latest = config::latest_session_path();
-        if latest != "" { path = latest; }
+    if j::truth(cfg, "no-persist") {
+        path = "";
+    } else {
+        if resume != "" {
+            let resolved = config::resolve_session_path(resume.clone());
+            if resolved == "" { agent::fail(format!("session not found: {}", resume)); }
+            path = resolved;
+        } else if j::truth(cfg, "continue") {
+            let latest = config::latest_session_path();
+            if latest != "" { path = latest; }
+        }
+        if path == "" {
+            let sroot = config::sessions_root();
+            if sroot == "" { agent::fail("invalid sessions directory"); }
+            path = format!("{}/{}-{}/transcript.json", sroot, std::time::unix_ms(), std::time::monotonic_ns());
+        } else if std::fs::is_dir(path.clone()) {
+            path = std::path::join(path, "transcript.json");
+        }
+        path = config::abs_path(path);
+        if path == "" { agent::fail("invalid session path"); }
     }
-    if path == "" {
-        path = format!("{}/{}-{}/transcript.json", config::sessions_root(), std::time::unix_ms(), std::time::monotonic_ns());
-    } else if std::fs::is_dir(path.clone()) {
-        path = std::path::join(path, "transcript.json");
-    }
-    if !path.starts_with("/") { path = std::path::join(std::env::current_dir(), path); }
-    if j::truth(cfg, "no-persist") { path = ""; }
     j::put(cfg, "session", path.clone());
     config::export_session(path);
 }
@@ -202,6 +208,10 @@ fn main() {
     let cfg = defaults();
     if args.len() > 1 && args[1] == "mcp" {
         survive_broken_pipes();
+        // A server has no UI log of its own. Do not pass the coordinator's log to its children.
+        std::env::set_var("ULTRATERM_UI_TRANSCRIPT_FILE", "");
+        std::env::set_var("ULTRATERM_UI_SESSION_ID", "");
+        std::env::set_var("ULTRATERM_MAIN_SCREEN", "");
         config::find_address(&cfg);
         mcp::run(&cfg,args);
         return;
@@ -216,7 +226,7 @@ fn main() {
         if flag == "--help" || flag == "-h" { usage(); return; }
         if flag == "doctor" { cfg.set("doctor", j::flag(true)); continue; }
         if flag == "update" { cfg.set("update", j::flag(true)); continue; }
-        if flag == "sessions" { config::print_sessions(); return; }
+        if flag == "sessions" { cfg.set("sessions", j::flag(true)); continue; }
         if flag == "config" { println!("{}", config::config_path()); return; }
         if flag == "--rollback" || flag == "--skip" || flag == "--background" { cfg.set(format!("update-{}", flag.slice(2, flag.len())), j::flag(true)); continue; }
         if flag == "--auto" {
@@ -268,7 +278,12 @@ fn main() {
     if j::truth(&cfg, "check") || j::truth(&cfg, "update-rollback") || j::truth(&cfg, "update-skip") || j::truth(&cfg, "update-background") || cfg.has("update-auto") {
         agent::fail("--check, --rollback, --skip and --auto belong to `gauss update`");
     }
+    if j::truth(&cfg, "sessions") { config::print_sessions(!j::truth(&cfg, "no-persist")); return; }
     if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }
+    // Worker prompts too large for argv arrive verbatim, including trailing newlines.
+    if j::truth(&cfg,"print-stdin") && j::env("GAUSS_WORKER") == "1" && !cfg.has("prompt") && !j::truth(&cfg,"rpc") {
+        j::put(&cfg,"prompt",std::io::read_stdin());
+    }
     setup(&cfg);
     // Looked at before it is read: what changes in between is seen as a change.
     store::note_saved(&cfg);
@@ -278,11 +293,15 @@ fn main() {
     ui_transcript::open_log(&cfg, &j::field(&root, "messages"));
     cfg.set("ui", store::saved_usage(&root));
     let sess_path = j::text(&cfg, "session");
-    if sess_path != "" && !std::fs::exists(sess_path.clone()) {
+    let fresh = sess_path != "" && !std::fs::exists(sess_path.clone());
+    let meta = std::path::join(std::path::parent(sess_path.clone()),"meta.json");
+    if fresh {
         store::save(sess_path, &root);
         store::note_saved(&cfg);
     }
-    store::write_meta(&cfg, &root, if cfg.has("checkpoint") { "running" } else { "idle" });
+    // load reconciles a dead turn. Merely opening a conversation must not clear its state or reorder it.
+    if cfg.has("checkpoint") { store::write_meta(&cfg, &root, "running"); }
+    else if fresh || !std::fs::is_file(meta) { store::write_meta(&cfg, &root, "idle"); }
     usap::init(&cfg, args[0].clone());
     if j::truth(&cfg, "rpc") {
         compress::rpc_loop(&cfg, &root);

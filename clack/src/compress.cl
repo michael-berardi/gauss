@@ -140,6 +140,68 @@ pub fn doctor(cfg: &Json) {
     else { println!("ultracompress: {}",path); }
 }
 
+// Locks the session, catches up any newer turns written by another Gauss, runs real compaction,
+// updates the context meter BEFORE saving so /reload does not restore a stale meter, and releases the lock.
+pub fn compact_session(cfg: &Json, root: &Json) -> Json {
+    let res = j::obj();
+    let persist = !j::truth(cfg,"no-persist") && j::text(cfg,"session") != "";
+    let mut kept: i64 = -1;
+    let mut changed = false;
+    if persist {
+        if !store::acquire_turn_lock(cfg) {
+            j::put(&res,"error","session is already running in another Gauss process");
+            return res;
+        }
+        if store::behind(cfg) {
+            let prev_msgs = j::field(root,"messages");
+            let prev_len = if prev_msgs.is_array() { prev_msgs.len() } else { 0 };
+            let was = j::dump(root);
+            kept = agent::catch_up(cfg,root);
+            if kept >= 0 || was != j::dump(root) {
+                changed = true;
+                let cur = j::field(root,"messages");
+                let mut same_prefix = cur.is_array() && prev_msgs.is_array() && cur.len() >= prev_len;
+                let mut pi: usize = 0;
+                while same_prefix && pi < prev_len {
+                    if j::dump(&j::item(&prev_msgs,pi)) != j::dump(&j::item(&cur,pi)) { same_prefix = false; }
+                    pi = pi + 1;
+                }
+                let tail = j::arr();
+                let mut ti: usize = if same_prefix { prev_len } else { 0 };
+                while cur.is_array() && ti < cur.len() { tail.push(j::item(&cur,ti)); ti = ti + 1; }
+                res.set("caught_up",tail);
+                if !same_prefix { res.set("rebuilt",j::flag(true)); }
+            }
+        }
+    }
+    if changed {
+        cfg.set("ui",store::saved_usage(root));
+        cfg.set("live_todos",j::field(root,"todos"));
+    } else if !cfg.get("ui").is_object() {
+        cfg.set("ui",store::saved_usage(root));
+    }
+    let msgs = j::field(root,"messages");
+    let before = store::stats(&msgs);
+    let compacted = fit_context(cfg,&msgs,true);
+    let after = store::stats(&compacted);
+    let ui = j::field(cfg,"ui");
+    ui.set("contextTokens",j::num(j::int(&after,"tokens")));
+    cfg.set("ui",j::copy(&ui));
+    root.set("messages",compacted.clone());
+    root.set("sessionUsage",ui);
+    if persist {
+        store::save(j::text(cfg,"session"),root);
+        store::note_saved(cfg);
+        store::release_turn_lock(cfg);
+    }
+    if changed { ui_transcript::refresh(cfg,&compacted); }
+    res.set("before",before);
+    res.set("after",after);
+    res.set("changed",j::flag(changed));
+    res.set("kept",j::num(kept));
+    res
+}
+
 fn rpc_line(cfg: &Json, root: &Json, raw: String) -> bool {
     let parsed = std::json::parse(raw);
     if parsed.is_err() {
@@ -154,12 +216,14 @@ fn rpc_line(cfg: &Json, root: &Json, raw: String) -> bool {
     else if method == "shutdown" { reply.set("result",j::flag(true)); }
     else if method == "todos" { reply.set("result",j::field(root,"todos")); }
     else if method == "status" || method == "compact" {
-        let prev = j::field(root,"messages");
         if method == "compact" {
-            let msgs = fit_context(cfg,&prev,true);
-            root.set("messages",msgs);
-            store::save(j::text(cfg,"session"),root);
-            store::note_saved(cfg);
+            let res = compact_session(cfg,root);
+            let err = j::text(&res,"error");
+            if err != "" {
+                agy::rpc_error(&reply,-32000,err);
+                if req.has("id") || method == "" { println!("{}",j::dump(&reply)); }
+                return false;
+            }
         }
         let current = j::field(root,"messages");
         let info = store::stats(&current);
@@ -195,4 +259,46 @@ pub fn rpc_loop(cfg: &Json, root: &Json) {
             None => { break; }
         }
     }
+}
+
+
+#[test]
+fn compact_session_catches_up_and_updates_meter_before_save() {
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-compact-test-{}", std::time::monotonic_ns()));
+    let sdir = std::path::join(dir.clone(), "s1");
+    let tpath = std::path::join(sdir, "transcript.json");
+    let root_a = j::parse_json("{\"version\":1,\"turn\":1,\"todos\":[],\"sessionUsage\":{\"contextTokens\":120000,\"contextWindow\":200000},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"first\"}]} ,{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"one\"}]}]}");
+    store::save(tpath.clone(), &root_a);
+    let cfg = j::obj();
+    j::put(&cfg, "session", tpath.clone());
+    j::put(&cfg, "cwd", "/tmp");
+    cfg.set("context", j::num(200000));
+    store::note_saved(&cfg);
+    cfg.set("ui", store::saved_usage(&root_a));
+    // Process B appends newer turns to the same transcript.
+    let root_b = store::load(tpath.clone());
+    let msgs_b = j::field(&root_b, "messages");
+    let mut k: i64 = 2;
+    while k <= 5 {
+        msgs_b.push(j::message("user", j::single(j::block(format!("u{}", k)))));
+        msgs_b.push(j::message("assistant", j::single(j::block(format!("a{}", k)))));
+        k = k + 1;
+    }
+    root_b.set("messages", msgs_b);
+    root_b.set("turn", j::num(5));
+    store::save(tpath.clone(), &root_b);
+    // Process A compacts: must catch up B (10 messages), compact below 10, and persist updated contextTokens.
+    let res = compact_session(&cfg, &root_a);
+    assert_eq!(j::text(&res, "error"), "");
+    assert!(j::truth(&res, "changed"));
+    assert_eq!(j::int(&j::field(&res, "before"), "messages"), 10);
+    let after_n = j::int(&j::field(&res, "after"), "messages");
+    assert!(after_n < 10);
+    let on_disk = store::load(tpath);
+    assert_eq!(j::field(&on_disk, "messages").len() as i64, after_n);
+    assert!(j::dump(&on_disk).contains("a5"));
+    let saved_ctx = j::int(&store::saved_usage(&on_disk), "contextTokens");
+    assert!(saved_ctx < 5000);
+    assert_eq!(saved_ctx, j::int(&j::field(&res, "after"), "tokens"));
+    let _ = std::fs::remove_dir_all(dir);
 }
