@@ -2,6 +2,18 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.2] - 2026-12-27
+
+### Added
+- **Bare startup:** running `gauss` with no arguments opens a fresh interactive session using the last-used terminal provider, model, and thinking effort (saved privately in `~/.config/gauss/last-route.json` with no credentials or URLs).
+- **Live frame recovery:** press `Ctrl-L` to redraw the live TUI frame from home without restarting, stopping a running command, or losing a draft.
+
+### Changed
+- **TUI header:** replaced top-right shortcut hints with the right-aligned red `PARETO CYBERNETICS` wordmark (`#ff3b28` with 256-color fallback).
+
+### Fixed
+- **Terminal isolation:** isolate child tool shells from the controlling terminal (`TIOCNOTTY`) and close inherited descriptors above stdio so noisy subprocesses cannot corrupt live TUI frames, while preserving process-group timeouts, cancellation, and monotonic bridge/worker deadlines.
+
 ## [2.3.1] - 2026-12-27
 
 ### Fixed
