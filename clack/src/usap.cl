@@ -62,7 +62,10 @@ fn read_state(file: String) -> Json {
 }
 
 fn save_state(file: String, run: &Json) -> bool {
-    std::fs::write_atomic(file,j::dump(run)).is_ok()
+    let body = j::dump(run);
+    if std::fs::write_atomic(file.clone(),body.clone()).is_ok() { return true; }
+    std::time::sleep_ms(10);
+    std::fs::write_atomic(file,body).is_ok()
 }
 
 // ---- Contract-verified lexical+canonical path normalization & disjointness ----
@@ -296,6 +299,13 @@ pub fn validate_plan(tasks: &Json, default_cwd: String) -> Json {
         if !j::truth(&d_res,"ok") { out.set("ok",j::flag(false)); j::put(&out,"error",j::text(&d_res,"error")); return out; }
         raw_deps.push(j::field(&d_res,"values"));
 
+        if task.is_object() && task.has("constraints") {
+            out.set("ok",j::flag(false));
+            j::put(&out,"error",format!("usap_subagents: worker '{}' constraints belong at the batch root; put worker-specific rules in task",lbl));
+            return out;
+        }
+        let reads = parse_string_list(&task,"readPaths",lbl.clone());
+        if !j::truth(&reads,"ok") { out.set("ok",j::flag(false)); j::put(&out,"error",j::text(&reads,"error")); return out; }
         let p_res = parse_string_list(&task,"ownedPaths",lbl.clone());
         if !j::truth(&p_res,"ok") { out.set("ok",j::flag(false)); j::put(&out,"error",j::text(&p_res,"error")); return out; }
         let p_vals = j::field(&p_res,"values");
@@ -492,35 +502,39 @@ fn find_worker_output(workers: &Json, lbl: String) -> String {
 }
 
 // A long answer goes into a file of its own beside the run. The run keeps its start and its end and says where the rest is.
-fn kept_output(run: String, index: i64, output: String) -> String {
+fn kept_output(row: &Json, run: String, index: i64, output: String) -> String {
     if output.len() <= 16384 { return output; }
     let file = format!("{}.{}.txt",run.slice(0,run.len() - 5),index);
     let head = store::preview(output.clone(),9600);
     let tail = store::tail_preview(output.clone(),6400);
-    let place = if std::fs::write_atomic(file.clone(),output.clone()).is_ok() { format!("the whole answer is in {}",file) } else { String::from("the whole answer could not be saved") };
+    let place = if std::fs::write_atomic(file.clone(),output.clone()).is_ok() { j::put(row,"outputFile",file.clone()); format!("the whole answer is in {}",file) } else { String::from("the whole answer could not be saved") };
     format!("{}\n[... {} bytes omitted; {}]\n{}",head,output.len() - head.len() - tail.len(),place,tail)
 }
 
 // Serialize read/modify/write. Readers see complete snapshots via atomic rename.
 // Advances DAG waves: unblocks waiting workers once all dependsOn complete, fails closed
 // if deferred job payload is missing, or cascades cancellation on upstream failure.
-fn update_worker(job: &Json, status: String, output: String) {
+fn update_worker(job: &Json, requested: String, output: String) -> bool {
     let lock = j::int(job,"state-lock");
     let queue = j::int(job,"queue");
     let path = j::text(job,"file");
     let mut to_enqueue: Vec<String> = Vec::new();
     let mut finished = false;
-
+    let mut saved = false;
     std::sync::mutex_lock(lock);
     let run = read_state(path.clone());
-    if j::text(&run,"state") == "running" {
+    let cancelling = j::truth(&run,"cancelRequested");
+    if j::text(&run,"state") == "running" && !(cancelling && requested == "running") {
+        let status = if cancelling { String::from("cancelled") } else { requested };
         let workers = j::field(&run,"workers");
         let mut next = j::arr();
         let mut i: usize = 0;
         while i < workers.len() {
             let row = j::item(&workers,i);
             if (i as i64) == j::int(job,"index") {
-                if status == "running" { row.set("startedAt",j::num(std::time::unix_ms())); }
+                if status == "running" {
+                    if !job.has("tried") { row.set("startedAt",j::num(std::time::unix_ms())); }
+                }
                 else { row.set("endedAt",j::num(std::time::unix_ms())); }
                 let mut keys = "provider model effort".split(" ");
                 let mut k: usize = 0;
@@ -530,7 +544,9 @@ fn update_worker(job: &Json, status: String, output: String) {
                 if j::int(job,"final_turns") > 0 { row.set("turns",j::num(j::int(job,"final_turns"))); }
                 if j::int(job,"final_tool_calls") > 0 { row.set("toolCalls",j::num(j::int(job,"final_tool_calls"))); }
                 j::put(&row,"status",status.clone());
-                j::put(&row,"output",kept_output(path.clone(),i as i64,output.clone()));
+                let verdict = review_verdict(output.clone());
+                if verdict != "" { j::put(&row,"verdict",verdict); }
+                j::put(&row,"output",kept_output(&row,path.clone(),i as i64,output.clone()));
             }
             next.push(row);
             i = i + 1;
@@ -616,13 +632,15 @@ fn update_worker(job: &Json, status: String, output: String) {
         run.set("workers",next);
         if !pending {
             finished = true;
-            if failed { j::put(&run,"state","failed"); }
+            if cancelling { j::put(&run,"state","cancelled"); }
+            else if failed { j::put(&run,"state","failed"); }
             else { j::put(&run,"state","completed"); }
         }
-        let _ = save_state(path.clone(),&run);
+        saved = save_state(path.clone(),&run);
     }
     std::sync::mutex_unlock(lock);
-
+    // No new process or sidecar deletion unless the transition is durable.
+    if !saved { return false; }
     if finished {
         let _ = std::fs::remove_file(jobs_file_for(path));
     }
@@ -633,6 +651,7 @@ fn update_worker(job: &Json, status: String, output: String) {
             qi = qi + 1;
         }
     }
+    true
 }
 
 fn update_worker_progress(job: &Json, prog: &Json) {
@@ -650,8 +669,8 @@ fn update_worker_progress(job: &Json, prog: &Json) {
             if (i as i64) == j::int(job,"index") && j::text(&row,"status") == "running" {
                 let wpid = j::int(prog,"pid");
                 if wpid > 0 { row.set("pid",j::num(wpid)); }
-                if prog.has("turns") { row.set("turns",j::num(j::int(prog,"turns"))); }
-                if prog.has("toolCalls") { row.set("toolCalls",j::num(j::int(prog,"toolCalls"))); }
+                if prog.has("turns") { row.set("turns",j::num(j::int(job,"final_turns") + j::int(prog,"turns"))); }
+                if prog.has("toolCalls") { row.set("toolCalls",j::num(j::int(job,"final_tool_calls") + j::int(prog,"toolCalls"))); }
                 let lt = j::text(prog,"lastTool");
                 if lt != "" { j::put(&row,"lastTool",lt); }
                 let upd = j::int(prog,"updatedAt");
@@ -671,7 +690,7 @@ fn update_worker_progress(job: &Json, prog: &Json) {
 
 fn active(job: &Json) -> bool {
     let run = read_state(j::text(job,"file"));
-    j::text(&run,"state") == "running" && !std::fs::exists(j::text(job,"stop"))
+    j::text(&run,"state") == "running" && !j::truth(&run,"cancelRequested") && !std::fs::exists(j::text(job,"stop"))
 }
 
 pub fn parent_alive() -> bool {
@@ -739,22 +758,35 @@ fn hands_over(res: &Json) -> bool {
     if verdict != "" { verdict == "out" } else { route_out(j::text(res,"why")) }
 }
 
+fn remaining_ms(job: &Json) -> i64 {
+    j::int(job,"limit_ms") - (std::time::monotonic_ns() - j::int(job,"start_ns")) / 1000000
+}
+
 fn run_worker(first: &Json) {
     if !active(first) { return; }
     let job = j::copy(first);
+    job.set("start_ns",j::num(std::time::monotonic_ns()));
+    job.set("limit_ms",j::num(worker_limit_ms()));
     let mut spent = j::obj();
+    let cap = j::int(first,"turns");
     while true {
-        update_worker(&job,"running","");
-        if !active(&job) { return; }
+        let left_turns = if cap == 0 { 0 } else { cap - j::int(&job,"final_turns") };
+        job.set("turns",j::num(left_turns));
+        if !update_worker(&job,"running","") || !active(&job) || remaining_ms(&job) <= 0 {
+            let _ = update_worker(&job,"failed","Worker stopped before launch: cancelled, out of time, or state could not be saved.");
+            return;
+        }
         let res = attempt(&job);
         // A route that gave up halfway was paid for as well.
         if res.has("used") { spent = add_cost(&spent,&j::field(&res,"used")); job.set("used",j::copy(&spent)); }
-        if j::int(&res,"turns") > 0 { job.set("final_turns",j::num(j::int(&res,"turns"))); }
-        if j::int(&res,"toolCalls") > 0 { job.set("final_tool_calls",j::num(j::int(&res,"toolCalls"))); }
+        let turns = j::int(&job,"final_turns") + j::int(&res,"turns");
+        job.set("final_turns",j::num(turns));
+        job.set("final_tool_calls",j::num(j::int(&job,"final_tool_calls") + j::int(&res,"toolCalls")));
         let why = j::text(&res,"why");
         let left = j::field(&job,"next");
-        if j::text(&res,"status") != "failed" || !left.is_array() || left.len() == 0 || !hands_over(&res) || !active(&job) {
-            update_worker(&job,j::text(&res,"status"),j::text(&res,"output"));
+        let exhausted = remaining_ms(&job) <= 0 || (cap > 0 && j::truth(&job,"turns-given") && turns >= cap);
+        if exhausted || j::text(&res,"status") != "failed" || !left.is_array() || left.len() == 0 || !hands_over(&res) || !active(&job) {
+            let _ = update_worker(&job,j::text(&res,"status"),j::text(&res,"output"));
             return;
         }
         let here = route_name(&job);
@@ -800,18 +832,21 @@ fn add_cost(a: &Json, b: &Json) -> Json {
 }
 
 fn attempt(job: &Json) -> Json {
-    let prompt = j::text(job,"prompt");
+    let mut prompt = j::text(job,"prompt");
+    if j::truth(job,"turns-given") && j::int(job,"turns") > 0 {
+        prompt.push_str(format!("\nTurn budget: {} turns remaining across attempts (reserve time for verification and a concise summary).",j::int(job,"turns")));
+    }
     let use_file = prompt.len() > 65536;
     let prompt_file = if use_file { format!("{}.prompt-{}",j::text(job,"file"),j::int(job,"index")) } else { String::new() };
-    if use_file && !store::replace_private(prompt_file.clone(),prompt) {
+    if use_file && !store::replace_private(prompt_file.clone(),prompt.clone()) {
         return ended("failed","could not write the private worker prompt file","");
     }
-    let res = run_attempt(job,prompt_file.clone());
+    let res = run_attempt(job,prompt_file.clone(),prompt);
     if prompt_file != "" { let _ = std::fs::remove_file(prompt_file); }
     res
 }
 
-fn run_attempt(job: &Json, prompt_file: String) -> Json {
+fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
     let parent_pid = store::current_pid();
     let mut argv: Vec<String> = Vec::new();
     argv.push("-c");
@@ -846,7 +881,7 @@ fn run_attempt(job: &Json, prompt_file: String) -> Json {
     // per-argument and total exec limits; redirect stdin from a private 0600 file so a
     // wrapper that never reads stdin can never deadlock the worker thread or shutdown.
     if use_file { argv.push("--print"); }
-    else { argv.push("--prompt"); argv.push(j::text(job,"prompt")); }
+    else { argv.push("--prompt"); argv.push(prompt); }
     let h = spawn_pipe(job,"/bin/sh",argv,j::text(job,"cwd"));
     if h <= 0 { return ended("failed","could not start worker",""); }
     let mut used = j::obj();
@@ -861,9 +896,8 @@ fn run_attempt(job: &Json, prompt_file: String) -> Json {
     let mut had_pid = false;
     let mut raw_output = String::new();
     let mut empty: i64 = 0;
-    let start = std::time::unix_ms();
-    let limit = worker_limit_ms();
-    while active(job) && std::time::unix_ms() - start < limit {
+    let limit = j::int(job,"limit_ms");
+    while active(job) && remaining_ms(job) > 0 {
         let began = std::time::monotonic_ns();
         match std::process::pipe_read_line(h,100) {
             Some(line) => {
@@ -899,7 +933,7 @@ fn run_attempt(job: &Json, prompt_file: String) -> Json {
                             if response.has("text") { json_output = j::text(&response,"text"); }
                             if response.has("stopReason") { stop_reason = j::text(&response,"stopReason"); }
                             if j::field(&response,"usage").is_object() { used = cost_of(&j::field(&response,"usage")); }
-                            if response.has("turns") { json_turns = j::int(&response,"turns"); }
+                            if j::int(&response,"turns") > json_turns { json_turns = j::int(&response,"turns"); }
                             // One turn on a Claude login is many requests, and the limit counts those.
                             if j::int(&response,"requests") > json_turns { json_turns = j::int(&response,"requests"); }
                             if j::int(&response,"toolCalls") > json_tool_calls { json_tool_calls = j::int(&response,"toolCalls"); }
@@ -936,6 +970,8 @@ fn run_attempt(job: &Json, prompt_file: String) -> Json {
                     let msg = if tail != "" { format!("the worker process ended without a result: {}",tail) } else { String::from("the worker process ended without a result") };
                     let mut res = ended("failed",msg,raw_output);
                     j::put(&res,"verdict",verdict);
+                    res.set("turns",j::num(json_turns));
+                    res.set("toolCalls",j::num(json_tool_calls));
                     if used.has("output") { res.set("used",used); }
                     return res;
                 }
@@ -943,7 +979,7 @@ fn run_attempt(job: &Json, prompt_file: String) -> Json {
             }
         }
     }
-    let late = std::time::unix_ms() - start >= limit;
+    let late = remaining_ms(job) <= 0;
     // The worker ends its own CLI and removes its files when it is told to stop. Killing it outright would leave both behind.
     // One that does not listen is killed soon enough that quitting Gauss does not seem to hang.
     let _ = std::fs::write_atomic(halt.clone(),"");
@@ -962,6 +998,8 @@ fn run_attempt(job: &Json, prompt_file: String) -> Json {
                         let parsed = std::json::parse(trimmed);
                         if parsed.is_ok() {
                             let response: Json = parsed.unwrap();
+                            if j::int(&response,"turns") > json_turns { json_turns = j::int(&response,"turns"); }
+                            if j::int(&response,"toolCalls") > json_tool_calls { json_tool_calls = j::int(&response,"toolCalls"); }
                             if response.is_object() && j::truth(&response,"workerFailed") {
                                 if j::field(&response,"usage").is_object() { used = cost_of(&j::field(&response,"usage")); }
                                 if j::text(&response,"said") != "" { said = j::text(&response,"said"); }
@@ -985,6 +1023,8 @@ fn run_attempt(job: &Json, prompt_file: String) -> Json {
     let mut note = if late { format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS); what it changed on disk is still there",span(limit)) } else { String::from("stopped before it finished; what it changed on disk is still there") };
     if said != "" { note.push_str(format!(". The last it said: {}",said)); }
     let mut res = ended("failed",note,"");
+    res.set("turns",j::num(json_turns));
+    res.set("toolCalls",j::num(json_tool_calls));
     if used.has("output") { res.set("used",used); }
     res
 }
@@ -1082,24 +1122,24 @@ fn end_runs(cfg: &Json, dir: String, orphans: bool) {
         let run = read_state(full.clone());
         // After a restart this Gauss can have the number of the one that is gone.
         let own = j::int(&run,"pid") == store::current_pid() && j::int(&run,"startedAt") >= j::int(cfg,"began");
-        if own && !orphans { let _ = std::fs::remove_file(jobs_file_for(full.clone())); }
+        if own && !orphans && j::text(&run,"state") != "running" { let _ = std::fs::remove_file(jobs_file_for(full.clone())); }
         if j::text(&run,"state") != "running" || own == orphans { continue; }
-        if orphans && !orphaned(full.clone(),&run) { continue; }
+        if orphans && !orphaned(&run) { continue; }
         close_run(full,&run,j::truth(cfg,"mcp"));
     }
 }
 
 // Its Gauss has gone: says so in the run. False when that Gauss still works on it.
-fn orphaned(full: String, run: &Json) -> bool {
+fn orphaned(run: &Json) -> bool {
     if store::other_gauss(j::int(run,"pid"),j::int(run,"startedAt")) { return false; }
     j::put(run,"note","Gauss or the computer stopped while this ran. Check what the workers left behind before starting them again.");
-    let _ = std::fs::remove_file(jobs_file_for(full));
     true
 }
 
 fn close_run(full: String, run: &Json, mcp: bool) {
-    if mcp { interrupt_run(run); } else { cancel_run_workers(run); }
-    let _ = save_state(full.clone(),run);
+    if mcp { interrupt_run(run); } else { cancel_run_workers(run,false); }
+    if !save_state(full.clone(),run) { return; }
+    let _ = std::fs::remove_file(jobs_file_for(full.clone()));
     let workers = j::field(run,"workers");
     let mut wi: usize = 0;
     while workers.is_array() && wi < workers.len() {
@@ -1120,7 +1160,7 @@ pub fn reconcile_dead_runs(dir: String) {
         let full = std::path::join(dir.clone(),name.clone());
         if !std::fs::read_to_string(full.clone()).unwrap_or("").contains("\"running\"") { continue; }
         let run = read_state(full.clone());
-        if j::text(&run,"state") != "running" || j::int(&run,"pid") == store::current_pid() || !orphaned(full.clone(),&run) { continue; }
+        if j::text(&run,"state") != "running" || j::int(&run,"pid") == store::current_pid() || !orphaned(&run) { continue; }
         close_run(full,&run,false);
     }
 }
@@ -1178,8 +1218,7 @@ pub fn interrupt_runs(cfg: &Json) {
         let run = read_state(file.clone());
         if j::text(&run,"state") == "running" {
             interrupt_run(&run);
-            let _ = save_state(file.clone(),&run);
-            let _ = std::fs::remove_file(jobs_file_for(file));
+            if save_state(file.clone(),&run) { let _ = std::fs::remove_file(jobs_file_for(file)); }
         }
         std::sync::mutex_unlock(lock);
     }
@@ -1642,8 +1681,13 @@ fn effective_task(args: &Json, raw_task: &Json) -> Json {
     let t_url = first_str(j::text(&t,"baseUrl"),j::text(&t,"base-url"));
     let a_url = first_str(j::text(args,"baseUrl"),j::text(args,"base-url"));
     if t_url == "" && a_url != "" && same_prov && same_kind { j::put(&t,"baseUrl",a_url); }
-    if j::int(&t,"maxTurns") < 1 && j::int(args,"maxTurns") >= 1 { t.set("maxTurns",j::num(j::int(args,"maxTurns"))); }
+    if !has_turn_cap(&t) && has_turn_cap(args) { t.set("maxTurns",j::field(args,"maxTurns")); }
     t
+}
+
+fn has_turn_cap(task: &Json) -> bool {
+    let cap = task.get("maxTurns");
+    cap.is_int() && cap.as_i64() >= 0
 }
 
 fn task_label(task: &Json, idx: usize) -> String {
@@ -1692,6 +1736,12 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) -> String {
 
 fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool) {
     if cfg.get("threads").len() == 0 { error(result,"no workers available (nested delegation is disabled)"); return; }
+    if args.has("tasks") || args.has("tasksJson") || args.has("workers") || args.has("workersJson") {
+        if args.has("ownedPaths") || args.has("readPaths") {
+            error(result,"usap_subagents: put ownedPaths and readPaths on each task, not at the batch root");
+            return;
+        }
+    }
     let mut tasks = j::field(args,"tasks");
     if !tasks.is_array() && args.has("workers") { tasks = j::field(args,"workers"); }
     let raw_json = first_str(j::text(args,"tasksJson"),j::text(args,"workersJson"));
@@ -1772,15 +1822,15 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         while ri < routes.len() { next.push(j::item(&routes,ri)); ri = ri + 1; }
         job.set("next",next);
         j::put(&job,"cwd",cwd);
-        let mut turns = j::int(&eff_task,"maxTurns");
-        job.set("turns-given",j::flag(turns >= 1 || j::truth(cfg,"turns-given")));
-        if turns < 1 { turns = j::int(cfg,"max-turns"); }
-        job.set("turns",j::num(core::turns(turns)));
+        let given = has_turn_cap(&eff_task);
+        let turns = core::turn_cap(if given { j::int(&eff_task,"maxTurns") } else { j::int(cfg,"max-turns") });
+        job.set("turns-given",j::flag(given || j::truth(cfg,"turns-given")));
+        job.set("turns",j::num(turns));
         let paths = j::field(&eff_task,"ownedPaths");
         let rpaths = j::field(&eff_task,"readPaths");
-        let mut prompt = format!("You are a bounded parallel worker. Parent owns final integration.\nGoal: {}\nWorker label: {}\n",j::text(args,"goal"),label);
-        if j::truth(&job,"turns-given") { prompt.push_str(format!("Turn budget: {} turns (reserve your final 2 turns for verification, push/cleanup if requested, and a concise final summary).\n",core::turns(turns))); }
+        let mut prompt = format!("You are a bounded parallel worker. Parent owns final integration. Do not spawn nested CLI agents via bash.\nGoal: {}\nWorker label: {}\n",j::text(args,"goal"),label);
         if paths.is_array() && paths.len() > 0 { prompt.push_str(format!("Owned paths (only modify files within these paths): {}\n",j::dump(&paths))); }
+        else { prompt.push_str("No ownedPaths assigned: read-only unless the parent assigns files.\n"); }
         if rpaths.is_array() && rpaths.len() > 0 { prompt.push_str(format!("Read-only paths: {}\n",j::dump(&rpaths))); }
         if rules != "" { prompt.push_str(format!("Constraints: {}\n",rules)); }
         prompt.push_str(format!("Task: {}",brief));
@@ -1803,7 +1853,7 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         j::put(&row,"model",wmodel);
         j::put(&row,"effort",weffort);
         row.set("wave",j::num(wave));
-        if j::truth(&job,"turns-given") { row.set("maxTurns",j::num(core::turns(turns))); }
+        if j::truth(&job,"turns-given") { row.set("maxTurns",j::num(turns)); }
         if deps_json.len() > 0 { row.set("dependsOn",deps_json.clone()); }
         if np_json.len() > 0 { row.set("ownedPaths",np_json); }
         row.set("startedAt",j::num(std::time::unix_ms()));
@@ -1835,15 +1885,22 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
     }
 }
 
-fn cancel_run_workers(state: &Json) {
-    j::put(state,"state","cancelled");
+// Queued jobs have no process. A running job keeps its reservation until
+// finish_pipe has drained/reaped it and update_worker publishes its exit.
+fn cancel_run_workers(state: &Json, drain: bool) {
+    let mut running = false;
+    if drain {
+        state.set("cancelRequested",j::flag(true));
+        j::put(state,"note","Cancellation requested. Check any files already changed before restarting workers.");
+    }
     let workers = j::field(state,"workers");
     let next = j::arr();
     let mut i: usize = 0;
     while i < workers.len() {
         let w = j::item(&workers,i);
         let st = j::text(&w,"status");
-        if st == "running" || st == "queued" || st == "waiting" {
+        if drain && st == "running" { running = true; }
+        else if st == "running" || st == "queued" || st == "waiting" {
             j::put(&w,"status","cancelled");
             w.set("endedAt",j::num(std::time::unix_ms()));
         }
@@ -1851,6 +1908,7 @@ fn cancel_run_workers(state: &Json) {
         i = i + 1;
     }
     state.set("workers",next);
+    if !running { j::put(state,"state","cancelled"); }
 }
 
 fn finished(w: &Json) -> bool {
@@ -1874,15 +1932,27 @@ fn first_chars(s: String, count: i64) -> String {
     s
 }
 
+// Execution success is not review approval. Recognize explicit verdicts and headings.
+fn review_verdict(output: String) -> String {
+    for line in output.lines().iter() {
+        let mut text = line.trim_c().replace("*","").replace("`","").replace("#","").trim_c().to_upper();
+        if text.starts_with("VERDICT:") { text = text.slice(8,text.len()).trim_c(); }
+        for word in "REQUEST_CHANGES PARTIAL BLOCKED".split(" ").iter() {
+            if text == word.clone() || text.starts_with(format!("{}:",word)) || text.starts_with(format!("{}.",word)) || text.starts_with(format!("{} —",word)) || text.starts_with(format!("{} -",word)) || text.starts_with(format!("{} RESULT",word)) { return word.clone(); }
+        }
+    }
+    ""
+}
+
 // Every poll would repeat what each finished worker said. An output is given whole once; after that it is cut, except for the
 // worker asked for by name. The record sits in a channel, because calls of a bridge run on threads with a copy of cfg.
 fn once_whole(cfg: &Json, run: &Json, asked: String, result: &Json) {
     let workers = j::field(run,"workers");
     if !workers.is_array() { return; }
     // A call that was stopped may never reach the model, so it shows nothing.
-    // For MCP calls, defer committing read receipts until the reply claim is won.
+    // Standalone MCP commits on reply claim; the HTTP bridge waits for a full flush.
     let lost = cancelled(cfg);
-    let defer = j::truth(cfg,"mcp");
+    let defer = j::truth(cfg,"mcp") || j::truth(cfg,"bridge_mode");
     let lock = j::int(cfg,"state-lock");
     let cell = j::int(cfg,"shown-ch");
     let pending = j::arr();
@@ -1903,7 +1973,7 @@ fn once_whole(cfg: &Json, run: &Json, asked: String, result: &Json) {
                     j::put(&w,"output",head);
                     j::put(&w,"outputShown",format!("cut here, shown before; usap_hub status with worker: {} gives it whole",label));
                 }
-            } else if !lost {
+            } else if !lost && !(tools::short_bridge(cfg) && w.has("outputFile")) {
                 if defer { pending.push(j::strval(key)); }
                 else { shown.set(key,j::flag(true)); }
             }
@@ -1951,11 +2021,12 @@ fn brief_run(run: &Json) -> Json {
         let st = j::text(&w,"status");
         j::put(&row,"label",j::text(&w,"label"));
         j::put(&row,"status",st.clone());
+        if w.has("verdict") { row.set("verdict",j::field(&w,"verdict")); }
+        if w.has("turns") { row.set("turns",j::field(&w,"turns")); }
+        if w.has("toolCalls") { row.set("toolCalls",j::field(&w,"toolCalls")); }
         if st == "running" {
             if j::int(&w,"pid") > 0 { row.set("pid",j::num(j::int(&w,"pid"))); }
-            if w.has("turns") { row.set("turns",j::num(j::int(&w,"turns"))); }
-            if w.has("toolCalls") { row.set("toolCalls",j::num(j::int(&w,"toolCalls"))); }
-            if j::int(&w,"maxTurns") > 0 { row.set("maxTurns",j::num(j::int(&w,"maxTurns"))); }
+            if has_turn_cap(&w) { row.set("maxTurns",j::field(&w,"maxTurns")); }
             if j::text(&w,"lastTool") != "" { j::put(&row,"lastTool",j::text(&w,"lastTool")); }
             if j::int(&w,"updatedAt") > 0 { row.set("updatedAt",j::num(j::int(&w,"updatedAt"))); }
         }
@@ -1964,6 +2035,64 @@ fn brief_run(run: &Json) -> Json {
     }
     out.set("workers",rows);
     out
+}
+
+// When the full result cannot fit in one MCP response, keep it valid JSON
+// and point at the unabridged state. No preview produces a read receipt.
+pub fn bridge_summary(cfg: &Json, content: String) -> String {
+    let parsed = std::json::parse(content.clone());
+    if parsed.is_err() { return tools::bridge_excerpt(content,"bridge preview",8704); }
+    let run: Json = parsed.unwrap();
+    if run.is_array() {
+        let rows = j::arr();
+        let mut i: usize = 0;
+        while i < run.len() {
+            let row = j::item(&run,i);
+            row.remove("workers");
+            row.remove("goal");
+            if tools::bridge_bytes(j::dump(&rows)) + tools::bridge_bytes(j::dump(&row)) > 8500 {
+                let note = j::obj();
+                j::put(&note,"note","Older runs omitted; use status with runId.");
+                rows.push(note);
+                break;
+            }
+            rows.push(row);
+            i = i + 1;
+        }
+        return j::dump(&rows);
+    }
+    let single = run.has("worker");
+    let workers = if single { j::single(j::field(&run,"worker")) } else { j::field(&run,"workers") };
+    let summary = j::obj();
+    let id = j::text(&run,"runId");
+    j::put(&summary,"runId",id.clone());
+    j::put(&summary,"state",j::text(&run,"state"));
+    j::put(&summary,"runFile",state_file(cfg,id));
+    j::put(&summary,"note",if j::truth(cfg,"no-persist") { "Preview; temporary files only (--no-persist)." } else { "Preview; see runFile or outputFile for full results." });
+    let rows = j::arr();
+    let mut i: usize = 0;
+    while i < workers.len() {
+        let w = j::item(&workers,i);
+        let row = j::obj();
+        for key in "label status verdict turns toolCalls outputFile".split(" ").iter() {
+            if w.has(key.clone()) { row.set(key.clone(),j::field(&w,key.clone())); }
+        }
+        let output = j::text(&w,"output");
+        let room = 6500 / workers.len();
+        if output != "" {
+            if tools::bridge_bytes(output.clone()) > room { j::put(&row,"output",tools::bridge_excerpt(output,"preview",room)); }
+            else { j::put(&row,"output",output); }
+        }
+        rows.push(row);
+        i = i + 1;
+    }
+    if single { summary.set("worker",j::item(&rows,0)); }
+    else { summary.set("workers",rows); }
+    let encoded = j::dump(&summary);
+    if tools::bridge_bytes(encoded.clone()) <= 8704 { return encoded; }
+    summary.remove("worker");
+    summary.remove("workers");
+    j::dump(&summary)
 }
 
 fn filter_worker_result(run: &Json, label: String, result: &Json) {
@@ -1997,6 +2126,11 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     }
     let id = j::text(args,"runId");
     let worker_filter = j::text(args,"worker");
+    if action == "cancel" && args.has("worker") {
+        error(result,"usap_hub: cancel does not support worker; specify runId to cancel an entire run");
+        return;
+    }
+    let mut active_ids: Vec<String> = Vec::new();
     let runs = j::arr();
     let mut file = String::new();
     let mut recent = String::new();
@@ -2044,11 +2178,21 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
             if id != "" {
                 if name == format!("{}.json",id) { file = path; }
                 if i < 3 { recent.push_str(format!(" {}",name.slice(0,name.len() - 5))); }
+            } else if action == "cancel" {
+                let run = read_state(path.clone());
+                if j::text(&run,"state") == "running" {
+                    active_ids.push(j::text(&run,"runId"));
+                    file = path;
+                }
             } else if i == 0 { file = path; }
             i = i + 1;
         }
     }
     if action == "list" { j::put(result,"content",j::dump(&runs)); return; }
+    if action == "cancel" && id == "" && active_ids.len() != 1 {
+        error(result,if active_ids.len() == 0 { String::from("usap_hub: no active runs to cancel") } else { format!("usap_hub: specify runId to cancel one of the active runs: {}",active_ids.join(", ")) });
+        return;
+    }
     if file == "" {
         if id == "" { error(result,"usap_hub: this conversation has no runs yet"); }
         else if recent == "" { error(result,"usap_hub: unknown runId. This conversation has no runs yet."); }
@@ -2059,14 +2203,16 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         let lock = j::int(cfg,"state-lock");
         std::sync::mutex_lock(lock);
         let state = read_state(file.clone());
+        let mut saved = state.has("state");
         if j::text(&state,"state") == "running" {
-            cancel_run_workers(&state);
-            let _ = save_state(file.clone(),&state);
+            cancel_run_workers(&state,true);
+            saved = save_state(file.clone(),&state);
+            if saved { let _ = std::fs::remove_file(jobs_file_for(file.clone())); }
         }
         std::sync::mutex_unlock(lock);
-        let _ = std::fs::remove_file(jobs_file_for(file.clone()));
+        if !saved { error(result,"usap_hub: could not persist cancellation; check run status before retrying"); return; }
     }
-    let mut timeout: i64 = 0;
+    let mut timeout: i64 = if action == "cancel" { 4 } else { 0 };
     if action == "wait" {
         if args.has("timeout_s") { timeout = j::int(args,"timeout_s"); }
         else if args.has("timeoutSeconds") { timeout = j::int(args,"timeoutSeconds"); }
@@ -2107,6 +2253,34 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
 
 pub fn active_runs_snapshot(cfg: &Json) -> Json { active_runs_in(cfg,j::text(cfg,"run-dir")) }
 
+// Keep one compact outcome for the panel, never a worker's output. It must
+// not appear in active_runs_snapshot (which also governs ownership/reload).
+fn remember_outcome(cfg: &Json, dir: String, run: &Json) {
+    let workers = j::field(run,"workers");
+    let mut end: i64 = 0;
+    let mut i: usize = 0;
+    while workers.is_array() && i < workers.len() {
+        let time = j::int(&j::item(&workers,i),"endedAt");
+        if time > end { end = time; }
+        i = i + 1;
+    }
+    let last = j::field(cfg,"recent_run");
+    if end <= 0 || std::time::unix_ms() - end > 8000 || (j::text(&last,"dir") == dir && end < j::int(&last,"endedAt")) { return; }
+    let row = j::obj();
+    j::put(&row,"dir",dir);
+    row.set("endedAt",j::num(end));
+    j::put(&row,"runId",j::text(run,"runId"));
+    j::put(&row,"state",j::text(run,"state"));
+    row.set("count",j::num(workers.len() as i64));
+    cfg.set("recent_run",row);
+}
+
+pub fn recent_outcome(cfg: &Json) -> String {
+    let last = j::field(cfg,"recent_run");
+    if j::text(&last,"dir") != j::text(cfg,"run-dir") || std::time::unix_ms() - j::int(&last,"endedAt") > 8000 { return ""; }
+    format!("{} · {} · {} workers",j::text(&last,"runId"),j::text(&last,"state"),j::int(&last,"count"))
+}
+
 // Redraws and idle ticks skip finished runs only while the same file is still there and unchanged.
 pub fn active_runs_in(cfg: &Json, dir: String) -> Json {
     let active = j::arr();
@@ -2130,7 +2304,10 @@ pub fn active_runs_in(cfg: &Json, dir: String) -> Json {
         let state = j::text(&run,"state");
         if state == "running" { active.push(run); }
         // A file that could not be read says nothing: it is looked at again.
-        else if state != "" && stamp != "" { j::put(&kept,name,stamp); fresh = true; }
+        else if state != "" {
+            if j::truth(cfg,"tui") && dir == j::text(cfg,"run-dir") { remember_outcome(cfg,dir.clone(),&run); }
+            if stamp != "" { j::put(&kept,name,stamp); fresh = true; }
+        }
     }
     if fresh || kept.len() != known.len() {
         // Folders of conversations that were left long ago are forgotten.
@@ -2164,7 +2341,7 @@ pub fn open_runs(cfg: &Json, once: String) -> String {
         let run = read_state(std::path::join(dir.clone(),name));
         let id = j::text(&run,"runId");
         let state = j::text(&run,"state");
-        if id == "" || state == "cancelled" || j::int(&run,"pid") != store::current_pid() || j::int(&run,"startedAt") < j::int(cfg,"began") { continue; }
+        if id == "" || j::int(&run,"pid") != store::current_pid() || j::int(&run,"startedAt") < j::int(cfg,"began") { continue; }
         let workers = j::field(&run,"workers");
         let mut unread = String::new();
         let mut done: i64 = 0;
@@ -2173,7 +2350,7 @@ pub fn open_runs(cfg: &Json, once: String) -> String {
             let w = j::item(&workers,n);
             let st = j::text(&w,"status");
             if st != "running" && st != "queued" && st != "waiting" { done = done + 1; }
-            if finished(&w) && !shown.has(format!("{}/{}",id,j::text(&w,"label"))) { unread.push_str(format!("{}{}",if unread == "" { "" } else { ", " },j::text(&w,"label"))); }
+            if st != "cancelled" && finished(&w) && !shown.has(format!("{}/{}",id,j::text(&w,"label"))) { unread.push_str(format!("{}{}",if unread == "" { "" } else { ", " },j::text(&w,"label"))); }
             n = n + 1;
         }
         let what = if state == "running" { format!("still runs ({} of {} workers done)",done,workers.len()) } else if unread != "" { format!("has finished, not read yet: {}",unread) } else { String::new() };
@@ -2311,6 +2488,27 @@ fn raw_output_keeps_its_first_and_last_lines() {
     assert!(std::fs::write_atomic(path.clone(), format!("{}{}", acc, huge)).is_ok());
     assert!(std::fs::read_to_string(path.clone()).is_ok());
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn cancelled_runs_keep_unread_completed_siblings() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-unread-{}",std::time::monotonic_ns()));
+    std::fs::create_dir_all(dir.clone()).unwrap();
+    let cfg = j::obj();
+    let lock = std::sync::mutex_new();
+    let cell = std::sync::channel_new();
+    cfg.set("state-lock",j::num(lock));
+    cfg.set("shown-ch",j::num(cell));
+    j::put(&cfg,"run-dir",dir.clone());
+    let run = j::parse_json(r#"{"runId":"usap-1","state":"cancelled","workers":[{"label":"done","status":"completed","output":"BLOCKED"},{"label":"stopped","status":"cancelled","output":"partial"}]}"#);
+    run.set("pid",j::num(store::current_pid()));
+    assert!(save_state(state_file(&cfg,"usap-1"),&run));
+    let open = open_runs(&cfg,"");
+    assert!(open.contains("has finished, not read yet: done") && !open.contains("stopped"));
+    assert_eq!(review_verdict("**BLOCKED**: waiting"),"BLOCKED");
+    std::sync::channel_drop(cell);
+    std::sync::mutex_drop(lock);
+    std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -2461,4 +2659,16 @@ fn review_kind_prefers_independent_model() {
     assert_eq!(j::text(&j::item(&rev_other,0),"model"),"alpha-high");
     assert_eq!(j::text(&j::item(&rev_other,1),"model"),"gamma");
     assert_eq!(j::text(&j::item(&rev_other,2),"model"),"beta");
+}
+
+#[test]
+fn explicit_unlimited_worker_budget_survives_defaults() {
+    let unlimited = j::parse_json(r#"{"maxTurns":0}"#);
+    let limited = j::parse_json(r#"{"maxTurns":5}"#);
+    let inherited = effective_task(&unlimited,&j::obj());
+    assert!(has_turn_cap(&inherited));
+    assert_eq!(j::int(&inherited,"maxTurns"),0);
+    assert_eq!(j::int(&effective_task(&limited,&unlimited),"maxTurns"),0);
+    assert_eq!(j::int(&effective_task(&unlimited,&limited),"maxTurns"),5);
+    assert!(!has_turn_cap(&j::obj()));
 }

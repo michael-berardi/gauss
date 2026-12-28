@@ -194,6 +194,10 @@ fn flush_replies(cfg: &Json, state: &Json, live: bool) {
         }
         let steers = j::field(&out,"steers");
         let ev = j::field(&out,"event");
+        if at == total { usap::commit_receipts(cfg,&ev); }
+        else if dropped { ev.set("cancelled",j::flag(true)); }
+        else { ev.set("delivery_failed",j::flag(true)); }
+        ev.remove("mcp_receipts");
         if steers.len() > 0 {
             if at == total { ev.set("delivered_steers",steers); }
             else {
@@ -314,29 +318,47 @@ fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json,
     // Only a todo call changes the list; a call on its own thread has no current copy to report.
     if j::text(call,"name") == "todo" { ev.set("todos",j::field(root,"todos")); ev.set("turn",j::field(call,"turn")); }
     if !answer {
+        if j::truth(call,"cancelled") { ev.set("cancelled",j::flag(true)); }
+        else { ev.set("delivery_failed",j::flag(true)); }
         std::net::close(fd);
         std::sync::channel_send(j::int(cfg,"events-ch"),j::dump(&ev));
         return;
     }
-    let steers = if client_finished(fd) || steers_in_flight(state) { j::arr() } else { waiting_steers(cfg,state) };
-    // They go with this answer, so the next wait for workers has nothing to end for.
-    if steers.len() > 0 { let _ = std::fs::remove_file(typed_mark(j::text(cfg,"bridge_cancel"))); }
+    let closed = client_finished(fd);
+    let short = tools::short_bridge(cfg);
     let mut shown = content;
-    let mut i: usize = 0;
-    while i < steers.len() {
-        // The mark is a random word the system prompt names, so a web page or a file cannot pass for the user.
-        shown.push_str(format!("\n\n[message from the user {}]\n",j::text(cfg,"message_mark")));
-        shown.push_str(j::item(&steers,i).as_str());
-        i = i + 1;
+    let preview = short && tools::bridge_bytes(shown.clone()) > 8704;
+    if preview {
+        shown = if j::text(call,"name").starts_with("usap_") { usap::bridge_summary(cfg,shown) }
+            else { tools::bridge_excerpt(shown,"bridge preview",8704) };
+    } else if !closed && out.has("mcp_receipts") {
+        ev.set("mcp_receipts",j::field(out,"mcp_receipts"));
     }
-    if steers.len() > 0 { state.set("steers",j::arr()); }
+    let steers = j::arr();
+    // A preview can fit in the socket even when its reader has stopped. As with read receipts,
+    // leave steering queued for a complete answer instead of acknowledging it on a preview.
+    if !preview && !closed && !steers_in_flight(state) {
+        let waiting = waiting_steers(cfg,state);
+        let rest = j::arr();
+        let mut i: usize = 0;
+        while i < waiting.len() {
+            let message = j::item(&waiting,i);
+            // Never split or acknowledge an oversized message. It stays queued in order.
+            let note = format!("\n\n[message from the user {}]\n{}",j::text(cfg,"message_mark"),message.as_str());
+            if rest.len() > 0 || (short && tools::bridge_bytes(shown.clone()) + tools::bridge_bytes(note.clone()) > 9500) { rest.push(message); }
+            else { shown.push_str(note); steers.push(message); }
+            i = i + 1;
+        }
+        if steers.len() > 0 && rest.len() == 0 { let _ = std::fs::remove_file(typed_mark(j::text(cfg,"bridge_cancel"))); }
+        state.set("steers",rest);
+    }
     let bmark = budget_mark(j::text(cfg,"bridge_cancel"));
     if j::text(cfg,"bridge_cancel") != "" && std::fs::exists(bmark.clone()) {
         let bread = std::fs::read_to_string(bmark.clone());
         let _ = std::fs::remove_file(bmark);
         if bread.is_ok() {
             let bnote = bread.unwrap().trim_c();
-            if bnote != "" { shown.push_str(format!("\n\n{}",bnote)); }
+            if bnote != "" && (!short || tools::bridge_bytes(bnote.clone()) < 400) { shown.push_str(format!("\n\n{}",bnote)); }
         }
     }
     let result = j::obj();
@@ -655,6 +677,7 @@ fn worker_states(result: String) -> String {
         while workers.is_array() && n < workers.len() {
             let w = j::item(&workers,n);
             line = format!("{}{} {}",line,if n == 0 { format!(": {}",j::text(&w,"label")) } else { format!(", {}",j::text(&w,"label")) },j::text(&w,"status"));
+            if w.has("verdict") { line.push_str(format!(" [{}]",j::text(&w,"verdict"))); }
             n = n + 1;
         }
         out = if out == "" { line } else { format!("{}\n{}",out,line) };
@@ -674,10 +697,12 @@ pub fn keep_work(cfg: &Json, line: String) {
     cfg.set("work",work);
 }
 
-pub fn work_line(name: String, did: String, content: String) -> String {
+pub fn work_line(name: String, did: String, content: String, failed: bool) -> String {
     let result = content.trim_c();
     // A command's last lines carry its status.
-    let shown = if name == "bash" { store::tail_preview(result,400) } else if name.starts_with("usap_") { worker_states(result) } else { store::preview(result,400) };
+    let shown = if name == "bash" && failed && result.len() > 400 {
+        format!("{}\n[...]\n{}",store::preview(result.clone(),196),store::tail_preview(result,196))
+    } else if name == "bash" { store::tail_preview(result,400) } else if name.starts_with("usap_") { worker_states(result) } else { store::preview(result,400) };
     format!("- {}: {}\n  => {}",name,did.trim_c().replace("\n","\n  "),shown.replace("\n","\n     "))
 }
 
@@ -692,6 +717,7 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                     if parsed.is_ok() {
                         let ev: Json = parsed.unwrap();
                         let kind = j::text(&ev,"event");
+                        if cfg.has("atif") { atif::bridge_event(cfg,&ev); }
                         if kind == "tool_start" {
                             saw_tool = true;
                             bridge.set("running",j::num(j::int(bridge,"running") + 1));
@@ -699,7 +725,7 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                             let name = j::text(&ev,"name");
                             let summary = j::text(&ev,"summary");
                             let input = j::field(&ev,"input");
-                            tui_chrome::tool_start(cfg,id.clone(),name.clone(),summary.clone());
+                            tui_chrome::tool_start(cfg,id.clone(),name.clone(),summary.clone(),&input);
                             let command = j::text(&input,"command");
                             let did = store::preview(if name == "bash" && command != "" { command } else { summary.clone() },500);
                             j::put(bridge,format!("did-{}",id),did.clone());
@@ -710,6 +736,11 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                         } else if kind == "tool_end" {
                             saw_tool = true;
                             bridge.set("running",j::num(j::int(bridge,"running") - 1));
+                            if j::truth(&ev,"delivery_failed") { bridge.set("delivery_failed",j::flag(true)); }
+                            else if !j::truth(&ev,"cancelled") {
+                                bridge.set("delivery_failed",j::flag(false));
+                                bridge.set("delivered",j::num(j::int(bridge,"delivered") + 1));
+                            }
                             let id = j::text(&ev,"id");
                             let name = j::text(&ev,"name");
                             let summary = j::text(&ev,"summary");
@@ -731,7 +762,7 @@ pub fn drain_bridge(cfg: &Json, root: &Json, bridge: &Json) -> bool {
                             let err_line = if is_err { tui_chrome::step_failure(content.clone(),120) } else { String::new() };
                             tui_chrome::tool_end(cfg,id.clone(),name.clone(),summary.clone(),!is_err,elapsed_ms,err_line);
                             agent::report_worker_progress(cfg,format!("{}: {}",name,store::preview(summary,80)),false);
-                            let line = work_line(name.clone(),j::text(bridge,format!("did-{}",id)),content.clone());
+                            let line = work_line(name.clone(),j::text(bridge,format!("did-{}",id)),content.clone(),is_err);
                             keep_work(cfg,line.clone());
                             agent::log_call(cfg,root,id.clone(),name.clone(),"",line);
                             ui_transcript::emit_tool_result(cfg,id,name,content,is_err);
@@ -1155,6 +1186,29 @@ fn names_one(why: String, words: String) -> bool {
     false
 }
 
+// Failed tool execution (including a non-zero shell exit) is not a broken
+// transport. Only trust ACP tool events for this server, never assistant prose.
+fn track_delivery(bridge: &Json, update: &Json) {
+    let id = j::text(update,"toolCallId");
+    let key = format!("acp:{}",id);
+    let status = j::text(update,"status");
+    if bridge_call(update) {
+        if !bridge.has(key.clone()) { bridge.set(key.clone(),j::num(j::int(bridge,"delivered"))); }
+    } else if !bridge.has(key.clone()) { return; }
+    if status != "failed" && status != "completed" { return; }
+    let before = j::int(bridge,key.clone());
+    bridge.remove(key);
+    if status == "completed" { bridge.set("delivery_failed",j::flag(false)); return; }
+    let reason = format!("{} {} {}",j::dump(&j::field(update,"error")),j::dump(&j::field(update,"content")),j::dump(&j::field(update,"rawOutput"))).to_lower();
+    let transport = names_one(reason.clone(),"connection refused|connect: operation timed out|dial tcp|transport closed|connection reset by peer|failed to connect|bridge unavailable|mcp server disconnected|connection timed out");
+    // A delivered bash error may itself quote a network failure. Do not
+    // treat a command diagnostic as a failure of the MCP connection.
+    if reason.contains("[exit ") { return; }
+    if transport || (before == j::int(bridge,"delivered") && !update.has("content") && !update.has("rawOutput") && !update.has("error")) {
+        bridge.set("delivery_failed",j::flag(true));
+    }
+}
+
 fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Json) {
     let tag = j::text(update,"sessionUpdate");
     if tag == "agent_message_chunk" {
@@ -1271,6 +1325,7 @@ fn acp(cfg: &Json, root: &Json, bridge: &Json, base_ui: &Json, h: i64, id: i64, 
                         let update = j::field(&p,"update");
                         let call = j::text(&update,"sessionUpdate") == "tool_call";
                         if call { read_lists(bridge,state,false); }
+                        if call || j::text(&update,"sessionUpdate") == "tool_call_update" { track_delivery(bridge,&update); }
                         acp_update(cfg,root,state,base_ui,&update);
                         if call && call_name(&update) == "todo" { state.set("todo_calls",j::num(j::int(state,"todo_calls") + 1)); }
                     }
@@ -1458,7 +1513,7 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
             j::put(state,"text",text);
             j::put(state,"answer",j::text(&response,"text"));
         }
-        if j::truth(state,"failed") { return false; }
+        if j::truth(state,"failed") || j::truth(bridge,"delivery_failed") { return false; }
         let whole = j::text(state,"text");
         let spent = j::field(&response,"usage");
         let failure = service_failure(state,whole.slice(before as i64,whole.len() as i64),token_field(&spent,"outputTokens output_tokens"));
@@ -1579,25 +1634,32 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     state.set("list_open",j::num(tools::open_count(&j::field(root,"todos"))));
     let mut ok = false;
     while true {
+        bridge.set("delivery_failed",j::flag(false));
         let h = usap::spawn_pipe(cfg,"/bin/sh",args.clone(),dir.clone());
         if h < 1 { j::put(&state,"lost","could not launch agy acp"); break; }
         ok = acp_session(h,cfg,root,msgs,&bridge,&state,&base_ui);
         std::process::pipe_close_stdin(h);
         usap::finish_pipe(cfg,h,true);
-        if ok || !try_again(cfg,root,&bridge,&state) { break; }
+        if ok || j::truth(&bridge,"delivery_failed") || !try_again(cfg,root,&bridge,&state) { break; }
     }
+    let failed_delivery = j::truth(&bridge,"delivery_failed");
     let _ = bridge_end(&bridge,root,cfg);
     read_lists(&bridge,&state,true);
     // Only after joining the bridge do we know even a late call didn't run. Reopen once
     // with a new listener and ACP session, keeping the original input (including images).
-    if ok && j::int(cfg,"live_tool_calls") == 0 && missing_bridge(j::text(&state,"answer")) {
+    let missing = ok && j::int(cfg,"live_tool_calls") == 0 && missing_bridge(j::text(&state,"answer"));
+    if missing || failed_delivery || (!ok && j::truth(&bridge,"delivery_failed")) {
         ok = false;
         j::put(&state,"text","");
-        j::put(&state,"lost","Antigravity did not expose gauss-tools. No Gauss tool ran. Check the Antigravity connection and MCP permissions.");
-        if j::int(cfg,"moves") == 0 && !tui_chrome::steer_cancelled(cfg) && usap::parent_alive() {
-            state.set("gone",j::flag(true));
-            j::put(cfg,"go_hint","Continue the original request. Gauss reconnected its MCP server; use call_mcp_tool with ServerName=gauss-tools and ToolName=bash for shell commands.");
-            if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,"Antigravity could not see gauss-tools. Reconnecting once.","warning"); }
+        let detail = if missing { "Antigravity did not expose gauss-tools. No Gauss tool ran. Check the Antigravity connection and MCP permissions." }
+            else { "gauss-tools MCP transport failed during tool delivery. Check the work log and files before continuing." };
+        j::put(&state,"error_msg",detail);
+        let retry = !j::truth(cfg,"bridge_reconnected") && !tui_chrome::steer_cancelled(cfg) && usap::parent_alive();
+        state.set("gone",j::flag(retry));
+        if retry {
+            cfg.set("bridge_reconnected",j::flag(true));
+            j::put(cfg,"go_hint","Gauss reconnected its MCP server after a tool delivery failure. Continue the original request using the work log. Check existing effects first; never repeat completed mutations. Use call_mcp_tool with ServerName=gauss-tools and ToolName=bash for shell commands.");
+            if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,"gauss-tools delivery failed. Reconnecting once.","warning"); }
         }
     }
     if !ok { let _ = scan_transcript(&state); }
@@ -1631,6 +1693,18 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     let text = agent::run_answer(cfg,root,&state);
     agent::show_answer(cfg);
     stream::finish(cfg,state,text,total,turn)
+}
+
+#[test]
+fn failure_preview_and_delivery_are_separate() {
+    let body = format!("panic: first\n{}\ntail\n[exit 7]","🔥".repeat(300));
+    let line = work_line("bash","run",body,true);
+    assert!(line.contains("panic: first") && line.contains("tail") && line.contains("[exit 7]"));
+    let bridge = j::obj();
+    track_delivery(&bridge,&j::parse_json(r#"{"toolCallId":"one","name":"mcp__gauss-tools__bash"}"#));
+    bridge.set("delivered",j::num(1));
+    track_delivery(&bridge,&j::parse_json(r#"{"toolCallId":"one","status":"failed","content":"connection refused [exit 7]"}"#));
+    assert!(!j::truth(&bridge,"delivery_failed"));
 }
 
 #[test]

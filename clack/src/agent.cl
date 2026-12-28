@@ -52,7 +52,9 @@ fn answer(cfg: &Json, text: String, usage: &Json, turn: i64, reason: String) {
         info.set("usage",j::copy(usage));
         info.set("turns",j::num(turn));
         if j::int(cfg,"requests") > 0 { info.set("requests",j::num(j::int(cfg,"requests"))); }
-        info.set("toolCalls",j::num(j::int(cfg,"tool_calls")));
+        let calls = j::int(cfg,"tool_calls");
+        let live = j::int(cfg,"live_tool_calls");
+        info.set("toolCalls",j::num(if live > calls { live } else { calls }));
         if j::truth(cfg,"rpc") { cfg.set("answer",info); }
         else { println!("{}",j::dump(&info)); }
     }
@@ -540,6 +542,7 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     cfg.set("delivered",j::arr());
     if j::text(cfg,"provider") == "openai-codex" { codex_auth::cache_key(cfg,root); }
     cfg.set("moves",j::num(0));
+    cfg.remove("bridge_reconnected");
     cfg.set("auth_retried",j::flag(false));
     cfg.set("requests",j::num(0));
     cfg.set("live_turns",j::num(0));
@@ -563,9 +566,34 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     run_steps(cfg,root,msgs,usage,path,checkpoint);
 }
 
+fn remind_todos(cfg: &Json, root: &Json, fitted: &Json, more: bool) -> bool {
+    // Reminders of unfinished tasks persist across turns in a session so an unchanged held list does not re-nag every turn.
+    let open_tasks = tools::unfinished_tasks(&j::field(root,"todos"));
+    if open_tasks.len() == 0 {
+        j::put(cfg,"fg_reminded","");
+        cfg.set("fg_pushes",j::num(0));
+    } else {
+        let listed = j::dump(&open_tasks);
+        let key = tools::guard_key(&open_tasks);
+        if key != j::text(cfg,"fg_reminded") {
+            j::put(cfg,"fg_reminded",key);
+            cfg.set("fg_pushes",j::num(0));
+        }
+        let pushes = j::int(cfg,"fg_pushes");
+        if pushes < 3 && guard(open_tasks.len() as i64,if more { 1 } else { 0 }) {
+            cfg.set("fg_pushes",j::num(pushes + 1));
+            let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",listed);
+            fitted.push(j::message("user",j::single(j::block(reminder))));
+            return true;
+        }
+    }
+    false
+}
+
 fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, checkpoint: Json) {
     let mut msgs = initial;
-    let max = core::turns(j::int(cfg,"max-turns"));
+    let mut trajectory = if cfg.has("atif") { Some(atif::begin(cfg,&msgs,&usage)) } else { None };
+    let max = core::turn_cap(j::int(cfg,"max-turns"));
     let mut turn = j::int(&checkpoint,"turn");
     // What a reply said before the output limit cut it off, and how often it went on since.
     let mut earlier = String::new();
@@ -573,19 +601,21 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
     let mut latest = String::new();
     let mut calls_home = j::int(&checkpoint,"calls_home");
     let own_loop = j::text(cfg,"provider") != "claude-code" && j::text(cfg,"provider") != "agy";
-    while turn < max {
+    while max == 0 || turn < max {
         if !usap::parent_alive() {
             tell_parent(cfg,&usage,latest);
             finalize_turn(cfg,root,path,msgs,"aborted","");
             return;
         }
         turn = turn + 1;
+        let more = max == 0 || turn < max;
         tui_chrome::working(cfg,root,"thinking");
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
             finalize_turn(cfg,root,path,msgs,"aborted","");
             return;
         }
+        if let Some(trace) = &mut trajectory { atif::pending(trace,&msgs); }
         let request_msgs = compress::fit_context(cfg,&msgs,false);
         root.set("messages",j::copy(&request_msgs));
         store::save(path.clone(),root);
@@ -647,22 +677,25 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
         if text.trim_c() != "" { latest = text.clone(); }
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
+            if cfg.has("reasoning_content") { cfg.remove("reasoning_content"); }
             keep_partial(cfg,&fitted,text.clone(),"stopped",16000);
             finalize_turn(cfg,root,path,fitted,"aborted","");
             answer(cfg,text,&usage,turn,"cancelled");
             return;
         }
         ui_transcript::emit_assistant(cfg,&unpublished(cfg,&blocks));
-        fitted.push(reply_message(cfg,blocks,j::text(cfg,"notes"),if calls.len() == 0 { work_log(cfg,step_room(cfg)) } else { String::new() }));
+        let reply = reply_message(cfg,blocks,j::text(cfg,"notes"),if calls.len() == 0 { work_log(cfg,step_room(cfg)) } else { String::new() });
+        if cfg.has("reasoning_content") {
+            reply.set("reasoning_content",j::field(cfg,"reasoning_content"));
+            cfg.remove("reasoning_content");
+        }
+        fitted.push(reply);
         root.set("turn",j::num(serial));
         root.set("usage",j::copy(&usage));
         let limit = j::truth(cfg,"at_limit");
         cfg.remove("at_limit");
-        if j::truth(cfg,"turns_used") {
-            msgs = fitted;
-            break;
-        }
-        if calls.len() > 0 {
+        let exhausted = j::truth(cfg,"turns_used");
+        if !exhausted && calls.len() > 0 {
             tally(cfg,0,calls.len() as i64);
             earlier = "";
             pieces = 0;
@@ -675,6 +708,10 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             if text.trim_c() != "" { log_text(cfg,"said",text.clone()); }
             tools::execute(root,&calls,&fitted,cfg,serial);
             cfg.remove("bad_calls");
+        }
+        if let Some(trace) = &mut trajectory { atif::completed(trace,cfg,&fitted,request_msgs.len(),&usage); }
+        if exhausted { msgs = fitted; break; }
+        if calls.len() > 0 {
             if own_loop && j::env("GAUSS_WORKER") == "1" && j::truth(cfg,"turns-given") && max >= 4 {
                 let rem = max - turn;
                 if rem == 3 {
@@ -690,14 +727,14 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
                 return;
             }
             // Without a step left to answer it, a new message stays in line and starts the next turn.
-            if turn < max { let _ = inject_steering(cfg,&fitted); }
+            if more { let _ = inject_steering(cfg,&fitted); }
             // The whole tool batch is durable before exec. There is no live provider stream
             // or command here, and continuation consumes neither a user message nor a turn.
-            if own_loop && turn < max && reload::requested(cfg) && !reload::busy(cfg) && !tui_chrome::steer_cancelled(cfg) {
+            if own_loop && more && reload::requested(cfg) && !reload::busy(cfg) && !tui_chrome::steer_cancelled(cfg) {
                 reload::between_steps(cfg,root,&fitted,&usage,turn,calls_home);
             }
         } else {
-            if turn < max && inject_steering(cfg,&fitted) {
+            if more && inject_steering(cfg,&fitted) {
                 earlier = "";
                 pieces = 0;
                 root.set("messages",fitted.clone());
@@ -707,7 +744,7 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
                 continue;
             }
             let said = format!("{}{}",earlier,text);
-            if limit && turn < max && pieces < 3 {
+            if limit && more && pieces < 3 {
                 earlier = said;
                 pieces = pieces + 1;
                 fitted.push(j::message("user",j::single(j::block("[output limit] Your reply was cut off there. Go on with the next character; repeat nothing."))));
@@ -716,30 +753,12 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             }
             earlier = "";
             pieces = 0;
-            // Reminders of unfinished tasks persist across turns in a session so an unchanged held list does not re-nag every turn.
-            let open_tasks = tools::unfinished_tasks(&j::field(root,"todos"));
-            if open_tasks.len() == 0 {
-                j::put(cfg,"fg_reminded","");
-                cfg.set("fg_pushes",j::num(0));
-            } else {
-                let listed = j::dump(&open_tasks);
-                if listed != j::text(cfg,"fg_reminded") {
-                    j::put(cfg,"fg_reminded",listed.clone());
-                    cfg.set("fg_pushes",j::num(0));
-                }
-                let pushes = j::int(cfg,"fg_pushes");
-                if pushes < 3 && guard(open_tasks.len() as i64,max - turn) {
-                    cfg.set("fg_pushes",j::num(pushes + 1));
-                    let reminder = format!("[finish guard] You have open todos. Complete them and mark them done, or clear them if no longer applicable: {}",listed);
-                    fitted.push(j::message("user",j::single(j::block(reminder))));
-                    msgs = fitted;
-                    continue;
-                }
-            }
-            let open = if turn < max { workers_open(cfg,calls_home) } else { String::new() };
+            if remind_todos(cfg,root,&fitted,more) { msgs = fitted; continue; }
+            let open = if more { workers_open(cfg,calls_home) } else { String::new() };
             if open != "" {
                 calls_home = calls_home + 1;
-                fitted.push(j::message("user",j::single(j::block(format!("[finish guard] Your workers are not finished with: {}. Wait for them with usap_hub, use what they report and then answer in full, or cancel a run that is no longer needed.",open)))));
+                let heading = if open.contains("not read yet") { "Worker results" } else { "Your workers are not finished with" };
+                fitted.push(j::message("user",j::single(j::block(format!("[finish guard] {}: {}. Use usap_hub status for unread results and wait for running workers (or cancel unneeded runs). Use their reports before answering.",heading,open)))));
             } else {
                 ui_transcript::emit_end(cfg,"stop","");
                 finalize_turn(cfg,root,path,fitted,"idle","");

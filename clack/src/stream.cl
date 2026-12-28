@@ -107,12 +107,20 @@ fn anthropic(state: &Json, ev: &Json) -> String {
     text
 }
 
-fn chat_delta(state: &Json, ev: &Json) -> String {
+fn chat_delta(state: &Json, ev: &Json, reasoning: &mut Option<String>) -> String {
     openai_usage(state,ev,true);
     let choices = j::field(ev,"choices");
     let choice = j::item(&choices,0);
     let mut d = j::field(&choice,"delta");
     if choice.has("message") { d = j::field(&choice,"message"); }
+    // Keep a single buffer for this attempt, never in the display stream or a tool argument.
+    if d.has("reasoning_content") {
+        let part = j::text(&d,"reasoning_content");
+        if part != "" {
+            if let Some(buffer) = reasoning { buffer.push_str(part); }
+            else { *reasoning = Some(part); }
+        }
+    }
     if j::text(&choice,"finish_reason") != "" { state.set("done",j::flag(true)); }
     note_limit(state,j::text(&choice,"finish_reason"));
     let calls = j::field(&d,"tool_calls");
@@ -294,7 +302,7 @@ fn note_failure(cfg: &Json, state: &Json, ev: &Json) {
     j::put(state,"reason",if code != "" && said != "" { format!("{}: {}",code,said) } else { format!("{}{}",code,said) });
 }
 
-fn decode(provider: String, state: &Json, ev: &Json) -> String {
+fn decode(provider: String, state: &Json, ev: &Json, reasoning: &mut Option<String>) -> String {
     reported_cost(state,ev);
     let kind = j::text(ev,"type");
     let limit = j::text(&j::field(&j::field(ev,"response"),"incomplete_details"),"reason") == "max_output_tokens";
@@ -303,7 +311,7 @@ fn decode(provider: String, state: &Json, ev: &Json) -> String {
         return "";
     }
     if provider == "anthropic" { return anthropic(state,ev); }
-    if provider == "openai-chat" { return chat_delta(state,ev); }
+    if provider == "openai-chat" { return chat_delta(state,ev,reasoning); }
     if provider == "openai" || provider == "openai-codex" { return responses(state,ev); }
     gemini(state,ev)
 }
@@ -341,6 +349,7 @@ fn canonical(cfg: &Json, state: Json, text: String, turn: i64) -> Json {
         i = i + 1;
     }
     if blocks.len() == 0 { return provider_error(cfg,if limit { "the reply reached the output limit before it said anything" } else { "provider returned an empty response" }); }
+    if state.has("reasoning_content") { cfg.set("reasoning_content",j::field(&state,"reasoning_content")); }
     cfg.set("bad_calls",bad);
     cfg.set("at_limit",j::flag(limit));
     blocks
@@ -428,6 +437,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     if events >= 0 { std::sync::channel_send(events,format!("sse:{}",sse)); }
     let mut text = String::new();
     let mut seen = false;
+    let mut reasoning: Option<String> = None;
     let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui");
     while true {
         if !usap::parent_alive() || (cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some()) {
@@ -449,7 +459,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
                     if parsed.is_err() { state.set("failed",j::flag(true)); break; }
                     let event: Json = parsed.unwrap();
                     if !event.has("type") && envelope.has("event") { j::put(&event,"type",j::text(&envelope,"event")); }
-                    let delta = decode(provider.clone(),state,&event);
+                    let delta = decode(provider.clone(),state,&event,&mut reasoning);
                     if j::truth(state,"failed") && !state.has("reason") { note_failure(cfg,state,&event); }
                     if emit && delta != "" { std::io::print(delta.clone()); std::io::flush(); }
                     if delta != "" {
@@ -483,6 +493,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     let problem = settle(provider,state);
     if problem != "" { return problem; }
     if emit && text != "" { println!(""); }
+    if let Some(thought) = reasoning { j::put(state,"reasoning_content",thought); }
     j::put(state,"text",text);
     ""
 }
@@ -509,11 +520,13 @@ fn unstreamed(cfg: &Json, msgs: &Json, state: &Json) -> String {
     let parsed = std::json::parse(response.body);
     if parsed.is_err() { return "invalid JSON response"; }
     let event: Json = parsed.unwrap();
-    let text = decode(provider.clone(),state,&event);
+    let mut reasoning: Option<String> = None;
+    let text = decode(provider.clone(),state,&event,&mut reasoning);
     if j::truth(state,"failed") { note_failure(cfg,state,&event); }
     let problem = settle(provider,state);
     if problem != "" { return problem; }
     if !j::truth(cfg,"json") && !j::truth(cfg,"tui") && text != "" { println!("{}",text); }
+    if let Some(thought) = reasoning { j::put(state,"reasoning_content",thought); }
     j::put(state,"text",text);
     ""
 }
@@ -743,4 +756,18 @@ fn gemini_parts_do_not_finish_a_reply() {
     let _ = gemini(&state,&j::parse_json(r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#));
     assert_eq!(settle("gemini",&state),"");
     assert!(j::truth(&state,"limit"));
+}
+
+#[test]
+fn chat_reasoning_is_not_display_text() {
+    let state = j::parse_json(r#"{"order":[]}"#);
+    let mut reasoning: Option<String> = None;
+    let empty = j::parse_json(r#"{"choices":[{"delta":{"reasoning_content":"","content":"visible"}}]}"#);
+    assert_eq!(chat_delta(&state,&empty,&mut reasoning),"visible");
+    assert!(reasoning.is_none());
+    let first = j::parse_json(r#"{"choices":[{"delta":{"reasoning_content":"one "}}]}"#);
+    let second = j::parse_json(r#"{"choices":[{"delta":{"reasoning_content":"two"}}]}"#);
+    assert_eq!(chat_delta(&state,&first,&mut reasoning),"");
+    assert_eq!(chat_delta(&state,&second,&mut reasoning),"");
+    assert_eq!(reasoning.unwrap(),"one two");
 }

@@ -316,6 +316,63 @@ class Mcp(unittest.TestCase):
         client.write({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": first}})
         self.gone(pid)
 
+    def test_cancel_requires_unambiguous_run_and_reserves_until_reaped(self):
+        wrapper = self.tmp / 'drain'
+        wrapper.write_text('''#!/bin/sh
+while ! test -e "$GAUSS_WORKER_HALT"; do sleep .03; done
+touch draining
+while ! test -e release; do sleep .03; done
+''')
+        wrapper.chmod(0o700)
+        self.env['GAUSS_SELF_BIN'] = str(wrapper)
+        client = Client(self)
+        a, b = [client.run(task='hold', background=True, ownedPaths=[path])['runId'] for path in ('a', 'b')]
+        text, error = client.tool('usap_hub', action='cancel')
+        self.assertTrue(error, text)
+        self.assertIn(a, text)
+        self.assertIn(b, text)
+        text, error = client.tool('usap_hub', action='cancel', runId=a, worker='worker-1')
+        self.assertTrue(error, text)
+        self.assertIn('worker', text)
+        ident = client.send('tools/call', {'name': 'usap_hub', 'arguments': {'action': 'cancel', 'runId': a}})
+        deadline = time.monotonic() + 2
+        while not (self.work / 'draining').exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue((self.work / 'draining').exists())
+        text, error = client.tool('usap_subagents', task='hold', background=True, ownedPaths=['a'])
+        self.assertTrue(error, text)
+        self.assertIn('overlaps', text)
+        (self.work / 'release').touch()
+        self.assertEqual(json.loads(client.reply(ident)['result']['content'][0]['text'])['state'], 'cancelled')
+        only = client.run(action='cancel')
+        self.assertEqual((only['runId'], only['state']), (b, 'cancelled'))
+
+    def test_worker_verdict_and_remaining_attempt_budget(self):
+        wrapper = self.tmp / 'attempt'
+        wrapper.write_text('''#!/bin/sh
+while [ "$1" != --max-turns ]; do shift; done
+echo "$2" >> turns
+if [ "$2" = 5 ]; then
+    echo '{"workerProgress":true,"turns":2,"toolCalls":7}'
+    echo '{"workerFailed":true,"verdict":"out"}'
+    exit 1
+fi
+echo '{"text":"**REQUEST_CHANGES**: check the diff","turns":1,"toolCalls":4}'
+''')
+        wrapper.chmod(0o700)
+        self.env['GAUSS_SELF_BIN'] = str(wrapper)
+        cfg = self.tmp / 'config' / 'config.json'
+        data = json.loads(cfg.read_text())
+        data['workers']['default'].append('openai-chat/second')
+        cfg.write_text(json.dumps(data))
+        client = Client(self)
+        run = client.run(task='review', label='r', maxTurns=5)
+        self.assertEqual((self.work / 'turns').read_text().splitlines(), ['5', '3'])
+        for snap in (run, client.run(action='wait'), client.run(action='status', worker='r'), client.run(action='list')[0]):
+            w = snap['worker'] if 'worker' in snap else snap['workers'][0]
+            self.assertEqual((w['status'], w['verdict'], w['turns'], w['toolCalls']),
+                             ('completed', 'REQUEST_CHANGES', 3, 11), w)
+
     def test_cancel(self):
         client = Client(self)
         run = client.run(goal="g", task="HANG", background=True)
@@ -374,6 +431,11 @@ class Mcp(unittest.TestCase):
         self.assertEqual(client.call("tools/call", {"name": "usap_hub", "arguments": "x"})["error"]["code"], -32602)
         for args, expected in (
                 ({"tasks": []}, "no tasks given"),
+                ({"tasks": [{"task": "x", "constraints": "hold"}]}, "constraints belong at the batch root"),
+                ({"tasks": ["x"], "ownedPaths": ["a"]}, "on each task"),
+                ({"tasksJson": '[{"task":"x"}]', "readPaths": ["a"]}, "on each task"),
+                ({"task": "x", "readPaths": "a"}, "readPaths must be an array"),
+                ({"tasks": [{"task": "x", "readPaths": [" "]}]}, "readPaths entries"),
                 ({"task": "x", "model": "old-1", "provider": "openai-chat"}, "blockedModels"),
                 ({"task": "x", "kind": "none"}, "none"),
                 ({"tasks": [{"task": "x", "ownedPaths": "a"}]}, "ownedPaths must be an array")):

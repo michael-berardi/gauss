@@ -6,6 +6,13 @@ pub fn turns(n: i64) -> i64
     if n < 1 { 1 } else if n > 1000 { 1000 } else { n }
 }
 
+// An explicit zero is the unlimited sentinel, not a budget to clamp to one.
+pub fn turn_cap(n: i64) -> i64
+{
+    if n == 0 { return 0; }
+    turns(n)
+}
+
 #[total]
 pub fn parallel(n: i64, jobs: i64) -> i64
     requires { jobs >= 1 }
@@ -103,6 +110,10 @@ pub fn todo_status_bound(code: i64) -> i64
 #[test]
 fn bounds() {
     assert_eq!(turns(0), 1);
+    assert_eq!(turn_cap(0), 0);
+    assert_eq!(turn_cap(-1), 1);
+    assert_eq!(turn_cap(400), 400);
+    assert_eq!(turn_cap(1001), 1000);
     assert_eq!(parallel(100, 4), 4);
     assert_eq!(parallel(50, 60), 32);
     assert_eq!(longest(true), 170);

@@ -32,6 +32,10 @@ extern "C" fn hold_sigint(_sig: i32) {}
 pub fn pause_sigint() -> usize { unsafe { on_signal(2, hold_sigint as usize) } }
 pub fn restore_sigint(prev: usize) { let _ = unsafe { on_signal(2, prev) }; }
 
+// The runtime can ignore SIGPIPE again on entering the --pipe-shell / --batch-shell helper.
+// Restore the shell default here, in the child only, immediately before exec.
+pub fn reset_sigpipe() { let _ = unsafe { on_signal(13,0) }; }
+
 extern "C" fn caught(sig: i32) {
     // The first one counts; waking the main thread sends it again.
     if CAUGHT.compare_exchange(0,sig as i64,Ordering::SeqCst,Ordering::SeqCst).is_err() { return; }

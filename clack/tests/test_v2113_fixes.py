@@ -136,7 +136,8 @@ for raw in sys.stdin:
             os.write(master, b"\x1b[I")
             focus_out = read_pty(master, 0.25)
             assert "\x1b[?25h" in focus_out, f"FocusIn did not restore cursor: {focus_out!r}"
-            assert "╰─   Message" in strip_ansi(focus_out), f"Focus events leaked into composer: {strip_ansi(focus_out)!r}"
+            # Differential rendering may write only the cursor mode; no input may leak.
+            assert strip_ansi(focus_out) == "", f"Focus events leaked into composer: {strip_ansi(focus_out)!r}"
 
             os.write(master, b"/quit\r")
             exit_out = read_pty(master, 0.45)

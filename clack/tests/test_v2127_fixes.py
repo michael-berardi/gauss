@@ -77,7 +77,7 @@ text("ok")
         self.assertNotIn("é€é€", got["list"])
         for run in json.loads(got["list"]):
             self.assertEqual(sorted(run), ["goal", "runId", "startedAt", "state", "workers"])
-            self.assertEqual(sorted(run["workers"][0]), ["label", "status"])
+            self.assertEqual(sorted(run["workers"][0]), ["label", "status", "toolCalls", "turns"])
         self.assertTrue(got["same"])
         self.assertIn(LONG, got["file"])
 

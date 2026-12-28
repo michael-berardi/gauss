@@ -353,6 +353,8 @@ fn is_explore_summary(sum: String) -> bool {
 
 fn is_error_like_line(s: String) -> bool {
     let low = s.to_lower();
+    let counts = format!(" {} ",low.replace(";"," ").replace(","," ").replace("."," ").replace(")"," ").replace("("," "));
+    if counts.contains(" 0 failed ") || counts.contains(" 0 errors ") || counts.contains(" 0 failures ") || counts.contains(" errors: 0 ") || counts.contains(" failed: 0 ") { return false; }
     low.contains("error") || low.contains("traceback") || low.contains("exception")
         || low.contains("failed") || low.contains("not permitted") || low.contains("permission denied")
         || low.contains("fatal:") || low.contains("no such file") || low.contains("command not found")
@@ -362,7 +364,7 @@ fn is_error_like_line(s: String) -> bool {
 }
 
 fn is_snippet_noise_line(t: String) -> bool {
-    t == "" || t.starts_with("[exit ") || t.starts_with("[truncated") || t.starts_with("[... ")
+    t == "" || t.starts_with("[exit ") || t.starts_with("[hint]") || t.starts_with("[truncated") || t.starts_with("[... ")
         || t.starts_with("cargo:rerun-if-changed=") || t.starts_with("cargo:rerun-if-env-changed=")
 }
 
@@ -413,11 +415,16 @@ pub fn first_error_snippet(content: String, max_cols: i64) -> String {
 /// Why a step failed. Output that names no error is not shown as one; the exit status is. Empty when there was no output.
 pub fn step_failure(content: String, max_cols: i64) -> String {
     let lim = if max_cols < 12 { 12 } else { max_cols };
+    let lines: Vec<String> = content.trim_c().lines();
+    let mut last = String::new();
+    for line in lines.iter() {
+        let t = line.trim_c();
+        if t.starts_with("[exit ") { last = t; }
+        else if t.starts_with("[timeout ") || t.starts_with("[cancelled") || t.starts_with("Not run: the user stopped") { return tui::truncate(t,lim); }
+    }
     let hit = error_line(content.clone());
     if hit != "" { return tui::truncate(hit, lim); }
     let first = first_plain_line(content.clone());
-    let lines: Vec<String> = content.trim_c().lines();
-    let last = if lines.len() > 0 { lines[lines.len() - 1].trim_c() } else { "" };
     if first == "" || !last.starts_with("[exit ") || !last.ends_with("]") { return tui::truncate(first, lim); }
     format!("exit {}", last.slice(6, last.len() - 1))
 }
@@ -471,19 +478,16 @@ fn is_grep_no_match_call(c: &Json) -> bool {
     sm.starts_with("grep ") || sm.starts_with("rg ") || sm.starts_with("egrep ") || sm.starts_with("fgrep ")
 }
 
-fn strip_more_lines_suffix(s: String) -> String {
-    let at = s.find(" (+");
-    if at > 0 && (s.ends_with(" lines)") || s.ends_with(" line)")) {
-        return s.slice(0, at as usize).trim_c();
-    }
-    s
+// No command hash in old or abbreviated logs: keep the failure visible.
+fn burst_recovery_key(c: &Json) -> String {
+    if j::text(c,"name") == "bash" { return j::text(c,"commandHash"); }
+    ""
 }
 
-fn burst_recovery_key(c: &Json) -> String {
-    let nm = clean_single(j::text(c, "name")).to_lower();
-    let sm = strip_more_lines_suffix(clean_single(j::text(c, "summary"))).to_lower();
-    if sm == "" { return nm; }
-    format!("{}:{}", nm, sm)
+fn identify_command(c: &Json, args: &Json) {
+    if j::text(c,"name") != "bash" { return; }
+    let cmd = tools::raw_command(args);
+    if cmd != "" { j::put(c,"commandHash",message_mark(&j::strval(cmd))); }
 }
 
 fn burst_latest_passes(calls: &Json) -> Json {
@@ -747,6 +751,7 @@ fn usap_counts(runs: &Json, active_rows: &Json, all_rows: &Json) -> Json {
         while i < workers.len() {
             let wk = j::item(&workers, i);
             let st = j::text(&wk, "status");
+            if runs.len() > 1 { j::put(&wk,"label",format!("{} · {}",j::text(&run,"runId"),j::text(&wk,"label"))); }
             total = total + 1;
             if st == "running" { working = working + 1; active_rows.push(wk.clone()); }
             else if st == "queued" || st == "waiting" { queued = queued + 1; active_rows.push(wk.clone()); }
@@ -831,7 +836,7 @@ fn usap_box_fit(runs: &Json, width: i64, color: bool, expanded: bool, max_rows: 
     let mut out = format!("{}\n{}", p_style(format!("╭{}╮", horiz), "dim", false, color), box_frame_row(head, inner, color));
     let now_ms = std::time::unix_ms();
     if expanded {
-        let r0 = j::item(runs, 0);
+        let r0 = if runs.len() == 1 { j::item(runs, 0) } else { j::obj() };
         let goal = clean_single(j::text(&r0, "goal"));
         let rid = clean_single(j::text(&r0, "runId"));
         if goal != "" { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(goal, inner), "muted", false, color), inner, color))); }
@@ -1093,7 +1098,7 @@ fn identity(model: String, effort: String, phase: String, ms: i64, w: i64, color
     if phase == "thinking" || phase == "responding" || phase == "running" {
         st = phase;
         tone = "accent";
-        el = fmt_elapsed_short(ms);
+        el = format!("turn {}",fmt_elapsed_short(ms));
     } else if phase == "complete" {
         st = "✓ complete";
         if ms >= 1000 { el = fmt_elapsed_short(ms); }
@@ -1621,7 +1626,9 @@ fn screen_entry(entry: &Json) -> Json {
         let mut i: usize = if calls.len() > SCREEN_CALLS { calls.len() - SCREEN_CALLS } else { 0 };
         while i < calls.len() {
             let c = j::item(&calls,i);
-            kept.push(shown_call("",j::text(&c,"name"),j::text(&c,"summary"),true,j::truth(&c,"ok"),j::int(&c,"ms"),j::text(&c,"err")));
+            let row = shown_call("",j::text(&c,"name"),j::text(&c,"summary"),true,j::truth(&c,"ok"),j::int(&c,"ms"),j::text(&c,"err"));
+            if c.has("commandHash") { j::put(&row,"commandHash",store::preview(j::text(&c,"commandHash"),48)); }
+            kept.push(row);
             i = i + 1;
         }
         out.set("calls",kept);
@@ -1880,7 +1887,10 @@ fn conversation_entries(msgs: &Json, from: usize) -> Json {
             push_said(&out,said);
             said = "";
             let name = j::text(&b,"name");
-            calls.push(shown_call(j::text(&b,"id"),name.clone(),tools::tool_summary(name,&j::field(&b,"input")),false,false,0,""));
+            let args = j::field(&b,"input");
+            let row = shown_call(j::text(&b,"id"),name.clone(),tools::tool_summary(name,&args),false,false,0,"");
+            identify_command(&row,&args);
+            calls.push(row);
         }
     }
     push_said(&out,said);
@@ -2198,7 +2208,7 @@ pub fn clear_live_stream(cfg: &Json) {
     cfg.set("stream_table",j::arr());
 }
 
-pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
+pub fn tool_start(cfg: &Json, id: String, name: String, summary: String, args: &Json) {
     if !j::truth(cfg,"tui") { return; }
     hold_frame(cfg);
     if stream_pending(cfg) {
@@ -2208,6 +2218,7 @@ pub fn tool_start(cfg: &Json, id: String, name: String, summary: String) {
     let item = j::obj();
     j::put(&item,"id",id);
     j::put(&item,"name",name);
+    identify_command(&item,args);
     j::put(&item,"summary",clean_single(summary));
     item.set("started",j::num(std::time::unix_ms()));
     item.set("done",j::flag(false));
@@ -2635,15 +2646,24 @@ fn append_live_lines(out: &Json, lines: Vec<String>, band_count: i64, height: i6
     out.set("rows",j::num(above));
 }
 
-fn usap_panel_sig(runs: &Json) -> String {
-    if !runs.is_array() || runs.len() == 0 { return ""; }
-    let active_rows = j::arr();
-    let all_rows = j::arr();
-    let c = usap_counts(runs, &active_rows, &all_rows);
-    let working = j::int(&c, "working");
-    let queued = j::int(&c, "queued");
-    if working == 0 && queued == 0 { return ""; }
-    format!("{}:{}:{}:{}:{}", working, queued, j::int(&c, "done"), j::int(&c, "failed"), std::time::unix_ms() / 1000)
+// The timer alone misses a replacement run (or a new worker) in the same second.
+fn usap_panel_sig(runs: &Json, recent: String) -> String {
+    let mut sig = recent;
+    if runs.len() == 0 { return sig; }
+    let mut r: usize = 0;
+    while r < runs.len() {
+        let run = j::item(runs,r);
+        let workers = j::field(&run,"workers");
+        sig.push_str(format!("|{}:{}",j::text(&run,"runId"),j::text(&run,"goal")));
+        let mut i: usize = 0;
+        while i < workers.len() {
+            let w = j::item(&workers,i);
+            sig.push_str(format!("|{}:{}:{}:{}",j::text(&w,"label"),j::text(&w,"model"),j::text(&w,"status"),j::int(&w,"startedAt")));
+            i = i + 1;
+        }
+        r = r + 1;
+    }
+    format!("{}:{}",sig,std::time::unix_ms() / 1000)
 }
 
 fn append_blank_row(out: &Json, band_count: i64, height: i64) {
@@ -2674,11 +2694,16 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     let most: i64 = if j::truth(cfg,"todo_expanded") { 3 } else { 7 };
     let kept: i64 = if usable / 3 < most { usable / 3 } else { most };
     let usap_runs = usap::active_runs_snapshot(cfg);
-    j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs));
+    let recent = usap::recent_outcome(cfg);
+    j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs,recent.clone()));
     let todos = j::field(cfg,"live_todos");
     let panels = fit_panels(&usap_runs,&todos,cols,color,j::truth(cfg,"usap_expanded"),j::truth(cfg,"todo_expanded"),usable - kept);
-    let ubox = j::text(&panels,"usap");
+    let mut ubox = j::text(&panels,"usap");
     let tbox = j::text(&panels,"todo");
+    if recent != "" && box_rows(ubox.clone()) + box_rows(tbox.clone()) + 3 <= usable - kept {
+        if ubox != "" { ubox.push_str("\n"); }
+        ubox.push_str(p_style(tui::truncate(format!("Subagents · {}",clean_single(recent)),cols),"muted",false,color));
+    }
     let u_len = box_rows(ubox.clone());
     let t_len = box_rows(tbox.clone());
     let live_height = height - u_len - t_len - (if u_len > 0 { 1 } else { 0 }) - (if t_len > 0 { 1 } else { 0 });
@@ -3749,7 +3774,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
                 }
                 return Some(String::new());
             }
-            if resized(cfg) || usap_panel_sig(&usap_runs_idle) != j::text(cfg, "usap_sig") { render_composer_block(cfg,&st,hint.clone()); }
+            if resized(cfg) || usap_panel_sig(&usap_runs_idle,usap::recent_outcome(cfg)) != j::text(cfg, "usap_sig") { render_composer_block(cfg,&st,hint.clone()); }
         } else {
             idle = 0;
             let key = drain_input_burst(key);
@@ -3893,9 +3918,9 @@ fn apply_model_choice(cfg: &Json, next_provider: String, next_model: String, nex
     if extra_base != "" && j::text(cfg, "base-url") == "" {
         j::put(cfg, "base-url", extra_base);
     }
-    if extra_cdir != "" && j::text(cfg, "provider") == "claude-code" {
-        j::put(cfg, "config-dir", extra_cdir);
-    }
+    if !cfg.has("initial-config-dir") { j::put(cfg,"initial-config-dir",was_cdir); }
+    let original = j::text(cfg,"initial-config-dir");
+    if original == "" && j::text(cfg,"provider") == "claude-code" { j::put(cfg,"config-dir",extra_cdir); }
     let missing = config::sign_in(cfg);
     if missing != "" { j::put(cfg, "route-error", missing.clone()); }
     else { cfg.remove("route-error"); config::remember_route(cfg); }
@@ -3924,66 +3949,28 @@ fn apply_model_choice(cfg: &Json, next_provider: String, next_model: String, nex
 fn apply_model_direct(cfg: &Json, arg: String) -> bool {
     let clean_parts = split_ws(arg);
     if clean_parts.len() == 0 { return false; }
-    let mut next_p = String::new();
-    let mut next_m = String::new();
-    let mut next_e = String::new();
-    let mut set_e = false;
+    let spaced = clean_parts.len() >= 2 && config::known_provider(clean_parts[0].clone());
+    let index: usize = if spaced { 1 } else { 0 };
+    let parsed = models::parse_route_spec(clean_parts[index].clone(), if spaced { clean_parts[0].clone() } else { String::new() });
+    let mut next_p = j::text(&parsed,"provider");
+    let mut next_m = j::text(&parsed,"model");
+    let mut next_e = if clean_parts.len() > index + 1 { clean_parts[index + 1].clone() } else { j::text(&parsed,"effort") };
     let mut extra_base = String::new();
     let mut extra_cdir = String::new();
-
-    if clean_parts.len() == 1 {
-        let parsed = models::parse_route_spec(clean_parts[0].clone(), String::new());
-        next_p = j::text(&parsed, "provider");
-        next_m = j::text(&parsed, "model");
-        if j::text(&parsed, "effort") != "" {
-            next_e = j::text(&parsed, "effort");
-            set_e = true;
-        }
-        if next_p == "" && !next_m.contains("/") {
-            let catalog = models::discover(cfg);
-            let exact = models::find_exact_model(&catalog, next_m.clone(), j::text(cfg, "provider"));
-            if exact.has("model") {
-                next_p = j::text(&exact, "provider");
-                next_m = j::text(&exact, "model");
-                extra_base = j::text(&exact, "baseUrl");
-                extra_cdir = j::text(&exact, "configDir");
-                if !set_e && j::text(&exact, "effort") != "" {
-                    next_e = j::text(&exact, "effort");
-                    set_e = true;
-                }
-            }
-        }
-    } else {
-        let p0 = clean_parts[0].clone();
-        if config::known_provider(p0.clone()) {
-            next_p = if p0 == "antigravity" { String::from("agy") } else { p0 };
-            let parsed = models::parse_route_spec(clean_parts[1].clone(), next_p.clone());
-            next_m = j::text(&parsed, "model");
-            if clean_parts.len() >= 3 {
-                next_e = clean_parts[2].clone();
-                set_e = true;
-            } else if j::text(&parsed, "effort") != "" {
-                next_e = j::text(&parsed, "effort");
-                set_e = true;
-            }
-        } else {
-            let parsed = models::parse_route_spec(p0, String::new());
-            next_p = j::text(&parsed, "provider");
-            next_m = j::text(&parsed, "model");
-            if next_p == "" && !next_m.contains("/") {
-                let catalog = models::discover(cfg);
-                let exact = models::find_exact_model(&catalog, next_m.clone(), j::text(cfg, "provider"));
-                if exact.has("model") {
-                    next_p = j::text(&exact, "provider");
-                    next_m = j::text(&exact, "model");
-                    extra_base = j::text(&exact, "baseUrl");
-                    extra_cdir = j::text(&exact, "configDir");
-                }
-            }
-            next_e = clean_parts[1].clone();
-            set_e = true;
+    if next_p != "" || !next_m.contains("/") {
+        let catalog = models::discover(cfg);
+        let preferred = if next_p != "" { next_p.clone() } else { j::text(cfg,"provider") };
+        let exact = models::find_exact_model(&catalog,next_m.clone(),preferred);
+        // find_exact_model can fall back to a different provider for an unqualified name.
+        if exact.has("model") && (next_p == "" || (next_p == j::text(&exact,"provider") && next_m == j::text(&exact,"model"))) {
+            next_p = j::text(&exact,"provider");
+            next_m = j::text(&exact,"model");
+            extra_base = j::text(&exact,"baseUrl");
+            extra_cdir = j::text(&exact,"configDir");
+            if next_e == "" { next_e = j::text(&exact,"effort"); }
         }
     }
+    let set_e = next_e != "";
     apply_model_choice(cfg, next_p, next_m, next_e, set_e, extra_base, extra_cdir)
 }
 
@@ -4930,7 +4917,7 @@ fn chrome_status_band_and_meter() {
     }
     let narrow = status_band_text("very-long-model-identifier-v9", "high", "thinking", 4000, &m, 36, false);
     let rows = narrow.split("\n");
-    assert!(rows[0].contains("thinking 4s"));
+    assert!(rows[0].contains("thinking turn 4s"));
     assert!(!rows[0].contains("◆"));
     assert!(tui::width_of(rows[0].clone()) <= 36);
     assert!(tui::width_of(rows[1].clone()) <= 36);
@@ -5005,6 +4992,12 @@ fn chrome_empty_composer_matches_coordinator_contract() {
     assert!(ubox.contains("Subagents · 1 working · 1 queued · 0/2 done"));
     assert!(ubox.contains("audit-home"));
     assert!(ubox.contains("audit-blog"));
+    let pair = j::parse_json(r#"[{"runId":"u1","goal":"first only","workers":[{"label":"a","status":"running"}]},{"runId":"u2","workers":[{"label":"b","status":"running"}]}]"#);
+    let expanded = usap_box_text_opt(&pair,80,false,true);
+    assert!(expanded.contains("u1 · a") && expanded.contains("u2 · b") && !expanded.contains("first only"));
+    let changed = j::parse_json(j::dump(&pair).replace("u2","u3"));
+    assert!(usap_panel_sig(&pair,"") != usap_panel_sig(&changed,""));
+    assert!(usap_panel_sig(&j::arr(),"u1 cancelled").contains("cancelled"));
     let exp = tool_burst_row("bash", "git status -s", true, 120, 80, false);
     assert!(exp.contains("• Explored git status -s"));
     let cmd = tool_burst_row("bash", "npm run build", true, 1200, 80, false);
@@ -5077,8 +5070,24 @@ fn chrome_mouse_click_and_focus_controls() {
     assert_eq!(step_failure("invalid arguments for todo", 80), "invalid arguments for todo");
     assert_eq!(first_error_snippet("cargo:rerun-if-changed=../src/errors.js\nwarning: unused\nprocess timeout exceeded\n[exit -1]", 80), "process timeout exceeded");
 
-    // Recovered failures show as recovered (not failed) once a later matching call passes
-    let rec_calls = j::parse_json("[{\"name\":\"bash\",\"summary\":\"python3 -c (+18 lines)\",\"done\":true,\"ok\":false,\"ms\":10,\"err\":\"SyntaxError: bad\"},{\"name\":\"bash\",\"summary\":\"python3 -c (+20 lines)\",\"done\":true,\"ok\":true,\"ms\":15,\"err\":\"\"}]");
+    assert_eq!(step_failure("45 passed; 0 failed\n0 errors\n[exit 2]",80),"exit 2");
+    assert_eq!(step_failure("0 errors\npanic: check failed\n[exit 1]",80),"panic: check failed");
+    assert_eq!(step_failure("0 failed\n10 errors\n[exit 1]",80),"10 errors");
+    assert_eq!(step_failure("error: retry\n[timeout 2s · killed]\n[exit -1]",80),"[timeout 2s · killed]");
+    let fail = shown_call("a","bash","clack -e (+41 lines)",true,false,10,"SyntaxError: bad");
+    let pass = shown_call("b","bash","clack -e (+41 lines)",true,true,15,"");
+    let ambiguous = j::single(fail.clone());
+    ambiguous.push(pass.clone());
+    assert_eq!(burst_unrecovered_fail_indices(&ambiguous).len(),1);
+    let args = j::parse_json(r#"{"command":"clack -e\ncheck A"}"#);
+    identify_command(&fail,&args);
+    identify_command(&pass,&j::parse_json(r#"{"command":"clack -e\ncheck B"}"#));
+    let distinct = j::single(fail.clone());
+    distinct.push(pass.clone());
+    assert_eq!(burst_unrecovered_fail_indices(&distinct).len(),1);
+    identify_command(&pass,&args);
+    let rec_calls = j::single(fail);
+    rec_calls.push(pass);
     let rec_rows = burst_entry_rows(&rec_calls, false, 100, false);
     assert!(rec_rows.contains("✓ 2 steps · 1 recovered · 2 commands"));
     assert!(!rec_rows.contains("SyntaxError"));
@@ -5565,7 +5574,7 @@ fn chrome_table_header_does_not_disappear_or_leak_between_turns() {
     assert!(sent_frames(&cfg).join("").contains("Count"));
     stream_chunk(&cfg,"| --- | --- |\n| alpha | 1 |\n");
     let _ = sent_frames(&cfg);
-    tool_start(&cfg,"one","bash","ls");
+    tool_start(&cfg,"one","bash","ls",&j::obj());
     assert!(j::field(&cfg,"stream_table").len() == 0);
     assert!(j::dump(&j::field(&cfg,"display_log")).contains("alpha"));
 }

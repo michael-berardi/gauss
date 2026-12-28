@@ -25,6 +25,7 @@ mod tools;
 mod request;
 mod stream;
 mod agent;
+mod atif;
 
 extern "C" {
     #[axiom] fn dlsym(image: i64, name: &CName) -> i64;
@@ -73,11 +74,12 @@ fn usage() {
     println!("  --session <path>            Transcript JSON file (default: a new session)");
     println!("  --no-persist, --no-session  In-memory only; no saved outputs");
     println!("  -C, --cwd <dir>             Working directory for commands");
-    println!("  --max-turns <n>             1–1000 (default 400; on claude-code only when given)");
+    println!("  --max-turns <n>             0 for unlimited or 1–1000 (default 400)");
     println!("  --max-parallel <n>          Concurrent Bash commands (default 4, cap 32)");
     println!("  --max-workers <n>           Concurrent subagents (default 8, cap 32)");
     println!("  --context-window <n>        Override context window size in tokens");
-    println!("  --max-output-tokens <n>     Longest Anthropic reply (default 16384)");
+    println!("  --max-output-tokens <n>     Output cap for openai-chat or Anthropic (latter defaults to 16384)");
+    println!("  --atif <path>               Export ATIF-v1.6 after each step (or GAUSS_ATIF_PATH)");
     println!("  --json                      Emit one JSON result per prompt instead of streaming text");
     println!("  --tool-gate <program>       Ask this program before every Bash command; only exit 0 lets it run");
     println!("  --config-dir <dirs>         Claude config directory (comma-separated for failover)");
@@ -99,7 +101,7 @@ fn defaults() -> Json {
     j::put(&cfg, "model", j::env("GAUSS_MODEL"));
     let mut eff = j::env("GAUSS_EFFORT");
     if eff == "" { eff = j::env("GAUSS_THINKING"); }
-    j::put(&cfg, "effort", eff);
+    if eff != "" { j::put(&cfg, "effort", eff); }
     let mut cdir = j::env("GAUSS_CLAUDE_CODE_CONFIG_DIR");
     if cdir == "" { cdir = j::env("CLAUDE_CONFIG_DIR"); }
     j::put(&cfg, "config-dir", cdir);
@@ -145,6 +147,9 @@ fn option(cfg: &Json, flag: String, value: String) {
         if integer.is_err() { agent::fail(format!("{} requires an integer", flag)); }
         cfg.set(flag.slice(2, flag.len()), j::num(integer.unwrap()));
         if flag == "--max-turns" { cfg.set("turns-given",j::flag(true)); }
+    } else if flag == "--atif" {
+        if value.trim_c() == "" { agent::fail("--atif requires a path"); }
+        j::put(cfg,"atif",value);
     } else if flag == "--tool-gate" {
         // Workers and nested runs read the variable, so none of them starts without the gate.
         if !value.starts_with("/") || !std::fs::is_file(value.clone()) { agent::fail("--tool-gate requires the absolute path of a program"); }
@@ -314,7 +319,15 @@ fn main() {
     if j::truth(&cfg,"print-stdin") && j::env("GAUSS_WORKER") == "1" && !cfg.has("prompt") && !j::truth(&cfg,"rpc") {
         j::put(&cfg,"prompt",std::io::read_stdin());
     }
+    if let Some(path) = std::env::var("GAUSS_ATIF_PATH") {
+        if path != "" {
+            // Workers and commands must not overwrite their parent's trajectory.
+            std::env::set_var("GAUSS_ATIF_PATH","");
+            if !cfg.has("atif") { j::put(&cfg,"atif",path); }
+        }
+    }
     setup(&cfg);
+    if cfg.has("atif") { atif::prepare(&cfg); }
     // Looked at before it is read: what changes in between is seen as a change.
     store::note_saved(&cfg);
     let root = store::load(j::text(&cfg, "session"));

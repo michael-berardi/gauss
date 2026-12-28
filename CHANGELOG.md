@@ -2,6 +2,24 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.6] - 2026-12-28
+
+### Added
+- **Native ATIF-v1.6 trajectories:** `--atif <path>` or `GAUSS_ATIF_PATH` exports system, user and agent steps, tool calls and observations, reasoning when supplied, and per-step and total token counts. Atomic snapshots retain completed steps across context compaction. The CLI path takes precedence; no trajectory is tracked or written by default.
+- **Chat Completions controls and reasoning:** `openai-chat` sends `max_tokens` for `--max-output-tokens` / `maxOutputTokens` and `reasoning_effort` for a nonempty effort. Streamed and plain replies preserve and replay assistant `reasoning_content` without printing it as answer text.
+- **Unlimited turns:** `--max-turns 0` or `maxTurns: 0` removes the turn cap, including for worker attempts. The default remains 400; positive limits are capped at 1,000.
+
+### Fixed
+- Restored normal SIGPIPE handling in child shells so short pipelines and high-volume tool gates terminate. Kept steering queued on truncated bridge previews and refreshed stale idle usage after a transcript was restored without changing session order.
+- **AGY MCP bridge output budgeting & zero-loss receipts:** bound AGY bridge tool and `usap_hub` replies strictly below the 10 KiB disk-spill threshold (preserving valid UTF-8 head + tail diagnostics, exit codes, and `out/` file pointers), keep head + tail in failure step journals, defer `outputShown` read receipts in `bridge_mode` until response flush completes, and preserve unread completed sibling workers inside partially cancelled runs.
+- **AGY mid-turn transport outage recovery:** track ACP/bridge tool-delivery failures across the entire turn (not only zero-call turns) so bridge socket drops fail distinctly and trigger bounded work-log recovery without replaying already-executed mutations.
+- **TUI failure diagnostics, retry deduplication, and turn visibility:** ignore zero-count summaries (`0 failed`, `0 errors`) when picking step failure reasons, require full-command hash identity before collapsing failed bash retries as recovered, label turn elapsed time distinctly (`turn …`), fix multi-run USAP panel header attribution & render signatures, and keep compact recent subagent outcomes visible.
+- **USAP runtime & validation hardening:** reject misplaced batch-root `ownedPaths`/`readPaths` and task-level `constraints`, validate `readPaths`, reject unsupported `worker` on `usap_hub cancel`, require explicit `runId` when multiple active runs exist, retain path reservations until workers drain/reap, check persistence writes before state transitions, carry remaining wall/turn budgets across fallback attempts, surface `REQUEST_CHANGES`/`PARTIAL`/`BLOCKED` verdicts prominently, and add provider-neutral guidance preferring native `usap_subagents`/`usap_hub` over raw CLI agents in bash.
+- **Tool validation, `/model` catalog parity, and finish guard:** return actionable field examples for invalid `bash` / `todo` arguments, resolve direct `/model provider/model` switches through catalog enrichment (`baseUrl`/`configDir`) on par with the interactive picker, dedupe repeated finish-guard prompts on unchanged externally blocked plans, distinguish unread worker results from running workers, and add deterministic watchdog cleanup to `test_live_chrome.py`.
+
+### Changed
+- Built with Clack `0.10.9` (and updated `clackFirst` prompt to mention `clack -e -` stdin for multiline scripts).
+
 ## [2.3.5] - 2026-12-28
 
 ### Added

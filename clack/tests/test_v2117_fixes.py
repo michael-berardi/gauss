@@ -218,15 +218,14 @@ PY"""}),
             assert "process timeout exceeded" in results[2], f"Missing timeout message: {results[2]!r}"
             assert "[timeout 1s · killed; raise timeout_s (max 600s)" in results[2], f"Missing timeout hint: {results[2]!r}"
 
-            # 4. TUI burst display: recovered python3 -c is NOT shown as failed, no dangling quote
+            # 4. TUI burst display: unrelated python3 -c failures are NOT recovered, no dangling quote
             plain = strip_ansi(buf.decode("utf-8", errors="replace"))
             assert "ALL_V2117_DONE" in plain, f"Missing final reply in PTY output:\n{plain[-1200:]}"
             assert "python3 -c ' (" not in plain, f"Dangling quote remained in TUI output:\n{plain[-1200:]}"
-            # t2 (big_cmd) + t3 (sleep 2) failed, while t4 (python3 -c) was recovered by t5 (python3 -c)!
-            # Wait: t2 ALSO starts with python3 -c! So t2 and t4 BOTH share commandKey "bash:python3 -c" and were recovered by t5,
-            # leaving ONLY t3 ("sleep 2") unrecovered (1 failed)!
-            assert "5 steps · 1 failed" in plain, f"Expected recovered python3 -c leaving 1 failed in PTY output:\n{plain[-1500:]}"
-            assert "sleep 2" in plain and "process timeout exceeded" in plain, f"Expected timeout snippet for sleep 2:\n{plain[-1500:]}"
+            # t2 and t4 share the abbreviated python3 -c label with t5 but not its full command.
+            # Neither is recovered by a different successful script, and t3 still timed out.
+            assert "5 steps · 3 failed" in plain, f"Expected distinct multiline commands to keep all 3 failures in PTY output:\n{plain[-1500:]}"
+            assert "sleep 2" in plain and "timeout 1s · killed" in plain, f"Expected timeout snippet for sleep 2:\n{plain[-1500:]}"
 
             print("PASS test_pty_tty_detach_head_tail_timeout_and_recovery")
     finally:

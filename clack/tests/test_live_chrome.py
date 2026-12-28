@@ -8,6 +8,7 @@ import pty
 import re
 import select
 import shlex
+import signal
 import struct
 import subprocess as sp
 import sys
@@ -123,7 +124,7 @@ def pty_check(env, provider):
         assert '\x1b[3C\x1b[?25h\x1b[?2026l' in raw
         os.write(master, b'hello\r')
         live = read(master, 1.23)
-        assert 'thinking 1s' in plain(live) and '◆ thinking' not in plain(live), repr(live)
+        assert 'thinking turn 1s' in plain(live) and '◆ thinking' not in plain(live), repr(live)
         assert '\x1b[?2026h\x1b[?25l' in live and '\x1b[3C\x1b[?25h' in live
         os.write(master, b'guide')
         echo = read(master, .19)
@@ -143,14 +144,50 @@ def pty_check(env, provider):
         os.close(master)
         if proc.poll() is None:
             proc.kill()
-            proc.wait()
+            proc.wait(timeout=3)
+
+
+def watch_socket(sock):
+    # Only the parent holds the write end, even if it dies without running finally.
+    # A normal shutdown sends a byte; EOF alone may race new-session startup.
+    normal = sys.stdin.buffer.read(1)
+    if not normal:
+        time.sleep(.5)
+    if os.path.exists(sock):
+        # tmux can leave the socket file behind even on a clean server exit.
+        command = ['tmux', '-S', sock]
+        sp.run([*command, 'kill-server'], capture_output=True, timeout=2)
+        deadline = time.monotonic() + 2
+        while sp.run([*command, 'has-session'], capture_output=True, timeout=1).returncode == 0:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'tmux is still running on {sock}')
+            time.sleep(.05)
+        Path(sock).unlink(missing_ok=True)
+    if not normal:
+        os.rmdir(os.path.dirname(sock))
 
 
 def tmux_check(env, size, model, server):
+    with tempfile.TemporaryDirectory(prefix='gauss-chrome-', dir='/tmp') as folder:
+        sock = os.path.join(folder, 'server')
+        guard = sp.Popen([sys.executable, __file__, '--watch-socket', sock],
+                         stdin=sp.PIPE, start_new_session=True)
+        try:
+            exercise_tmux(env, size, model, server, sock)
+        finally:
+            for event in server.held.values():
+                event.set()
+            guard.stdin.write(b'1')
+            guard.stdin.close()
+            if guard.wait(timeout=6):
+                raise RuntimeError('tmux cleanup failed')
+
+
+def exercise_tmux(env, size, model, server, sock):
     held = server.held = {name: threading.Event() for name in ('thinking','responding','listed')} if size==80 else {}
-    sock = f'gauss-chrome-{os.getpid()}-{size}'
+
     def tm(*args):
-        return sp.check_output(['tmux','-L',sock,'-f','/dev/null', *args],text=True)
+        return sp.check_output(['tmux','-S',sock,'-f','/dev/null', *args], text=True, timeout=5)
 
     def look(expected):
         screen = tm('capture-pane','-p','-S','-')
@@ -179,47 +216,42 @@ def tmux_check(env, size, model, server):
 
     command = shlex.join(['env','-i', *[f'{k}={v}' for k,v in env.items()], BIN,'--provider','anthropic','--model',model,'--no-persist'])
     tm('new-session','-d','-x',str(size),'-y','24' if size==80 else '20',command)
-    try:
-        fresh = snap('● ready')
-        assert ('0%/1M' if size==50 else '0%/1.05M') in fresh, fresh
-        print('tmux fresh',size, fresh.rstrip(),sep='\n')
-        if size==50:
-            return
-        for width in (50,100,60,80):
-            assert resize(width,'● ready').count('Message')==1
-        tm('send-keys','first test','Enter')
-        snap('thinking 1s',10)
-        tm('send-keys','guide')
-        mid = snap('╰─ guide',4)
-        print('tmux working:',mid.rstrip(),sep='\n')
-        resize(50,'╰─ guide')
-        tm('send-keys','C-u')
-        held['thinking'].set()
-        snap('responding',10)
-        held['responding'].set()
-        done = snap('✓ complete',10)
-        for expected in ('15%/1.05M','163k tok','89% cache','$0.163','Clean answer'):
-            assert expected in done, (expected,done)
-        print('tmux complete:',done.rstrip(),sep='\n')
-        tm('send-keys','second test','Enter')
-        snap('TODO 0/1 done',10)
-        for width in (40,50,60,80,120):
-            pane = resize(width,'TODO 0/1 done')
-            for expected in ('first test','Clean answer','second test','TODO 0/1 done','[ ] Read'):
-                assert pane.count(expected)==1, pane
-            assert '│' in pane and '╯' in pane
-        held['listed'].set()
-        snap('Plan complete',10)
-        for width in (40,50,100,60,120):
-            pane = resize(width,'✓ complete')
-            assert '[ ] Read' not in pane and pane.count('TODO 1/1 done')==1, pane
-            for expected in ('first test','Clean answer','second test','Plan complete','652k','0.652'):
-                assert pane.count(expected)==1, pane
-        print('tmux replay:',pane.rstrip(),sep='\n')
-    finally:
-        for event in held.values(): event.set()
-        tm('kill-server')
-
+    fresh = snap('● ready')
+    assert ('0%/1M' if size==50 else '0%/1.05M') in fresh, fresh
+    print('tmux fresh',size, fresh.rstrip(),sep='\n')
+    if size==50:
+        return
+    for width in (50,100,60,80):
+        assert resize(width,'● ready').count('Message')==1
+    tm('send-keys','first test','Enter')
+    snap('thinking turn 1s',10)
+    tm('send-keys','guide')
+    mid = snap('╰─ guide',4)
+    print('tmux working:',mid.rstrip(),sep='\n')
+    resize(50,'╰─ guide')
+    tm('send-keys','C-u')
+    held['thinking'].set()
+    snap('responding',10)
+    held['responding'].set()
+    done = snap('✓ complete',10)
+    for expected in ('15%/1.05M','163k tok','89% cache','$0.163','Clean answer'):
+        assert expected in done, (expected,done)
+    print('tmux complete:',done.rstrip(),sep='\n')
+    tm('send-keys','second test','Enter')
+    snap('TODO 0/1 done',10)
+    for width in (40,50,60,80,120):
+        pane = resize(width,'TODO 0/1 done')
+        for expected in ('first test','Clean answer','second test','TODO 0/1 done','[ ] Read'):
+            assert pane.count(expected)==1, pane
+        assert '│' in pane and '╯' in pane
+    held['listed'].set()
+    snap('Plan complete',10)
+    for width in (40,50,100,60,120):
+        pane = resize(width,'✓ complete')
+        assert '[ ] Read' not in pane and pane.count('TODO 1/1 done')==1, pane
+        for expected in ('first test','Clean answer','second test','Plan complete','652k','0.652'):
+            assert pane.count(expected)==1, pane
+    print('tmux replay:',pane.rstrip(),sep='\n')
 
 
 def escape_cancel_check(env):
@@ -248,7 +280,7 @@ def escape_cancel_check(env):
         os.close(master)
         if proc.poll() is None:
             proc.kill()
-            proc.wait()
+            proc.wait(timeout=3)
 
 def main():
     with tempfile.TemporaryDirectory() as scratch:
@@ -264,7 +296,7 @@ def main():
                    GAUSS_AGY_BIN=str(mock),GAUSS_CLAUDE_BIN=str(mock),GAUSS_EFFORT='high',
                    TERM='xterm-256color',COLORTERM='truecolor',GAUSS_BASE_URL=f'http://127.0.0.1:{server.server_port}')
         try:
-            fallback = sp.check_output([BIN,'--provider','agy','--model','gemini-helium','--no-persist','--json','-p','fallback'],env=env)
+            fallback = sp.check_output([BIN,'--provider','agy','--model','gemini-helium','--no-persist','--json','-p','fallback'],env=env,timeout=15)
             usage = json.loads(fallback)['usage']
             assert usage['cacheRead']==120000 and usage['contextTokens']==162000, usage
             print('ACP fallback:',usage)
@@ -279,5 +311,16 @@ def main():
             server.shutdown()
             server.server_close()
 
-if __name__=='__main__':
-    main()
+def interrupted(signum, frame):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--watch-socket']:
+        watch_socket(sys.argv[2])
+    else:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupted)
+        main()

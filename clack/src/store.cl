@@ -105,7 +105,7 @@ fn load_inner(path: String, reconcile: bool) -> Json {
     if !root.has("todos") { root.set("todos",j::arr()); }
     if !root.get("todos").is_array() { j::fatal("invalid todos array"); }
     if reconcile && is_dedicated_session_transcript(path.clone()) {
-        let _ = reconcile_dead_meta(std::path::join(std::path::parent(path),"meta.json"));
+        let _ = reconcile_meta(std::path::join(std::path::parent(path),"meta.json"),Some(&root));
     }
     root.set("version",j::num(1));
     root
@@ -224,13 +224,33 @@ fn active_other_owner(meta_path: String, my_pid: i64) -> bool {
 }
 
 // A Gauss that was killed or crashed leaves its turn "running" for good. The time stays, so the order of sessions does too.
-pub fn reconcile_dead_meta(meta_path: String) -> bool {
+pub fn reconcile_dead_meta(meta_path: String) -> bool { reconcile_meta(meta_path,None) }
+
+fn reconcile_meta(meta_path: String, loaded: Option<&Json>) -> bool {
     let raw = std::fs::read_to_string(meta_path.clone());
     if raw.is_err() { return false; }
     let parsed = std::json::parse(raw.unwrap());
     if parsed.is_err() { return false; }
     let meta: Json = parsed.unwrap();
-    if j::text(&meta,"turnState") != "running" { return false; }
+    // A transcript may have been restored independently of its metadata. Repair idle usage
+    // in place, without changing session ordering, ownership, or any interrupted turn.
+    let state = j::text(&meta,"turnState");
+    if state == "idle" {
+        if let Some(root) = loaded {
+            if root.has("sessionUsage") {
+                let ui = saved_usage(root);
+                let previous = j::field(&meta,"usage");
+                if j::int(&meta,"lastContextTokens") != j::int(&ui,"contextTokens") || j::int(&previous,"cacheRead") != j::int(&ui,"cacheRead")
+                    || j::int(&previous,"input") != j::int(&ui,"input") || j::int(&previous,"output") != j::int(&ui,"output")
+                    || j::int(&previous,"cacheWrite") != j::int(&ui,"cacheWrite") || j::decimal(&previous,"costUsd") != j::decimal(&ui,"costUsd") {
+                    meta_usage(&meta,&ui);
+                    return std::fs::write_atomic(meta_path,j::dump(&meta)).is_ok();
+                }
+            }
+        }
+        return false;
+    }
+    if state != "running" { return false; }
     let pid = j::int(&meta,"pid");
     if pid <= 0 || pid == current_pid() || other_gauss(pid,j::int(&meta,"updatedAtMs")) { return false; }
     j::put(&meta,"turnState","aborted");
@@ -307,7 +327,12 @@ pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: St
     j::put(&meta,"turnState",turn_state);
     if err_msg != "" { j::put(&meta,"errorMessage",err_msg); }
     meta.set("updatedAtMs",j::num(std::time::unix_ms()));
-    let ui = j::field(cfg,"ui");
+    meta_usage(&meta,&j::field(cfg,"ui"));
+    meta.set("todos",j::field(root,"todos"));
+    let _ = std::fs::write_atomic(meta_path,j::dump(&meta));
+}
+
+fn meta_usage(meta: &Json, ui: &Json) {
     let usage = j::obj();
     let inp = j::int(&ui,"input");
     let cr = j::int(&ui,"cacheRead");
@@ -325,8 +350,6 @@ pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: St
     let prompt_tok = inp + cr + cw;
     let cached_pct = if prompt_tok > 0 && (cr + cw) > 0 { (cr * 100) / prompt_tok } else { 0 };
     meta.set("lastCachedPct",j::num(cached_pct));
-    meta.set("todos",j::field(root,"todos"));
-    let _ = std::fs::write_atomic(meta_path,j::dump(&meta));
 }
 
 

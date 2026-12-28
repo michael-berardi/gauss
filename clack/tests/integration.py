@@ -347,7 +347,7 @@ def test_bad_arguments_do_not_end_the_turn():
     assert [json.loads(raw) for raw in sent] == [{}, dict(command='echo ran')], sent
     # No arguments at all is a call without arguments, unless the limit cut them off.
     out, bodies, _ = run('openai-chat', chat(calls=('',), end='tool_calls'), chat('fine'), flags=['--json','--no-persist'])
-    assert 'missing command' in bodies[1]['messages'][-1]['content']
+    assert 'command must be a non-empty string; example: {"command":"pwd"}' in bodies[1]['messages'][-1]['content']
     out, bodies, _ = run('openai-chat', chat(calls=('{"command": "cat > f <<E',), end='length'), chat('fine'), flags=['--json','--no-persist'])
     assert 'output limit in the middle of this call' in bodies[1]['messages'][-1]['content'] and json.loads(out)['text'] == 'fine'
     # The limit can come before the first word of the arguments.

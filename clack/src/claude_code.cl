@@ -280,7 +280,10 @@ fn launch(cfg: &Json, dir: String, stderr_path: String, input_path: String, mcp_
     argv.push("--no-session-persistence");
     if j::text(cfg,"model") != "" { argv.push("--model"); argv.push(j::text(cfg,"model")); }
     if j::text(cfg,"effort") != "" { argv.push("--effort"); argv.push(j::text(cfg,"effort")); }
-    if j::truth(cfg,"turns-given") { argv.push("--max-turns"); argv.push(format!("{}",core::turns(j::int(cfg,"max-turns")))); }
+    if j::truth(cfg,"turns-given") {
+        let cap = core::turn_cap(j::int(cfg,"max-turns"));
+        if cap > 0 { argv.push("--max-turns"); argv.push(format!("{}",cap)); }
+    }
     if mcp_path != "" {
         argv.push("--mcp-config");
         argv.push(mcp_path);
@@ -581,7 +584,7 @@ fn note_usage(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, msg: &Json)
         cfg.set("live_turns",j::num(count_now));
         agent::report_worker_progress(cfg,"",false);
         if j::env("GAUSS_WORKER") == "1" && j::truth(cfg,"turns-given") {
-            let max_t = core::turns(j::int(cfg,"max-turns"));
+            let max_t = core::turn_cap(j::int(cfg,"max-turns"));
             let cfile = j::text(state,"cancel_file");
             if max_t >= 4 && cfile != "" {
                 let rem = max_t - count_now;

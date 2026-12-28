@@ -125,7 +125,22 @@ fn waits_outside(reason: String) -> bool {
         i = i + 1;
     }
     if says(w.clone(),"no detached|not detached|without detached|no eta|no pid|no retry|no time|no window|unknown eta|unknown pid|unknown retry|unknown time|eta unknown|eta: unknown|eta is unknown|eta tbd|eta: tbd|eta none|eta: none|eta n a|eta: n a|pid unknown|pid: unknown|pid none|pid: none|retry at unknown|retry at: unknown|retry after unknown|retry after: unknown") { return false; }
-    found && tells_when(w)
+    let dependency = says(w.replace(":",""),"gpu contention|gpu busy|gpu is busy|external dependency|external wait|waiting on dependency|blocked on dependency|depends on");
+    if dependency && says(w.clone(),"resume when|resume after|until|once|when free|when available") { return true; }
+    (found || dependency) && tells_when(w)
+}
+
+// Rewording a reason (for example, the age of a pending job) is not progress.
+pub fn guard_key(tasks: &Json) -> String {
+    let rows = j::arr();
+    let mut i: usize = 0;
+    while i < tasks.len() {
+        let task = j::item(tasks,i);
+        task.remove("reason");
+        rows.push(task);
+        i = i + 1;
+    }
+    j::dump(&rows)
 }
 
 fn is_unfinished(entry: &Json) -> bool {
@@ -155,6 +170,13 @@ fn a_blocked_task_may_wait_only_for_something_outside() {
     assert!(waits_outside("Quota resets in 70h"));
     assert!(waits_outside("detached build is running, pid 4312"));
     assert!(waits_outside("needs a 2FA code"));
+    assert!(waits_outside("GPU contention; resume when the GPU is free"));
+    assert!(waits_outside("external dependency: resume after the job completes"));
+    assert!(!waits_outside("depends on tests"));
+    let a = j::parse_json(r#"[{"task":"check","status":"blocked","reason":"waiting 2m"}]"#);
+    let b = j::parse_json(r#"[{"task":"check","status":"blocked","reason":"waiting 3m"}]"#);
+    assert_eq!(guard_key(&a),guard_key(&b));
+    assert!(j::dump(&a).contains("waiting 2m"));
     assert!(waits_outside("waiting for operator approval"));
     assert!(!waits_outside(""));
     assert!(!waits_outside("circular import in module x"));
@@ -250,7 +272,7 @@ fn todo_replace_phases(root: &Json, phases: &Json, auto_activate: bool, result: 
     }
     if auto_activate {
         if replaced.len() == 0 {
-            j::put(result,"content","todo: init requires at least one valid task");
+            j::put(result,"content","todo: init requires at least one valid task in todos or phases[].items; example: {\"action\":\"init\",\"todos\":[{\"task\":\"Check build\"}]}");
             result.set("is_error",j::flag(true));
             return;
         }
@@ -287,7 +309,7 @@ fn todo_replace(root: &Json, args: &Json, auto_activate: bool, result: &Json) {
     }
     if auto_activate {
         if replaced.len() == 0 {
-            j::put(result,"content","todo: init requires at least one valid task");
+            j::put(result,"content","todo: init requires at least one valid task in todos or phases[].items; example: {\"action\":\"init\",\"todos\":[{\"task\":\"Check build\"}]}");
             result.set("is_error",j::flag(true));
             return;
         }
@@ -615,7 +637,7 @@ fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
     op
 }
 
-fn raw_command(args: &Json) -> String {
+pub fn raw_command(args: &Json) -> String {
     let cmd = j::text(args,"command");
     if cmd == "" { return j::text(args,"cmd"); }
     cmd
@@ -705,24 +727,45 @@ fn time_limit(args: &Json, provider: String) -> i64 {
     core::deadline(timeout,hurried(provider))
 }
 
-fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize, timeout_ms: i64, most: i64) {
+// Measure the escaped MCP text, not characters or the unescaped shell output.
+pub fn bridge_bytes(text: String) -> usize { j::dump(&j::strval(text)).len() }
+
+pub fn short_bridge(cfg: &Json) -> bool {
+    j::truth(cfg,"bridge_mode") && j::text(cfg,"provider") == "agy"
+}
+
+// Include the retrieval note in the budget. Never split a Unicode scalar.
+pub fn bridge_excerpt(text: String, note: String, budget: usize) -> String {
+    let mut room = if budget > 64 { budget - 64 } else { 0 };
+    if room > text.len() { room = text.len(); }
+    while true {
+        let head = store::preview(text.clone(),room * 3 / 5);
+        let tail = store::tail_preview(text.clone(),room * 2 / 5);
+        let skipped = if text.len() > head.len() + tail.len() { text.len() - head.len() - tail.len() } else { 0 };
+        let body = format!("{}\n[... {} bytes omitted; {}]\n{}",head,skipped,note,tail);
+        let size = bridge_bytes(body.clone());
+        if size <= budget || room == 0 { return body; }
+        room = room * budget / size;
+    }
+    ""
+}
+
+fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize, timeout_ms: i64, most: i64, short: bool) {
     let raw = sanitize_utf8_lossy(format!("{}{}",j::text(out,"stdout"),j::text(out,"stderr")));
     let mut body = String::new();
-    if raw.len() > 16384 {
-        // Smart 60/40 head+tail truncation so compiler errors, tracebacks, and test summaries at the
-        // tail remain immediately visible to both the model and TUI error snippets.
-        let head = store::preview(raw.clone(),9600);
-        let tail = store::tail_preview(raw.clone(),6400);
-        let kept = head.len() + tail.len();
-        let omitted: i64 = if raw.len() > kept { (raw.len() - kept) as i64 } else { 0 };
-        body.push_str(head);
+    if raw.len() > 16384 || (short && bridge_bytes(raw.clone()) > 8200) {
         let dir = std::path::join(std::path::parent(path.clone()),"out");
         let file = std::path::join(dir.clone(),format!("t{}_c{}.txt",turn,index));
-        if path != "" && std::fs::create_dir_all(dir).is_ok() && std::fs::write_atomic(file.clone(),raw.clone()).is_ok() {
-            body.push_str(format!("\n[... {} bytes omitted; full output saved to {}]\n",omitted,file));
-            j::put(result,"out_path",file);
-        } else { body.push_str(format!("\n[... {} bytes omitted; full output not saved]\n",omitted)); }
-        body.push_str(tail);
+        let note = if path != "" && std::fs::create_dir_all(dir).is_ok() && std::fs::write_atomic(file.clone(),raw.clone()).is_ok() {
+            j::put(result,"out_path",file.clone());
+            format!("full output saved to {}",file)
+        } else if path == "" { String::from("full output not saved (--no-persist)") } else { String::from("full output not saved") };
+        if short { body = bridge_excerpt(raw.clone(),note,8200); }
+        else {
+            let head = store::preview(raw.clone(),9600);
+            let tail = store::tail_preview(raw.clone(),6400);
+            body = format!("{}\n[... {} bytes omitted; {}]\n{}",head,raw.len() - head.len() - tail.len(),note,tail);
+        }
     } else { body.push_str(raw.clone()); }
     let ok = j::truth(out,"ok");
     let code = j::int(out,"exit_code");
@@ -971,7 +1014,7 @@ fn announce_start(cfg: &Json, call: &Json, args: &Json) {
     let cname = j::text(call,"name");
     agent::log_call(cfg,&j::obj(),j::text(call,"id"),cname.clone(),call_did(cname.clone(),args),"");
     if !j::truth(cfg,"tui") { return; }
-    tui_chrome::tool_start(cfg,j::text(call,"id"),cname.clone(),tool_summary(cname,args));
+    tui_chrome::tool_start(cfg,j::text(call,"id"),cname.clone(),tool_summary(cname,args),args);
 }
 
 fn announce_end(cfg: &Json, root: &Json, call: &Json, args: &Json, result: &Json, start: i64) {
@@ -984,7 +1027,7 @@ fn announce_end(cfg: &Json, root: &Json, call: &Json, args: &Json, result: &Json
         let err_line = if is_err { tui_chrome::step_failure(content.clone(),120) } else { String::new() };
         tui_chrome::tool_end(cfg,j::text(call,"id"),name.clone(),tool_summary(name.clone(),args),!is_err,std::time::unix_ms() - start,err_line);
     }
-    agent::log_call(cfg,root,j::text(call,"id"),name.clone(),"",agy::work_line(name.clone(),call_did(name.clone(),args),content.clone()));
+    agent::log_call(cfg,root,j::text(call,"id"),name.clone(),"",agy::work_line(name.clone(),call_did(name.clone(),args),content.clone(),is_err));
     ui_transcript::emit_tool_result(cfg,j::text(call,"id"),name,content,is_err);
 }
 
@@ -1042,11 +1085,11 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             if n < results.len() {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
-                bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t,longest_call(j::text(cfg,"provider")));
+                bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t,longest_call(j::text(cfg,"provider")),short_bridge(cfg));
                 let hint = config::bash_hints_for(cfg, raw_command(&args));
                 if hint != "" {
                     let mut body = j::text(&result,"content");
-                    body.push_str(hint);
+                    if !short_bridge(cfg) || bridge_bytes(body.clone()) + bridge_bytes(hint.clone()) <= 8704 { body.push_str(hint); }
                     j::put(&result,"content",body);
                 }
             } else {
@@ -1057,8 +1100,11 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         } else if name == "todo" { todo(root,&args,&result); }
         else if name == "usap_subagents" { let _ = usap::dispatch(cfg,&args,&result); }
         else if name == "usap_hub" { usap::hub(cfg,&args,&result); }
-        else {
-            j::put(&result,"content","unknown tool or missing command");
+        else if name == "bash" {
+            j::put(&result,"content",r#"bash: command must be a non-empty string; example: {"command":"pwd"}"#);
+            result.set("is_error",j::flag(true));
+        } else {
+            j::put(&result,"content",format!("unknown tool: {}",name));
             result.set("is_error",j::flag(true));
         }
         announce_end(cfg,root,&call,&args,&result,start);
@@ -1171,7 +1217,7 @@ fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     out.set("exit_code", j::num(101));
     out.set("ok", j::flag(false));
     let res = j::obj();
-    bash_result(&res, &out, "", 1, 0, 120000, 600);
+    bash_result(&res, &out, "", 1, 0, 120000, 600, false);
     let content = j::text(&res, "content");
     assert!(content.contains("HEAD_START"));
     assert!(content.contains("bytes omitted"));
@@ -1185,13 +1231,13 @@ fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     tout.set("exit_code", j::num(-1));
     tout.set("ok", j::flag(false));
     let tres = j::obj();
-    bash_result(&tres, &tout, "", 2, 0, 120000, 600);
+    bash_result(&tres, &tout, "", 2, 0, 120000, 600, false);
     let tc = j::text(&tres, "content");
     assert!(tc.contains("(max 600s)"));
     assert!(tc.contains("process timeout exceeded"));
     assert!(tc.contains("[timeout 120s · killed;"));
     assert!(tc.contains("nohup CMD </dev/null"));
-    bash_result(&tres, &tout, "", 2, 0, 170000, 170);
+    bash_result(&tres, &tout, "", 2, 0, 170000, 170, false);
     assert!(!j::text(&tres,"content").contains("raise timeout_s"));
 }
 

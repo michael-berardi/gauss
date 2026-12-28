@@ -102,5 +102,6 @@ pub fn launch(args: Vec<String>) {
     let mut rest: Vec<String> = Vec::new();
     let mut k: usize = 3;
     while k < args.len() { rest.push(args[k].clone()); k = k + 1; }
+    signals::reset_sigpipe();
     let _ = reload::replace(args[2].clone(),rest);
 }

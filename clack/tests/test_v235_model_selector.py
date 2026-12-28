@@ -170,6 +170,19 @@ class ModelSelectorTests(unittest.TestCase):
         self.assertIn("Available models", r2.stdout)
         self.assertIn("agy / agy-live-two", r2.stdout)
 
+    def test_direct_qualified_routes_use_catalog_gateway_and_explicit_effort(self):
+        for route in ('openai-chat/vendor/local-z@low', 'openai-chat vendor/local-z low'):
+            with self.subTest(route=route):
+                out = self.run_pty(
+                    ['--provider', 'agy', '--model', 'agy-live-one'],
+                    [(f'/model {route}\r'.encode(), .45)],
+                    extra_env={'GAUSS_NO_MODEL_PROBE': '1', 'OPENAI_API_KEY': 'local'},
+                )
+                self.assertIn('Switched to openai-chat / vendor/local-z', out)
+                saved = json.loads((self.cfg_dir / 'last-route.json').read_text())
+                self.assertTrue(saved.get('gateway'), saved)
+                self.assertEqual(saved['effort'], 'low')
+
     def test_interactive_picker_filter_effort_cycle_and_apply(self):
         # Start on agy/agy-live-one, open /model, filter for "codex", cycle effort with Left (xhigh -> medium), press Enter
         out = self.run_pty(

@@ -117,7 +117,7 @@ fn is_dropped_value_flag(key: String) -> bool {
         || key == "--thinking" || key == "--effort" || key == "-C" || key == "--cwd"
         || key == "-r" || key == "--resume" || key == "--conversation"
         || key == "--session-id" || key == "--session" || key == "--provider"
-        || key == "--output-format"
+        || key == "--output-format" || key == "--atif"
 }
 
 // Launch flags stay on their original provider. In particular a /model switch
@@ -157,6 +157,7 @@ fn arguments_from(args: &Vec<String>, cfg: &Json, session_path: String) -> Vec<S
     for k in "provider model effort cwd".split(" ") {
         out.push(format!("--{}",k)); out.push(j::text(cfg,k));
     }
+    if cfg.has("atif") { out.push("--atif"); out.push(j::text(cfg,"atif")); }
     out.push("--resume"); out.push(session_path);
     out
 }

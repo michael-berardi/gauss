@@ -302,8 +302,8 @@ pub fn apply_file_defaults(cfg: &Json) {
     }
     let mo = j::int(&f, "maxOutputTokens");
     if mo > 0 && j::int(cfg, "max-output") <= 0 { cfg.set("max-output", j::num(mo)); }
-    let mt = j::int(&f, "maxTurns");
-    if mt > 0 { cfg.set("max-turns", j::num(mt)); cfg.set("turns-given", j::flag(true)); }
+    let mt = f.get("maxTurns");
+    if mt.is_int() && mt.as_i64() >= 0 { cfg.set("max-turns", mt); cfg.set("turns-given", j::flag(true)); }
     // Detect once per process, never execute a probe or change the prompt between requests.
     let clack_on = on_path("clack");
     let clack_bin = if clack_on != "" { clack_on.clone() } else { find_clack() };
@@ -568,11 +568,28 @@ pub fn uses_inline_other_lang(cmd: String) -> bool {
     false
 }
 
+// Match a launch, not a help/auth check or a command quoted in a script.
+fn launches_agent(cmd: String) -> bool {
+    for segment in split_segments(strip_heredoc_bodies(cmd)).iter() {
+        let words = segment_words(segment.clone());
+        let k = command_head_idx(&words);
+        if k + 1 >= words.len() { continue; }
+        let bin = std::path::file_name(words[k].clone());
+        if !"|gauss|agy|claude|codex|gemini|".contains(format!("|{}|",bin)) { continue; }
+        let first = words[k + 1].clone();
+        if first == "exec" || first == "acp" || first == "-p" || first == "--print" || first == "--prompt" || first == "--model" || first == "-m" || first == "--provider" || first.starts_with("--dangerously-") { return true; }
+    }
+    false
+}
+
 /// Non-blocking tool-result hints: user `bashHints` plus a built-in Clack nudge when `clackFirst` is active.
 pub fn bash_hints_for(cfg: &Json, cmd: String) -> String {
     let mut out = bash_hints(cmd.clone());
+    if launches_agent(cmd.clone()) {
+        out.push_str(if j::env("GAUSS_WORKER") == "1" { "\n[hint] Workers must not spawn nested CLI agents via bash. Report any need for delegation to the parent." } else { "\n[hint] Prefer usap_subagents and usap_hub over launching CLI agents via bash." });
+    }
     if j::truth(cfg, "clackFirst") && uses_inline_other_lang(cmd.clone()) && !uses_clack_script(cmd.clone()) {
-        let nudge = "Clack is installed: prefer `clack -e` (or `clack run file.cl` for multi-line scripts) over inline python/node/perl/ruby for JSON, file edits, and scripts (`serde_json` and `std::fs` are built in).";
+        let nudge = "Clack is installed: prefer `clack -e` (use `clack -e - << 'EOF'` or `clack run file.cl` for multiline or quote-heavy scripts) over inline python/node/perl/ruby for JSON, file edits, and scripts (`serde_json` and `std::fs` are built in).";
         if !out.contains("clack -e") {
             out.push_str(format!("\n[hint] {}", nudge));
         }
@@ -976,6 +993,8 @@ fn test_bash_hints_and_instructions_defaults() {
     assert!(uses_inline_other_lang("python3\t-c 'print(1)'".to_string()));
     let cfg_on = j::obj(); cfg_on.set("clackFirst", j::flag(true));
     let cfg_off = j::obj(); cfg_off.set("clackFirst", j::flag(false));
+    assert!(launches_agent("env X=y gauss -p check"));
+    assert!(!launches_agent("gauss --help; gauss login; echo gauss -p"));
     assert!(bash_hints_for(&cfg_on, "python3 -c 'print(1)'".to_string()).contains("clack -e"));
     assert_eq!(bash_hints_for(&cfg_off, "python3 -c 'print(1)'".to_string()), "");
     assert_eq!(bash_hints_for(&cfg_on, "python3 scripts/check.py".to_string()), "");

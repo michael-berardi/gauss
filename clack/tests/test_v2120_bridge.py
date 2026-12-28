@@ -456,6 +456,112 @@ for line in sys.stdin:
         return subprocess.run([str(BIN), "--provider", "agy", "--model", "m", "--cwd", str(self.work), "--json", "-p", "go"],
                               env=self.env(), capture_output=True, text=True, timeout=40)
 
+    def test_agy_budget_preserves_utf8_diagnostics_and_saved_output(self):
+        self.client(r'''
+cmd = "printf 'panic: first line\\n'; printf '🔥\\\"\\n%.0s' {1..4000}; printf 'tail 🔥'; exit 7"
+reply, raw = tool('bash', {'command': cmd})
+errors = [tool(name, args)[0]['result']['content'][0]['text'] for name, args in
+          [('bash', {}), ('todo', {'action': 'init', 'todos': []})]]
+OUT.write_text(json.dumps([reply['result'], len(raw.encode()), errors]))
+text('ok')
+''', agy=True)
+        for flags in ([], ['--no-persist']):
+            proc = self.launch('--provider', 'agy', *flags)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            result, size, errors = self.result()
+            self.assertLess(size, 10 * 1024)
+            self.assertTrue(result['isError'])
+            report = result['content'][0]['text']
+            self.assertTrue(report.startswith('panic: first line'), report[:80])
+            self.assertTrue(report.endswith('tail 🔥\n[exit 7]'), report[-80:])
+            self.assertNotIn('�', report)
+            if flags:
+                self.assertIn('--no-persist', report)
+            else:
+                saved = Path(report.split('full output saved to ')[1].split(']')[0])
+                self.assertEqual(saved.parent.name, 'out')
+                self.assertGreater(saved.stat().st_size, 16384)
+            self.assertIn('{"command":"pwd"}', errors[0])
+            self.assertIn('"todos":[{"task":', errors[1])
+            self.assertEqual(json.loads(proc.stdout)['toolCalls'], 3)
+
+    def test_agy_hub_drop_and_preview_do_not_acknowledge_workers(self):
+        worker = self.tmp / 'worker'
+        worker.write_text('''#!/usr/bin/env python3
+import json, sys, time
+time.sleep(.8)
+size = 4200 if "large" in sys.argv[-1] else 400
+print(json.dumps({"text":"PARTIAL: head" + "🔥" * size + "tail", "turns":1, "toolCalls":9}))
+''')
+        worker.chmod(0o700)
+        self.extra['GAUSS_SELF_BIN'] = str(worker)
+        self.client(r'''
+import struct
+if OUT.exists():
+    text('done')
+    sys.exit()
+def run(name, **args):
+    reply, raw = tool(name, args)
+    assert len(raw.encode()) < 10240
+    return json.loads(reply['result']['content'][0]['text'])
+a = run('usap_subagents', task='small', label='one', background=True)['runId']
+s = raw_call('usap_hub', {'action': 'wait', 'runId': a}, 3)
+assert b'200 OK' in s.recv(2048)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+s.close()
+time.sleep(1.1)
+first, second = [run('usap_hub', action='status', runId=a)['workers'][0] for _ in range(2)]
+b = run('usap_subagents', task='large', label='two', background=True)['runId']
+previews = [run('usap_hub', action=op, runId=b) for op in ('wait', 'status')]
+OUT.write_text(json.dumps([first, second, previews]))
+text('ok')
+''', agy=True)
+        proc = self.launch_agy_once()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        first, second, previews = self.result()
+        self.assertNotIn('outputShown', first)
+        self.assertTrue(first['output'].endswith('tail'))
+        self.assertIn('outputShown', second)
+        for run in previews:
+            row = run['workers'][0]
+            self.assertNotIn('outputShown', row)
+            self.assertEqual(row['verdict'], 'PARTIAL')
+            self.assertTrue(row['output'].startswith('PARTIAL: head'))
+            self.assertTrue(row['output'].endswith('tail'))
+            self.assertGreater(Path(row['outputFile']).stat().st_size, 16384)
+
+    def test_agy_transport_failure_after_success_resumes_once_from_log(self):
+        self.client(r'''
+with OUT.open('a') as log: log.write(json.dumps(asked['params']['prompt']) + '\n')
+if len(OUT.read_text().splitlines()) == 1:
+    tool('bash', {'command': 'echo once >> marker; echo recorded'})
+else:
+    if not os.getenv('FAIL_TWICE'):
+        text('recovered')
+        sys.exit()
+for update in [dict(sessionUpdate='tool_call', toolCallId='bad', name='mcp__gauss-tools__bash'),
+               dict(sessionUpdate='tool_call_update', toolCallId='bad', status='failed',
+                    content=[{'type': 'text', 'text': 'dial tcp: connect: operation timed out'}])]:
+    send(method='session/update', params={'sessionId':'s', 'update':update})
+text('I could not continue.')
+''', agy=True)
+        for repeat in (False, True):
+            if repeat:
+                self.extra['FAIL_TWICE'] = '1'
+            proc = self.launch_agy_once()
+            attempts = (self.work / 'out.json').read_text().splitlines()
+            self.assertEqual(len(attempts), 2, proc.stderr)
+            self.assertIn('recorded', attempts[-1])
+            self.assertIn('never repeat completed mutations', attempts[-1])
+            self.assertEqual((self.work / 'marker').read_text(), 'once\n')
+            if repeat:
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn('MCP transport failed', proc.stderr)
+            else:
+                self.assertEqual(json.loads(proc.stdout)['text'], 'recovered')
+            (self.work / 'marker').unlink()
+            (self.work / 'out.json').unlink()
+
     def test_agy_missing_bridge_reopens_once_with_the_original_task(self) -> None:
         self.client('''
 with OUT.open('a') as log: log.write(json.dumps(asked['params']['prompt']) + '\\n')
