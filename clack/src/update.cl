@@ -306,11 +306,17 @@ pub fn ensure_clack(cfg: &Json) -> bool {
         let found = config::find_clack();
         if found != "" {
             j::put(cfg, "clackPath", found.clone());
-            if config::on_path("clack") == "" {
-                let cdir = std::path::parent(found.clone());
-                if cdir != "" { j::put(cfg, "clack-bin-dir", cdir); }
+            let cc_bin = config::find_c_compiler();
+            j::put(cfg, "clackCompiler", cc_bin.clone());
+            let f = config::load_file();
+            let enable = if f.has("clackFirst") { j::truth(&f, "clackFirst") } else { cc_bin != "" };
+            if enable {
+                if config::on_path("clack") == "" {
+                    let cdir = std::path::parent(found.clone());
+                    if cdir != "" { j::put(cfg, "clack-bin-dir", cdir); }
+                }
+                cfg.set("clackFirst", j::flag(true));
             }
-            cfg.set("clackFirst", j::flag(true));
             return true;
         }
     }

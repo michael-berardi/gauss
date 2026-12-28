@@ -79,7 +79,7 @@ fn usage() {
     println!("  --max-workers <n>           Concurrent subagents (default 8, cap 32)");
     println!("  --context-window <n>        Override context window size in tokens");
     println!("  --max-output-tokens <n>     Output cap for openai-chat or Anthropic (latter defaults to 16384)");
-    println!("  --atif <path>               Export ATIF-v1.6 after each step (or GAUSS_ATIF_PATH)");
+    println!("  --atif <path>               Export ATIF-v1.7 after each step (or GAUSS_ATIF_PATH)");
     println!("  --json                      Emit one JSON result per prompt instead of streaming text");
     println!("  --tool-gate <program>       Ask this program before every Bash command; only exit 0 lets it run");
     println!("  --config-dir <dirs>         Claude config directory (comma-separated for failover)");
@@ -116,6 +116,7 @@ fn defaults() -> Json {
 fn option(cfg: &Json, flag: String, value: String) {
     if flag == "--prompt" || flag == "-p" || flag == "--print" {
         j::put(cfg, "prompt", value);
+        if flag == "--print" { cfg.set("print-mode", j::flag(true)); }
     } else if flag == "-m" || flag == "--model" {
         let named = config::split_provider_model(value.clone());
         if named[0] != "" { j::put(cfg, "model-provider", named[0].clone()); }
@@ -141,7 +142,6 @@ fn option(cfg: &Json, flag: String, value: String) {
         let integer = value.parse_i64();
         if integer.is_err() || integer.unwrap() <= 0 { agent::fail("--max-output-tokens requires a positive integer"); }
         cfg.set("max-output", j::num(integer.unwrap()));
-        std::env::set_var("GAUSS_MAX_OUTPUT_TOKENS", value); // for workers
     } else if flag == "--max-turns" || flag == "--max-parallel" || flag == "--max-workers" {
         let integer = value.parse_i64();
         if integer.is_err() { agent::fail(format!("{} requires an integer", flag)); }
@@ -285,6 +285,7 @@ fn main() {
         }
         if flag == "--print" && (i >= args.len() || args[i].starts_with("-")) {
             cfg.set("print-stdin", j::flag(true));
+            cfg.set("print-mode", j::flag(true));
             continue;
         }
         if i >= args.len() { agent::fail(format!("missing value for {}", flag)); }

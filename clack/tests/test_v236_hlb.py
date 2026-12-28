@@ -85,7 +85,7 @@ class Leaderboard(unittest.TestCase):
         return [json.loads(line) for line in proc.stdout.splitlines()] if stdin else json.loads(proc.stdout)
 
     def check_schema(self, doc):
-        self.assertEqual(doc['schema_version'], 'ATIF-v1.6')
+        self.assertEqual(doc['schema_version'], 'ATIF-v1.7')
         self.assertTrue(doc['session_id'])
         ver = re.search(r'^version = "([^"]+)"', (ROOT / 'clack.toml').read_text(), re.M).group(1)
         self.assertEqual(doc['agent'], dict(name='gauss', version=ver, model_name='mock'))

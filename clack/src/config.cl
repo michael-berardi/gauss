@@ -291,6 +291,28 @@ pub fn find_clack() -> String {
     ""
 }
 
+/// Checks for a usable C compiler without spawning a subprocess.
+/// On Linux standard distro paths (/usr/bin/*), also checks for stdio.h unless CC is explicit.
+pub fn find_c_compiler() -> String {
+    let cc = j::env("CC").trim_c();
+    if cc != "" {
+        if cc.starts_with("/") {
+            if store::can_run(cc.clone()) { return cc; }
+        } else {
+            let found = on_path(cc);
+            if found != "" { return found; }
+        }
+        return "";
+    }
+    let mut found = on_path("cc");
+    if found == "" { found = on_path("clang"); }
+    if found == "" { found = on_path("gcc"); }
+    if found != "" && std::env::os() == "linux" && found.starts_with("/usr/bin/") && !std::fs::is_file("/usr/include/stdio.h") {
+        return "";
+    }
+    found
+}
+
 pub fn clack_disabled() -> bool {
     let f = load_file();
     f.has("clackFirst") && !j::truth(&f, "clackFirst")
@@ -323,8 +345,14 @@ pub fn apply_file_defaults(cfg: &Json) {
     // Detect once per process, never execute a probe or change the prompt between requests.
     let clack_on = on_path("clack");
     let clack_bin = if clack_on != "" { clack_on.clone() } else { find_clack() };
-    let clack_enabled = (!f.has("clackFirst") || j::truth(&f,"clackFirst")) && clack_bin != "";
+    let cc_bin = find_c_compiler();
+    let clack_enabled = if f.has("clackFirst") {
+        j::truth(&f,"clackFirst") && clack_bin != ""
+    } else {
+        clack_bin != "" && cc_bin != ""
+    };
     j::put(cfg, "clackPath", clack_bin.clone());
+    j::put(cfg, "clackCompiler", cc_bin);
     if clack_enabled && clack_on == "" {
         let cdir = std::path::parent(clack_bin.clone());
         if cdir != "" { j::put(cfg, "clack-bin-dir", cdir); }

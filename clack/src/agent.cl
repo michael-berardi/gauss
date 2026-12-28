@@ -604,6 +604,7 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
     while max == 0 || turn < max {
         if !usap::parent_alive() {
             tell_parent(cfg,&usage,latest);
+            if let Some(trace) = &mut trajectory { atif::finish(trace,cfg); }
             finalize_turn(cfg,root,path,msgs,"aborted","");
             return;
         }
@@ -612,6 +613,7 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
         tui_chrome::working(cfg,root,"thinking");
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
+            if let Some(trace) = &mut trajectory { atif::finish(trace,cfg); }
             finalize_turn(cfg,root,path,msgs,"aborted","");
             return;
         }
@@ -662,6 +664,7 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             let state = if cancelled { "aborted" } else { "error" };
             keep_partial(cfg,&fitted,partial,if cancelled { "stopped" } else { "ended by an error" },16000);
             if !cancelled { tell_parent(cfg,&usage,report); }
+            if let Some(trace) = &mut trajectory { atif::finish(trace,cfg); }
             finalize_turn(cfg,root,path,fitted,state,if cancelled { "" } else { err });
             return;
         }
@@ -679,6 +682,7 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             ui_transcript::emit_end(cfg,"aborted","");
             if cfg.has("reasoning_content") { cfg.remove("reasoning_content"); }
             keep_partial(cfg,&fitted,text.clone(),"stopped",16000);
+            if let Some(trace) = &mut trajectory { atif::finish(trace,cfg); }
             finalize_turn(cfg,root,path,fitted,"aborted","");
             answer(cfg,text,&usage,turn,"cancelled");
             return;
@@ -701,7 +705,8 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             pieces = 0;
             if !usap::parent_alive() {
                 tell_parent(cfg,&usage,latest);
-                finalize_turn(cfg,root,path,fitted,"aborted","");
+                if let Some(trace) = &mut trajectory { atif::finish(trace,cfg); }
+            finalize_turn(cfg,root,path,fitted,"aborted","");
                 return;
             }
             tui_chrome::working(cfg,root,"running");
@@ -722,7 +727,8 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             }
             if tui_chrome::steer_cancelled(cfg) {
                 ui_transcript::emit_end(cfg,"aborted","");
-                finalize_turn(cfg,root,path,fitted,"aborted","");
+                if let Some(trace) = &mut trajectory { atif::finish(trace,cfg); }
+            finalize_turn(cfg,root,path,fitted,"aborted","");
                 answer(cfg,text,&usage,turn,"cancelled");
                 return;
             }
@@ -761,7 +767,8 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
                 fitted.push(j::message("user",j::single(j::block(format!("[finish guard] {}: {}. Use usap_hub status for unread results and wait for running workers (or cancel unneeded runs). Use their reports before answering.",heading,open)))));
             } else {
                 ui_transcript::emit_end(cfg,"stop","");
-                finalize_turn(cfg,root,path,fitted,"idle","");
+                if let Some(trace) = &mut trajectory { atif::finish(trace,cfg); }
+            finalize_turn(cfg,root,path,fitted,"idle","");
                 answer(cfg,said,&usage,turn,if limit { "max_tokens" } else { "end_turn" });
                 if limit { note_cut(cfg); }
                 return;
@@ -771,7 +778,8 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
     }
     cfg.set("turn_limit",j::flag(true));
     ui_transcript::emit_end(cfg,"error","Turn limit reached.");
-    finalize_turn(cfg,root,path,msgs,"max_turns","");
+    if let Some(trace) = &mut trajectory { atif::finish(trace,cfg); }
+            finalize_turn(cfg,root,path,msgs,"max_turns","");
     answer(cfg,latest,&usage,turn,"max_turns");
     if j::truth(cfg,"tui") { tui_chrome::render_note(cfg,"Turn limit reached.","warning"); }
     else if !j::truth(cfg,"json") { std::io::eprintln("gauss: turn limit reached"); }

@@ -396,7 +396,8 @@ pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
     } else if provider == "openai-chat" {
         if stream { body.set("stream_options",j::parse_json("{\"include_usage\":true}")); }
         if cfg.has("max-output") && j::int(cfg,"max-output") > 0 { body.set("max_tokens",j::field(cfg,"max-output")); }
-        if cfg.has("effort") && cfg.get("effort").len() > 0 { body.set("reasoning_effort",j::field(cfg,"effort")); }
+        let effort = j::text(cfg,"effort");
+        if effort != "" && effort.to_lower() != "default" { j::put(&body,"reasoning_effort",effort); }
         body.set("messages",openai_messages(msgs,true,system));
     } else {
         j::put(&body,"instructions",system);
@@ -404,7 +405,7 @@ pub fn payload(cfg: &Json, msgs: &Json, stream: bool) -> Json {
         body.set("store",j::flag(false));
         if provider == "openai-codex" { j::put(&body,"prompt_cache_key",j::text(cfg,"codexCacheKey")); }
         let effort = j::text(cfg,"effort");
-        if effort != "" {
+        if effort != "" && effort.to_lower() != "default" {
             let reasoning = j::obj();
             j::put(&reasoning,"effort",effort);
             body.set("reasoning",reasoning);

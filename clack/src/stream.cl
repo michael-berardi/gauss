@@ -438,7 +438,8 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     let mut text = String::new();
     let mut seen = false;
     let mut reasoning: Option<String> = None;
-    let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui");
+    let buffered = !j::truth(cfg,"json") && !j::truth(cfg,"tui") && (j::truth(cfg,"print-mode") || j::truth(cfg,"print-stdin"));
+    let emit = !j::truth(cfg,"json") && !j::truth(cfg,"tui") && !buffered;
     while true {
         if !usap::parent_alive() || (cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some()) {
             std::http::sse_close(sse);
@@ -483,7 +484,11 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
         return format!("{}: no reply from the server",provider);
     }
     let failed = check_status(provider.clone(),status);
-    if failed != "" { state.set("retry",j::flag(status >= 500)); return failed; }
+    if failed != "" {
+        state.set("retry",j::flag(status == 429 || status >= 500));
+        if status == 429 { state.set("rate_limited",j::flag(true)); }
+        return failed;
+    }
     if error != "" { state.set("retry",j::flag(true)); return format!("{}: stream transport failed: {}",provider,hide_keys(tui::truncate(error.trim_c(),160))); }
     if cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some() {
         j::put(state,"cancelled","1");
@@ -493,6 +498,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     let problem = settle(provider,state);
     if problem != "" { return problem; }
     if emit && text != "" { println!(""); }
+    else if buffered && text != "" { println!("{}",text); }
     if let Some(thought) = reasoning { j::put(state,"reasoning_content",thought); }
     j::put(state,"text",text);
     ""
@@ -516,7 +522,11 @@ fn unstreamed(cfg: &Json, msgs: &Json, state: &Json) -> String {
     let response = std::http::request("POST",endpoint(cfg,false),headers(cfg,false),j::dump(&body),reply_timeout());
     if !response.ok { state.set("retry",j::flag(true)); return "HTTP transport failure"; }
     let refused = check_status(provider.clone(),response.status);
-    if refused != "" { state.set("retry",j::flag(response.status >= 500)); return refused; }
+    if refused != "" {
+        state.set("retry",j::flag(response.status == 429 || response.status >= 500));
+        if response.status == 429 { state.set("rate_limited",j::flag(true)); }
+        return refused;
+    }
     let parsed = std::json::parse(response.body);
     if parsed.is_err() { return "invalid JSON response"; }
     let event: Json = parsed.unwrap();
@@ -641,9 +651,14 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
         }
         let error = j::text(&state,"problem");
         // Tools run only after a complete reply, so a failed request can be sent again, unless its text is already on screen.
-        let shown = j::truth(&state,"text_seen") && (j::truth(cfg,"tui") || !j::truth(cfg,"json"));
+        let shown = j::truth(&state,"text_seen") && (j::truth(cfg,"tui") || (!j::truth(cfg,"json") && !j::truth(cfg,"print-mode") && !j::truth(cfg,"print-stdin")));
         let again = error != "" && j::truth(&state,"retry") && !shown && tried < retries;
-        if j::text(&state,"cancelled") != "" || (again && !pause(cfg,if tried == 0 { 1500 } else { 5000 })) || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
+        let raw_override = j::env("GAUSS_RETRY_MS").trim_c().parse_i64().unwrap_or(0);
+        let retry_override = if raw_override > 60000 { 60000 } else { raw_override };
+        let wait_ms = if retry_override > 0 { retry_override }
+            else if j::truth(&state,"rate_limited") { if tried == 0 { 2000 } else if tried == 1 { 5000 } else { 10000 } }
+            else { if tried == 0 { 1500 } else { 5000 } };
+        if j::text(&state,"cancelled") != "" || (again && !pause(cfg,wait_ms)) || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
             j::put(cfg,"phase","stopped");
             return j::arr();
         }

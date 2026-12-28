@@ -315,6 +315,7 @@ fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json,
     j::put(&ev,"content",content.clone());
     ev.set("is_error",j::flag(is_err));
     ev.set("elapsed_ms",j::num(std::time::unix_ms() - j::int(call,"started")));
+    if out.has("atif_ref") { ev.set("atif_ref",j::field(out,"atif_ref")); }
     // Only a todo call changes the list; a call on its own thread has no current copy to report.
     if j::text(call,"name") == "todo" { ev.set("todos",j::field(root,"todos")); ev.set("turn",j::field(call,"turn")); }
     if !answer {

@@ -93,15 +93,18 @@ fn external(cfg: &Json, msgs: &Json, limit: i64) -> Json {
 }
 
 pub fn fit_context(cfg: &Json, msgs: &Json, force: bool) -> Json {
-    let context = j::int(cfg,"context");
-    let limit = core::window(context) - 4096;
+    let size = core::window(j::int(cfg,"context"));
+    let limit = if size >= 8192 && size <= 2000000 {
+        let reserve = core::reply_reserve(size,j::int(cfg,"max-output"));
+        if reserve >= 1 && reserve <= 1000000 && reserve <= size - 4096 { core::budget(size,reserve) } else { size - 4096 }
+    } else { size - 4096 };
     if force || store::estimate(j::dump(msgs).len() as i64) > limit {
         let next = external(cfg,msgs,limit);
         if next.len() > 0 {
             if force || store::estimate(j::dump(&next).len() as i64) <= limit { return next; }
         }
         if force { return store::compact(msgs,limit); }
-        return store::fit(msgs,context);
+        return store::fit_limit(msgs,limit);
     }
     j::copy(msgs)
 }
@@ -113,6 +116,7 @@ pub fn doctor(cfg: &Json) {
     j::put(&info,"ultracompress",j::text(cfg,"ultracompress"));
     info.set("clackFirst", j::field(cfg,"clackFirst"));
     info.set("clackBin", j::field(cfg,"clackPath"));
+    info.set("clackCompiler", j::field(cfg,"clackCompiler"));
     info.set("clackiumFirst", j::field(cfg,"clackiumFirst"));
     let auth = codex_auth::read_auth();
     let providers = j::obj();

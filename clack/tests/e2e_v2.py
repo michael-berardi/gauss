@@ -505,7 +505,7 @@ def test_anthropic(c):
     saved = json.loads(session.read_text())
     assert saved['usage'] == dict(input=18, output=8, cacheRead=6, cacheWrite=4), saved['usage']
     assert [m['role'] for m in saved['messages']][0] == 'user' and saved['messages'][-1]['role'] == 'assistant'
-    err = c.api('anthropic', 429, work=work, flags=['--no-persist'], ok=False)[0].stderr
+    err = c.api('anthropic', 429, work=work, flags=['--no-persist'], env=c.env(GAUSS_MAX_RETRIES='0'), ok=False)[0].stderr
     assert 'HTTP 429' in err, err
     return 'Anthropic SSE tool round trip, usage, session file, HTTP 429'
 

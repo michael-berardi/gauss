@@ -58,8 +58,19 @@ pub fn window(n: i64) -> i64
 }
 
 #[total]
+pub fn reply_reserve(context: i64, max_output: i64) -> i64
+    requires { context >= 8192 && context <= 2000000 }
+    ensures { result >= 4096 && result <= 1000000 }
+{
+    let cap = context / 2;
+    let clamped = if max_output <= 0 { 0 } else if max_output > 995904 { 995904 } else { max_output };
+    let want = clamped + 4096;
+    if want > cap { cap } else { want }
+}
+
+#[total]
 pub fn budget(context: i64, reserve: i64) -> i64
-    requires { context >= 8192 && context <= 2000000 && reserve >= 1 && reserve <= 4096 }
+    requires { context >= 8192 && context <= 2000000 && reserve >= 1 && reserve <= 1000000 && reserve <= context - 4096 }
     ensures { result >= 4096 && result < context && result + reserve == context }
 {
     context - reserve

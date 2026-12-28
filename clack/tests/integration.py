@@ -253,7 +253,11 @@ def test_retries():
         assert json.loads(out)['text'] == 'fine' and len(bodies) == 2, (out,bodies)
         err, bodies, _ = run('openai',503,failed('server_is_overloaded','Busy'),anthropic('cut')[:-1],flags=js,ok=False)
         assert 'incomplete response (tried 3 times)' in err and len(bodies) == 3, err
-        for fixture, text in ((429,'HTTP 429'),(400,'HTTP 400'),(failed('invalid_prompt','Key Bearer abc123 and sk-test-1 refused'),'invalid_prompt: Key Bearer [hidden] and [hidden] refused')):
+        out, bodies, _ = run('openai',429,done,flags=js)
+        assert json.loads(out)['text'] == 'fine' and len(bodies) == 2, (out,bodies)
+        err, bodies, _ = run('openai',429,429,429,flags=js,ok=False)
+        assert 'HTTP 429' in err and 'tried 3 times' in err and len(bodies) == 3, (err,len(bodies))
+        for fixture, text in ((400,'HTTP 400'),(failed('invalid_prompt','Key Bearer abc123 and sk-test-1 refused'),'invalid_prompt: Key Bearer [hidden] and [hidden] refused')):
             err, bodies, _ = run('openai',fixture,flags=js,ok=False)
             assert text in err and len(bodies) == 1, err
         # A named refusal or rate limit ends the turn whatever its sentence says, and no spacing reveals a key.

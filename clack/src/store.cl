@@ -765,11 +765,16 @@ pub fn compact(msgs: &Json, limit: i64) -> Json {
     kept
 }
 
+pub fn fit_limit(msgs: &Json, max: i64) -> Json {
+    if max > 0 && estimate(j::dump(msgs).len() as i64) > max { return compact(msgs,max); }
+    j::copy(msgs)
+}
+
 pub fn fit(msgs: &Json, context: i64) -> Json {
     let size = core::window(context);
     if size >= 8192 && size <= 2000000 {
         let max = core::budget(size,4096);
-        if estimate(j::dump(msgs).len() as i64) > max { return compact(msgs,max); }
+        return fit_limit(msgs,max);
     }
     j::copy(msgs)
 }

@@ -2,6 +2,15 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.8] - 2026-12-28
+
+### Changed
+- **ATIF-v1.7 with embedded subagent trajectories:** `--atif` / `GAUSS_ATIF_PATH` now writes `ATIF-v1.7`, automatically embedding `usap_subagents` worker trajectories into `subagent_trajectories` (with unique `trajectory_id`s and `subagent_trajectory_ref` links on parent observations, including backfilled background dispatches and bridge calls) and isolating workers from inheriting `GAUSS_ATIF_PATH`.
+- **Compiler-gated Clack-first default:** Auto-enabling `clackFirst` now checks for a C compiler (`$CC`, `cc`, `clang`, `gcc`, plus Linux distro headers) without spawning a subprocess, so minimal Linux containers without a compiler never waste turns on `clack -e` while containers with a compiler enable bundled Clack automatically.
+- **POSIX `/bin/sh` fallback:** The `bash` tool falls back cleanly to `/bin/sh` when `/bin/bash` is absent (such as stock Alpine containers without the `bash` package).
+- **Worker limit forwarding & reply-room compaction:** Subagent workers on the same provider and model now inherit `--context-window` and `--max-output-tokens` directly on argv (without leaking across fallback routes), and local compaction reserves configured `--max-output-tokens` headroom (clamped to half the window).
+- **Retry & effort reliability:** HTTP `429` responses now retry with bounded backoff alongside `5xx` errors; headless `--print` (both stdin and inline argument) buffers text until a stream completes so mid-stream drops retry cleanly without duplicate output; `--effort default` omits `reasoning_effort` / `reasoning.effort` on OpenAI endpoints.
+
 ## [2.3.7] - 2026-12-28
 
 ### Changed

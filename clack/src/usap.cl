@@ -769,9 +769,12 @@ fn run_worker(first: &Json) {
     job.set("limit_ms",j::num(worker_limit_ms()));
     let mut spent = j::obj();
     let cap = j::int(first,"turns");
+    let mut attempt_no: i64 = 0;
     while true {
         let left_turns = if cap == 0 { 0 } else { cap - j::int(&job,"final_turns") };
         job.set("turns",j::num(left_turns));
+        job.set("attempt",j::num(attempt_no));
+        attempt_no = attempt_no + 1;
         if !update_worker(&job,"running","") || !active(&job) || remaining_ms(&job) <= 0 {
             let _ = update_worker(&job,"failed","Worker stopped before launch: cancelled, out of time, or state could not be saved.");
             return;
@@ -854,11 +857,28 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
     let apart = if j::text(job,"apart") == "" { "-u GAUSS_WORKER_APART" }
         else if j::env("GAUSS_PROVIDER") != "" { "-u GAUSS_WORKER_KEY GAUSS_WORKER_APART=1" } // the variables name their provider
         else { "-u GAUSS_WORKER_KEY -u GAUSS_BASE_URL -u GAUSS_API_KEY_ENV GAUSS_WORKER_APART=1" };
+    let mut sub_atif_path = String::new();
+    let mut sub_atif_env = String::new();
+    let atif_dir = j::text(job,"atif-dir");
+    let atif_run = j::text(job,"atif-run-id");
+    if atif_dir != "" && atif_run != "" {
+        let att = j::int(job,"attempt");
+        let sub_id = if att > 0 {
+            format!("{}-{}-r{}",atif_run,j::int(job,"index"),att)
+        } else {
+            format!("{}-{}",atif_run,j::int(job,"index"))
+        };
+        sub_atif_path = std::path::join(atif_dir,format!("atif-{}.json",sub_id));
+        let _ = std::fs::remove_file(sub_atif_path.clone());
+        sub_atif_env = format!("GAUSS_ATIF_TRAJECTORY_ID={} ",sub_id);
+    }
+    let same_model = j::text(job,"provider") == j::text(job,"parent-provider") && j::text(job,"model") == j::text(job,"parent-model");
+    let limit_unset = if same_model { "" } else { "-u GAUSS_CONTEXT_WINDOW -u GAUSS_MAX_OUTPUT_TOKENS " };
     let use_file = prompt_file != "";
     let cmd = if use_file {
-        format!("p=\"$1\"; shift; env -u ULTRATERM_UI_TRANSCRIPT_FILE -u ULTRATERM_UI_SESSION_ID -u ULTRATERM_MAIN_SCREEN -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID {} GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" < \"$p\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", apart, parent_pid)
+        format!("p=\"$1\"; shift; env -u ULTRATERM_UI_TRANSCRIPT_FILE -u ULTRATERM_UI_SESSION_ID -u ULTRATERM_MAIN_SCREEN -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID -u GAUSS_ATIF_PATH -u GAUSS_ATIF_TRAJECTORY_ID {}{} {}GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" < \"$p\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", limit_unset, apart, sub_atif_env, parent_pid)
     } else {
-        format!("env -u ULTRATERM_UI_TRANSCRIPT_FILE -u ULTRATERM_UI_SESSION_ID -u ULTRATERM_MAIN_SCREEN -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID {} GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", apart, parent_pid)
+        format!("env -u ULTRATERM_UI_TRANSCRIPT_FILE -u ULTRATERM_UI_SESSION_ID -u ULTRATERM_MAIN_SCREEN -u ULTRATERM_UI_TRANSCRIPT -u ULTRATERM_TERMINAL_ID -u ULTRATERM_TMUX_SESSION -u GAUSS_TRANSCRIPT -u GAUSS_SESSION -u GAUSS_SESSION_ID -u GAUSS_ATIF_PATH -u GAUSS_ATIF_TRAJECTORY_ID {}{} {}GAUSS_WORKER=1 GAUSS_PARENT_PID={} GAUSS_WORKER_HALT=\"$0\" \"$@\" 2>&1; printf '\\nGAUSS_EXIT:%s\\n' \"$?\"", limit_unset, apart, sub_atif_env, parent_pid)
     };
     argv.push(cmd);
     let halt = format!("{}.halt-{}",j::text(job,"file"),j::int(job,"index"));
@@ -869,6 +889,11 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
     argv.push("--no-persist");
     // Claude Code has no limit of its own, so a worker there gets one only when somebody asked for it.
     if j::truth(job,"turns-given") { argv.push("--max-turns"); argv.push(format!("{}",j::int(job,"turns"))); }
+    if j::text(job,"provider") == j::text(job,"parent-provider") && j::text(job,"model") == j::text(job,"parent-model") {
+        if j::int(job,"parent-context") > 0 { argv.push("--context-window"); argv.push(format!("{}",j::int(job,"parent-context"))); }
+        if j::int(job,"parent-max-output") > 0 { argv.push("--max-output-tokens"); argv.push(format!("{}",j::int(job,"parent-max-output"))); }
+    }
+    if sub_atif_path != "" { argv.push("--atif"); argv.push(sub_atif_path); }
     let fields = "provider model effort cwd base-url api-key-env config-dir".split(" ");
     let mut i: usize = 0;
     while i < fields.len() {
@@ -1094,6 +1119,9 @@ pub fn init(cfg: &Json, argv0: String) {
 
 // Another conversation takes over. Runs that still work keep writing to the files they started with.
 pub fn use_session(cfg: &Json) {
+    cfg.remove("atif-id");
+    cfg.remove("atif-pending-refs");
+    cfg.remove("atif-refs-session");
     if j::truth(cfg,"no-persist") { return; }
     let dir = format!("{}.usap",j::text(cfg,"session"));
     let dirs = if cfg.get("past-runs").is_array() { j::field(cfg,"past-runs") } else { j::arr() };
@@ -1166,7 +1194,7 @@ pub fn reconcile_dead_runs(dir: String) {
 }
 
 // Where this Gauss has runs: the open conversation, and the ones it left with /new or /resume while their workers went on.
-fn run_dirs(cfg: &Json) -> Vec<String> {
+pub fn run_dirs(cfg: &Json) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
     dirs.push(j::text(cfg,"run-dir"));
     let past = j::field(cfg,"past-runs");
@@ -1729,9 +1757,23 @@ pub fn dispatch(cfg: &Json, args: &Json, result: &Json) -> String {
         }
     } else { snap = wait_run(cfg,file,tools::longest_call(j::text(cfg,"provider")),"",false); }
     if j::truth(cfg,"mcp") { j::put(result,"mcp_run_id",id.clone()); }
+    record_atif_ref(cfg,result,id.clone(),-1);
     once_whole(cfg,&snap,"",result);
     j::put(result,"content",j::dump(&snap));
     if j::text(&snap,"state") == "running" { id } else { String::new() }
+}
+
+fn record_atif_ref(cfg: &Json, result: &Json, run_id: String, worker_idx: i64) {
+    if !cfg.has("atif") || run_id == "" { return; }
+    let entry = j::obj();
+    j::put(&entry,"runId",run_id);
+    entry.set("workerIndex",j::num(worker_idx));
+    result.set("atif_ref",entry.clone());
+    let call_id = j::text(result,"tool_use_id");
+    if call_id == "" { return; }
+    let refs = if cfg.has("atif-tool-refs") { j::field(cfg,"atif-tool-refs") } else { j::obj() };
+    refs.set(call_id,entry);
+    cfg.set("atif-tool-refs",refs);
 }
 
 fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool) {
@@ -1845,6 +1887,14 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         job.set("queue",j::field(cfg,"queue"));
         let wmodel = j::text(&job,"model");
         let weffort = j::text(&job,"effort");
+        j::put(&job,"parent-provider",j::text(cfg,"provider"));
+        j::put(&job,"parent-model",j::text(cfg,"model"));
+        if j::int(cfg,"context") > 0 { job.set("parent-context",j::field(cfg,"context")); }
+        if j::int(cfg,"max-output") > 0 { job.set("parent-max-output",j::field(cfg,"max-output")); }
+        if cfg.has("atif") && j::text(cfg,"atif") != "" {
+            j::put(&job,"atif-dir",j::text(cfg,"run-dir"));
+            j::put(&job,"atif-run-id",j::text(run,"runId"));
+        }
 
         let row = j::obj();
         j::put(&row,"label",label);
@@ -2239,6 +2289,14 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         filter_worker_result(&run,worker_filter.clone(),result);
         // Given whole just now, so it counts as shown. The others stay as they are.
         if !j::truth(result,"is_error") {
+            let workers = j::field(&run,"workers");
+            let mut wi: i64 = -1;
+            let mut k: usize = 0;
+            while k < workers.len() {
+                if j::text(&j::item(&workers,k),"label") == worker_filter { wi = k as i64; break; }
+                k = k + 1;
+            }
+            record_atif_ref(cfg,result,j::text(&run,"runId"),wi);
             let one = j::parse_json(j::text(result,"content"));
             let only = j::obj();
             j::put(&only,"runId",j::text(&one,"runId"));
@@ -2247,6 +2305,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         }
         return;
     }
+    record_atif_ref(cfg,result,j::text(&run,"runId"),-1);
     once_whole(cfg,&run,worker_filter,result);
     j::put(result,"content",j::dump(&run));
 }

@@ -658,7 +658,8 @@ fn command(cfg: &Json, args: &Json) -> String {
     let path_setup = if clack_dir != "" {
         format!("PATH=\"${{PATH:+$PATH:}}\"{}; export PATH; ", shell_quote(clack_dir))
     } else { String::new() };
-    format!("{}exec {}/bin/bash --noprofile --norc -c {} </dev/null",path_setup,prefix,shell_quote(raw_command(args)))
+    let sh = if store::can_run(String::from("/bin/bash")) { "/bin/bash --noprofile --norc" } else { "/bin/sh" };
+    format!("{}exec {}{} -c {} </dev/null",path_setup,prefix,sh,shell_quote(raw_command(args)))
 }
 
 // Replace invalid UTF-8 byte sequences and NUL bytes with U+FFFD (�) in O(N) time
@@ -1098,8 +1099,8 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             }
             n = n + 1;
         } else if name == "todo" { todo(root,&args,&result); }
-        else if name == "usap_subagents" { let _ = usap::dispatch(cfg,&args,&result); }
-        else if name == "usap_hub" { usap::hub(cfg,&args,&result); }
+        else if name == "usap_subagents" { let _ = usap::dispatch(cfg,&args,&result); if !j::truth(cfg,"bridge_mode") { result.remove("atif_ref"); } }
+        else if name == "usap_hub" { usap::hub(cfg,&args,&result); if !j::truth(cfg,"bridge_mode") { result.remove("atif_ref"); } }
         else if name == "bash" {
             j::put(&result,"content",r#"bash: command must be a non-empty string; example: {"command":"pwd"}"#);
             result.set("is_error",j::flag(true));
