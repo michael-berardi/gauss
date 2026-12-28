@@ -700,43 +700,82 @@ fn box_frame_row(content: String, inner: i64, color: bool) -> String {
     )
 }
 
+fn usap_stopped(st: String) -> bool {
+    st != "running" && st != "queued" && st != "waiting" && st != "completed" && st != "done" && st != ""
+}
+
 fn usap_icon(st: String, color: bool) -> String {
     if st == "completed" || st == "done" { return p_style("✓", "success", false, color); }
-    if st == "failed" || st == "cancelled" { return p_style("!", "error", true, color); }
     if st == "queued" || st == "waiting" { return p_style("○", "dim", false, color); }
+    if usap_stopped(st) { return p_style("!", "error", true, color); }
     p_style("◆", "accent", false, color)
 }
 
+fn numbered(s: String, prefix: String) -> bool {
+    if !s.starts_with(prefix.clone()) || s.len() == prefix.len() { return false; }
+    let b = s.as_bytes();
+    let mut i = prefix.len();
+    while i < b.len() {
+        let v = b[i] as i64;
+        if v < 48 || v > 57 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// What a worker does, never the number of its run. A worker that was given no label is named by its task, or else by the goal.
+fn usap_title(wk: &Json, goal: String, alone: bool) -> String {
+    let lbl = clean_single(j::text(wk, "label"));
+    let is_run = numbered(lbl.clone(), "usap-");
+    if lbl != "" && !is_run && !numbered(lbl.clone(), "worker-") { return lbl; }
+    let title = clean_single(j::text(wk, "title"));
+    if title != "" { return title; }
+    let bare = lbl == "" || is_run;
+    if goal != "" { return if alone || bare { goal } else { format!("{} · {}", lbl, goal) }; }
+    if bare { "Worker" } else { lbl }
+}
+
+// The icon already says that a worker runs or is done, so only the time and the other states are written out.
+fn usap_state_text(wk: &Json, now_ms: i64) -> String {
+    let st = j::text(wk, "status");
+    if st == "completed" || st == "done" { return String::new(); }
+    if st != "running" { return clean_single(st.replace("_", " ")); }
+    let started = j::int(wk, "startedAt");
+    if started > 0 && now_ms >= started { fmt_elapsed_short(now_ms - started) } else { String::new() }
+}
+
+// Title on the left; model and time on the right. When they do not all fit, the title keeps two fifths of the row.
 fn usap_worker_content(wk: &Json, inner: i64, now_ms: i64, color: bool) -> String {
     let st = j::text(wk, "status");
-    let lbl = clean_single(j::text(wk, "label"));
-    let model = clean_single(j::text(wk, "model"));
-    let icon = usap_icon(st.clone(), color);
-    let started = j::int(wk, "startedAt");
-    let dur = if st == "running" && started > 0 && now_ms >= started {
-        format!("running · {}", fmt_elapsed_short(now_ms - started))
-    } else { st.clone() };
-    let dur_fit = tui::truncate(dur, if inner > 10 { inner / 2 } else { 4 });
-    let right_w = tui::width_of(dur_fit.clone());
-    let left_budget = inner - 3 - right_w;
-    if left_budget < 2 {
-        return format!("{} {}", icon, p_style(tui::truncate(lbl, if inner > 2 { inner - 2 } else { 1 }), "bright", false, color));
+    let title = usap_title(wk, "", true);
+    let avail = inner - 2;
+    let mut state = usap_state_text(wk, now_ms);
+    if tui::width_of(state.clone()) + 6 > avail { state = ""; }
+    let state_w = tui::width_of(state.clone());
+    let title_w = tui::width_of(title.clone());
+    let least = if avail * 2 / 5 > 8 { avail * 2 / 5 } else { 8 };
+    let room = avail - 2 - (if state_w > 0 { state_w + 3 } else { 0 }) - (if title_w < least { title_w } else { least });
+    let mut model = clean_single(j::text(wk, "model"));
+    // A route name such as vendor/model is shown by its last part.
+    if model.contains("/") && !model.ends_with("/") {
+        let parts = model.split("/");
+        model = parts[parts.len() - 1].clone();
     }
-    let mut left_txt = lbl.clone();
-    if model != "" && left_budget > tui::width_of(lbl.clone()) + 6 {
-        left_txt = format!("{}  {}", lbl, model);
-    }
-    let left_fit = tui::truncate(left_txt, left_budget);
-    let gap = inner - 2 - tui::width_of(left_fit.clone()) - right_w;
-    let pad = if gap > 0 { rep(" ", gap) } else { String::new() };
+    model = if room < 6 { String::new() } else { tui::truncate(model, room) };
+    let sep = if model != "" && state != "" { " · " } else { "" };
+    let right_w = tui::width_of(model.clone()) + tui::width_of(sep) + state_w;
+    let left = tui::truncate(title, avail - right_w - (if right_w > 0 { 2 } else { 0 }));
+    let gap = avail - tui::width_of(left.clone()) - right_w;
     format!(
-        "{} {}{}{}",
-        icon,
-        p_style(left_fit, if st == "running" { "bright" } else { "muted" }, false, color),
-        pad,
-        p_style(dur_fit, "dim", false, color)
+        "{} {}{}{}{}",
+        usap_icon(st.clone(), color),
+        p_style(left, if st == "running" { "bright" } else { "muted" }, false, color),
+        rep(" ", if gap > 0 { gap } else { 0 }),
+        p_style(model, "muted", false, color),
+        p_style(format!("{}{}", sep, state), if usap_stopped(st) { "error" } else { "dim" }, false, color)
     )
 }
+
 fn usap_counts(runs: &Json, active_rows: &Json, all_rows: &Json) -> Json {
     let mut working: i64 = 0;
     let mut queued: i64 = 0;
@@ -747,16 +786,17 @@ fn usap_counts(runs: &Json, active_rows: &Json, all_rows: &Json) -> Json {
     while r < runs.len() {
         let run = j::item(runs, r);
         let workers = j::field(&run, "workers");
+        let goal = clean_single(j::text(&run, "goal"));
         let mut i: usize = 0;
         while i < workers.len() {
             let wk = j::item(&workers, i);
             let st = j::text(&wk, "status");
-            if runs.len() > 1 { j::put(&wk,"label",format!("{} · {}",j::text(&run,"runId"),j::text(&wk,"label"))); }
+            j::put(&wk, "label", usap_title(&wk, goal.clone(), workers.len() == 1));
             total = total + 1;
             if st == "running" { working = working + 1; active_rows.push(wk.clone()); }
             else if st == "queued" || st == "waiting" { queued = queued + 1; active_rows.push(wk.clone()); }
             else if st == "completed" || st == "done" { done = done + 1; }
-            else if st == "failed" || st == "cancelled" { failed = failed + 1; }
+            else if usap_stopped(st) { failed = failed + 1; }
             all_rows.push(wk);
             i = i + 1;
         }
@@ -771,6 +811,16 @@ fn usap_counts(runs: &Json, active_rows: &Json, all_rows: &Json) -> Json {
     c
 }
 
+fn usap_worker_total(runs: &Json) -> i64 {
+    let mut n: i64 = 0;
+    let mut r: usize = 0;
+    while runs.is_array() && r < runs.len() {
+        n = n + j::field(&j::item(runs, r), "workers").len() as i64;
+        r = r + 1;
+    }
+    n
+}
+
 pub fn usap_box_text(runs: &Json, width: i64, color: bool) -> String {
     usap_box_text_opt(runs, width, color, false)
 }
@@ -781,26 +831,30 @@ fn usap_box_header(c: &Json, inner: i64, expanded: bool, color: bool) -> String 
     let done = j::int(c, "done");
     let failed = j::int(c, "failed");
     let total = j::int(c, "total");
+    let ended = format!(" · {}/{} done{}", done, total, if failed > 0 { format!(" · {} failed", failed) } else { String::new() });
     let mut counts = format!(" · {} working", working);
     if queued > 0 { counts.push_str(format!(" · {} queued", queued)); }
-    counts.push_str(format!(" · {}/{} done", done, total));
-    if failed > 0 { counts.push_str(format!(" · {} failed", failed)); }
+    counts.push_str(ended.clone());
     let click_hint = if expanded { " · click or Ctrl+U to collapse" } else { " · click or Ctrl+U to expand" };
     let short_hint = if expanded { " · Ctrl+U to collapse" } else { " · Ctrl+U to expand" };
-    let head_role = if failed > 0 { "warning" } else { "accent" };
-    let mut head = format!(
-        "{}{}",
-        p_style("Subagents", head_role, true, color),
-        p_style(counts.clone(), if failed > 0 { "warning" } else { "muted" }, false, color)
-    );
-    if mouse_enabled() && tui::width_of(format!("Subagents{}{}", counts, click_hint)) <= inner {
-        head.push_str(p_style(click_hint, "dim", false, color));
-    } else if tui::width_of(format!("Subagents{}{}", counts, short_hint)) <= inner {
-        head.push_str(p_style(short_hint, "dim", false, color));
-    } else if tui::width_of(format!("Subagents{}", counts)) > inner {
-        head = p_style(tui::truncate(format!("Subagents{}", counts), inner), head_role, true, color);
+    let mut hint = String::new();
+    if mouse_enabled() && tui::width_of(format!("Subagents{}{}", counts, click_hint)) <= inner { hint = click_hint; }
+    else if tui::width_of(format!("Subagents{}{}", counts, short_hint)) <= inner { hint = short_hint; }
+    else if expanded && tui::width_of(format!("Subagents{} · Ctrl+U", ended)) <= inner {
+        // Every worker is in view with its icon, so a narrow box drops the first counts and still says how to close it.
+        hint = if tui::width_of(format!("Subagents{}{}", ended, short_hint)) <= inner { short_hint } else { " · Ctrl+U" };
+        counts = ended;
     }
-    head
+    let head_role = if failed > 0 { "warning" } else { "accent" };
+    if tui::width_of(format!("Subagents{}", counts)) > inner {
+        return p_style(tui::truncate(format!("Subagents{}", counts), inner), head_role, true, color);
+    }
+    format!(
+        "{}{}{}",
+        p_style("Subagents", head_role, true, color),
+        p_style(counts, if failed > 0 { "warning" } else { "muted" }, false, color),
+        p_style(hint, "dim", false, color)
+    )
 }
 
 fn append_usap_rows(out: &mut String, rows: &Json, cap: usize, inner: i64, now_ms: i64, more_fmt: String, color: bool) {
@@ -818,10 +872,13 @@ fn append_usap_rows(out: &mut String, rows: &Json, cap: usize, inner: i64, now_m
 }
 
 pub fn usap_box_text_opt(runs: &Json, width: i64, color: bool, expanded: bool) -> String {
-    usap_box_fit(runs, width, color, expanded, 10)
+    usap_box_fit(runs, width, color, expanded, if expanded { usap_worker_total(runs) } else { USAP_PREVIEW }, true)
 }
 
-fn usap_box_fit(runs: &Json, width: i64, color: bool, expanded: bool, max_rows: i64) -> String {
+// The workers a closed box shows at most. Expanded, it shows all of them, as far as the pane goes.
+const USAP_PREVIEW: i64 = 6;
+
+fn usap_box_fit(runs: &Json, width: i64, color: bool, expanded: bool, max_rows: i64, with_goal: bool) -> String {
     if width < 24 || !runs.is_array() || runs.len() == 0 { return String::new(); }
     let w = clamp_cols(width);
     if w < 24 { return String::new(); }
@@ -836,18 +893,30 @@ fn usap_box_fit(runs: &Json, width: i64, color: bool, expanded: bool, max_rows: 
     let mut out = format!("{}\n{}", p_style(format!("╭{}╮", horiz), "dim", false, color), box_frame_row(head, inner, color));
     let now_ms = std::time::unix_ms();
     if expanded {
-        let r0 = if runs.len() == 1 { j::item(runs, 0) } else { j::obj() };
-        let goal = clean_single(j::text(&r0, "goal"));
-        let rid = clean_single(j::text(&r0, "runId"));
-        if goal != "" { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(goal, inner), "muted", false, color), inner, color))); }
-        if rid != "" { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(rid, inner), "dim", false, color), inner, color))); }
-        append_usap_rows(&mut out, &all_rows, max_rows as usize, inner, now_ms, "more workers", color);
+        let goal = if runs.len() == 1 { clean_single(j::text(&j::item(runs, 0), "goal")) } else { String::new() };
+        let named = all_rows.len() == 1 && j::text(&j::item(&all_rows, 0), "label") == goal;
+        if with_goal && goal != "" && !named { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(goal, inner), "muted", false, color), inner, color))); }
+        // A pane too low for all of them keeps the ones that still work in view.
+        let rows = if all_rows.len() as i64 > max_rows { working_first(&active_rows, &all_rows) } else { all_rows };
+        append_usap_rows(&mut out, &rows, max_rows as usize, inner, now_ms, "more workers", color);
     } else {
-        let cap: i64 = if w < 70 { 3 } else { 6 };
+        let cap: i64 = if w < 70 { 3 } else { USAP_PREVIEW };
         append_usap_rows(&mut out, &active_rows, (if max_rows < cap { max_rows } else { cap }) as usize, inner, now_ms, "more · Ctrl+U to expand", color);
     }
     out.push_str(format!("\n{}", p_style(format!("╰{}╯", horiz), "dim", false, color)));
     out
+}
+
+fn working_first(active_rows: &Json, all_rows: &Json) -> Json {
+    let rows = j::copy(active_rows);
+    let mut i: usize = 0;
+    while i < all_rows.len() {
+        let wk = j::item(all_rows, i);
+        let st = j::text(&wk, "status");
+        if st != "running" && st != "queued" && st != "waiting" { rows.push(wk); }
+        i = i + 1;
+    }
+    rows
 }
 
 // ---- 6. Rounded TODO panel box (exact match to Steak Pi / Node Gauss src/tui/todo-panel.js) ----
@@ -2604,25 +2673,29 @@ fn append_panel_box(out: &Json, box_txt: String) {
 
 // The two boxes in the rows they may use. Their size follows only from what they list and from the pane, never from the tool
 // rows above them, which come and go many times a minute: a box that does not fit shows fewer rows, and stays that size.
-// An expanded to-do list gets the rows before the workers do.
+// An opened box gets the rows before a closed one does. With both open the workers come first: the to-do list still shows the
+// tasks around the current step when it is cut, and a worker that is cut is not seen at all.
 fn fit_panels(runs: &Json, todos: &Json, cols: i64, color: bool, workers_open: bool, todo_open: bool, room: i64) -> Json {
     if room <= 0 { return j::parse_json("{\"usap\":\"\",\"todo\":\"\"}"); }
-    let mut workers: i64 = 10;
+    let mut workers: i64 = if workers_open { usap_worker_total(runs) } else { USAP_PREVIEW };
+    let mut goal = true;
     let mut tasks: i64 = TODO_PREVIEW;
     if todo_open && todos.is_array() {
         tasks = todos.len() as i64;
         if tasks > room { tasks = if room > 0 { room } else { 0 }; }
     }
-    let mut ubox = usap_box_fit(runs,cols,color,workers_open,workers);
+    let mut ubox = usap_box_fit(runs,cols,color,workers_open,workers,goal);
     let mut tbox = todo_box_fit(todos,cols,color,todo_open,tasks);
     while true {
         let u = box_rows(ubox.clone());
         let t = box_rows(tbox.clone());
         let need = u + t + (if u > 0 { 1 } else { 0 }) + (if t > 0 { 1 } else { 0 });
         if need <= room { break; }
-        let shrink_tasks = if todo_open { workers <= 3 && tasks > 0 } else { tasks > 3 || (workers <= 3 && tasks > 0) };
+        let shrink_tasks = if workers_open && u > 0 { t > 0 && tasks > 0 } else if todo_open { workers <= 3 && tasks > 0 } else { tasks > 3 || (workers <= 3 && tasks > 0) };
         if shrink_tasks { tasks = tasks - 1; tbox = todo_box_fit(todos,cols,color,todo_open,tasks); }
-        else if workers > 0 { workers = workers - 1; ubox = usap_box_fit(runs,cols,color,workers_open,workers); }
+        else if workers_open && u > 0 && goal { goal = false; ubox = usap_box_fit(runs,cols,color,workers_open,workers,goal); }
+        else if workers_open && u > 0 && t > 0 { tbox = ""; }
+        else if workers > 0 { workers = workers - 1; ubox = usap_box_fit(runs,cols,color,workers_open,workers,goal); }
         else if t > 0 && u > 0 { ubox = ""; }
         else { ubox = ""; tbox = ""; }
     }
@@ -2691,9 +2764,9 @@ fn composer_above(cfg: &Json, cols: i64, height: i64, band: String, band_count: 
     out.set("todo_len",j::num(0));
     // The band takes a second row in some phases, so the boxes leave room for it in all of them.
     let usable = height - (if band_count > 2 { band_count } else { 2 }) - 2;
-    let most: i64 = if j::truth(cfg,"todo_expanded") { 3 } else { 7 };
-    let kept: i64 = if usable / 3 < most { usable / 3 } else { most };
     let usap_runs = usap::active_runs_snapshot(cfg);
+    let most: i64 = if j::truth(cfg,"todo_expanded") || (usap_runs.len() > 0 && j::truth(cfg,"usap_expanded")) { 3 } else { 7 };
+    let kept: i64 = if usable / 3 < most { usable / 3 } else { most };
     let recent = usap::recent_outcome(cfg);
     j::put(cfg,"usap_sig",usap_panel_sig(&usap_runs,recent.clone()));
     let todos = j::field(cfg,"live_todos");
@@ -4994,7 +5067,7 @@ fn chrome_empty_composer_matches_coordinator_contract() {
     assert!(ubox.contains("audit-blog"));
     let pair = j::parse_json(r#"[{"runId":"u1","goal":"first only","workers":[{"label":"a","status":"running"}]},{"runId":"u2","workers":[{"label":"b","status":"running"}]}]"#);
     let expanded = usap_box_text_opt(&pair,80,false,true);
-    assert!(expanded.contains("u1 · a") && expanded.contains("u2 · b") && !expanded.contains("first only"));
+    assert!(expanded.contains("◆ a ") && expanded.contains("◆ b ") && !expanded.contains("u1") && !expanded.contains("u2") && !expanded.contains("first only"));
     let changed = j::parse_json(j::dump(&pair).replace("u2","u3"));
     assert!(usap_panel_sig(&pair,"") != usap_panel_sig(&changed,""));
     assert!(usap_panel_sig(&j::arr(),"u1 cancelled").contains("cancelled"));
@@ -5677,4 +5750,101 @@ fn slash_model_menu_and_direct_parsing() {
     assert_eq!(j::text(&cfg, "provider"), "agy");
     assert_eq!(j::text(&cfg, "model"), "m-other");
     assert_eq!(j::text(&cfg, "effort"), "medium");
+}
+
+fn panel_row(txt: String, needle: String) -> String {
+    for row in txt.split("\n").iter() { if row.contains(needle.clone()) { return row.clone(); } }
+    ""
+}
+
+fn panel_runs(count: i64) -> Json {
+    let a = j::arr();
+    let b = j::arr();
+    let now = std::time::unix_ms();
+    let mut i: i64 = 1;
+    while i <= count {
+        let wk = j::obj();
+        j::put(&wk, "label", format!("audit-page-{:02}", i));
+        j::put(&wk, "model", if i % 2 == 0 { "vendor/model-large-6-1" } else { "model-small-5" });
+        j::put(&wk, "status", if i == 2 { "completed" } else if i == 3 { "failed" } else if i == 4 { "queued" } else { "running" });
+        wk.set("startedAt", j::num(now - 3206000));
+        if i <= 6 { a.push(wk); } else { b.push(wk); }
+        i = i + 1;
+    }
+    let one = j::obj();
+    j::put(&one, "runId", "usap-1798476498664");
+    j::put(&one, "goal", "Audit every page");
+    one.set("workers", a);
+    let two = j::obj();
+    j::put(&two, "runId", "usap-1798478623770");
+    j::put(&two, "goal", "Review the fixes");
+    two.set("workers", b);
+    let runs = j::arr();
+    runs.push(one);
+    runs.push(two);
+    runs
+}
+
+#[test]
+fn subagents_panel_opens_to_every_worker_with_title_and_model() {
+    let runs = panel_runs(11);
+    for cols in "46 50 54 90 120".split(" ").iter() {
+        let w = j::parse_json(cols.clone()).as_i64();
+        let open = usap_box_text_opt(&runs, w, false, true);
+        let mut i: i64 = 1;
+        while i <= 11 {
+            let row = panel_row(open.clone(), format!("audit-page-{:02}", i));
+            assert!(row.contains(if i % 2 == 0 { "model-large-6-1" } else { "model-small-5" }));
+            assert_eq!(row.contains("53m 26s"), i == 1 || i > 4);
+            i = i + 1;
+        }
+        assert_eq!(open.split("\n").len(), 14);
+        assert!(open.contains(if w < 60 { " · 1 failed · Ctrl+U" } else { "Ctrl+U to collapse" }) && !open.contains("vendor/"));
+        assert!(!open.contains("more") && !open.contains("usap-") && !open.contains("running") && !open.contains("completed"));
+        assert!(panel_row(open.clone(), "page-02").starts_with("│ ✓ audit-page-02 "));
+        assert!(panel_row(open.clone(), "page-03").starts_with("│ ! ") && panel_row(open.clone(), "page-03").contains("· failed │"));
+        assert!(panel_row(open.clone(), "page-04").starts_with("│ ○ ") && panel_row(open.clone(), "page-04").contains("· queued │"));
+        let shut = usap_box_text_opt(&runs, w, false, false);
+        assert!(shut.contains(if w < 70 { "+6 more · Ctrl+U to expand" } else { "+3 more · Ctrl+U to expand" }));
+        assert!(!shut.contains("usap-") && !shut.contains("running") && !shut.contains("audit-page-02"));
+        for row in format!("{}\n{}", open, shut).split("\n").iter() { assert_eq!(tui::width_of(row.clone()), w); }
+    }
+
+    // One run: its goal, never its number. A long title gives way before the model and the time do.
+    let long = j::parse_json(r#"[{"runId":"usap-1798476498664","goal":"Ship the release","workers":[{"label":"fix-the-subagents-panel-and-release-it","model":"model-small-5","status":"running","startedAt":1},{"label":"b","model":"model-small-5","status":"timed_out"}]}]"#);
+    let narrow = usap_box_text_opt(&long, 46, false, true);
+    assert!(narrow.contains("│ Ship the release ") && !narrow.contains("usap-") && narrow.contains("◆ fix-the-sub") && narrow.contains("model-"));
+    assert!(panel_row(narrow.clone(), "! b").contains("model-small-5 · timed out │"));
+
+    // No label: the task, or else the goal.
+    let bare = j::parse_json(r#"[{"runId":"usap-1","goal":"Check links","workers":[{"label":"worker-1","title":"Read the guide","status":"running"},{"label":"worker-2","status":"running"},{"label":"usap-1798476498664","status":"running"}]}]"#);
+    let named = usap_box_text_opt(&bare, 60, false, false);
+    assert!(named.contains("◆ Read the guide ") && named.contains("◆ worker-2 · Check links ") && named.contains("◆ Check links ") && !named.contains("usap-"));
+    let single = j::parse_json(r#"[{"runId":"usap-1","goal":"Check links","workers":[{"label":"worker-1","status":"running"}]}]"#);
+    assert_eq!(usap_box_text_opt(&single, 60, false, true).split("Check links").len(), 2);
+}
+
+#[test]
+fn an_open_subagents_panel_gets_its_rows_before_the_todo_list() {
+    let runs = panel_runs(11);
+    let todos = j::arr();
+    let mut i: i64 = 1;
+    while i <= 12 {
+        let t = j::obj();
+        j::put(&t, "task", format!("step {};", i));
+        j::put(&t, "status", if i == 5 { "in_progress" } else { "pending" });
+        todos.push(t);
+        i = i + 1;
+    }
+    let tall = fit_panels(&runs, &todos, 50, false, true, false, 26);
+    assert!(!j::text(&tall, "usap").contains("more workers") && j::text(&tall, "todo").contains("step 5;"));
+    let both = fit_panels(&runs, &todos, 50, false, true, true, 24);
+    assert!(!j::text(&both, "usap").contains("more workers") && j::text(&both, "todo").contains("step 5;"));
+    assert_eq!(j::text(&fit_panels(&runs, &todos, 50, false, true, false, 15), "todo"), "");
+    assert!(!j::text(&fit_panels(&runs, &todos, 50, false, true, false, 15), "usap").contains("more workers"));
+    // A pane with fewer rows than workers says how many are left out, and keeps the working ones.
+    let low = j::text(&fit_panels(&runs, &todos, 50, false, true, false, 13), "usap");
+    assert!(box_rows(low.clone()) <= 12 && low.contains("+3 more workers") && !low.contains("audit-page-02") && low.contains("audit-page-08"));
+    let shut = fit_panels(&runs, &todos, 50, false, false, true, 40);
+    assert!(j::text(&shut, "usap").contains("+6 more · Ctrl+U") && j::text(&shut, "todo").contains("step 12;"));
 }

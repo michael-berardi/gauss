@@ -1898,6 +1898,8 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
 
         let row = j::obj();
         j::put(&row,"label",label);
+        // Without a label of its own a worker is shown by the first line of its task.
+        if task_label(&j::obj(),i) == j::text(&row,"label") { j::put(&row,"title",first_chars(brief.trim_c().split("\n")[0].trim_c(),80)); }
         j::put(&row,"status",if deps_json.len() == 0 { "queued" } else { "waiting" });
         j::put(&row,"provider",j::text(&job,"provider"));
         j::put(&row,"model",wmodel);
@@ -2328,7 +2330,7 @@ fn remember_outcome(cfg: &Json, dir: String, run: &Json) {
     let row = j::obj();
     j::put(&row,"dir",dir);
     row.set("endedAt",j::num(end));
-    j::put(&row,"runId",j::text(run,"runId"));
+    j::put(&row,"goal",first_chars(j::text(run,"goal"),80));
     j::put(&row,"state",j::text(run,"state"));
     row.set("count",j::num(workers.len() as i64));
     cfg.set("recent_run",row);
@@ -2337,7 +2339,9 @@ fn remember_outcome(cfg: &Json, dir: String, run: &Json) {
 pub fn recent_outcome(cfg: &Json) -> String {
     let last = j::field(cfg,"recent_run");
     if j::text(&last,"dir") != j::text(cfg,"run-dir") || std::time::unix_ms() - j::int(&last,"endedAt") > 8000 { return ""; }
-    format!("{} · {} · {} workers",j::text(&last,"runId"),j::text(&last,"state"),j::int(&last,"count"))
+    let count = j::int(&last,"count");
+    let goal = j::text(&last,"goal");
+    format!("{} · {} worker{}{}",j::text(&last,"state"),count,if count == 1 { "" } else { "s" },if goal == "" { String::new() } else { format!(" · {}",goal) })
 }
 
 // Redraws and idle ticks skip finished runs only while the same file is still there and unchanged.

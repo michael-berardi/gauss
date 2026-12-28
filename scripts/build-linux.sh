@@ -5,7 +5,8 @@
 # The Clack compiler is built inside each container from the tag that matches the local one.
 # Usage: scripts/build-linux.sh <out>
 # Runs in Linack on a Mac when installed, else in a running Docker. Environment: CLACK_BIN, CLACK_REPO,
-# LINUX_RUNNER (linack or docker).
+# LINUX_RUNNER (linack or docker), ALPINE_MIRROR (an https address to use when the Alpine CDN is slow; apk checks the
+# signature of every package).
 set -eu
 cd "$(dirname "$0")/.."
 NAME=gauss
@@ -58,6 +59,7 @@ CC
 
 cat > "$WORK/build" <<'BUILD'
 set -eu
+[ -z "${ALPINE_MIRROR:-}" ] || sed -i "s|https://dl-cdn.alpinelinux.org/alpine|$ALPINE_MIRROR|g" /etc/apk/repositories
 apk add -q --no-cache gcc make musl-dev linux-headers bash pkgconf \
   curl-dev curl-static openssl-dev openssl-libs-static zlib-static \
   nghttp2-static brotli-static zstd-static libidn2-static libunistring-static \
@@ -88,7 +90,7 @@ for pair in arm64:linux/arm64:1 x86_64:linux/amd64:0; do
   if [ "$RUNNER" = linack ]; then set -- --memory 6g; fi
   "$RUNNER" run --rm --platform "$plat" "$@" \
     -v "$WORK:/work:ro" -v "$WORK/out:/out" \
-    -e PACKAGE="$PACKAGE" -e OUT_ARCH="$arch" -e RUN_TESTS="$run_t" \
+    -e PACKAGE="$PACKAGE" -e OUT_ARCH="$arch" -e RUN_TESTS="$run_t" -e ALPINE_MIRROR="${ALPINE_MIRROR:-}" \
     "$IMAGE" sh /work/build
   built="$WORK/out/$arch"
   built_clack="$WORK/out/$arch-clack"

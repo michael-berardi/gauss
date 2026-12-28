@@ -2,6 +2,13 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.9] - 2026-12-28
+
+### Fixed
+- **The opened Subagents panel shows every worker:** `Ctrl+U` lists all workers of all running runs, as `Ctrl+T` does for the to-do list, instead of stopping at 10 or fewer. With both open the workers get their rows first. Only a pane with fewer rows than workers still ends in `+N more workers`, with the working ones kept in view.
+- **Titles and models instead of run numbers:** a row has the job title on the left and the model on the right. `usap-…` numbers no longer stand in front of titles, in the opened header, or in the line about a finished run. A worker without a label is named by its task or the goal.
+- **No repeated states:** a running worker shows only its elapsed time and a finished one only `✓`. `failed`, `cancelled`, `interrupted` and `queued` are still written out, and interrupted workers count as failed instead of looking active.
+
 ## [2.3.8] - 2026-12-28
 
 ### Changed
