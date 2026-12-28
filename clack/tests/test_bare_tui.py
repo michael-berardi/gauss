@@ -17,7 +17,7 @@ class Bare(unittest.TestCase):
         self.dir.mkdir()
         self.saved = self.dir / 'last-route.json'
         self.env = dict(PATH=os.environ['PATH'], HOME=str(self.h.tmp), GAUSS_CONFIG_DIR=str(self.dir),
-                        GAUSS_NO_UPDATE_CHECK='1', TERM='xterm-256color', NO_COLOR='1')
+                        GAUSS_NO_UPDATE_CHECK='1', GAUSS_NO_MODEL_PROBE='1', TERM='xterm-256color', NO_COLOR='1')
 
     def chat(self, *flags, lines=(), **extra):
         master, slave = os.openpty()
@@ -30,8 +30,14 @@ class Bare(unittest.TestCase):
             out = self.h.opened(master)
             self.assertIn(b'GAUSS', out)
             for command in lines:
-                os.write(master, command.encode() + b'\r')
-                out += self.h.pump(master, 0.4)
+                if command == '/model':
+                    os.write(master, b'/model\r')
+                    out += self.h.pump(master, 0.35)
+                    os.write(master, b'\x1b')
+                    out += self.h.pump(master, 0.25)
+                else:
+                    os.write(master, command.encode() + b'\r')
+                    out += self.h.pump(master, 0.4)
             os.write(master, b'/quit\r')
             out += self.h.pump(master, 3, lambda: proc.poll() is not None)
             self.assertEqual(proc.wait(timeout=3), 0, out)

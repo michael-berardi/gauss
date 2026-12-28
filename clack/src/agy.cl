@@ -1405,6 +1405,7 @@ fn acp_session(h: i64, cfg: &Json, root: &Json, msgs: &Json, bridge: &Json, stat
     j::put(state,"sid",sid.clone());
     // Apply model first and refresh configOptions from its response so thought_level/effort reflects the new model.
     let mut options = j::field(&session,"configOptions");
+    models::record_agy_config_options(&options);
     let mut pass: i64 = 0;
     let mut req_id: i64 = 4;
     while pass < 2 {

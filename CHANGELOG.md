@@ -2,6 +2,15 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.5] - 2026-12-28
+
+### Added
+- **Interactive TUI `/model` selector:** typing `/model` with no arguments now opens a live, filterable TUI selection list (↑↓/Ctrl-P/N/PgUp/PgDn to navigate, ←→/Tab to cycle reasoning effort inline, type to filter across provider/model/label/source, Ctrl-R to refresh, Enter to apply, Esc to cancel) populated from the active route, `config.json` (`models`, top-level default, and `workers`), `last-route.json`, signed-in Codex `models_cache.json`, and cached/async-probed `agy models` (plus ACP `configOptions`), all filtered by `blockedModels` with strict provider neutrality.
+- **Live `/model ` completion & CLI parity:** typing `/model <query>` in the composer now shows live matching model suggestions (including `provider/...` prefixes) with Tab completion, `/model <partial>` opens the picker pre-filtered, direct switching supports `provider/model@effort`, `provider/model effort`, `antigravity` aliases, and exact catalog model IDs, and `gauss models [--json] [--refresh]` lists discovered models from the CLI.
+
+### Changed
+- Built with Clack `0.10.8`.
+
 ## [2.3.4] - 2026-12-28
 
 ### Added

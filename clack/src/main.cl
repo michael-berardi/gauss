@@ -5,6 +5,7 @@ mod shell;
 mod signals;
 mod gc;
 mod config;
+mod models;
 mod ui_transcript;
 mod update;
 mod login;
@@ -60,7 +61,7 @@ fn usage() {
     println!("       gauss --provider <anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy> --model <id> [options]");
     println!("       gauss ctx stat|prune|compact [path]");
     println!("       gauss mcp [--session <id>] [--data <dir>]   MCP server with usap_subagents and usap_hub");
-    println!("       gauss sessions | config | doctor [--json] | update [--check|--skip|--rollback|--auto on|off|status]");
+    println!("       gauss models [--json] [--refresh] | sessions | config | doctor [--json] | update [--check|--skip|--rollback|--auto on|off|status]");
     println!("  -p, --prompt <text>         Run once (alias: --print; reads stdin if omitted)");
     println!("  -m, --model <id>            Model id (or <provider>/<model> shorthand)");
     println!("  --provider <name>           Provider: anthropic|openai|openai-chat|gemini|openai-codex|claude-code|agy");
@@ -85,6 +86,7 @@ fn usage() {
     println!("  update                      Install the latest release (--check: only look, --skip: do not mention it again)");
     println!("  update --rollback           Go back to the version before the last update");
     println!("  update --auto on|off|status Install new releases by itself, off unless you turn it on");
+    println!("  models [--json] [--refresh] List configured and discovered models");
     println!("  sessions                    List saved sessions");
     println!("  -v, --version, -h, --help");
 }
@@ -181,7 +183,7 @@ fn setup(cfg: &Json) {
     if missing != "" {
         let can_login = !refused && !cfg.has("prompt") && !j::truth(cfg,"print-stdin") && !j::truth(cfg,"rpc") && tui::is_interactive();
         if !bare && !can_login { agent::fail(missing.clone()); }
-        j::put(cfg,"route-error",format!("{} Use /login or /model <provider> <model> [effort]",missing));
+        j::put(cfg,"route-error",format!("{} Use /model to choose a model or /login to sign in.",missing));
     }
 }
 
@@ -245,6 +247,8 @@ fn main() {
         if flag == "--version" || flag == "-V" || flag == "-v" { println!("gauss {}", j::version()); return; }
         if flag == "--help" || flag == "-h" { usage(); return; }
         if flag == "doctor" { cfg.set("doctor", j::flag(true)); continue; }
+        if flag == "models" { cfg.set("models-cmd", j::flag(true)); continue; }
+        if flag == "--refresh" { cfg.set("models-refresh", j::flag(true)); continue; }
         if flag == "update" { cfg.set("update", j::flag(true)); continue; }
         if flag == "sessions" { cfg.set("sessions", j::flag(true)); continue; }
         if flag == "config" { println!("{}", config::config_path()); return; }
@@ -303,6 +307,8 @@ fn main() {
         agent::fail("--check, --rollback, --skip, --clack and --auto belong to `gauss update`");
     }
     if j::truth(&cfg, "sessions") { config::print_sessions(!j::truth(&cfg, "no-persist")); return; }
+    if j::truth(&cfg, "models-cmd") { models::print_cli(&cfg, j::truth(&cfg, "models-refresh")); return; }
+    if j::truth(&cfg, "models-refresh") { agent::fail("--refresh belongs to `gauss models`"); }
     if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }
     // Worker prompts too large for argv arrive verbatim, including trailing newlines.
     if j::truth(&cfg,"print-stdin") && j::env("GAUSS_WORKER") == "1" && !cfg.has("prompt") && !j::truth(&cfg,"rpc") {

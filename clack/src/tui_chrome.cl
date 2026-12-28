@@ -1161,7 +1161,7 @@ pub fn status_band_text(model: String, effort: String, phase: String, elapsed_ms
 // ---- 8. Slash command catalog, live menu & Tab completion ----
 
 fn slash_catalog() -> Json {
-    j::parse_json("[[\"/help\",\"show commands and keys\"],[\"/new\",\"start a new session\"],[\"/resume\",\"resume a saved session: /resume [id]\"],[\"/model\",\"show or switch: /model [<provider>] <model> [effort]\"],[\"/thinking\",\"set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]\"],[\"/session\",\"show session info, usage and transcript path\"],[\"/context\",\"context, cache, account and transcript path\"],[\"/compact\",\"deterministic compaction now (no model call)\"],[\"/copy\",\"copy the last assistant reply to the clipboard\"],[\"/continue\",\"go on with the most recent other session\"],[\"/export\",\"export the conversation to Markdown\"],[\"/reload\",\"load the installed Gauss in this terminal\"],[\"/login\",\"sign in for the active provider\"],[\"/update\",\"check for a newer Gauss release\"],[\"/clear\",\"clear the current conversation\"],[\"/quit\",\"exit\"]]")
+    j::parse_json("[[\"/help\",\"show commands and keys\"],[\"/new\",\"start a new session\"],[\"/resume\",\"resume a saved session: /resume [id]\"],[\"/model\",\"select or switch model: /model [filter | provider/model]\"],[\"/thinking\",\"set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]\"],[\"/session\",\"show session info, usage and transcript path\"],[\"/context\",\"context, cache, account and transcript path\"],[\"/compact\",\"deterministic compaction now (no model call)\"],[\"/copy\",\"copy the last assistant reply to the clipboard\"],[\"/continue\",\"go on with the most recent other session\"],[\"/export\",\"export the conversation to Markdown\"],[\"/reload\",\"load the installed Gauss in this terminal\"],[\"/login\",\"sign in for the active provider\"],[\"/update\",\"check for a newer Gauss release\"],[\"/clear\",\"clear the current conversation\"],[\"/quit\",\"exit\"]]")
 }
 
 fn thinking_levels() -> Vec<String> {
@@ -1176,9 +1176,44 @@ fn thinking_levels() -> Vec<String> {
     v
 }
 
+fn cached_menu_models(cfg: &Json) -> Json {
+    let now = std::time::unix_ms();
+    let key = format!("{}|{}|{}", j::text(cfg, "provider"), j::text(cfg, "model"), j::text(cfg, "effort"));
+    if cfg.get("_menu_models").is_array()
+        && j::text(cfg, "_menu_models_key") == key
+        && now - j::int(cfg, "_menu_models_ts") < 2000
+    {
+        return j::field(cfg, "_menu_models");
+    }
+    let list = models::discover(cfg);
+    cfg.set("_menu_models", j::copy(&list));
+    j::put(cfg, "_menu_models_key", key);
+    cfg.set("_menu_models_ts", j::num(now));
+    list
+}
+
+fn invalidate_menu_models(cfg: &Json) {
+    cfg.remove("_menu_models");
+    cfg.remove("_menu_models_ts");
+    cfg.remove("_menu_models_key");
+}
+
 pub fn slash_complete(buf: String) -> String {
+    slash_complete_with_models(buf, &j::arr())
+}
+
+pub fn slash_complete_with_models(buf: String, list: &Json) -> String {
     if !buf.starts_with("/") { return buf; }
-    if buf.len() > 1 && buf.slice(1, buf.len()).contains("/") { return buf; }
+    if !buf.contains(" ") && buf.len() > 1 && buf.slice(1, buf.len()).contains("/") { return buf; }
+    if buf.starts_with("/model ") {
+        let arg = buf.slice(7, buf.len()).trim_c();
+        let matches = models::filter_models(list, arg);
+        if matches.len() > 0 {
+            let top = j::item(&matches, 0);
+            return format!("/model {}/{}", j::text(&top, "provider"), j::text(&top, "model"));
+        }
+        return buf;
+    }
     if buf.starts_with("/thinking ") {
         let arg = buf.slice(10, buf.len()).to_lower();
         let levels = thinking_levels();
@@ -1205,11 +1240,78 @@ pub fn slash_complete(buf: String) -> String {
 }
 
 pub fn slash_menu_rows(buf: String, current_effort: String, hint: String, width: i64, color: bool) -> Vec<String> {
+    slash_menu_rows_with_models(buf, current_effort, hint, width, color, &j::arr())
+}
+
+pub fn slash_menu_rows_with_models(buf: String, current_effort: String, hint: String, width: i64, color: bool, list: &Json) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let w = if width < 24 { 24 } else { width };
     let pad_s = if w >= 6 { "   " } else { " " };
     let pad_w = tui::width_of(pad_s);
-    if buf.starts_with("/") && buf.len() > 1 && buf.slice(1, buf.len()).contains("/") { return rows; }
+    if buf.starts_with("/") && !buf.contains(" ") && buf.len() > 1 && buf.slice(1, buf.len()).contains("/") { return rows; }
+
+    if buf.starts_with("/model ") {
+        let arg = buf.slice(7, buf.len()).trim_c();
+        let matches = models::filter_models(list, arg);
+        let room = if w - pad_w > 12 { w - pad_w } else { 12 };
+        if matches.len() == 0 {
+            let msg = if list.len() == 0 {
+                String::from("Enter to open model selector, or type <provider>/<model> [effort]")
+            } else {
+                String::from("No matching model · Enter to switch directly or clear filter")
+            };
+            rows.push(format!("{}{}", pad_s, p_style(tui::truncate(msg, room), "dim", false, color)));
+            return rows;
+        }
+        let cap: usize = 6;
+        let shown = if matches.len() > cap { cap } else { matches.len() };
+        let mut m: usize = 0;
+        while m < shown {
+            let item = j::item(&matches, m);
+            let route = format!("{} / {}", j::text(&item, "provider"), j::text(&item, "model"));
+            let eff = j::text(&item, "effort");
+            let lbl = j::text(&item, "label");
+            let mut meta = String::new();
+            if eff != "" { meta.push_str(eff); }
+            if lbl != "" {
+                if meta != "" { meta.push_str(" · "); }
+                meta.push_str(lbl);
+            }
+            if j::truth(&item, "current") {
+                if meta != "" { meta.push_str(" · "); }
+                meta.push_str("current");
+            } else {
+                let src = j::text(&item, "source");
+                if src != "" {
+                    if meta != "" { meta.push_str(" · "); }
+                    meta.push_str(src);
+                }
+            }
+            let route_col = if room > 44 { 34 } else { room / 2 };
+            let r_trunc = tui::truncate(route, route_col);
+            let rw = tui::width_of(r_trunc.clone());
+            let gap = if route_col + 2 > rw { route_col + 2 - rw } else { 2 };
+            let meta_room = room - rw - gap;
+            let row = if meta != "" && meta_room > 4 {
+                format!(
+                    "{}{}{}{}",
+                    pad_s,
+                    p_style(r_trunc, if m == 0 { "bright" } else { "muted" }, false, color),
+                    rep(" ", gap),
+                    p_style(tui::truncate(meta, meta_room), if j::truth(&item, "current") { "accent" } else { "dim" }, false, color)
+                )
+            } else {
+                format!("{}{}", pad_s, p_style(tui::truncate(format!("{} / {}", j::text(&item, "provider"), j::text(&item, "model")), room), if m == 0 { "bright" } else { "muted" }, false, color))
+            };
+            rows.push(row);
+            m = m + 1;
+        }
+        if matches.len() > shown {
+            let more = format!("… {} more (Tab completes · Enter for selector)", matches.len() - shown);
+            rows.push(format!("{}{}", pad_s, p_style(tui::truncate(more, room), "dim", false, color)));
+        }
+        return rows;
+    }
 
     if buf.starts_with("/thinking ") {
         let arg = buf.slice(10, buf.len()).to_lower();
@@ -2895,7 +2997,8 @@ fn render_composer_block(cfg: &Json, st: &Json, hint: String) {
         x = j::int(&wrapped, "cur_col");
     }
     let hint = if j::truth(cfg,"reload_pending") { String::from("Reload queued · waiting for a safe pause") } else { hint };
-    let suggestions = slash_menu_rows(buf,j::text(cfg,"effort"),hint,cols,color);
+    let menu_models = if buf.starts_with("/model ") { cached_menu_models(cfg) } else { j::arr() };
+    let suggestions = slash_menu_rows_with_models(buf,j::text(cfg,"effort"),hint,cols,color,&menu_models);
     let mut below: i64 = 0;
     while below < (suggestions.len() as i64) && above + comp_rows + below < height {
         live.push_str(format!("\r\n{}",tui::fit_rows(suggestions[below as usize].clone(),cols)));
@@ -3521,7 +3624,7 @@ fn drain_input_burst(first: String) -> String {
     out
 }
 
-fn feed_composer_key(st: &Json, history: &Json, key: String) {
+fn feed_composer_key(cfg: &Json, st: &Json, history: &Json, key: String) {
     let use_tab = key.contains("\t") && j::int(st, "pasting") == 0 && !key.contains("\x1b[200~") && j::text(st, "buf").starts_with("/");
     if !use_tab { tui::editor_feed(st, history, key); return; }
     let parts = key.split("\t");
@@ -3530,7 +3633,8 @@ fn feed_composer_key(st: &Json, history: &Json, key: String) {
         if parts[pi] != "" { tui::editor_feed(st, history, parts[pi].clone()); }
         if pi + 1 < parts.len() && j::int(st, "done") == 0 {
             let cur_buf = j::text(st, "buf");
-            let completed = slash_complete(cur_buf.clone());
+            let list = if cur_buf.starts_with("/model ") { cached_menu_models(cfg) } else { j::arr() };
+            let completed = slash_complete_with_models(cur_buf.clone(), &list);
             if completed != cur_buf {
                 st.set("buf", j::strval(completed.clone()));
                 st.set("cur", j::num(completed.len() as i64));
@@ -3617,7 +3721,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
     let pending_in = j::text(cfg, "pending_input");
     if pending_in != "" {
         j::put(cfg, "pending_input", "");
-        feed_composer_key(&st, history, pending_in);
+        feed_composer_key(cfg, &st, history, pending_in);
     }
     let mut hint = String::new();
     let mut ctrlc_empty: i64 = 0;
@@ -3672,7 +3776,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
             }
             ctrlc_empty = 0;
             hint = String::new();
-            feed_composer_key(&st, history, key);
+            feed_composer_key(cfg, &st, history, key);
             if j::int(&st, "done") == 2 {
                 st.set("done", j::num(0));
                 tui::editor_clear_input(&st);
@@ -3736,6 +3840,760 @@ fn copy_to_clipboard(text: String) -> bool {
 }
 
 /// Returns: 0 = normal prompt (not slash), 1 = handled slash command, 2 = quit.
+// ---- 10. Interactive TUI model selector (/model) ----
+
+fn split_ws(raw: String) -> Vec<String> {
+    let parts = raw.split(" ");
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let t = parts[i].trim_c();
+        if t != "" { out.push(t); }
+        i = i + 1;
+    }
+    out
+}
+
+fn pop_last_utf8_char(s: String) -> String {
+    let b = s.as_bytes();
+    if b.len() == 0 { return String::new(); }
+    let mut i = b.len() - 1;
+    while i > 0 && ((b[i] as i64) & 192) == 128 { i = i - 1; }
+    s.slice(0, i)
+}
+
+fn pop_last_word(s: String) -> String {
+    let mut cur = s;
+    while cur.ends_with(" ") { cur = cur.slice(0, cur.len() - 1); }
+    let b = cur.as_bytes();
+    let mut i = b.len();
+    while i > 0 && (b[i - 1] as i64) != 32 { i = i - 1; }
+    cur.slice(0, i)
+}
+
+fn apply_model_choice(cfg: &Json, next_provider: String, next_model: String, next_effort: String, set_effort: bool, extra_base: String, extra_cdir: String) -> bool {
+    let was_provider = j::text(cfg, "provider");
+    let was_model = j::text(cfg, "model");
+    let was_effort = j::text(cfg, "effort");
+    let was_cdir = j::text(cfg, "config-dir");
+    if next_provider != "" { j::put(cfg, "provider", next_provider); }
+    if next_model != "" { j::put(cfg, "model", next_model); }
+    if set_effort { j::put(cfg, "effort", next_effort); }
+    let refusal = config::route_refusal(j::text(cfg, "provider"), j::text(cfg, "model"));
+    if refusal != "" {
+        j::put(cfg, "provider", was_provider);
+        j::put(cfg, "model", was_model);
+        j::put(cfg, "effort", was_effort);
+        j::put(cfg, "config-dir", was_cdir);
+        render_note(cfg, refusal, "warning");
+        return false;
+    }
+    if j::text(cfg, "first-provider") == "" { j::put(cfg, "first-provider", j::text(cfg, "provider")); }
+    config::find_address(cfg);
+    if extra_base != "" && j::text(cfg, "base-url") == "" {
+        j::put(cfg, "base-url", extra_base);
+    }
+    if extra_cdir != "" && j::text(cfg, "provider") == "claude-code" {
+        j::put(cfg, "config-dir", extra_cdir);
+    }
+    let missing = config::sign_in(cfg);
+    if missing != "" { j::put(cfg, "route-error", missing.clone()); }
+    else { cfg.remove("route-error"); config::remember_route(cfg); }
+    usap::refresh_kinds(cfg);
+    invalidate_menu_models(cfg);
+    if j::env("GAUSS_CONTEXT_WINDOW") == "" {
+        cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
+    }
+    let ui = j::field(cfg, "ui");
+    ui.set("contextWindow", j::num(0));
+    cfg.set("ui", ui);
+    render_note(
+        cfg,
+        format!(
+            "Switched to {} / {}{}",
+            j::text(cfg, "provider"),
+            j::text(cfg, "model"),
+            if j::text(cfg, "effort") != "" { format!(" · {}", j::text(cfg, "effort")) } else { String::new() }
+        ),
+        "accent"
+    );
+    if missing != "" { render_note(cfg, missing, "warning"); }
+    true
+}
+
+fn apply_model_direct(cfg: &Json, arg: String) -> bool {
+    let clean_parts = split_ws(arg);
+    if clean_parts.len() == 0 { return false; }
+    let mut next_p = String::new();
+    let mut next_m = String::new();
+    let mut next_e = String::new();
+    let mut set_e = false;
+    let mut extra_base = String::new();
+    let mut extra_cdir = String::new();
+
+    if clean_parts.len() == 1 {
+        let parsed = models::parse_route_spec(clean_parts[0].clone(), String::new());
+        next_p = j::text(&parsed, "provider");
+        next_m = j::text(&parsed, "model");
+        if j::text(&parsed, "effort") != "" {
+            next_e = j::text(&parsed, "effort");
+            set_e = true;
+        }
+        if next_p == "" && !next_m.contains("/") {
+            let catalog = models::discover(cfg);
+            let exact = models::find_exact_model(&catalog, next_m.clone(), j::text(cfg, "provider"));
+            if exact.has("model") {
+                next_p = j::text(&exact, "provider");
+                next_m = j::text(&exact, "model");
+                extra_base = j::text(&exact, "baseUrl");
+                extra_cdir = j::text(&exact, "configDir");
+                if !set_e && j::text(&exact, "effort") != "" {
+                    next_e = j::text(&exact, "effort");
+                    set_e = true;
+                }
+            }
+        }
+    } else {
+        let p0 = clean_parts[0].clone();
+        if config::known_provider(p0.clone()) {
+            next_p = if p0 == "antigravity" { String::from("agy") } else { p0 };
+            let parsed = models::parse_route_spec(clean_parts[1].clone(), next_p.clone());
+            next_m = j::text(&parsed, "model");
+            if clean_parts.len() >= 3 {
+                next_e = clean_parts[2].clone();
+                set_e = true;
+            } else if j::text(&parsed, "effort") != "" {
+                next_e = j::text(&parsed, "effort");
+                set_e = true;
+            }
+        } else {
+            let parsed = models::parse_route_spec(p0, String::new());
+            next_p = j::text(&parsed, "provider");
+            next_m = j::text(&parsed, "model");
+            if next_p == "" && !next_m.contains("/") {
+                let catalog = models::discover(cfg);
+                let exact = models::find_exact_model(&catalog, next_m.clone(), j::text(cfg, "provider"));
+                if exact.has("model") {
+                    next_p = j::text(&exact, "provider");
+                    next_m = j::text(&exact, "model");
+                    extra_base = j::text(&exact, "baseUrl");
+                    extra_cdir = j::text(&exact, "configDir");
+                }
+            }
+            next_e = clean_parts[1].clone();
+            set_e = true;
+        }
+    }
+    apply_model_choice(cfg, next_p, next_m, next_e, set_e, extra_base, extra_cdir)
+}
+
+pub fn model_picker_init(all: Json, initial_filter: String) -> Json {
+    let p = j::obj();
+    let filtered = models::filter_models(&all, initial_filter.clone());
+    let mut sel: i64 = 0;
+    if initial_filter.trim_c() == "" {
+        let mut i: usize = 0;
+        while i < filtered.len() {
+            if j::truth(&j::item(&filtered, i), "current") { sel = i as i64; break; }
+            i = i + 1;
+        }
+    }
+    p.set("all", all);
+    p.set("filtered", filtered);
+    j::put(&p, "query", initial_filter);
+    p.set("sel", j::num(sel));
+    p.set("scroll", j::num(0));
+    p.set("efforts", j::obj());
+    p.set("refreshing", j::flag(false));
+    j::put(&p, "status", "");
+    p.set("action", j::num(0));
+    p
+}
+
+fn picker_selected_effort(picker: &Json, item: &Json) -> String {
+    let key = models::route_key(j::text(item, "provider"), j::text(item, "model"));
+    let overrides = j::field(picker, "efforts");
+    if overrides.is_object() && overrides.has(key.clone()) {
+        return j::text(&overrides, key);
+    }
+    j::text(item, "effort")
+}
+
+fn picker_refilter(picker: &Json, keep_key: String) {
+    let all = j::field(picker, "all");
+    let query = j::text(picker, "query");
+    let filtered = models::filter_models(&all, query);
+    let mut sel: i64 = 0;
+    if keep_key != "" {
+        let mut i: usize = 0;
+        while i < filtered.len() {
+            let it = j::item(&filtered, i);
+            if models::route_key(j::text(&it, "provider"), j::text(&it, "model")) == keep_key {
+                sel = i as i64;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    picker.set("filtered", filtered);
+    picker.set("sel", j::num(sel));
+    picker.set("scroll", j::num(0));
+}
+
+fn picker_move(picker: &Json, delta: i64) {
+    let filtered = j::field(picker, "filtered");
+    let n = filtered.len() as i64;
+    if n <= 0 { picker.set("sel", j::num(0)); return; }
+    let cur = j::int(picker, "sel");
+    let next = ((cur + delta) % n + n) % n;
+    picker.set("sel", j::num(next));
+}
+
+fn picker_jump(picker: &Json, delta: i64) {
+    let filtered = j::field(picker, "filtered");
+    let n = filtered.len() as i64;
+    if n <= 0 { picker.set("sel", j::num(0)); return; }
+    let mut next = j::int(picker, "sel") + delta;
+    if next < 0 { next = 0; }
+    if next >= n { next = n - 1; }
+    picker.set("sel", j::num(next));
+}
+
+fn picker_cycle_effort(picker: &Json, delta: i64) {
+    let filtered = j::field(picker, "filtered");
+    let sel = j::int(picker, "sel");
+    if sel < 0 || (sel as usize) >= filtered.len() { return; }
+    let item = j::item(&filtered, sel as usize);
+    let cur = picker_selected_effort(picker, &item);
+    let next = models::cycle_effort(&item, cur, delta);
+    let key = models::route_key(j::text(&item, "provider"), j::text(&item, "model"));
+    let overrides = j::field(picker, "efforts");
+    j::put(&overrides, key, next);
+    picker.set("efforts", overrides);
+    j::put(picker, "status", "");
+}
+
+/// Processes a terminal key chunk for the interactive model picker.
+/// Sets `action`: 0 = stay open, 1 = confirm, 2 = cancel, 3 = request refresh.
+pub fn picker_apply_key(picker: &Json, raw: String, page_size: i64) {
+    let b = raw.as_bytes();
+    let n = b.len();
+    let page = if page_size > 1 { page_size } else { 6 };
+    let mut i: usize = 0;
+    while i < n && j::int(picker, "action") == 0 {
+        let c = b[i] as i64;
+        if c == 3 {
+            picker.set("action", j::num(2));
+            return;
+        }
+        if c == 13 || c == 10 {
+            picker.set("action", j::num(1));
+            return;
+        }
+        if c == 18 {
+            picker.set("action", j::num(3));
+            return;
+        }
+        if c == 9 {
+            picker_cycle_effort(picker, 1);
+            i = i + 1;
+            continue;
+        }
+        if c == 16 {
+            picker_move(picker, -1);
+            i = i + 1;
+            continue;
+        }
+        if c == 14 {
+            picker_move(picker, 1);
+            i = i + 1;
+            continue;
+        }
+        if c == 127 || c == 8 {
+            let next_q = pop_last_utf8_char(j::text(picker, "query"));
+            j::put(picker, "query", next_q);
+            j::put(picker, "status", "");
+            picker_refilter(picker, String::new());
+            i = i + 1;
+            continue;
+        }
+        if c == 21 {
+            j::put(picker, "query", "");
+            j::put(picker, "status", "");
+            picker_refilter(picker, String::new());
+            i = i + 1;
+            continue;
+        }
+        if c == 23 {
+            let next_q = pop_last_word(j::text(picker, "query"));
+            j::put(picker, "query", next_q);
+            j::put(picker, "status", "");
+            picker_refilter(picker, String::new());
+            i = i + 1;
+            continue;
+        }
+        if c == 27 {
+            if i + 1 >= n {
+                picker.set("action", j::num(2));
+                return;
+            }
+            let c1 = b[i + 1] as i64;
+            if c1 == 27 {
+                picker.set("action", j::num(2));
+                return;
+            }
+            if (c1 == 91 || c1 == 79) && i + 2 < n {
+                let c2 = b[i + 2] as i64;
+                if c2 == 65 { picker_move(picker, -1); i = i + 3; continue; }
+                if c2 == 66 { picker_move(picker, 1); i = i + 3; continue; }
+                if c2 == 67 { picker_cycle_effort(picker, 1); i = i + 3; continue; }
+                if c2 == 68 { picker_cycle_effort(picker, -1); i = i + 3; continue; }
+                if c2 == 90 { picker_cycle_effort(picker, -1); i = i + 3; continue; }
+                if c2 == 72 { picker.set("sel", j::num(0)); i = i + 3; continue; }
+                if c2 == 70 {
+                    let fl = j::field(picker, "filtered").len() as i64;
+                    picker.set("sel", j::num(if fl > 0 { fl - 1 } else { 0 }));
+                    i = i + 3;
+                    continue;
+                }
+                if c1 == 91 {
+                    let mut k = i + 2;
+                    while k < n && ((b[k] as i64) < 64 || (b[k] as i64) > 126) { k = k + 1; }
+                    if k < n {
+                        let seq = raw.slice(i + 2, k + 1);
+                        if seq == "5~" { picker_jump(picker, -page); }
+                        else if seq == "6~" { picker_jump(picker, page); }
+                        else if seq == "1~" || seq == "7~" { picker.set("sel", j::num(0)); }
+                        else if seq == "4~" || seq == "8~" {
+                            let fl = j::field(picker, "filtered").len() as i64;
+                            picker.set("sel", j::num(if fl > 0 { fl - 1 } else { 0 }));
+                        }
+                        i = k + 1;
+                        continue;
+                    }
+                    i = n;
+                    continue;
+                }
+            }
+            i = i + 2;
+            continue;
+        }
+        if c >= 32 && c != 127 {
+            let start = i;
+            while i < n && (b[i] as i64) >= 32 && (b[i] as i64) != 127 { i = i + 1; }
+            let mut q = j::text(picker, "query");
+            q.push_str(raw.slice(start, i));
+            j::put(picker, "query", q);
+            j::put(picker, "status", "");
+            picker_refilter(picker, String::new());
+            continue;
+        }
+        i = i + 1;
+    }
+}
+
+fn picker_visible_cap(height: i64) -> i64 {
+    let mut cap = height - 8;
+    if cap > 12 { cap = 12; }
+    if cap < 3 { cap = 3; }
+    cap
+}
+
+pub fn model_picker_render(cfg: &Json, picker: &Json, cols: i64, height: i64, color: bool) -> Json {
+    let out = j::obj();
+    let w = clamp_cols(if cols < 28 { 28 } else { cols });
+    let inner = if w > 4 { w - 4 } else { 20 };
+    let horiz = rep("─", w - 2);
+    let all = j::field(picker, "all");
+    let filtered = j::field(picker, "filtered");
+    let total = all.len() as i64;
+    let count = filtered.len() as i64;
+    let query = j::text(picker, "query");
+    let refreshing = j::truth(picker, "refreshing");
+    let status = j::text(picker, "status");
+    let mut sel = j::int(picker, "sel");
+    if count <= 0 { sel = 0; }
+    else if sel >= count { sel = count - 1; }
+    else if sel < 0 { sel = 0; }
+    picker.set("sel", j::num(sel));
+
+    let vis_cap = picker_visible_cap(height);
+    let mut scroll = j::int(picker, "scroll");
+    if sel < scroll { scroll = sel; }
+    if sel >= scroll + vis_cap { scroll = sel - vis_cap + 1; }
+    if scroll < 0 { scroll = 0; }
+    if count > vis_cap && scroll > count - vis_cap { scroll = count - vis_cap; }
+    if count <= vis_cap { scroll = 0; }
+    picker.set("scroll", j::num(scroll));
+
+    let mut head_left = format!("{}", p_style("Select model", "bright", true, color));
+    let mut count_str = if query.trim_c() != "" {
+        format!(" · {}/{}", count, total)
+    } else if total > 0 {
+        format!(" · {} available", total)
+    } else {
+        String::new()
+    };
+    if count > vis_cap {
+        count_str.push_str(format!(" ({}/{})", sel + 1, count));
+    }
+    if count_str != "" { head_left.push_str(p_style(count_str, "muted", false, color)); }
+    if refreshing { head_left.push_str(p_style(" · refreshing…", "accent", false, color)); }
+
+    let cur_p = j::text(cfg, "provider");
+    let cur_m = j::text(cfg, "model");
+    let cur_e = j::text(cfg, "effort");
+    let cur_desc = if cur_p != "" && cur_m != "" {
+        if cur_e != "" { format!("{} / {} (effort: {})", cur_p, cur_m, cur_e) }
+        else { format!("{} / {}", cur_p, cur_m) }
+    } else { String::new() };
+    let head_line = if cur_desc != "" {
+        let lw = tui::visible_width_ansi(head_left.clone());
+        let room = inner - lw - 2;
+        if room >= 12 {
+            let r_txt = tui::truncate(cur_desc, room);
+            let rw = tui::width_of(r_txt.clone());
+            let gap = if inner > lw + rw { inner - lw - rw } else { 1 };
+            format!("{}{}{}", head_left, rep(" ", gap), p_style(r_txt, "dim", false, color))
+        } else { head_left }
+    } else { head_left };
+
+    let filter_room = if inner > 2 { inner - 2 } else { 8 };
+    let mut shown_q = query.clone();
+    if tui::width_of(shown_q.clone()) > filter_room {
+        while shown_q.len() > 0 && tui::width_of(shown_q.clone()) > filter_room {
+            let b = shown_q.as_bytes();
+            let mut step: usize = 1;
+            while step < b.len() && ((b[step] as i64) & 192) == 128 { step = step + 1; }
+            shown_q = shown_q.slice(step, shown_q.len());
+        }
+    }
+    let filter_row = if query == "" {
+        format!("{}{}", p_style("> ", "accent", true, color), p_style(tui::truncate("Type to filter…", filter_room), "dim", false, color))
+    } else {
+        format!("{}{}", p_style("> ", "accent", true, color), p_style(shown_q.clone(), "bright", false, color))
+    };
+    let cursor_col = 4 + (if query == "" { 0 } else { tui::width_of(shown_q) });
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(p_style(format!("╭{}╮", horiz), "dim", false, color));
+    lines.push(box_frame_row(head_line, inner, color));
+    lines.push(box_frame_row(filter_row, inner, color));
+    lines.push(p_style(format!("├{}┤", horiz), "dim", false, color));
+
+    if count == 0 {
+        if total == 0 {
+            lines.push(box_frame_row(p_style(tui::truncate("  No models discovered yet.", inner), "muted", false, color), inner, color));
+            lines.push(box_frame_row(p_style(tui::truncate("  Type <provider>/<model>[@effort] + Enter, or add models/workers in config.json.", inner), "dim", false, color), inner, color));
+        } else {
+            lines.push(box_frame_row(p_style(tui::truncate(format!("  No models matching \"{}\".", query), inner), "muted", false, color), inner, color));
+            lines.push(box_frame_row(p_style(tui::truncate("  Backspace to broaden, or type <provider>/<model> and press Enter.", inner), "dim", false, color), inner, color));
+        }
+    } else {
+        let end = if scroll + vis_cap < count { scroll + vis_cap } else { count };
+        let mut idx = scroll;
+        while idx < end {
+            let item = j::item(&filtered, idx as usize);
+            let is_sel = idx == sel;
+            let is_cur = j::truth(&item, "current");
+            let prov = j::text(&item, "provider");
+            let model = j::text(&item, "model");
+            let lbl = j::text(&item, "label");
+            let src = j::text(&item, "source");
+            let eff = picker_selected_effort(picker, &item);
+
+            let marker = if is_sel {
+                p_style("▸ ", "accent", true, color)
+            } else if is_cur {
+                p_style("● ", "accent", false, color)
+            } else {
+                String::from("  ")
+            };
+
+            let tag_txt = if is_cur { String::from("current") } else { src };
+            let eff_txt = if is_sel {
+                format!("← {} →", if eff != "" { eff } else { String::from("default") })
+            } else { eff };
+
+            let mut right_plain_w: i64 = 0;
+            let mut right_styled = String::new();
+            if eff_txt != "" {
+                right_plain_w = tui::width_of(eff_txt.clone());
+                right_styled = p_style(eff_txt.clone(), if is_sel { "accent" } else { "muted" }, false, color);
+            }
+            if tag_txt != "" {
+                if right_plain_w > 0 {
+                    right_plain_w = right_plain_w + 2;
+                    right_styled.push_str("  ");
+                }
+                right_plain_w = right_plain_w + tui::width_of(tag_txt.clone());
+                right_styled.push_str(p_style(tag_txt, if is_cur { "accent" } else { "dim" }, false, color));
+            }
+
+            let route_raw = format!("{} / {}", prov, model);
+            let left_budget = if inner > 2 + right_plain_w + 2 { inner - 2 - right_plain_w - 2 } else { inner - 2 };
+            let route_shown = tui::truncate(route_raw, left_budget);
+            let rw = tui::width_of(route_shown.clone());
+            let mut left_styled = format!(
+                "{}{}",
+                marker,
+                p_style(route_shown, if is_sel { "bright" } else { "text" }, is_sel, color)
+            );
+            let mut left_w = 2 + rw;
+
+            if lbl != "" && left_budget > rw + 6 {
+                let lbl_room = left_budget - rw - 2;
+                let lbl_shown = tui::truncate(lbl, lbl_room);
+                let lw2 = tui::width_of(lbl_shown.clone());
+                if lw2 > 0 {
+                    left_styled.push_str("  ");
+                    left_styled.push_str(p_style(lbl_shown, if is_sel { "muted" } else { "dim" }, false, color));
+                    left_w = left_w + 2 + lw2;
+                }
+            }
+
+            let row_content = if right_plain_w > 0 && inner > left_w + right_plain_w {
+                format!("{}{}{}", left_styled, rep(" ", inner - left_w - right_plain_w), right_styled)
+            } else {
+                left_styled
+            };
+            lines.push(box_frame_row(row_content, inner, color));
+            idx = idx + 1;
+        }
+    }
+
+    let footer = if status != "" {
+        p_style(tui::truncate(status, inner), "warning", false, color)
+    } else {
+        let mut foot_txt = String::from("↑↓ select · ←→ effort · type to filter · Enter apply · ^R refresh · Esc");
+        if count > vis_cap {
+            let above = scroll;
+            let below = count - (scroll + vis_cap);
+            if above > 0 && below > 0 { foot_txt = format!("↑{} ↓{} · {}", above, below, foot_txt); }
+            else if below > 0 { foot_txt = format!("↓{} more · {}", below, foot_txt); }
+            else if above > 0 { foot_txt = format!("↑{} above · {}", above, foot_txt); }
+        }
+        p_style(tui::truncate(foot_txt, inner), "dim", false, color)
+    };
+    lines.push(box_frame_row(footer, inner, color));
+    lines.push(p_style(format!("╰{}╯", horiz), "dim", false, color));
+
+    let body = lines.join("\r\n");
+    j::put(&out, "body", body);
+    out.set("rows", j::num(lines.len() as i64));
+    out.set("cursor_row", j::num(2));
+    out.set("cursor_col", j::num(cursor_col));
+    out
+}
+
+fn draw_model_picker_frame(cfg: &Json, picker: &Json) {
+    let color = tui::use_color();
+    let cols = tui::term_width();
+    let height = terminal_height();
+    let redraw = j::int(cfg, "draw_cols") != cols || j::int(cfg, "draw_rows") != height;
+    let mut frame = if redraw { frame_start(cfg, cols, height) } else { String::from("\x1b[?2026h\x1b[?25l") };
+    let old_rows = j::int(cfg, "live_rows");
+    let old_cursor = j::int(cfg, "cursor_row");
+    let rendered = model_picker_render(cfg, picker, cols, height, color);
+    let live = j::text(&rendered, "body");
+    let live_phys = j::int(&rendered, "rows");
+    let cur_row = j::int(&rendered, "cursor_row");
+    let x = j::int(&rendered, "cursor_col");
+    let up_from_bottom = live_phys - 1 - cur_row;
+    let show_cur = if j::truth(cfg, "unfocused") { "\x1b[?25l" } else { "\x1b[?25h" };
+    let rows = j::text(cfg, "pending_rows");
+    let previous = j::text(cfg, "live_frame");
+    let stationary = old_rows > 0 && rows == "" && old_rows == live_phys;
+    if stationary && previous == live && cur_row == old_cursor && x == j::int(cfg, "cursor_col") && j::truth(cfg, "unfocused") == j::truth(cfg, "drawn_unfocused") {
+        return;
+    }
+    if stationary {
+        frame.push_str(patch_live_rows(previous, live.clone(), cols, old_cursor, cur_row));
+    } else if old_rows > 0 {
+        if old_cursor > 0 { frame.push_str(format!("\x1b[{}A", old_cursor)); }
+        frame.push_str(overwrite_rows(format!("{}{}", rows, live), old_rows, cols));
+    } else if redraw {
+        frame.push_str(overwrite_rows(format!("{}{}", rows, live), 0, cols));
+        let rphys = j::int(cfg, "replay_phys");
+        if rphys >= 0 && rphys + live_phys < height { frame.push_str("\r\n\x1b[0J\x1b[1A"); }
+        cfg.set("replay_phys", j::num(-1));
+    } else {
+        frame.push_str(rows.replace("\n", "\r\n"));
+        frame.push_str(live.clone());
+    }
+    if !stationary { frame.push_str(move_rows(-up_from_bottom)); }
+    frame.push_str("\r");
+    if x > 0 { frame.push_str(format!("\x1b[{}C", x)); }
+    frame.push_str(show_cur);
+    frame.push_str("\x1b[?2026l");
+    emit(cfg, frame);
+    j::put(cfg, "pending_rows", "");
+    j::put(cfg, "live_frame", live);
+    cfg.set("cursor_col", j::num(x));
+    cfg.set("drawn_unfocused", j::flag(j::truth(cfg, "unfocused")));
+    cfg.set("last_draw_ms", j::num(std::time::monotonic_ns() / 1000000));
+    cfg.set("cursor_row", j::num(if cur_row < height { cur_row } else { height - 1 }));
+    cfg.set("live_rows", j::num(if live_phys <= height { live_phys } else { height }));
+}
+
+fn translate_picker_wheel(raw: String) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while rest.contains("\x1b[<64;") {
+        out.push_str("\x1b[A");
+        rest = rest.replacen("\x1b[<64;", "\x1b[<99;", 1);
+    }
+    while rest.contains("\x1b[<65;") {
+        out.push_str("\x1b[B");
+        rest = rest.replacen("\x1b[<65;", "\x1b[<99;", 1);
+    }
+    out
+}
+
+pub fn run_model_picker(cfg: &Json, initial_filter: String) {
+    let entered_raw = !j::truth(cfg, "session_raw") && std::term::raw_enter();
+    let picker = model_picker_init(models::discover(cfg), initial_filter);
+    let mut probe_ch: i64 = 0;
+    let mut manual_refresh = false;
+    if models::should_probe_agy(false) {
+        probe_ch = models::start_agy_probe_async(cfg);
+        if probe_ch > 0 { picker.set("refreshing", j::flag(true)); }
+    }
+    let pst = j::obj();
+    pst.set("pasting", j::num(0));
+    j::put(&pst, "ctrl_carry", "");
+    pst.set("ctrl_carry_ts", j::num(0));
+    draw_model_picker_frame(cfg, &picker);
+    let mut idle: i64 = 0;
+
+    while j::int(&picker, "action") == 0 {
+        if signals::pending() { picker.set("action", j::num(2)); break; }
+        if probe_ch > 0 {
+            match std::sync::channel_try_recv(probe_ch) {
+                Some(raw_res) => {
+                    std::sync::channel_drop(probe_ch);
+                    probe_ch = 0;
+                    picker.set("refreshing", j::flag(false));
+                    let res = j::parse_json(raw_res);
+                    let filtered = j::field(&picker, "filtered");
+                    let cur_sel = j::int(&picker, "sel");
+                    let keep_key = if cur_sel >= 0 && (cur_sel as usize) < filtered.len() {
+                        let it = j::item(&filtered, cur_sel as usize);
+                        models::route_key(j::text(&it, "provider"), j::text(&it, "model"))
+                    } else { String::new() };
+                    invalidate_menu_models(cfg);
+                    picker.set("all", models::discover(cfg));
+                    picker_refilter(&picker, keep_key);
+                    if manual_refresh && !j::truth(&res, "ok") {
+                        let err = j::text(&res, "error");
+                        if err != "" { j::put(&picker, "status", format!("Refresh: {}", err)); }
+                    }
+                    manual_refresh = false;
+                    draw_model_picker_frame(cfg, &picker);
+                }
+                None => {}
+            }
+        }
+        let began = std::time::monotonic_ns();
+        if !tui::hold_terminal(cfg) { std::time::sleep_ms(100); continue; }
+        let key = std::term::read_key(100);
+        if key.len() == 0 {
+            if j::text(&pst, "ctrl_carry") != "" && std::time::unix_ms() - j::int(&pst, "ctrl_carry_ts") >= 250 {
+                j::put(&pst, "ctrl_carry", "");
+                pst.set("ctrl_carry_ts", j::num(0));
+            }
+            if std::time::monotonic_ns() - began < 20000000 { idle = idle + 1; } else { idle = 0; }
+            if idle >= 25 { picker.set("action", j::num(2)); break; }
+            if resized(cfg) { draw_model_picker_frame(cfg, &picker); }
+            continue;
+        }
+        idle = 0;
+        let mut burst = drain_input_burst(key);
+        if burst == "\x1b" && j::text(&pst, "ctrl_carry") == "" {
+            let follow = std::term::read_key(15);
+            if follow.len() == 0 {
+                picker.set("action", j::num(2));
+                break;
+            }
+            burst.push_str(drain_input_burst(follow));
+        }
+        let wheel = translate_picker_wheel(burst.clone());
+        let clean_key = process_input_controls(cfg, &pst, burst);
+        let mut combined = wheel;
+        combined.push_str(clean_key);
+        if combined.len() == 0 {
+            if j::truth(cfg, "dirty") {
+                cfg.set("dirty", j::flag(false));
+                draw_model_picker_frame(cfg, &picker);
+            }
+            continue;
+        }
+        let page = picker_visible_cap(terminal_height());
+        picker_apply_key(&picker, combined, page);
+        let act = j::int(&picker, "action");
+        if act == 3 {
+            picker.set("action", j::num(0));
+            invalidate_menu_models(cfg);
+            let filtered = j::field(&picker, "filtered");
+            let cur_sel = j::int(&picker, "sel");
+            let keep_key = if cur_sel >= 0 && (cur_sel as usize) < filtered.len() {
+                let it = j::item(&filtered, cur_sel as usize);
+                models::route_key(j::text(&it, "provider"), j::text(&it, "model"))
+            } else { String::new() };
+            picker.set("all", models::discover(cfg));
+            picker_refilter(&picker, keep_key);
+            if probe_ch == 0 {
+                probe_ch = models::start_agy_probe_async(cfg);
+                if probe_ch > 0 {
+                    picker.set("refreshing", j::flag(true));
+                    manual_refresh = true;
+                }
+            }
+            draw_model_picker_frame(cfg, &picker);
+            continue;
+        }
+        if act == 1 {
+            let filtered = j::field(&picker, "filtered");
+            let sel = j::int(&picker, "sel");
+            if sel >= 0 && (sel as usize) < filtered.len() {
+                let chosen = j::item(&filtered, sel as usize);
+                let eff = picker_selected_effort(&picker, &chosen);
+                let ok = apply_model_choice(
+                    cfg,
+                    j::text(&chosen, "provider"),
+                    j::text(&chosen, "model"),
+                    eff,
+                    true,
+                    j::text(&chosen, "baseUrl"),
+                    j::text(&chosen, "configDir")
+                );
+                if !ok { picker.set("action", j::num(0)); draw_model_picker_frame(cfg, &picker); continue; }
+                break;
+            }
+            let q = j::text(&picker, "query").trim_c();
+            let q_parts = split_ws(q.clone());
+            let looks_like_route = q.contains("/") || (q_parts.len() >= 2 && config::known_provider(q_parts[0].clone()));
+            if looks_like_route {
+                let ok = apply_model_direct(cfg, q);
+                if !ok { picker.set("action", j::num(0)); draw_model_picker_frame(cfg, &picker); continue; }
+                break;
+            }
+            picker.set("action", j::num(0));
+            j::put(&picker, "status", "No matching model · press Esc to cancel or type <provider>/<model>");
+            draw_model_picker_frame(cfg, &picker);
+            continue;
+        }
+        if act == 0 {
+            draw_model_picker_frame(cfg, &picker);
+        }
+    }
+
+    if entered_raw {
+        clear_working_banner(cfg);
+        std::term::raw_exit();
+    }
+}
+
 pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
     let line = raw_line.trim_c();
     if !line.starts_with("/") { return 0; }
@@ -3869,62 +4727,27 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
 
     if low == "/model" {
         if arg == "" {
-            let eff = j::text(cfg, "effort");
-            let route = if eff != "" {
-                format!("{} / {} (effort: {})", j::text(cfg, "provider"), j::text(cfg, "model"), eff)
+            if j::truth(cfg, "tui") && tui::is_interactive() && std::io::is_tty() {
+                run_model_picker(cfg, String::new());
             } else {
-                format!("{} / {}", j::text(cfg, "provider"), j::text(cfg, "model"))
-            };
-            render_note(cfg, format!("Current route: {}\nSwitch with: /model [<provider>] <model> [effort]", route), "muted");
+                let list = models::discover(cfg);
+                render_note(cfg, models::format_plain_list(cfg, &list), "muted");
+            }
             return 1;
         }
-        let parts = arg.split(" ");
-        let mut clean_parts: Vec<String> = Vec::new();
-        let mut i: usize = 0;
-        while i < parts.len() {
-            if parts[i].trim_c() != "" { clean_parts.push(parts[i].trim_c()); }
-            i = i + 1;
-        }
-        let was_provider = j::text(cfg, "provider");
-        let was_model = j::text(cfg, "model");
-        let was_effort = j::text(cfg, "effort");
-        if clean_parts.len() == 1 {
-            let pm = config::split_provider_model(clean_parts[0].clone());
-            if pm[0] != "" { j::put(cfg, "provider", pm[0].clone()); }
-            j::put(cfg, "model", pm[1].clone());
-        } else if clean_parts.len() >= 2 {
-            let p0 = clean_parts[0].clone();
-            if p0 == "anthropic" || p0 == "openai" || p0 == "openai-chat" || p0 == "gemini" || p0 == "openai-codex" || p0 == "claude-code" || p0 == "agy" {
-                j::put(cfg, "provider", p0);
-                j::put(cfg, "model", clean_parts[1].clone());
-                if clean_parts.len() >= 3 { j::put(cfg, "effort", clean_parts[2].clone()); }
-            } else {
-                j::put(cfg, "model", p0);
-                j::put(cfg, "effort", clean_parts[1].clone());
+        let parts = split_ws(arg.clone());
+        if parts.len() == 1 && !parts[0].contains("/") && !parts[0].contains("@") && j::truth(cfg, "tui") && tui::is_interactive() && std::io::is_tty() {
+            let catalog = models::discover(cfg);
+            let exact = models::find_exact_model(&catalog, parts[0].clone(), j::text(cfg, "provider"));
+            if !exact.has("model") {
+                let matched = models::filter_models(&catalog, parts[0].clone());
+                if matched.len() > 0 {
+                    run_model_picker(cfg, parts[0].clone());
+                    return 1;
+                }
             }
         }
-        let refusal = config::route_refusal(j::text(cfg, "provider"), j::text(cfg, "model"));
-        if refusal != "" {
-            j::put(cfg, "provider", was_provider);
-            j::put(cfg, "model", was_model);
-            j::put(cfg, "effort", was_effort);
-            render_note(cfg, refusal, "warning");
-            return 1;
-        }
-        if j::text(cfg,"first-provider") == "" { j::put(cfg,"first-provider",j::text(cfg,"provider")); }
-        config::find_address(cfg);
-        let missing = config::sign_in(cfg);
-        if missing != "" { j::put(cfg,"route-error",missing.clone()); }
-        else { cfg.remove("route-error"); config::remember_route(cfg); }
-        usap::refresh_kinds(cfg);
-        if j::env("GAUSS_CONTEXT_WINDOW") == "" {
-            cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
-        }
-        let ui = j::field(cfg,"ui");
-        ui.set("contextWindow",j::num(0));
-        cfg.set("ui",ui);
-        render_note(cfg, format!("Switched to {} / {}{}", j::text(cfg, "provider"), j::text(cfg, "model"), if j::text(cfg, "effort") != "" { format!(" · {}", j::text(cfg, "effort")) } else { String::new() }), "accent");
-        if missing != "" { render_note(cfg, missing, "warning"); }
+        apply_model_direct(cfg, arg);
         return 1;
     }
 
@@ -4782,4 +5605,67 @@ fn chrome_no_persist_resume_and_new_never_clobber_saved_session() {
     assert_eq!(std::fs::read_to_string(tpath).unwrap(), orig);
     std::env::set_var("GAUSS_SESSIONS_DIR", prev);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn model_picker_navigation_filtering_and_effort_cycling() {
+    let all = j::parse_json(r#"[
+        {"provider":"agy","model":"model-alpha","effort":"high","label":"Alpha High","source":"current","current":true,"efforts":[]},
+        {"provider":"openai-codex","model":"model-beta","effort":"medium","label":"Beta Pro","source":"codex","current":false,"efforts":["low","medium","xhigh"]},
+        {"provider":"claude-code","model":"model-gamma","effort":"high","label":"","source":"config","current":false,"efforts":[]}
+    ]"#);
+    let picker = model_picker_init(all, String::new());
+    assert_eq!(j::int(&picker, "sel"), 0);
+
+    picker_apply_key(&picker, String::from("\x1b[B\x1b[C"), 6);
+    assert_eq!(j::int(&picker, "sel"), 1);
+    let beta = j::item(&j::field(&picker, "filtered"), 1);
+    assert_eq!(picker_selected_effort(&picker, &beta), "xhigh");
+
+    picker_apply_key(&picker, String::from("gamma"), 6);
+    assert_eq!(j::field(&picker, "filtered").len(), 1);
+    assert_eq!(j::text(&j::item(&j::field(&picker, "filtered"), 0), "model"), "model-gamma");
+    assert_eq!(j::int(&picker, "sel"), 0);
+
+    picker_apply_key(&picker, String::from("\x15"), 6);
+    assert_eq!(j::field(&picker, "filtered").len(), 3);
+
+    let cfg = j::parse_json(r#"{"provider":"agy","model":"model-alpha","effort":"high"}"#);
+    let rendered = model_picker_render(&cfg, &picker, 90, 24, false);
+    let body = j::text(&rendered, "body");
+    assert!(body.contains("Select model"));
+    assert!(body.contains("agy / model-alpha"));
+    assert!(body.contains("openai-codex / model-beta"));
+    assert!(body.contains("claude-code / model-gamma"));
+    assert_eq!(j::int(&rendered, "cursor_row"), 2);
+
+    picker_apply_key(&picker, String::from("\r"), 6);
+    assert_eq!(j::int(&picker, "action"), 1);
+    picker.set("action", j::num(0));
+    picker_apply_key(&picker, String::from("\x1b"), 6);
+    assert_eq!(j::int(&picker, "action"), 2);
+}
+
+#[test]
+fn slash_model_menu_and_direct_parsing() {
+    let list = j::parse_json(r#"[
+        {"provider":"agy","model":"m-neon","effort":"","label":"Neon","source":"agy","current":true,"efforts":[]},
+        {"provider":"openai-codex","model":"m-astra","effort":"xhigh","label":"Astra","source":"codex","current":false,"efforts":["low","high","xhigh"]}
+    ]"#);
+    let rows = slash_menu_rows_with_models(String::from("/model agy/"), String::new(), String::new(), 80, false, &list);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].contains("agy / m-neon"));
+    assert_eq!(slash_complete_with_models(String::from("/model astra"), &list), "/model openai-codex/m-astra");
+
+    let cfg = frame_test_cfg();
+    cfg.set("no-persist", j::flag(true));
+    assert_eq!(handle_slash(&cfg, &j::obj(), "/model agy/m-neon@high"), 1);
+    assert_eq!(j::text(&cfg, "provider"), "agy");
+    assert_eq!(j::text(&cfg, "model"), "m-neon");
+    assert_eq!(j::text(&cfg, "effort"), "high");
+
+    assert_eq!(handle_slash(&cfg, &j::obj(), "/model antigravity/m-other medium"), 1);
+    assert_eq!(j::text(&cfg, "provider"), "agy");
+    assert_eq!(j::text(&cfg, "model"), "m-other");
+    assert_eq!(j::text(&cfg, "effort"), "medium");
 }

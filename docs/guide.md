@@ -20,7 +20,7 @@ More pages: [benchmarks](benchmarks.md), [compatibility with Claude Code and Ant
 
 ## Quick start
 
-Run `gauss` by itself for a fresh chat. It remembers your last interactive provider, model and effort, including changes made with `/model` and `/thinking`. Environment overrides still apply. On first use, choose with `/model <provider> <model> [effort]`. If upgrading without a configured default, Gauss can recover the selection from the latest saved interactive session. It never resumes messages automatically. Configure custom gateways and credentials separately. Scripts and `--no-persist` sessions do not change the remembered selection.
+Run `gauss` by itself for a fresh chat. It remembers your last interactive provider, model and effort, including changes made with `/model` and `/thinking`. Environment overrides still apply. Run `/model` in the TUI to open an interactive, filterable model selector (↑↓ to select, ←→ or Tab to cycle effort, type to filter, Ctrl-R to refresh, Enter to apply, Esc to cancel), or switch directly with `/model <provider>/<model>[@effort]`. Run `gauss models [--json] [--refresh]` from the shell to inspect discovered models. If upgrading without a configured default, Gauss can recover the selection from the latest saved interactive session. It never resumes messages automatically. Configure custom gateways and credentials separately. Scripts and `--no-persist` sessions do not change the remembered selection.
 
 Gauss sets no default provider and no default model. Name them with flags, with `GAUSS_PROVIDER` and `GAUSS_MODEL`, or in `config.json` (`gauss config` prints its path):
 
@@ -201,7 +201,7 @@ gauss-agy -p "Summarize repo architecture" --model <model-id> --output-format js
 
 ## Build from source
 
-Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.7 or later:
+Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.8 or later:
 
 ```sh
 git clone https://github.com/michael-berardi/gauss.git
