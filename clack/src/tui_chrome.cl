@@ -5210,10 +5210,10 @@ fn chrome_mouse_click_and_focus_controls() {
     assert_eq!(step_failure(node,120),"Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'x'");
     assert_eq!(step_failure("2 checks failed earlier\n  TypeError: x is not a function\n[exit 1]",120),"TypeError: x is not a function");
     // The path of a compiled snippet fills the line on its own.
-    let deep = format!("/Users/you/.cache/clack/cas/eval/e-{}.clack:1: panic: index out of bounds: index 6 >= length 1\n[exit 1]","0a".repeat(32));
+    let deep = format!("/srv/users/.cache/clack/cas/eval/e-{}.clack:1: panic: index out of bounds: index 6 >= length 1\n[exit 1]","0a".repeat(32));
     assert_eq!(step_failure(deep,120),"panic: index out of bounds: index 6 >= length 1");
     assert_eq!(step_failure("src/a.cl:12: panic: no value\n[exit 1]",120),"src/a.cl:12: panic: no value");
-    let far = format!("Error: cannot open '/Users/you/{}/notes.txt': no such file\n[exit 1]","deep/".repeat(24));
+    let far = format!("Error: cannot open '/srv/users/{}/notes.txt': no such file\n[exit 1]","deep/".repeat(24));
     assert_eq!(step_failure(far,120),"Error: cannot open 'notes.txt': no such file");
     let fail = shown_call("a","bash","clack -e (+41 lines)",true,false,10,"SyntaxError: bad");
     let pass = shown_call("b","bash","clack -e (+41 lines)",true,true,15,"");
