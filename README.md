@@ -27,7 +27,7 @@ On Macs with Apple silicon (macOS 14 or newer) and on Linux (arm64 and x86_64):
 curl -fsSL https://github.com/michael-berardi/gauss/releases/latest/download/install.sh | sh
 ```
 
-You get one program in `~/.local/bin`, with nothing else to install. If you have Clack or Clackium on `PATH`, Gauss [uses them by default](docs/guide.md#clack-and-clackium-defaults) for scripting or headless web QA, respectively.
+You get `gauss` with [Clack](https://github.com/michael-berardi/clack) bundled alongside it in `~/.local/bin` (zero runtime dependencies). Gauss is Clack-first out of the box and [uses Clackium by default](docs/guide.md#clack-and-clackium-defaults) when installed.
 
 ## First use
 

@@ -150,7 +150,7 @@ The model keeps its plan with `todo`. A turn that would end while items are open
 
 ## Clack and Clackium defaults
 
-Gauss is written in Clack and works standalone even without Clack installed. On macOS arm64, `scripts/install.sh` and first-run interactive setup automatically download, SHA-256 verify, and install Clack (plus its runtime) next to Gauss when absent (set `GAUSS_NO_CLACK=1` to skip, or run `gauss update --clack` on demand). If offline or on another platform, setup fails soft and Gauss continues normally. At startup, Gauss looks for `clack` on `PATH` or beside Gauss (`$GAUSS_BIN_DIR` / `~/.local/bin`), and `clackium` on `PATH`, without executing probes. `gauss doctor` shows which preferences are active.
+Gauss is built in Clack and ships with `clack` bundled right beside `gauss` in every release archive (macOS Apple Silicon, Linux arm64, and Linux x86_64). Unpacking a release archive or running `scripts/install.sh` / `gauss update` installs both binaries together with zero extra downloads. At startup, Gauss discovers `clack` on `PATH`, beside the running `gauss` binary, or in `$GAUSS_BIN_DIR` (`~/.local/bin`), and adds its directory to `PATH` for `bash` tool calls when needed—without executing probes. `clackium` is detected on `PATH`. `gauss doctor` shows which preferences are active.
 
 - With `clack`, Gauss defaults to Clack (`clack -e` or `clack run file.cl`) over inline Python, Node, Perl, or Ruby for JSON, file edits, directory scans, scripts, and new CLI tools, and attaches a non-blocking `[hint]` to inline non-Clack `bash` calls.
 - With `clackium`, Gauss defaults to headless web QA, screenshots, accessibility audits and extraction through Clackium.
@@ -201,7 +201,7 @@ gauss-agy -p "Summarize repo architecture" --model <model-id> --output-format js
 
 ## Build from source
 
-Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.8 or later:
+Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.9 or later:
 
 ```sh
 git clone https://github.com/michael-berardi/gauss.git

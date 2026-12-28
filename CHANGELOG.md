@@ -2,6 +2,13 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.7] - 2026-12-28
+
+### Changed
+- **Bundled Clack in every release archive:** `gauss-*-macos-arm64.tar.gz`, `gauss-*-linux-arm64.tar.gz`, and `gauss-*-linux-x86_64.tar.gz` now bundle the matching `clack` binary (statically linked on Linux, Developer ID signed on macOS) right alongside `gauss` with its runtime embedded inside—zero separate downloads and zero `GAUSS_NO_CLACK` opt-out.
+- **Sibling `clack` discovery next to `gauss`:** Gauss locates bundled `clack` directly beside the running `gauss` executable (including unpacked directories off `PATH` such as `/opt/...`) and exposes its directory on `PATH` for `bash` tool calls automatically.
+- **Unified installer & updater:** `scripts/install.sh` and `gauss update` install/upgrade both `gauss` and bundled `clack` atomically from the single SHA-256-verified release archive while preserving any strictly newer `clack` already present.
+
 ## [2.3.6] - 2026-12-28
 
 ### Added

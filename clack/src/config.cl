@@ -263,10 +263,26 @@ pub fn bin_dir() -> String {
     if explicit.starts_with("/") { explicit } else { std::path::join(std::env::current_dir(), explicit) }
 }
 
-/// Finds `clack` on PATH, or beside Gauss in `bin_dir()`.
+/// Finds `clack` on PATH, beside the running `gauss` binary (bundled release layout), or in `bin_dir()`.
 pub fn find_clack() -> String {
     let on = on_path("clack");
     if on != "" { return on; }
+    let exe = crate::shell::binary();
+    if exe != "" {
+        let ed = std::path::parent(exe.clone());
+        if ed != "" {
+            let sib = std::path::join(ed, "clack");
+            if store::can_run(sib.clone()) { return sib; }
+        }
+        let real = canon_path(exe);
+        if real != "" {
+            let rd = std::path::parent(real);
+            if rd != "" {
+                let sib = std::path::join(rd, "clack");
+                if store::can_run(sib.clone()) { return sib; }
+            }
+        }
+    }
     let dir = bin_dir();
     if dir != "" {
         let local = std::path::join(dir, "clack");
@@ -309,7 +325,10 @@ pub fn apply_file_defaults(cfg: &Json) {
     let clack_bin = if clack_on != "" { clack_on.clone() } else { find_clack() };
     let clack_enabled = (!f.has("clackFirst") || j::truth(&f,"clackFirst")) && clack_bin != "";
     j::put(cfg, "clackPath", clack_bin.clone());
-    if clack_enabled && clack_on == "" { j::put(cfg, "clack-bin-dir", bin_dir()); }
+    if clack_enabled && clack_on == "" {
+        let cdir = std::path::parent(clack_bin.clone());
+        if cdir != "" { j::put(cfg, "clack-bin-dir", cdir); }
+    }
     cfg.set("clackFirst", j::flag(clack_enabled));
     cfg.set("clackiumFirst", j::flag((!f.has("clackiumFirst") || j::truth(&f,"clackiumFirst")) && on_path("clackium") != ""));
     let inst = j::text(&f, "instructions");

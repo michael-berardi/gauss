@@ -656,7 +656,7 @@ fn command(cfg: &Json, args: &Json) -> String {
     } else { String::new() };
     let clack_dir = j::text(cfg,"clack-bin-dir");
     let path_setup = if clack_dir != "" {
-        format!("PATH=\"$PATH\":{}; export PATH; ", shell_quote(clack_dir))
+        format!("PATH=\"${{PATH:+$PATH:}}\"{}; export PATH; ", shell_quote(clack_dir))
     } else { String::new() };
     format!("{}exec {}/bin/bash --noprofile --norc -c {} </dev/null",path_setup,prefix,shell_quote(raw_command(args)))
 }

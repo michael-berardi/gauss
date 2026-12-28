@@ -4,12 +4,14 @@ import datetime
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 import unittest
 
+ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get('GAUSS_BIN', Path(__file__).resolve().parents[1] / '.clack-out/gauss')).resolve()
 
 
@@ -85,7 +87,8 @@ class Leaderboard(unittest.TestCase):
     def check_schema(self, doc):
         self.assertEqual(doc['schema_version'], 'ATIF-v1.6')
         self.assertTrue(doc['session_id'])
-        self.assertEqual(doc['agent'], dict(name='gauss', version='2.3.6', model_name='mock'))
+        ver = re.search(r'^version = "([^"]+)"', (ROOT / 'clack.toml').read_text(), re.M).group(1)
+        self.assertEqual(doc['agent'], dict(name='gauss', version=ver, model_name='mock'))
         totals = dict(total_steps=len(doc['steps']), total_prompt_tokens=0, total_completion_tokens=0, total_cached_tokens=0)
         for index, row in enumerate(doc['steps'], 1):
             self.assertEqual(row['step_id'], index)

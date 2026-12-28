@@ -16,7 +16,7 @@ need curl
 need tar
 
 TMPDIR_WORK=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_WORK"; rm -f "$BIN_DIR/.gauss.new.$$" "$BIN_DIR/.gauss.old.$$"' EXIT
+trap 'rm -rf "$TMPDIR_WORK"; rm -f "$BIN_DIR/.gauss.new.$$" "$BIN_DIR/.gauss.old.$$" "$BIN_DIR/.clack.new.$$"' EXIT
 
 TAG="${GAUSS_VERSION:-}"
 if [ -z "$TAG" ]; then
@@ -98,52 +98,46 @@ fi
 mv -f "$TMP_BIN" "$BIN_DIR/gauss"
 ln -sfn "$BIN_DIR/gauss" "$BIN_DIR/gauss-claude"
 ln -sfn "$BIN_DIR/gauss" "$BIN_DIR/gauss-agy"
-echo "Installed gauss $TAG to $BIN_DIR/gauss."
 
-# Install Clack automatically when absent on supported platforms so Gauss can use `clack -e` out of the box.
-# Fails soft if offline or on platforms without a prebuilt Clack archive: Gauss works standalone either way.
-install_clack_optional() {
-  [ "${GAUSS_NO_CLACK:-0}" != "1" ] || return 0
-  if command -v clack >/dev/null 2>&1 || [ -x "$BIN_DIR/clack" ]; then return 0; fi
-  [ "$OS_TAG-$ARCH_TAG" = "macos-arm64" ] || return 0
-  CLACK_REPO="michael-berardi/clack"
-  CLACK_TAG="${GAUSS_CLACK_VERSION:-}"
-  if [ -z "$CLACK_TAG" ]; then
-    CLACK_TAG=$(curl -fsSL -m 15 -H "User-Agent: gauss-installer" "https://api.github.com/repos/$CLACK_REPO/releases/latest" \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1) || return 1
-  fi
-  [ -n "$CLACK_TAG" ] || return 1
-  case "$CLACK_TAG" in v*) CLACK_VER="${CLACK_TAG#v}" ;; *) CLACK_VER="$CLACK_TAG"; CLACK_TAG="v$CLACK_TAG" ;; esac
-  CLACK_BASE="${GAUSS_CLACK_BASE_URL:-https://github.com/$CLACK_REPO/releases/download/$CLACK_TAG}"
-  CLACK_ARCH="clack-${CLACK_VER}-macos-arm64.tar.gz"
-  CLACK_WORK="$TMPDIR_WORK/clack"
-  mkdir -p "$CLACK_WORK"
-  curl -fsSL -m 15 "$CLACK_BASE/SHA256SUMS" -o "$CLACK_WORK/SHA256SUMS" || return 1
-  EXP_C=$(awk -v f="$CLACK_ARCH" '$2 == f || $2 == ("*" f) { print $1; exit }' "$CLACK_WORK/SHA256SUMS")
-  [ -n "$EXP_C" ] || return 1
-  curl -fsSL -m 60 "$CLACK_BASE/$CLACK_ARCH" -o "$CLACK_WORK/$CLACK_ARCH" || return 1
-  if command -v shasum >/dev/null 2>&1; then
-    ACT_C=$(shasum -a 256 "$CLACK_WORK/$CLACK_ARCH" | awk '{print $1}')
-  else
-    ACT_C=$(sha256sum "$CLACK_WORK/$CLACK_ARCH" | awk '{print $1}')
-  fi
-  [ "$ACT_C" = "$EXP_C" ] || return 1
-  mkdir -p "$CLACK_WORK/unpacked"
-  tar -xzf "$CLACK_WORK/$CLACK_ARCH" -C "$CLACK_WORK/unpacked" || return 1
-  PKG_C="$CLACK_WORK/unpacked/clack-$CLACK_VER"
-  SRC_C="$PKG_C/bin/clack"
-  [ -f "$SRC_C" ] || SRC_C="$CLACK_WORK/unpacked/bin/clack"
-  [ -f "$SRC_C" ] || return 1
-  chmod 755 "$SRC_C"
-  [ "$("$SRC_C" --version 2>/dev/null || true)" = "clack $CLACK_VER" ] || return 1
-  RT_DIR="$(dirname "$BIN_DIR")/share/clack/runtime"
-  mkdir -p "$RT_DIR" || return 1
-  if [ -d "$PKG_C/share/clack/runtime" ]; then
-    cp -f "$PKG_C/share/clack/runtime"/clack_* "$RT_DIR/" || return 1
-  fi
-  cp "$SRC_C" "$BIN_DIR/.clack.new.$$" || return 1
-  chmod 755 "$BIN_DIR/.clack.new.$$" || return 1
-  mv -f "$BIN_DIR/.clack.new.$$" "$BIN_DIR/clack" || return 1
-  echo "Installed clack $CLACK_TAG to $BIN_DIR/clack."
-}
-install_clack_optional || echo "gauss install: optional Clack setup skipped (Gauss works standalone without it)." >&2
+# Install the bundled Clack binary alongside Gauss (keeping any strictly newer Clack already in $BIN_DIR).
+SRC_CLACK=""
+if [ -f "$TMPDIR_WORK/native/clack" ]; then
+  SRC_CLACK="$TMPDIR_WORK/native/clack"
+elif [ -f "$TMPDIR_WORK/native/bin/clack" ]; then
+  SRC_CLACK="$TMPDIR_WORK/native/bin/clack"
+fi
+INSTALLED_CLACK=""
+if [ -n "$SRC_CLACK" ]; then
+  chmod 755 "$SRC_CLACK"
+  CGOT=$("$SRC_CLACK" --version 2>/dev/null) || CGOT=""
+  case "$CGOT" in
+    "clack "*)
+      CVER="${CGOT#clack }"
+      KEEP_CLACK=0
+      if [ -x "$BIN_DIR/clack" ]; then
+        CHAD=$("$BIN_DIR/clack" --version 2>/dev/null) || CHAD=""
+        case "$CHAD" in
+          "clack "*)
+            CHVER="${CHAD#clack }"
+            if awk -v a="$CHVER" -v b="$CVER" 'BEGIN{na=split(a,A,"."); nb=split(b,B,"."); n=(na>nb?na:nb); for(i=1;i<=n;i++){va=A[i]+0; vb=B[i]+0; if(va>vb) exit 0; if(va<vb) exit 1} exit 1}'; then
+              KEEP_CLACK=1
+            fi
+            ;;
+        esac
+      fi
+      if [ "$KEEP_CLACK" = 0 ]; then
+        TMP_CLACK="$BIN_DIR/.clack.new.$$"
+        cp "$SRC_CLACK" "$TMP_CLACK"
+        chmod 755 "$TMP_CLACK"
+        mv -f "$TMP_CLACK" "$BIN_DIR/clack"
+        INSTALLED_CLACK="$CVER"
+      fi
+      ;;
+  esac
+fi
+
+if [ -n "$INSTALLED_CLACK" ]; then
+  echo "Installed gauss $TAG and clack $INSTALLED_CLACK to $BIN_DIR."
+else
+  echo "Installed gauss $TAG to $BIN_DIR/gauss."
+fi

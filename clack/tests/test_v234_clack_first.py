@@ -140,7 +140,6 @@ class V234ClackFirstTests(unittest.TestCase):
             env["GAUSS_BIN_DIR"] = os.path.join(td, "custom-tools")
             env["GAUSS_CONFIG_DIR"] = os.path.join(td, "cfg")
             env["GAUSS_CACHE_DIR"] = os.path.join(td, "cache")
-            env["GAUSS_NO_CLACK"] = "1"
             env["GAUSS_NO_UPDATE_CHECK"] = "1"
             res = subprocess.run([GAUSS_BIN, "doctor", "--json"], env=env, capture_output=True, text=True, check=True)
             info = json.loads(res.stdout)
@@ -204,59 +203,101 @@ class V234ClackFirstTests(unittest.TestCase):
             finally:
                 llm2.close()
 
-    def test_2_install_sh_auto_installs_clack_custom_dir_and_fails_soft(self):
-        if os.uname().sysname != "Darwin" or os.uname().machine != "arm64":
-            self.skipTest("macOS arm64 prebuilt Clack test")
+    def test_2_bundled_sibling_clack_and_install_sh(self):
+        import shutil
         with tempfile.TemporaryDirectory() as td:
-            fake_gauss = b"#!/bin/sh\necho 'gauss 2.3.4'\n"
-            fake_clack = b"#!/bin/sh\necho 'clack 0.10.7'\n"
-            gauss_tgz = make_tar_gz({"gauss": (fake_gauss, 0o755)})
-            clack_tgz = make_tar_gz({
-                "clack-0.10.7/bin/clack": (fake_clack, 0o755),
-                "clack-0.10.7/share/clack/runtime/clack_rt.h": (b"/* rt */\n", 0o644),
-                "clack-0.10.7/share/clack/runtime/clack_rt.c": (b"/* rt */\n", 0o644),
+            # 1) Unpacked bundle in an arbitrary off-PATH dir (like /opt/hlb/community/gauss)
+            bundle_dir = os.path.join(td, "opt", "community", "gauss")
+            os.makedirs(bundle_dir, exist_ok=True)
+            bundled_gauss = os.path.join(bundle_dir, "gauss")
+            shutil.copy2(GAUSS_BIN, bundled_gauss)
+            os.chmod(bundled_gauss, 0o755)
+            bundled_clack = os.path.join(bundle_dir, "clack")
+            Path(bundled_clack).write_text("#!/bin/sh\necho 'clack 0.10.9-bundled'\n")
+            os.chmod(bundled_clack, 0o755)
+
+            env = os.environ.copy()
+            env["HOME"] = td
+            env["PATH"] = clean_path_without_clack()
+            env["GAUSS_BIN_DIR"] = os.path.join(td, "empty-bin")
+            env["GAUSS_CONFIG_DIR"] = os.path.join(td, "cfg")
+            env["GAUSS_CACHE_DIR"] = os.path.join(td, "cache")
+            env["GAUSS_NO_UPDATE_CHECK"] = "1"
+            res = subprocess.run([bundled_gauss, "doctor", "--json"], env=env, capture_output=True, text=True, check=True)
+            info = json.loads(res.stdout)
+            self.assertTrue(info["clackFirst"], info)
+            self.assertEqual(os.path.realpath(info["clackBin"]), os.path.realpath(bundled_clack))
+
+            llm = MockLLMServer([
+                {
+                    "id": "m1", "role": "assistant", "stop_reason": "tool_use",
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "clack --version"}},
+                        {"type": "tool_use", "id": "t2", "name": "bash", "input": {"command": "python3 -c 'print(7)'"}},
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+                {
+                    "id": "m2", "role": "assistant", "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "sibling-ok"}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            ])
+            try:
+                env["ANTHROPIC_API_KEY"] = "test-key"
+                r_sib = subprocess.run(
+                    [bundled_gauss, "--provider", "anthropic", "--model", "mock-m", "--base-url", llm.base, "--no-persist", "--json", "-p", "go"],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+                self.assertIn("sibling-ok", r_sib.stdout)
+                sys_txt = json.dumps(llm.requests[0].get("system", ""))
+                self.assertIn("`clack -e`", sys_txt)
+                msgs_txt = json.dumps(llm.requests[-1].get("messages", []))
+                self.assertIn("clack 0.10.9-bundled", msgs_txt)
+                self.assertIn("[hint] Clack is installed: prefer `clack -e`", msgs_txt)
+            finally:
+                llm.close()
+
+            # 2) scripts/install.sh installs both gauss & clack from a single archive with zero extra downloads
+            sysname = os.uname().sysname
+            machine = os.uname().machine
+            os_tag = "macos" if sysname == "Darwin" else "linux"
+            arch_tag = "arm64" if machine in ("arm64", "aarch64") else "x86_64"
+            archive_name = f"gauss-2.3.7-{os_tag}-{arch_tag}.tar.gz"
+            fake_gauss = b"#!/bin/sh\necho 'gauss 2.3.7'\n"
+            fake_clack = b"#!/bin/sh\necho 'clack 0.10.9'\n"
+            bundle_tgz = make_tar_gz({
+                "gauss": (fake_gauss, 0o755),
+                "clack": (fake_clack, 0o755),
             })
-            g_sha = hashlib.sha256(gauss_tgz).hexdigest()
-            c_sha = hashlib.sha256(clack_tgz).hexdigest()
+            g_sha = hashlib.sha256(bundle_tgz).hexdigest()
             srv = FixtureServer({
-                "/gauss/SHA256SUMS": f"{g_sha}  gauss-2.3.4-macos-arm64.tar.gz\n".encode(),
-                "/gauss/gauss-2.3.4-macos-arm64.tar.gz": gauss_tgz,
-                "/clack/SHA256SUMS": f"{c_sha}  clack-0.10.7-macos-arm64.tar.gz\n".encode(),
-                "/clack/clack-0.10.7-macos-arm64.tar.gz": clack_tgz,
-                "/badclack/SHA256SUMS": f"{'0'*64}  clack-0.10.7-macos-arm64.tar.gz\n".encode(),
-                "/badclack/clack-0.10.7-macos-arm64.tar.gz": clack_tgz,
+                "/gauss/SHA256SUMS": f"{g_sha}  {archive_name}\n".encode(),
+                f"/gauss/{archive_name}": bundle_tgz,
             })
             try:
-                # Non-`bin` directory: Clack's cas.c expects <exe-dir>/../share/clack/runtime
-                bin_dir = os.path.join(td, "prefix", "tools")
-                env = os.environ.copy()
-                env["HOME"] = td
-                env["PATH"] = clean_path_without_clack()
-                env["GAUSS_BIN_DIR"] = bin_dir
-                env["GAUSS_VERSION"] = "v2.3.4"
-                env["GAUSS_BASE_URL"] = f"{srv.base}/gauss"
-                env["GAUSS_CLACK_VERSION"] = "v0.10.7"
-                env["GAUSS_CLACK_BASE_URL"] = f"{srv.base}/clack"
-                r = subprocess.run(["sh", str(ROOT / "scripts/install.sh")], env=env, capture_output=True, text=True, check=True)
-                self.assertIn("Installed gauss v2.3.4", r.stdout)
-                self.assertIn("Installed clack v0.10.7", r.stdout)
+                bin_dir = os.path.join(td, "prefix", "bin")
+                ienv = os.environ.copy()
+                ienv["HOME"] = td
+                ienv["PATH"] = clean_path_without_clack()
+                ienv["GAUSS_BIN_DIR"] = bin_dir
+                ienv["GAUSS_VERSION"] = "v2.3.7"
+                ienv["GAUSS_BASE_URL"] = f"{srv.base}/gauss"
+                r = subprocess.run(["sh", str(ROOT / "scripts/install.sh")], env=ienv, capture_output=True, text=True, check=True)
+                self.assertIn("Installed gauss v2.3.7 and clack 0.10.9", r.stdout)
                 self.assertTrue(os.access(os.path.join(bin_dir, "gauss"), os.X_OK))
                 self.assertTrue(os.access(os.path.join(bin_dir, "clack"), os.X_OK))
-                self.assertTrue(os.path.isfile(os.path.join(td, "prefix", "share", "clack", "runtime", "clack_rt.h")))
+                self.assertEqual(len(srv.hits), 2, f"expected only SHA256SUMS + archive fetch, got {srv.hits}")
 
-                # Fail-soft on checksum mismatch: Clack rejected, Gauss still installs with exit 0
-                bin_dir2 = os.path.join(td, "prefix2", "bin")
-                env2 = env.copy()
-                env2["GAUSS_BIN_DIR"] = bin_dir2
-                env2["GAUSS_CLACK_BASE_URL"] = f"{srv.base}/badclack"
-                r2 = subprocess.run(["sh", str(ROOT / "scripts/install.sh")], env=env2, capture_output=True, text=True, check=True)
-                self.assertIn("Installed gauss v2.3.4", r2.stdout)
-                self.assertIn("optional Clack setup skipped", r2.stderr)
-                self.assertTrue(os.access(os.path.join(bin_dir2, "gauss"), os.X_OK))
-                self.assertFalse(os.path.exists(os.path.join(bin_dir2, "clack")))
+                # Keep a strictly newer existing clack instead of downgrading
+                Path(bin_dir, "clack").write_text("#!/bin/sh\necho 'clack 0.11.0'\n")
+                os.chmod(os.path.join(bin_dir, "clack"), 0o755)
+                r2 = subprocess.run(["sh", str(ROOT / "scripts/install.sh")], env=ienv, capture_output=True, text=True, check=True)
+                self.assertIn("Installed gauss v2.3.7", r2.stdout)
+                v_out = subprocess.run([os.path.join(bin_dir, "clack"), "--version"], capture_output=True, text=True, check=True).stdout.strip()
+                self.assertEqual(v_out, "clack 0.11.0")
             finally:
                 srv.close()
-
     def test_3_gauss_update_clack_sync_and_background_and_builtin_hints(self):
         if os.uname().sysname != "Darwin" or os.uname().machine != "arm64":
             self.skipTest("macOS arm64 prebuilt Clack test")

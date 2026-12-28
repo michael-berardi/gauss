@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds the files of a release from the committed tree into <folder>; publishes nothing.
+# Bundles `gauss` and the matching `clack` binary together in every platform archive.
 # SKIP_LINUX=1 leaves out the Linux programs, for a trial: such a folder is not a release.
 #   GAUSS_SIGN_IDENTITY="Developer ID Application: ..." scripts/build-release.sh <folder>
 #   scripts/build-release.sh --check <binary>     only the checks a Mac binary has to pass
@@ -11,7 +12,13 @@ fail() { echo "build-release: $*" >&2; exit 1; }
 check() {
   min=$(vtool -show-build "$1" 2>/dev/null | awk '$1 == "minos" { print $2; exit }')
   [ "$min" = "$MIN_MACOS" ] || fail "$1 needs macOS ${min:-unknown}, a release must start on $MIN_MACOS"
-  if LC_ALL=C grep -aqE '/(Users|home)/[A-Za-z0-9._-]+/' "$1"; then fail "$1 holds a path of the home folder it was built in"; fi
+  if [ "${2:-gauss}" = clack ]; then
+    if LC_ALL=C grep -aoE '/(Users|home)/[A-Za-z0-9._-]+/' "$1" 2>/dev/null | grep -qvx '/''home/linuxbrew/'; then
+      fail "$1 holds a path of the home folder it was built in"
+    fi
+  else
+    if LC_ALL=C grep -aqE '/(Users|home)/[A-Za-z0-9._-]+/' "$1"; then fail "$1 holds a path of the home folder it was built in"; fi
+  fi
 }
 
 [ $# -ge 1 ] || fail "usage: build-release.sh <folder> | --check <binary>"
@@ -44,6 +51,24 @@ SOURCE="gauss-v$VERSION.tar.gz"
 BINARY="gauss-$VERSION-macos-arm64.tar.gz"
 git archive --format=tar --prefix=gauss/ HEAD | gzip -n > "$OUT/$SOURCE"
 tar -xzf "$OUT/$SOURCE" -C "$WORK"
+
+# Build the matching Clack binary cleanly inside $WORK so it carries no home paths and starts on $MIN_MACOS.
+git clone -q --depth 1 --branch "v$CLACK_IS" "${CLACK_REPO:-https://github.com/michael-berardi/clack}" "$WORK/clack-src" 2>/dev/null ||
+  fail "cannot fetch Clack v$CLACK_IS"
+(
+  cd "$WORK/clack-src"
+  MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS" \
+  CFLAGS="-O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -pthread -mmacosx-version-min=$MIN_MACOS" \
+  LDFLAGS="-lm -pthread -mmacosx-version-min=$MIN_MACOS" \
+  ./build.sh >/dev/null
+)
+cp "$WORK/clack-src/build/clack" "$WORK/clack.signed"
+strip -x "$WORK/clack.signed" 2>/dev/null || true
+codesign --force --options runtime --timestamp --identifier clack --sign "$GAUSS_SIGN_IDENTITY" "$WORK/clack.signed"
+codesign --verify --strict "$WORK/clack.signed"
+check "$WORK/clack.signed" clack
+[ "$("$WORK/clack.signed" --version)" = "clack $CLACK_IS" ] || fail "the bundled clack binary is not $CLACK_IS"
+
 MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS CLACK_CACHE_DIR="$WORK/cache" clack build --release -o "$WORK/bin" "$WORK/gauss"
 mv "$WORK/bin" "$WORK/gauss.signed"
 codesign --force --options runtime --timestamp --identifier gauss --sign "$GAUSS_SIGN_IDENTITY" "$WORK/gauss.signed"
@@ -52,13 +77,14 @@ check "$WORK/gauss.signed"
 [ "$("$WORK/gauss.signed" --version)" = "gauss $VERSION" ] || fail "the binary is not $VERSION"
 mkdir "$WORK/pack"
 mv "$WORK/gauss.signed" "$WORK/pack/gauss"
-COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "$WORK/pack" -czf "$OUT/$BINARY" gauss
+mv "$WORK/clack.signed" "$WORK/pack/clack"
+COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "$WORK/pack" -czf "$OUT/$BINARY" gauss clack
 LINUX=""
 if [ "${SKIP_LINUX:-}" != 1 ]; then
   scripts/build-linux.sh "$WORK/linux"
   for arch in arm64 x86_64; do
     name="gauss-$VERSION-linux-$arch.tar.gz"
-    COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "$WORK/linux/$arch" -czf "$OUT/$name" gauss
+    COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "$WORK/linux/$arch" -czf "$OUT/$name" gauss clack
     LINUX="$LINUX $name"
   done
 fi
@@ -66,4 +92,4 @@ cp scripts/install.sh "$OUT/"
 # shellcheck disable=SC2086
 (cd "$OUT" && shasum -a 256 "$BINARY" $LINUX "$SOURCE" install.sh > SHA256SUMS)
 [ "${SKIP_LINUX:-}" != 1 ] || echo "SKIP_LINUX=1: a trial without Linux programs, do not publish it"
-echo "gauss $VERSION from $(git rev-parse --short HEAD) is in $OUT"
+echo "gauss $VERSION (with bundled clack $CLACK_IS) from $(git rev-parse --short HEAD) is in $OUT"

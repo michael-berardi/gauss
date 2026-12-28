@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds the Linux programs of a release into <out>/arm64 and <out>/x86_64. They are static, so one file runs on any
-# distribution. Uses native Alpine musl containers per architecture (Linack arm64 + Rosetta amd64 on Mac, or Docker).
+# Builds the Linux programs of a release into <out>/arm64 and <out>/x86_64. They are static, so each file runs on any
+# distribution (musl/Alpine and glibc/Debian/Ubuntu). Bundles both `gauss` and the matching static `clack` binary.
+# Uses native Alpine musl containers per architecture (Linack arm64 + Rosetta amd64 on Mac, or Docker).
 # The Clack compiler is built inside each container from the tag that matches the local one.
 # Usage: scripts/build-linux.sh <out>
 # Runs in Linack on a Mac when installed, else in a running Docker. Environment: CLACK_BIN, CLACK_REPO,
@@ -62,7 +63,12 @@ apk add -q --no-cache gcc make musl-dev linux-headers bash pkgconf \
   nghttp2-static brotli-static zstd-static libidn2-static libunistring-static \
   c-ares-static libpsl-static
 cp -r /work/clack /work/src /root/
-make -s -C /root/clack install PREFIX=/usr/local >/tmp/clack.log 2>&1 || { tail -20 /tmp/clack.log; exit 1; }
+(cd /root/clack && LDFLAGS="-static -lm -pthread" ./build.sh && strip -s build/clack) >/tmp/clack.log 2>&1 || { tail -20 /tmp/clack.log; exit 1; }
+mkdir -p /usr/local/bin /usr/local/share/clack/runtime
+install -m 755 /root/clack/build/clack /usr/local/bin/clack
+cp /root/clack/runtime/clack_* /usr/local/share/clack/runtime/
+install -m 755 /usr/local/bin/clack "/out/$OUT_ARCH-clack"
+"/out/$OUT_ARCH-clack" --version
 mkdir -p /opt/static-cc; install -m 755 /work/cc /opt/static-cc/cc
 export CC=/opt/static-cc/cc
 cd /root/src
@@ -85,6 +91,16 @@ for pair in arm64:linux/arm64:1 x86_64:linux/amd64:0; do
     -e PACKAGE="$PACKAGE" -e OUT_ARCH="$arch" -e RUN_TESTS="$run_t" \
     "$IMAGE" sh /work/build
   built="$WORK/out/$arch"
-  file -b "$built" | grep -q 'statically linked' || die "the $arch program is not static"
-  mkdir -p "$OUT/$arch"; mv -f "$built" "$OUT/$arch/$NAME"; chmod 755 "$OUT/$arch/$NAME"
+  built_clack="$WORK/out/$arch-clack"
+  file -b "$built" | grep -q 'statically linked' || die "the $arch gauss program is not static"
+  file -b "$built_clack" | grep -q 'statically linked' || die "the $arch clack program is not static"
+  if LC_ALL=C grep -aoE '/(Users|home)/[A-Za-z0-9._-]+/' "$built" 2>/dev/null | grep -qvx '/''home/buildozer/'; then
+    die "$built holds a personal home path"
+  fi
+  if LC_ALL=C grep -aoE '/(Users|home)/[A-Za-z0-9._-]+/' "$built_clack" 2>/dev/null | grep -qvE '^/''home/(linuxbrew|buildozer)/$'; then
+    die "$built_clack holds a personal home path"
+  fi
+  mkdir -p "$OUT/$arch"
+  mv -f "$built" "$OUT/$arch/$NAME"; chmod 755 "$OUT/$arch/$NAME"
+  mv -f "$built_clack" "$OUT/$arch/clack"; chmod 755 "$OUT/$arch/clack"
 done
