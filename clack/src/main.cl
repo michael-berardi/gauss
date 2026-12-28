@@ -2,9 +2,12 @@ use crate::j::Blank;
 mod images;
 mod reload;
 mod shell;
+mod signals;
+mod gc;
 mod config;
 mod ui_transcript;
 mod update;
+mod login;
 mod compress;
 mod tui;
 mod tui_chrome;
@@ -170,12 +173,14 @@ fn setup(cfg: &Json) {
     }
     if provider == "antigravity" { j::put(cfg, "provider", "agy"); }
     if provider == "" && j::truth(cfg, "rpc") { return; }
-    let missing = if refusal != "" { refusal }
+    let refused = refusal != "";
+    let missing = if refused { refusal }
         else if bare && provider == "" { String::from("Choose a model to start.") }
         else { config::sign_in(cfg) };
     if missing != "" {
-        if !bare { agent::fail(missing.clone()); }
-        j::put(cfg,"route-error",format!("{} Use /model <provider> <model> [effort]",missing));
+        let can_login = !refused && !cfg.has("prompt") && !j::truth(cfg,"print-stdin") && !j::truth(cfg,"rpc") && tui::is_interactive();
+        if !bare && !can_login { agent::fail(missing.clone()); }
+        j::put(cfg,"route-error",format!("{} Use /login or /model <provider> <model> [effort]",missing));
     }
 }
 
@@ -207,7 +212,9 @@ fn workspace(cfg: &Json) {
         if path == "" { agent::fail("invalid session path"); }
     }
     j::put(cfg, "session", path.clone());
-    config::export_session(path);
+    if !config::export_session(path.clone(),resume != "" || std::fs::is_file(path.clone())) {
+        agent::fail(format!("cannot lock session: {}",path));
+    }
 }
 
 fn main() {
@@ -319,6 +326,8 @@ fn main() {
     if cfg.has("checkpoint") { store::write_meta(&cfg, &root, "running"); }
     else if fresh || !std::fs::is_file(meta) { store::write_meta(&cfg, &root, "idle"); }
     usap::init(&cfg, args[0].clone());
+    signals::watch(&cfg);
+    gc::start(&cfg);
     if j::truth(&cfg, "rpc") {
         compress::rpc_loop(&cfg, &root);
     } else if cfg.has("prompt") {
@@ -331,11 +340,14 @@ fn main() {
                 None => { break; }
             }
         }
-        if all.trim_c() != "" { agent::run_prompt(&cfg, &root, all); }
+        // Half of a prompt is not one.
+        if all.trim_c() != "" && !signals::pending() { agent::run_prompt(&cfg, &root, all); }
     } else {
         interactive(&cfg, &root);
     }
+    signals::leaving();
     usap::shutdown(&cfg);
+    signals::finish();
 }
 
 fn interactive(cfg: &Json, root: &Json) {
@@ -370,6 +382,7 @@ fn interactive(cfg: &Json, root: &Json) {
         };
         match line_opt {
             Some(line) => {
+                if signals::pending() { break; }
                 let trimmed = line.trim_c();
                 // A message sent during the last turn was shown when it was sent.
                 let on_screen = j::truth(cfg, "on_screen");
@@ -388,6 +401,11 @@ fn interactive(cfg: &Json, root: &Json) {
                     if !on_screen { tui_chrome::render_user(cfg,trimmed.clone()); }
                 } else if trimmed == "/exit" || trimmed == "/quit" {
                     break;
+                } else if trimmed.to_lower() == "/login" || trimmed.to_lower().starts_with("/login ") {
+                    let arg = if trimmed.len() > 6 { trimmed.slice(6, trimmed.len()).trim_c() } else { String::new() };
+                    let res = login::run(cfg, arg);
+                    std::io::eprintln(j::text(&res, "note"));
+                    continue;
                 }
                 agent::run_prompt(cfg, root, line);
                 if tty_tui { tui_chrome::save_screen(cfg); }
@@ -395,6 +413,7 @@ fn interactive(cfg: &Json, root: &Json) {
             None => { break; }
         }
     }
+    signals::leaving();
     if tty_tui { tui_chrome::end_screen(cfg); tui_chrome::save_screen(cfg); }
     if j::truth(cfg, "session_raw") { let _ = tui::hold_terminal(cfg); std::term::raw_exit(); }
 }

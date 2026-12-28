@@ -1,4 +1,10 @@
 // Codex owns login and refresh. Read only the two fields needed for a request.
+pub fn binary() -> String {
+    let bin = j::env("GAUSS_CODEX_BIN");
+    if bin == "" { return "codex"; }
+    bin
+}
+
 fn auth_path() -> String {
     let path = j::env("GAUSS_CODEX_AUTH_PATH");
     if path != "" { return path; }

@@ -69,14 +69,14 @@ fn detect_platform() -> String {
 }
 
 // The settings and the note of the last check are kept in the two files that earlier releases used.
-fn cache_path(name: String) -> String {
+pub fn cache_path(name: String) -> String {
     let explicit = j::env("GAUSS_CACHE_DIR").trim();
     if explicit != "" { return std::path::join(explicit, name); }
     let xdg = j::env("XDG_CACHE_HOME");
     std::path::join(if xdg != "" { std::path::join(xdg, "gauss") } else { std::path::join(std::env::home_dir(), ".cache/gauss") }, name)
 }
 
-fn read_object(path: String) -> Json {
+pub fn read_object(path: String) -> Json {
     if homeless(path.clone()) { return j::obj(); }
     let raw = std::fs::read_to_string(path);
     if raw.is_err() { return j::obj(); }
@@ -89,7 +89,7 @@ fn read_object(path: String) -> Json {
 // Without a home folder and a folder named in its place, a path of Gauss would lie in the folder of the project.
 fn homeless(path: String) -> bool { std::env::home_dir() == "" && !path.starts_with("/") }
 
-fn write_object(path: String, v: &Json) -> bool { !homeless(path.clone()) && store::replace_private(path, format!("{}\n", std::json::stringify_pretty(v))) }
+pub fn write_object(path: String, v: &Json) -> bool { !homeless(path.clone()) && store::replace_private(path, format!("{}\n", std::json::stringify_pretty(v))) }
 
 fn settings() -> Json {
     if homeless(config::config_path()) { return j::obj(); }
@@ -184,7 +184,7 @@ pub fn check_note() -> String {
 fn day() -> i64 { 86400000 }
 
 // A clock that was set back makes the last time lie ahead: that counts as long ago.
-fn within_a_day(then: i64) -> bool {
+pub fn within_a_day(then: i64) -> bool {
     let now = std::time::unix_ms();
     then > 0 && then <= now && now - then < day()
 }

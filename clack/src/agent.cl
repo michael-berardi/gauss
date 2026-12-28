@@ -468,6 +468,8 @@ fn keep_partial(cfg: &Json, fitted: &Json, text: String, why: String, most: i64)
 }
 
 fn finalize_turn(cfg: &Json, root: &Json, path: String, msgs: Json, state: String, err_msg: String) {
+    // What a signal cut off is no failure of its own.
+    if signals::pending() && state == "error" { finalize_turn(cfg,root,path,msgs,"aborted",""); return; }
     root.set("messages",msgs);
     if cfg.get("ui").is_object() { root.set("sessionUsage",j::field(cfg,"ui")); }
     store::save(path,root);

@@ -1161,7 +1161,7 @@ pub fn status_band_text(model: String, effort: String, phase: String, elapsed_ms
 // ---- 8. Slash command catalog, live menu & Tab completion ----
 
 fn slash_catalog() -> Json {
-    j::parse_json("[[\"/help\",\"show commands and keys\"],[\"/new\",\"start a new session\"],[\"/resume\",\"resume a saved session: /resume [id]\"],[\"/model\",\"show or switch: /model [<provider>] <model> [effort]\"],[\"/thinking\",\"set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]\"],[\"/session\",\"show session info, usage and transcript path\"],[\"/context\",\"context, cache, account and transcript path\"],[\"/compact\",\"deterministic compaction now (no model call)\"],[\"/copy\",\"copy the last assistant reply to the clipboard\"],[\"/continue\",\"go on with the most recent other session\"],[\"/export\",\"export the conversation to Markdown\"],[\"/reload\",\"load the installed Gauss in this terminal\"],[\"/update\",\"check for a newer Gauss release\"],[\"/clear\",\"clear the current conversation\"],[\"/quit\",\"exit\"]]")
+    j::parse_json("[[\"/help\",\"show commands and keys\"],[\"/new\",\"start a new session\"],[\"/resume\",\"resume a saved session: /resume [id]\"],[\"/model\",\"show or switch: /model [<provider>] <model> [effort]\"],[\"/thinking\",\"set thinking effort: /thinking [off|minimal|low|medium|high|xhigh|max]\"],[\"/session\",\"show session info, usage and transcript path\"],[\"/context\",\"context, cache, account and transcript path\"],[\"/compact\",\"deterministic compaction now (no model call)\"],[\"/copy\",\"copy the last assistant reply to the clipboard\"],[\"/continue\",\"go on with the most recent other session\"],[\"/export\",\"export the conversation to Markdown\"],[\"/reload\",\"load the installed Gauss in this terminal\"],[\"/login\",\"sign in for the active provider\"],[\"/update\",\"check for a newer Gauss release\"],[\"/clear\",\"clear the current conversation\"],[\"/quit\",\"exit\"]]")
 }
 
 fn thinking_levels() -> Vec<String> {
@@ -1845,17 +1845,20 @@ fn open_session(cfg: &Json, root: &Json, target: String) {
     let persist = !j::truth(cfg, "no-persist");
     let loaded = if persist {
         save_screen(cfg);
+        if !config::export_session(target.clone(),true) {
+            render_note(cfg,format!("Cannot lock {}",target),"warning");
+            return;
+        }
         j::put(cfg, "session", target.clone());
         cfg.remove("readonly_session");
         store::note_saved(cfg);
         let doc = store::load(target.clone());
-        config::export_session(target);
         usap::use_session(cfg);
         doc
     } else {
         j::put(cfg, "session", "");
         j::put(cfg, "readonly_session", target.clone());
-        config::export_session("");
+        let _ = config::export_session("",false);
         store::load_readonly(target)
     };
     root.set("messages", j::field(&loaded, "messages"));
@@ -3447,6 +3450,7 @@ pub fn has_message(cfg: &Json) -> bool {
 }
 
 pub fn steer_cancelled(cfg: &Json) -> bool {
+    if signals::pending() { return true; }
     if !cfg.has("steer") { return false; }
     let steer = j::field(cfg, "steer");
     j::truth(&steer, "cancel")
@@ -3599,6 +3603,7 @@ fn restore_pending_draft(cfg: &Json, st: &Json) {
 }
 
 pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String> {
+    if signals::pending() { return None; }
     let queued = take_queued_steer(cfg, history);
     cfg.set("reload_history", j::copy(history));
     if queued != "" { cfg.set("on_screen", j::flag(true)); return Some(queued); }
@@ -3621,6 +3626,7 @@ pub fn prompt_composer(cfg: &Json, root: &Json, history: &Json) -> Option<String
     let mut idle: i64 = 0;
 
     while j::int(&st, "done") == 0 {
+        if signals::pending() { st.set("done", j::num(3)); break; }
         let began = std::time::monotonic_ns();
         if !tui::hold_terminal(cfg) { std::time::sleep_ms(100); continue; }
         let key = std::term::read_key(100);
@@ -3803,12 +3809,12 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
             let new_path = config::abs_path(format!("{}/{}-{}/transcript.json", sroot, std::time::unix_ms(), std::time::monotonic_ns()));
             if new_path == "" { render_note(cfg, "Cannot start a new saved session: invalid sessions path.", "error"); return 1; }
             save_screen(cfg);
-            j::put(cfg, "session", new_path.clone());
-            config::export_session(new_path);
+            if !config::export_session(new_path.clone(),false) { render_note(cfg,"Cannot lock the new session.","error"); return 1; }
+            j::put(cfg, "session", new_path);
             usap::use_session(cfg);
         } else {
             j::put(cfg, "session", "");
-            config::export_session("");
+            let _ = config::export_session("",false);
         }
         root.set("messages", j::arr());
         root.set("todos", j::arr());
@@ -3910,6 +3916,7 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         let missing = config::sign_in(cfg);
         if missing != "" { j::put(cfg,"route-error",missing.clone()); }
         else { cfg.remove("route-error"); config::remember_route(cfg); }
+        usap::refresh_kinds(cfg);
         if j::env("GAUSS_CONTEXT_WINDOW") == "" {
             cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
         }
@@ -4034,6 +4041,12 @@ pub fn handle_slash(cfg: &Json, root: &Json, raw_line: String) -> i64 {
         } else {
             render_note(cfg, format!("Could not write {}", dest), "error");
         }
+        return 1;
+    }
+
+    if low == "/login" {
+        let res = login::run(cfg, arg);
+        render_note(cfg, j::text(&res, "note"), j::text(&res, "tone"));
         return 1;
     }
 
@@ -4315,6 +4328,25 @@ fn frame_test_cfg() -> Json {
     cfg.set("steer",steer);
     cfg.set("frame_sink",j::arr());
     cfg
+}
+
+#[test]
+fn switching_model_refreshes_the_review_offer() {
+    let prev = j::env("GAUSS_CONFIG_DIR");
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-review-{}",std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    std::env::set_var("GAUSS_CONFIG_DIR",dir.clone());
+    assert!(std::fs::write_atomic(config::config_path(),r#"{"workers":{"review":["openai-chat/alpha","openai-chat/beta"]}}"#).is_ok());
+    let cfg = frame_test_cfg();
+    cfg.set("no-persist",j::flag(true));
+    j::put(&cfg,"api-key","local");
+    j::put(&cfg,"provider","openai-chat");
+    usap::refresh_kinds(&cfg);
+    assert_eq!(j::text(&j::field(&cfg,"kinds"),"text"),"review openai-chat/alpha");
+    assert_eq!(handle_slash(&cfg,&j::obj(),"/model vendor/alpha"),1);
+    assert_eq!(j::text(&j::field(&cfg,"kinds"),"text"),"review openai-chat/beta");
+    std::env::set_var("GAUSS_CONFIG_DIR",prev);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn sent_frames(cfg: &Json) -> Vec<String> {

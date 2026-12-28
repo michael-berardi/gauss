@@ -58,7 +58,7 @@ With `claude-code`, Claude Code also loads your own `CLAUDE.md`, memory, plugins
 
 ## In a session
 
-`/help` lists the commands, among them `/new`, `/resume`, `/continue`, `/reload`, `/model`, `/thinking`, `/context`, `/compact`, `/copy`, `/export`, `/update` and `/clear`. Ctrl-L redraws the screen without dropping a draft or stopping a running command. Escape stops the work; what was done so far stays in the conversation.
+`/help` lists the commands, among them `/new`, `/resume`, `/continue`, `/reload`, `/model`, `/thinking`, `/context`, `/compact`, `/copy`, `/export`, `/login`, `/update` and `/clear`. Ctrl-L redraws the screen without dropping a draft or stopping a running command. Escape stops the work; what was done so far stays in the conversation.
 
 You can write while Gauss works. The model gets your message with the next result, so a command that is running ends first. A wait for helpers ends at once.
 
@@ -67,6 +67,16 @@ On a light background set `GAUSS_THEME=light`. Gauss finds that out by itself wh
 ## Sessions
 
 Every conversation is saved under `~/.local/share/gauss/sessions/`. `gauss --continue` opens the last one, `gauss --resume <id>` a certain one, and `gauss sessions` lists them. `--no-persist` saves nothing.
+
+**Old sessions are cleaned up.** At most once a day, an interactive or `--rpc` session looks through the saved ones in the background:
+
+- After 14 days without use, a session loses its long command outputs (`out/`). The conversation stays.
+- While all sessions together take more than 500 MB, the oldest unused ones are deleted whole. If the sessions you still use exceed that by themselves, none are deleted.
+- Sessions that are open, belong to a running Gauss, or were used in the last 14 days are never touched, so the total can be above the limit.
+
+`GAUSS_SESSION_TTL_DAYS` sets the days (`0` turns cleanup off), `GAUSS_SESSION_MAX_MB` the size.
+
+**Closing the terminal ends the turn.** When its terminal closes (SIGHUP) or a program asks it to end (SIGTERM), Gauss stops the running command and its helpers, saves what was done and marks the turn as aborted. Started with `nohup`, it ignores a closed terminal. `gauss sessions` also closes turns and helper runs that a crashed Gauss left marked as running.
 
 **Reload without leaving the terminal.** Press **Ctrl-R** or enter `/reload` to pick up the installed binary. Gauss keeps the same process ID, working folder, session, model, effort and editor. A running command finishes first. Direct API sessions can continue between tool batches, without repeating the command or adding a prompt. For Claude Code and Antigravity, which own the live provider stream, Gauss waits for the turn to end. It also waits for background helpers. No reload runs for `--no-persist` sessions.
 
@@ -191,7 +201,7 @@ gauss-agy -p "Summarize repo architecture" --model <model-id> --output-format js
 
 ## Build from source
 
-Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.4 or later:
+Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.6 or later:
 
 ```sh
 git clone https://github.com/michael-berardi/gauss.git

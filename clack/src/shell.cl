@@ -10,6 +10,57 @@ extern "C" {
 // GAUSS_SELF_BIN may name a worker wrapper, not the running executable.
 pub fn binary() -> String { std::env::current_exe().unwrap_or("") }
 
+// What tells one file from the next that takes its name.
+pub fn file_stamp(path: String) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => format!("{} {} {}.{}",m.ino(),m.len(),m.mtime(),m.mtime_nsec()),
+        Err(_) => String::new(),
+    }
+}
+
+// A rollback may leave the only usable shell beside an older program. Either file can change independently.
+fn candidates(home: String) -> String {
+    format!("{}|{}",file_stamp(home.clone()),file_stamp(format!("{}.previous",home)))
+}
+
+/// Finds the program that isolates the commands of this session. False when it cannot be found.
+pub fn begin(cfg: &Json) -> bool {
+    let bin = binary();
+    j::put(cfg,"shell-bin",bin.clone());
+    j::put(cfg,"shell-home",bin.clone());
+    j::put(cfg,"shell-stamp",candidates(bin.clone()));
+    bin != ""
+}
+
+pub fn hand_on(cfg: &Json, job: &Json) {
+    for key in "shell-bin shell-home shell-stamp".split(" ") { job.set(key.clone(),j::field(cfg,key)); }
+}
+
+// A Gauss before 2.3.2 takes the flag for an unknown option and runs nothing.
+fn isolates(bin: String) -> bool {
+    if !store::can_run(bin.clone()) { return false; }
+    std::process::run_timeout(bin,"--pipe-shell /bin/sh -c".split(" ").iter().map(|w| w.clone()).chain(vec!["exit 37"]).collect::<Vec<String>>(),"/",3000).code == 37
+}
+
+/// The program to run a command through, or "" for none. An update or `gauss update --rollback` can put another version in the
+/// place of the one that runs here, and an open session must still be able to run commands: after such a change this takes what
+/// still knows how to isolate one. Without any, commands run as they did before 2.3.2.
+pub fn program(cfg: &Json) -> String {
+    let bin = j::text(cfg,"shell-bin");
+    let home = j::text(cfg,"shell-home");
+    if home == "" { return bin; }
+    let now = candidates(home.clone());
+    if now == j::text(cfg,"shell-stamp") { return bin; }
+    let mut found = String::new();
+    // Linux still has the program that runs here, also when its file is gone. A rollback keeps the version it left.
+    for next in [format!("/proc/{}/exe",store::current_pid()),home.clone(),format!("{}.previous",home)].iter() {
+        if found == "" && isolates(next.clone()) { found = next.clone(); }
+    }
+    j::put(cfg,"shell-bin",found.clone());
+    j::put(cfg,"shell-stamp",now);
+    found
+}
+
 // Only in the child, before its first shell. Redirecting stdio does not stop a
 // descendant opening /dev/tty, or using a descriptor inherited from the host.
 // The runtime already made us the process group leader. TIOCNOTTY, unlike a

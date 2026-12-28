@@ -210,6 +210,7 @@ fn reap(calls: Vec<Call>) -> Vec<Call> {
 pub fn run(cfg: &Json, args: Vec<String>) {
     if !setup(cfg,&args) { return; }
     usap::init(cfg,args[0].clone());
+    signals::watch(cfg);
     let out = std::sync::mutex_new();
     cfg.set("out-lock",j::num(out));
     cfg.set("watch-ch",j::num(std::sync::channel_new()));
@@ -221,6 +222,7 @@ pub fn run(cfg: &Json, args: Vec<String>) {
     let mut input = input::open();
     while true {
         let line = match input::next_line(&mut input) { Some(l) => l, None => { break; } };
+        if signals::pending() { break; }
         calls = reap(calls);
         if line.trim_c() == "" { continue; }
         let parsed = std::json::parse(line);
@@ -292,6 +294,7 @@ pub fn run(cfg: &Json, args: Vec<String>) {
         } else { refuse(out,&msg,-32601,format!("method not found: {}",method)); }
     }
     // The client has gone: end the waits, mark what still runs, then stop its workers.
+    signals::leaving();
     calls = reap(calls);
     let mut i: usize = 0;
     while i < calls.len() { let _ = std::sync::atomic_cas(calls[i].cancel,OPEN,SHUTDOWN,4); i = i + 1; }
@@ -306,4 +309,5 @@ pub fn run(cfg: &Json, args: Vec<String>) {
     std::sync::channel_drop(j::int(cfg,"watch-ch"));
     std::sync::mutex_drop(out);
     usap::shutdown(cfg);
+    signals::finish();
 }

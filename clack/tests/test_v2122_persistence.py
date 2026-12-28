@@ -166,6 +166,7 @@ def say(value): send(method="session/update", params={"sessionId": "s", "update"
         self.crash()
         self.assertTrue((self.dir / ".turn.lock").is_dir())
         (self.dir / ".turn.lock" / "pid").write_text(str(os.getpid()))
+        (self.dir / ".turn.lock" / "at").write_text("1700000000000")
         self.check_recovered()
 
     def test_a_lock_of_a_gauss_that_started_later_does_not_hold(self) -> None:
@@ -540,7 +541,7 @@ text("ok")
     def test_nothing_is_left_after_a_normal_turn(self) -> None:
         self.client(ANSWER)
         self.go_on("--session-id", "s1")
-        self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name != "transcript.json.usap"), ["meta.json", "transcript.json"])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name not in ("transcript.json.usap", ".open")), ["meta.json", "transcript.json"])
         self.assertEqual((self.dir / "transcript.json").stat().st_mode & 0o777, 0o600)
 
     def test_a_run_without_a_session_writes_no_log(self) -> None:

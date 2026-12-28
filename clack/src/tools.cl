@@ -628,7 +628,7 @@ fn use_pipes(cfg: &Json) -> bool {
 fn command(cfg: &Json, args: &Json) -> String {
     // Worker and bridge shells already go through spawn_pipe. For run_batch,
     // redirect stdin before the exec; heredocs can still override it in bash.
-    let bin = j::text(cfg,"shell-bin");
+    let bin = shell::program(cfg);
     let prefix = if bin != "" && !use_pipes(cfg) {
         format!("{} --batch-shell ",shell_quote(bin))
     } else { String::new() };
@@ -732,16 +732,6 @@ fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize,
     j::put(result,"content",body);
 }
 
-// Map only valid Bash calls into the batch; consume its results in source
-// order, interleaving serialized todo operations and validation errors.
-fn batch_worker(inbox: i64) -> i64 {
-    let events = std::sync::channel_recv(inbox).unwrap().parse_i64().unwrap_or(-1);
-    let limit = std::sync::channel_recv(inbox).unwrap().parse_i64().unwrap_or(1);
-    let jobs = std::sync::channel_recv(inbox).unwrap();
-    std::sync::channel_send(events,std::process::run_batch(jobs,limit));
-    0
-}
-
 fn why_unstarted(cmd: String, cwd: String) -> String {
     if !std::fs::is_dir(cwd.clone()) { return format!("the command could not start: its folder {} does not exist",cwd); }
     if cmd.len() > 200000 { return format!("the command could not start: at {} bytes it is too long for the system. Write long text to a file in parts",cmd.len()); }
@@ -767,6 +757,7 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     argv.push(cmd);
     argv.push(out_path.clone());
     argv.push(done_path.clone());
+    if stopped(cfg) { let _ = std::fs::remove_dir_all(dir); return "[]"; }
     let h = usap::spawn_pipe(cfg,"/bin/sh",argv,cwd);
     if h <= 0 {
         std::fs::remove_dir_all(dir);
@@ -841,59 +832,72 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     j::dump(&j::single(entry))
 }
 
+// The runtime batch queue cannot be stopped between commands. Give it one command at a time and keep the
+// waiting jobs here, so a signal, Escape or a worker cancellation can stop the queue before the next launch.
+fn run_one(cfg: &Json, job: &Json) -> String {
+    if stopped(cfg) { return "[]"; }
+    if use_pipes(cfg) { return run_cancellable_job(cfg,job,j::text(cfg,"bridge_cancel")); }
+    std::process::run_batch(j::dump(&j::single(j::copy(job))),1)
+}
+
 fn job_worker(inbox: i64) -> i64 {
     let cfg = j::parse_json(std::sync::channel_recv(inbox).unwrap());
     let job = j::parse_json(std::sync::channel_recv(inbox).unwrap());
     let done = std::sync::channel_recv(inbox).unwrap().parse_i64().unwrap_or(-1);
-    std::sync::channel_send(done,run_cancellable_job(&cfg,&job,j::text(&cfg,"bridge_cancel")));
+    let index = std::sync::channel_recv(inbox).unwrap();
+    std::sync::channel_drop(inbox);
+    let result = run_one(&cfg,&job);
+    std::sync::channel_send(done,format!("{}:{}",index,result));
     0
 }
 
-// The commands of a worker end with it: one that ran on after a cancel could overwrite newer work.
-fn run_worker_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
-    let out = j::arr();
-    let mut from: usize = 0;
-    while from < jobs.len() {
-        let mut threads: Vec<i64> = Vec::new();
-        let mut results: Vec<i64> = Vec::new();
-        while from < jobs.len() && (threads.len() as i64) < limit {
+fn job_results(raw: String) -> Json {
+    let mut parsed = std::json::parse(raw.clone());
+    if parsed.is_err() { parsed = std::json::parse(sanitize_utf8_lossy(raw)); }
+    parsed.unwrap_or(j::arr())
+}
+
+fn run_jobs(cfg: &Json, jobs: &Json, limit: i64) -> Json {
+    let keys = j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode");
+    if !keys && jobs.len() == 1 { return job_results(run_one(cfg,&j::item(jobs,0))); }
+    let done = std::sync::channel_new();
+    let info = if use_pipes(cfg) { j::dump(cfg) } else { String::from("{}") };
+    let mut threads: Vec<i64> = Vec::new();
+    let mut results: Vec<String> = Vec::new();
+    let mut live: i64 = 0;
+    while true {
+        if keys { tui_chrome::poll_steering(cfg); }
+        while threads.len() < jobs.len() && live < limit && !stopped(cfg) {
             let inbox = std::sync::channel_new();
-            let done = std::sync::channel_new();
-            std::sync::channel_send(inbox,j::dump(cfg));
-            std::sync::channel_send(inbox,j::dump(&j::item(jobs,from)));
+            std::sync::channel_send(inbox,info.clone());
+            std::sync::channel_send(inbox,j::dump(&j::item(jobs,threads.len())));
             std::sync::channel_send(inbox,format!("{}",done));
+            std::sync::channel_send(inbox,format!("{}",threads.len()));
             let thread = std::thread::spawn(job_worker,inbox);
             if thread < 1 { let _ = job_worker(inbox); }
             threads.push(thread);
-            results.push(done);
-            from = from + 1;
+            results.push("");
+            live = live + 1;
         }
-        let mut i: usize = 0;
-        while i < threads.len() {
-            out.push(j::item(&j::parse_json(std::sync::channel_recv(results[i]).unwrap()),0));
-            if threads[i] > 0 { std::thread::join(threads[i]); }
-            std::sync::channel_drop(results[i]);
-            i = i + 1;
-        }
+        if live == 0 { break; }
+        let next = if keys { std::sync::channel_try_recv(done) } else { std::sync::channel_recv(done) };
+        if next.is_none() { std::time::sleep_ms(35); continue; }
+        let row = next.unwrap();
+        let colon = row.find(":") as usize;
+        let i = row.slice(0,colon).parse_i64().unwrap() as usize;
+        if threads[i] > 0 { std::thread::join(threads[i]); }
+        results[i] = row.slice(colon + 1,row.len());
+        live = live - 1;
     }
-    j::dump(&out)
-}
-
-fn run_jobs(cfg: &Json, jobs: &Json, limit: i64) -> String {
-    let cancel_file = j::text(cfg,"bridge_cancel");
-    if cancel_file != "" && jobs.len() == 1 {
-        let job = j::item(jobs,0);
-        return run_cancellable_job(cfg,&job,cancel_file);
+    std::sync::channel_drop(done);
+    // Results are consumed in call order even when a later command finished first.
+    let out = j::arr();
+    for raw in results.iter() {
+        let row = job_results(raw.clone());
+        if row.len() == 0 { break; }
+        out.push(j::item(&row,0));
     }
-    if use_pipes(cfg) { return run_worker_jobs(cfg,jobs,limit); }
-    if !j::truth(cfg,"tui") { return std::process::run_batch(j::dump(jobs),limit); }
-    let inbox = std::sync::channel_new();
-    let events = std::sync::channel_new();
-    std::sync::channel_send(inbox,format!("{}",events));
-    std::sync::channel_send(inbox,format!("{}",limit));
-    std::sync::channel_send(inbox,j::dump(jobs));
-    let thread = std::thread::spawn(batch_worker,inbox);
-    stream::wait_worker(cfg,inbox,events,thread)
+    out
 }
 
 fn shell_quote(raw: String) -> String {
@@ -925,7 +929,10 @@ fn gate_refusal(cfg: &Json, args: &Json) -> String {
 
 // Escape in the terminal ends the turn, so nothing the model asked for starts after it.
 fn stopped(cfg: &Json) -> bool {
-    j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode") && tui_chrome::steer_cancelled(cfg)
+    if signals::pending() || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() { return true; }
+    let bridge = j::text(cfg,"bridge_cancel");
+    let call = j::text(cfg,"call_cancel");
+    (bridge != "" && std::fs::exists(bridge)) || (call != "" && std::fs::exists(call))
 }
 
 pub fn tool_summary(name: String, args: &Json) -> String {
@@ -1009,15 +1016,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
     let mut results = j::arr();
     if count >= 1 {
         let limit = core::parallel(j::int(cfg,"max-parallel"),count);
-        let batch = run_jobs(cfg,&jobs,limit);
-        let mut parsed = std::json::parse(batch.clone());
-        if parsed.is_err() {
-            parsed = std::json::parse(sanitize_utf8_lossy(batch));
-        }
-        if parsed.is_ok() {
-            let arr: Json = parsed.unwrap();
-            if arr.is_array() { results = arr; }
-        }
+        results = run_jobs(cfg,&jobs,limit);
     }
     let mut n: usize = 0;
     i = 0;
@@ -1032,7 +1031,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
         if refused[i] != "" {
             j::put(&result,"content",refused[i].clone());
             result.set("is_error",j::flag(true));
-        } else if halted || (name != "bash" && stopped(cfg)) {
+        } else if halted || ((name != "bash" || n >= results.len()) && stopped(cfg)) {
             j::put(&result,"content","Not run: the user stopped the turn");
             result.set("is_error",j::flag(true));
         } else if name == "bash" && raw_command(&args).trim_c() != "" {

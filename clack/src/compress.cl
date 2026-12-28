@@ -252,6 +252,7 @@ pub fn rpc_loop(cfg: &Json, root: &Json) {
     while true {
         match std::io::read_line() {
             Some(raw) => {
+                if signals::pending() { break; }
                 let done = rpc_line(cfg,root,raw);
                 std::io::flush();
                 if done { break; }

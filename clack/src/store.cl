@@ -3,7 +3,6 @@
 use crate::j::Blank;
 extern "C" {
     #[axiom] fn getpid() -> i32;
-    #[axiom] fn kill(pid: i32, sig: i32) -> i32;
     #[axiom] fn wmemcpy(to: &Address, from: &String, wide: usize) -> i64;
     #[axiom] fn open(path: i64, flags: i32) -> i32;
     #[axiom] fn fsync(fd: i32) -> i32;
@@ -93,11 +92,6 @@ pub fn current_pid() -> i64 {
     p as i64
 }
 
-pub fn pid_alive(pid: i64) -> bool {
-    if pid <= 1 { return false; }
-    unsafe { kill(pid as i32, 0) == 0 }
-}
-
 fn load_inner(path: String, reconcile: bool) -> Json {
     if path == "" || !std::fs::exists(path.clone()) {
         return j::parse_json("{\"version\":1,\"messages\":[],\"todos\":[]}");
@@ -185,24 +179,36 @@ fn ps_seconds(shown: String) -> i64 {
 
 // Is this process another Gauss that is still running, and the one that left its number at that time (0: not known)? After a
 // restart the number may belong to any program, also to the Gauss of another terminal: that one started later.
+fn exe_base(path: String) -> String {
+    let p = path.trim_c();
+    let parts = p.split("/");
+    if parts.len() == 0 { return String::new(); }
+    parts[parts.len() - 1].clone().to_lowercase()
+}
+
 pub fn other_gauss(pid: i64, since_ms: i64) -> bool {
-    if pid == current_pid() || !pid_alive(pid) { return false; }
-    let known = std::fs::read_to_string(format!("/proc/{}/comm",pid));
-    if known.is_ok() && !known.unwrap().contains("gauss") { return false; }
-    // One -o for each column: a strict ps takes all that follows the first = for a title.
+    if pid == current_pid() || !signals::pid_alive(pid) { return false; }
+    // Use the time before asking ps so a slow answer cannot make it look newer.
+    let now = std::time::unix_ms();
     let mut args = "-o etime= -o stat= -o comm= -p".split(" ");
     args.push(format!("{}",pid));
     let r = std::process::run_timeout(if std::fs::is_file("/bin/ps") { "/bin/ps" } else { "/usr/bin/ps" },args,"/",2000);
-    if r.code != 0 { return pid_alive(pid); }
+    if r.code != 0 { return signals::pid_alive(pid); }
     let shown = j::trimmed(r.stdout);
     let first = shown.split(" ")[0].clone();
-    let rest = shown.slice(first.len(),shown.len()).trim_c();
+    let after1 = shown.slice(first.len(),shown.len()).trim_c();
+    let stat = after1.split(" ")[0].clone();
+    let comm = after1.slice(stat.len(),after1.len()).trim_c();
     // Ended, and only its parent has not noticed yet.
-    if rest.starts_with("Z") { return false; }
-    let state = rest.split(" ")[0].clone();
-    if !std::path::file_name(rest.slice(state.len(),rest.len()).trim_c()).contains("gauss") { return false; }
+    if stat.starts_with("Z") { return false; }
+    // When a timestamp is present, start-time comparison handles renamed binaries; only legacy timestamp-less records check the executable name.
+    if since_ms <= 0 {
+        let base = exe_base(comm);
+        let mine = exe_base(shell::binary());
+        if base != "" && !base.contains("gauss") && (mine == "" || base != mine) { return false; }
+    }
     let age = ps_seconds(first);
-    age < 0 || since_ms <= 0 || std::time::unix_ms() - age * 1000 <= since_ms + 5000
+    age < 0 || since_ms <= 0 || now - age * 1000 <= since_ms + 5000
 }
 
 fn active_other_owner(meta_path: String, my_pid: i64) -> bool {
@@ -230,6 +236,42 @@ pub fn reconcile_dead_meta(meta_path: String) -> bool {
     j::put(&meta,"turnState","aborted");
     if j::text(&meta,"errorMessage") == "" { j::put(&meta,"errorMessage","process exited unexpectedly"); }
     std::fs::write_atomic(meta_path,j::dump(&meta)).is_ok()
+}
+
+// What this Gauss leaves behind when a signal ends it in the middle of something that cannot be stopped.
+pub fn abandon(session: String) {
+    if session == "" { return; }
+    if is_dedicated_session_transcript(session.clone()) {
+        let path = std::path::join(std::path::parent(session.clone()),"meta.json");
+        let parsed = std::json::parse(std::fs::read_to_string(path.clone()).unwrap_or(""));
+        if parsed.is_ok() {
+            let meta: Json = parsed.unwrap();
+            if j::text(&meta,"turnState") == "running" && j::int(&meta,"pid") == current_pid() {
+                j::put(&meta,"turnState","aborted");
+                let _ = std::fs::write_atomic(path,j::dump(&meta));
+            }
+        }
+    }
+    let lock = lock_path_for(session);
+    if number_in(lock.clone(),"pid") == current_pid() { let _ = std::fs::remove_dir_all(lock); }
+}
+
+// Takes away the turn lock of a Gauss that has gone. Any Gauss takes such a lock over by itself; this is for a session nobody
+// opens again. It is taken over the same way first, so one that another Gauss puts there meanwhile is kept.
+pub fn clear_dead_lock(session: String) -> bool {
+    let lock = lock_path_for(session);
+    if lock == "" || !std::fs::is_dir(lock.clone()) || number_in(lock.clone(),"pid") == current_pid() || lock_holder(lock.clone()) > 0 { return false; }
+    let held = lock_guard(std::path::parent(lock.clone()));
+    let gone = std::fs::is_dir(lock.clone()) && take_lock(lock.clone(),held >= 0) && std::fs::remove_dir_all(lock).is_ok();
+    unguard(held);
+    gone
+}
+
+/// Everything a dead Gauss left marked as running in one session: the turn, its lock and the runs of its workers.
+pub fn reconcile_dead_session(session: String) {
+    let _ = reconcile_dead_meta(std::path::join(std::path::parent(session.clone()),"meta.json"));
+    let _ = clear_dead_lock(session.clone());
+    usap::reconcile_dead_runs(format!("{}.usap",session));
 }
 
 fn preserve_existing_aborted(meta_path: String, turn_state: String, cfg: &Json) -> bool {
@@ -347,6 +389,44 @@ fn lock_guard(dir: String) -> i64 {
 
 /// A person sees what is printed and can answer it.
 pub fn at_a_terminal() -> bool { unsafe { isatty(0) == 1 && isatty(1) == 1 && isatty(2) == 1 } }
+
+// Keep the previous lock until its replacement is held. The system releases the new one at exit or reload.
+pub fn hold_session(path: String, existing: bool) -> bool {
+    let mut fd: i64 = -1;
+    if is_dedicated_session_transcript(path.clone()) {
+        let dir = std::path::parent(path.clone());
+        if !existing && !private_folder(dir.clone()) { return false; }
+        fd = gc::open_session(dir,path,existing);
+        if fd == -1 { return false; }
+        if fd == -2 { fd = -1; }
+    }
+    let last = gc::held(fd);
+    if last >= 0 { std::net::close(last); }
+    true
+}
+
+// The lock of a file or folder that nobody else has, or -1. It never waits.
+pub fn try_lock(path: String) -> i64 {
+    let fd = open_file(path,0);
+    if fd < 0 { return -1; }
+    if unsafe { flock(fd as i32,6) } == 0 { return fd; }
+    std::net::close(fd);
+    -1
+}
+
+// Checked while holding .open exclusively: a live turn or the last writer may predate session locks.
+pub fn in_use(dir: String) -> bool {
+    let lock = std::path::join(dir.clone(),".turn.lock");
+    let holder = number_in(lock.clone(),"pid");
+    if holder > 0 && (holder == current_pid() || other_gauss(holder,number_in(lock,"at"))) { return true; }
+    let raw = std::fs::read_to_string(std::path::join(dir,"meta.json"));
+    if raw.is_err() { return false; }
+    let parsed = std::json::parse(raw.unwrap());
+    if parsed.is_err() { return false; }
+    let meta: Json = parsed.unwrap();
+    let pid = j::int(&meta,"pid");
+    pid == current_pid() || other_gauss(pid,j::int(&meta,"updatedAtMs"))
+}
 
 fn unguard(fd: i64) {
     if fd < 0 { return; }

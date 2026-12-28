@@ -78,9 +78,16 @@ pub fn sessions_root() -> String {
 }
 
 /// Commands find the running session here, never one inherited from the program that started Gauss.
-pub fn export_session(path: String) {
+pub fn export_session(path: String, existing: bool) -> bool {
+    if path != "" {
+        let trash = std::path::join(sessions_root(),".gc-trash").to_lowercase();
+        let lower = path.to_lowercase();
+        if lower == trash || lower.starts_with(format!("{}/",trash)) { return false; }
+    }
+    if !store::hold_session(path.clone(),existing) { return false; }
     std::env::set_var("GAUSS_TRANSCRIPT", path.clone());
     std::env::set_var("GAUSS_SESSION", if path == "" { "" } else { std::path::parent(path) });
+    true
 }
 
 pub fn load_file() -> Json { read_object(config_path()) }
@@ -443,7 +450,7 @@ pub fn default_context_window(model: String) -> i64
 pub fn is_valid_session_id(id: String) -> bool {
     let n = id.len() as i64;
     if n < 1 || n > 128 { return false; }
-    if id == "." || id == ".." || id.contains("..") || id.contains("/") || id.contains("\\") { return false; }
+    if id.to_lowercase() == ".gc-trash" || id == "." || id == ".." || id.contains("..") || id.contains("/") || id.contains("\\") { return false; }
     let allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-";
     let mut i: i64 = 0;
     while i < n {
@@ -584,6 +591,8 @@ fn list_session_ids_inner(limit: i64, reconcile: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut k: usize = 0;
     while k < ids.len() && (k as i64) < cap {
+        // Only what is shown: reading the runs of every old session would make a list slow.
+        if reconcile { store::reconcile_dead_session(std::path::join(std::path::join(root.clone(), ids[k].clone()), "transcript.json")); }
         out.push(ids[k].clone());
         k = k + 1;
     }
@@ -679,6 +688,9 @@ fn test_config_helpers() {
     assert!(!is_valid_session_id("a/b"));
     assert!(!is_valid_session_id("."));
     assert!(!is_valid_session_id(".."));
+    assert!(!is_valid_session_id(".gc-trash"));
+    assert!(!is_valid_session_id(".GC-TRASH"));
+    assert!(is_valid_session_id(".gone-not-trash"));
     let prev_sessions = j::env("GAUSS_SESSIONS_DIR");
     std::env::set_var("GAUSS_SESSIONS_DIR", "relative-sessions-dir");
     let root_abs = sessions_root();

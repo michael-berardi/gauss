@@ -984,6 +984,8 @@ fn with_folders(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64, r
     let mut n: usize = 0;
     while n < order.len() {
         let dir = order[n].clone();
+        j::put(cfg,"claude-login-dir",dir.clone());
+        j::put(cfg,"claude-login-label",std::path::file_name(dir.clone()));
         let res = attempt_claude(cfg,root,msgs,total,turn,dir.clone());
         if j::truth(&res,"ok") {
             set_aside(cfg,dir.clone(),0);
@@ -1054,6 +1056,7 @@ fn with_router(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) ->
         let id = j::text(cfg,"routed-account-id");
         let label = j::text(cfg,"routed-label");
         let dir = j::text(cfg,"routed-config-dir");
+        if dir != "" { j::put(cfg,"claude-login-dir",dir.clone()); j::put(cfg,"claude-login-label",label.clone()); }
         let res = attempt_claude(cfg,root,msgs,total,turn,dir.clone());
         if j::truth(&res,"ok") { set_aside(cfg,id,0); return j::field(&res,"reply"); }
         if stopped(cfg) { return j::arr(); }
@@ -1094,6 +1097,59 @@ fn with_router(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) ->
         }
     }
     stream::provider_error(cfg,format!("claude-code failed: {}",last_err))
+}
+
+pub fn login_target(cfg: &Json, same_prov: bool) -> Json {
+    let out = j::obj();
+    j::put(&out,"bin",binary());
+    let raw_dirs = if same_prov { j::text(cfg,"config-dir").trim_c() } else { String::new() };
+    if raw_dirs != "" {
+        let parts = raw_dirs.replace(":",",").split(",");
+        let mut i: usize = 0;
+        while i < parts.len() {
+            let dir = usap::expand_home(parts[i].trim_c());
+            if dir != "" {
+                j::put(&out,"dir",dir.clone());
+                j::put(&out,"label",std::path::file_name(dir));
+                return out;
+            }
+            i = i + 1;
+        }
+    }
+    let mut dir = if same_prov { j::text(cfg,"routed-config-dir") } else { String::new() };
+    let mut label = if same_prov { j::text(cfg,"routed-label") } else { String::new() };
+    if same_prov && dir == "" {
+        dir = j::text(cfg,"claude-login-dir");
+        label = j::text(cfg,"claude-login-label");
+    }
+    if dir == "" {
+        let env_dir = j::env("CLAUDE_CONFIG_DIR").trim_c();
+        if env_dir != "" {
+            dir = usap::expand_home(env_dir);
+            label = std::path::file_name(dir.clone());
+        }
+    }
+    if dir == "" {
+        let router = account_router_path();
+        if router != "" {
+            let none: Vec<String> = Vec::new();
+            let sel = select_account(router,j::text(cfg,"model"),&none);
+            if j::truth(&sel,"ok") {
+                dir = j::text(&sel,"configDir");
+                label = j::text(&sel,"label");
+            }
+        }
+    }
+    j::put(&out,"dir",dir);
+    j::put(&out,"label",label);
+    out
+}
+
+pub fn after_login_ok(cfg: &Json, dir: String) {
+    cfg.set("spent-logins",j::arr());
+    if dir != "" && j::text(cfg,"routed-config-dir") == "" && j::text(cfg,"config-dir") == "" {
+        j::put(cfg,"routed-config-dir",dir);
+    }
 }
 
 pub fn claude_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -> Json {

@@ -25,7 +25,8 @@ All local state stays inside standard user directories with restrictive permissi
 |---|---|---|
 | `~/.config/gauss/last-route.json` | Last interactive provider, model, effort and whether a gateway or custom key variable is required. No secrets or URLs. | Skipped with `--no-persist`; replace with `{}` to reset |
 | `~/.config/gauss/config.json` | User settings (`provider`, `model`, `updates`) | User-managed; remove to reset |
-| `~/.local/share/gauss/sessions/<id>/` | Editable `transcript.json`, the steps of the answer in progress (`steps.jsonl`), command spillover logs | Skipped with `--no-persist`; safe to delete anytime |
+| `~/.local/share/gauss/sessions/<id>/` | Editable `transcript.json`, the steps of the answer in progress (`steps.jsonl`), command spillover logs (`out/`), `.open` (lock and last-open timestamp marker for session cleanup) | Skipped with `--no-persist`; safe to delete anytime. Cleaned at most once a day: after 14 days without use the spillover logs go, and the oldest unused sessions go while all sessions together exceed 500 MB. Open sessions and those used within 14 days are never touched, so the total can be higher. `GAUSS_SESSION_TTL_DAYS` (`0` turns cleanup off) and `GAUSS_SESSION_MAX_MB` change both limits |
+| `~/.cache/gauss/session-gc.json` | Time and folder of the last session cleanup | Overwritten atomically |
 | `~/.cache/gauss/update-check.json` | Single small JSON file caching last release check timestamp | Overwritten atomically |
 | `~/.cache/gauss/update.log` | Automatic updates and local cleanup errors | Capped at 256 KB; deleted by `gauss update --auto off` |
 | `~/.local/bin/gauss.previous` | The version before the last update of the program, for `gauss update --rollback` | One copy; replaced by the next update |

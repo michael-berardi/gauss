@@ -80,9 +80,7 @@ pub fn busy(cfg: &Json) -> bool {
     let dirs = j::field(cfg,"past-runs");
     let mut i: usize = 0;
     while i < dirs.len() {
-        let other = j::obj();
-        other.set("run-dir",j::item(&dirs,i));
-        if usap::active_runs_snapshot(&other).len() > 0 { return true; }
+        if usap::active_runs_in(cfg,j::item(&dirs,i).as_str()).len() > 0 { return true; }
         i = i + 1;
     }
     false

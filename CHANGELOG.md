@@ -2,6 +2,23 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.3] - 2026-12-27
+
+### Added
+- **Provider-adaptive `/login`:** added interactive `/login` (with `/help` listing and Tab completion) that adapts to the active provider (`claude auth login` with the active/failed `CLAUDE_CONFIG_DIR`, `codex login` with auth reload, `agy login`, or API-key env guidance for direct HTTP providers) while cleanly suspending and restoring TUI raw mode.
+- **Independent review workers:** when `kind: "review"` resolves from `workers.review`, Gauss places independent models ahead of the current session's own model (including effort-suffix variants) so a model does not self-review when other reviewers are configured.
+- **Session cleanup:** at most once a day, saved sessions unused for 14 days lose their `out/` spill files, and the oldest unused ones are deleted while all sessions exceed 500 MB. Open, live and recently used sessions are never touched. `GAUSS_SESSION_TTL_DAYS` (`0` turns it off) and `GAUSS_SESSION_MAX_MB` change the limits.
+
+### Fixed
+- **Closed terminals:** SIGHUP and SIGTERM stop the turn, its commands and its workers, save the conversation, mark the turn aborted and release its lock. `nohup` is respected, and the exit status still names the signal.
+- **Dead runs:** listing sessions closes worker runs and removes turn locks left by a Gauss that is gone.
+- **Long answers:** built with Clack 0.10.6 so streamed SSE replies enforce a 3-minute idle timeout (reset on incoming headers, chunks, and upload progress) instead of cutting off active replies at 180 seconds; the non-streaming fallback also waits three minutes instead of one.
+- **Rollback:** commands in open sessions keep working after `gauss update --rollback` to a version without shell isolation.
+- **Workers:** cancelled and skipped workers record `endedAt`; quitting after `/new` or `/resume` also stops the workers of the earlier conversation.
+
+### Changed
+- **Idle cost:** finished worker runs are read once instead of on every redraw and idle tick.
+
 ## [2.3.2] - 2026-12-27
 
 ### Added

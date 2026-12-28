@@ -396,14 +396,34 @@ fn check_status(provider: String, status: i64) -> String {
     ""
 }
 
+// How long a provider may send nothing. Tests shorten it.
+fn reply_timeout_from(set: String) -> i64 {
+    let ms = set.trim_c().parse_i64().unwrap_or(0);
+    if ms <= 0 { 180000 } else if ms < 100 { 100 } else if ms > 3600000 { 3600000 } else { ms }
+}
+
+fn reply_timeout() -> i64 { reply_timeout_from(j::env("GAUSS_SSE_TIMEOUT_MS")) }
+
+#[test]
+fn a_provider_may_be_quiet_for_three_minutes() {
+    assert_eq!(reply_timeout_from(""),180000);
+    assert_eq!(reply_timeout_from("nonsense"),180000);
+    assert_eq!(reply_timeout_from("-5"),180000);
+    assert_eq!(reply_timeout_from("1"),100);
+    assert_eq!(reply_timeout_from("2500"),2500);
+    assert_eq!(reply_timeout_from("999999999"),3600000);
+}
+
 // TUI and child worker requests run all blocking HTTP operations (including opening the stream
 // and the non-SSE fallback) off the terminal thread. Only strings cross threads.
 fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: i64) -> String {
     if j::truth(cfg,"unstreamed") { return unstreamed(cfg,msgs,state); }
     let provider = j::text(cfg,"provider");
     let body = request::payload(cfg,msgs,true);
-    let sse = std::http::sse_open("POST",endpoint(cfg,true),headers(cfg,true),j::dump(&body),180000);
+    let sse = std::http::sse_open("POST",endpoint(cfg,true),headers(cfg,true),j::dump(&body),reply_timeout());
     if sse <= 0 { state.set("retry",j::flag(true)); return "could not open HTTP stream"; }
+    // With a thread of its own the stream is closed by the one that waits for it. Without, a signal has to.
+    if events < 0 { signals::waits_on(sse); }
     // The supervising thread can wake sse_next even when no more bytes arrive.
     if events >= 0 { std::sync::channel_send(events,format!("sse:{}",sse)); }
     let mut text = String::new();
@@ -442,6 +462,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
             None => { break; }
         }
     }
+    if events < 0 { signals::waits_on(0); }
     let status = std::http::sse_status(sse);
     let error = std::http::sse_error(sse);
     std::http::sse_close(sse);
@@ -480,7 +501,8 @@ fn unstreamed(cfg: &Json, msgs: &Json, state: &Json) -> String {
     let provider = j::text(cfg,"provider");
     state.set("unstreamed",j::flag(true));
     let body = request::payload(cfg,msgs,false);
-    let response = std::http::post_json(endpoint(cfg,false),headers(cfg,false),j::dump(&body));
+    // Not post_json: it gives up after a minute, and a whole answer can take longer than that. `headers` names the content type.
+    let response = std::http::request("POST",endpoint(cfg,false),headers(cfg,false),j::dump(&body),reply_timeout());
     if !response.ok { state.set("retry",j::flag(true)); return "HTTP transport failure"; }
     let refused = check_status(provider.clone(),response.status);
     if refused != "" { state.set("retry",j::flag(response.status >= 500)); return refused; }

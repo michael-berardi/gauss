@@ -7,7 +7,7 @@ use crate::j::Blank;
 // The outer shell must not print $0 (which may be the full command) on the
 // terminal. Its script still redirects the program's stderr to the caller.
 pub fn spawn_pipe(cfg: &Json, program: String, args: Vec<String>, cwd: String) -> i64 {
-    let bin = j::text(cfg,"shell-bin");
+    let bin = shell::program(cfg);
     let mut quiet: Vec<String> = Vec::new();
     if bin != "" { quiet.push("--pipe-shell"); quiet.push(program.clone()); }
     let mut i: usize = 0;
@@ -564,6 +564,7 @@ fn update_worker(job: &Json, status: String, output: String) {
                     }
                     if failed_dep != "" {
                         j::put(&row,"status","cancelled");
+                        row.set("endedAt",j::num(std::time::unix_ms()));
                         j::put(&row,"output",format!("skipped: upstream dependency '{}' did not succeed",failed_dep));
                         progressed = true;
                     } else if all_done {
@@ -674,6 +675,8 @@ fn active(job: &Json) -> bool {
 }
 
 pub fn parent_alive() -> bool {
+    // A signal ends the work of this Gauss just as the end of its parent does.
+    if signals::pending() { return false; }
     if j::env("GAUSS_WORKER") != "1" { return true; }
     let halt = j::env("GAUSS_WORKER_HALT");
     if halt != "" && std::fs::exists(halt) { return false; }
@@ -681,7 +684,7 @@ pub fn parent_alive() -> bool {
     if ppid_s == "" { return true; }
     let ppid = ppid_s.parse_i64().unwrap_or(0);
     if ppid <= 1 { return true; }
-    store::pid_alive(ppid)
+    signals::pid_alive(ppid)
 }
 
 pub fn format_empty_exit_error(stop_reason: String, turns: i64) -> String {
@@ -1010,9 +1013,7 @@ pub fn seen_results(cfg: &Json) -> Json {
 
 // A single bounded queue across *all* background runs in this session.
 pub fn init(cfg: &Json, argv0: String) {
-    let shell_bin = shell::binary();
-    if shell_bin == "" { j::fatal("cannot locate Gauss to run isolated commands"); }
-    j::put(cfg,"shell-bin",shell_bin);
+    if !shell::begin(cfg) { j::fatal("cannot locate Gauss to run isolated commands"); }
     let mut bin = j::env("GAUSS_SELF_BIN");
     if bin == "" { bin = if argv0.contains("/") { argv0 } else { config::on_path(argv0) }; }
     if std::fs::is_file(bin.clone()) { bin = std::fs::canonicalize(bin); }
@@ -1046,8 +1047,9 @@ pub fn init(cfg: &Json, argv0: String) {
     }
     cfg.set("threads",threads);
     if !cfg.has("began") { cfg.set("began",j::num(std::time::unix_ms())); }
+    signals::publish_runs(cfg);
     end_runs(cfg,dir,true);
-    cfg.set("kinds",offer());
+    refresh_kinds(cfg);
 }
 
 // Another conversation takes over. Runs that still work keep writing to the files they started with.
@@ -1058,8 +1060,9 @@ pub fn use_session(cfg: &Json) {
     if active_runs_snapshot(cfg).len() > 0 { dirs.push(j::strval(j::text(cfg,"run-dir"))); }
     cfg.set("past-runs",dirs);
     j::put(cfg,"run-dir",dir.clone());
+    signals::publish_runs(cfg);
     end_runs(cfg,dir,true);
-    cfg.set("kinds",offer());
+    refresh_kinds(cfg);
 }
 
 // Marks runs that nobody works on any more: its own when Gauss ends, and at the start those a crash or a power cut left as
@@ -1081,21 +1084,64 @@ fn end_runs(cfg: &Json, dir: String, orphans: bool) {
         let own = j::int(&run,"pid") == store::current_pid() && j::int(&run,"startedAt") >= j::int(cfg,"began");
         if own && !orphans { let _ = std::fs::remove_file(jobs_file_for(full.clone())); }
         if j::text(&run,"state") != "running" || own == orphans { continue; }
-        if orphans {
-            if store::other_gauss(j::int(&run,"pid"),j::int(&run,"startedAt")) { continue; }
-            j::put(&run,"note","Gauss or the computer stopped while this ran. Check what the workers left behind before starting them again.");
-            let _ = std::fs::remove_file(jobs_file_for(full.clone()));
-        }
-        if j::truth(cfg,"mcp") { interrupt_run(&run); } else { cancel_run_workers(&run); }
-        let _ = save_state(full.clone(),&run);
-        let workers = j::field(&run,"workers");
-        let mut wi: usize = 0;
-        while workers.is_array() && wi < workers.len() {
-            let _ = std::fs::remove_file(format!("{}.prompt-{}",full,wi));
-            let _ = std::fs::remove_file(format!("{}.halt-{}",full,wi));
-            wi = wi + 1;
-        }
+        if orphans && !orphaned(full.clone(),&run) { continue; }
+        close_run(full,&run,j::truth(cfg,"mcp"));
     }
+}
+
+// Its Gauss has gone: says so in the run. False when that Gauss still works on it.
+fn orphaned(full: String, run: &Json) -> bool {
+    if store::other_gauss(j::int(run,"pid"),j::int(run,"startedAt")) { return false; }
+    j::put(run,"note","Gauss or the computer stopped while this ran. Check what the workers left behind before starting them again.");
+    let _ = std::fs::remove_file(jobs_file_for(full));
+    true
+}
+
+fn close_run(full: String, run: &Json, mcp: bool) {
+    if mcp { interrupt_run(run); } else { cancel_run_workers(run); }
+    let _ = save_state(full.clone(),run);
+    let workers = j::field(run,"workers");
+    let mut wi: usize = 0;
+    while workers.is_array() && wi < workers.len() {
+        let _ = std::fs::remove_file(format!("{}.prompt-{}",full,wi));
+        let _ = std::fs::remove_file(format!("{}.halt-{}",full,wi));
+        wi = wi + 1;
+    }
+}
+
+// The runs a dead Gauss left as running in a session that is not open here. Its own runs, of a session it moved on from, are
+// never touched. Finished runs are recognized by their text, since a list of sessions reads many of them.
+pub fn reconcile_dead_runs(dir: String) {
+    let entries = std::fs::read_dir(dir.clone());
+    if entries.is_err() { return; }
+    let names: Vec<String> = entries.unwrap();
+    for name in names.iter() {
+        if !name.starts_with("usap-") || !name.ends_with(".json") || name.ends_with(".jobs.json") { continue; }
+        let full = std::path::join(dir.clone(),name.clone());
+        if !std::fs::read_to_string(full.clone()).unwrap_or("").contains("\"running\"") { continue; }
+        let run = read_state(full.clone());
+        if j::text(&run,"state") != "running" || j::int(&run,"pid") == store::current_pid() || !orphaned(full.clone(),&run) { continue; }
+        close_run(full,&run,false);
+    }
+}
+
+// Where this Gauss has runs: the open conversation, and the ones it left with /new or /resume while their workers went on.
+fn run_dirs(cfg: &Json) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    dirs.push(j::text(cfg,"run-dir"));
+    let past = j::field(cfg,"past-runs");
+    let mut i: usize = 0;
+    while past.is_array() && i < past.len() {
+        let dir = j::item(&past,i).as_str();
+        if !dirs.contains(&dir) { dirs.push(dir); }
+        i = i + 1;
+    }
+    dirs
+}
+
+/// Marks everything this Gauss still runs as stopped.
+pub fn close_runs(cfg: &Json) {
+    for dir in run_dirs(cfg).iter() { end_runs(cfg,dir.clone(),false); }
 }
 
 // A server whose client went away has not cancelled anything: its runs were interrupted.
@@ -1158,7 +1204,21 @@ pub fn shutdown(cfg: &Json) {
     let queue = j::int(cfg,"queue");
     std::sync::channel_close(queue);
     let dir = j::text(cfg,"run-dir");
-    if std::fs::is_dir(std::path::parent(j::text(cfg,"stop"))) { std::fs::write_atomic(j::text(cfg,"stop"),""); }
+    if signals::pending() {
+        // Marked first: what a signal stopped was cancelled and did not fail.
+        let lock = j::int(cfg,"state-lock");
+        std::sync::mutex_lock(lock);
+        close_runs(cfg);
+        std::sync::mutex_unlock(lock);
+    }
+    // The mark lies in the folder of the first conversation. Only a later one may have had runs.
+    let home = std::path::parent(j::text(cfg,"stop"));
+    let mut made = false;
+    if !std::fs::is_dir(home.clone()) {
+        for used in run_dirs(cfg).iter() { if std::fs::is_dir(used.clone()) { made = true; } }
+        if made { made = std::fs::create_dir_all(home.clone()).is_ok(); }
+    }
+    if std::fs::is_dir(home.clone()) { std::fs::write_atomic(j::text(cfg,"stop"),""); }
     let threads = j::field(cfg,"threads");
     let mut i: usize = 0;
     while i < threads.len() {
@@ -1166,13 +1226,14 @@ pub fn shutdown(cfg: &Json) {
         i = i + 1;
     }
     // Finalize any still-running background runs and retire surviving .jobs.json sidecars
-    end_runs(cfg,dir.clone(),false);
+    close_runs(cfg);
     std::sync::channel_drop(queue);
     std::sync::channel_drop(j::int(cfg,"shown-ch"));
     std::sync::mutex_drop(j::int(cfg,"pipe-lock"));
     std::sync::mutex_drop(j::int(cfg,"state-lock"));
     std::sync::mutex_drop(j::int(cfg,"dispatch-lock"));
     std::fs::remove_file(j::text(cfg,"stop"));
+    if made { gc::drop_empty(home); }
     if j::truth(cfg,"no-persist") { std::fs::remove_dir_all(dir); }
 }
 
@@ -1303,9 +1364,47 @@ fn worker_lists() -> Json {
     out
 }
 
-/// What the tool definition says about the lists: their names, and each with the first route that may be used. It is made once
-/// for a conversation, because a definition that changes on the way costs the provider's cache of everything before it.
-fn offer() -> Json {
+fn model_stem(model: String) -> String {
+    let parts = model.split("/");
+    let m = parts[parts.len() - 1].to_lowercase();
+    for suffix in "-xhigh|-minimal|-medium|-high|-low|-off".split("|") {
+        if m.len() > suffix.len() && m.ends_with(suffix.clone()) {
+            return m.slice(0,m.len() - suffix.len());
+        }
+    }
+    m
+}
+
+// A review worker should not be the same model as the session whose work it is checking.
+fn same_session_model(cfg: &Json, route: &Json) -> bool {
+    let cm = j::text(cfg,"model");
+    let rm = j::text(route,"model");
+    if cm == "" || rm == "" { return false; }
+    model_stem(cm) == model_stem(rm)
+}
+
+fn order_kind_routes(cfg: &Json, kind: String, list: &Json) -> Json {
+    let first = j::arr();
+    let deferred = j::arr();
+    let mut i: usize = 0;
+    while list.is_array() && i < list.len() {
+        let r = j::item(list,i);
+        if config::route_refusal(j::text(&r,"provider"),j::text(&r,"model")) == "" {
+            if kind == "review" && same_session_model(cfg,&r) { deferred.push(j::copy(&r)); }
+            else { first.push(j::copy(&r)); }
+        }
+        i = i + 1;
+    }
+    let mut d: usize = 0;
+    while d < deferred.len() { first.push(j::item(&deferred,d)); d = d + 1; }
+    first
+}
+
+// Keep the tool definition stable between conversation and model switches.
+pub fn refresh_kinds(cfg: &Json) { cfg.set("kinds",offer(cfg)); }
+
+/// Each configured list with the first route it can use.
+fn offer(cfg: &Json) -> Json {
     let out = j::obj();
     let lists = worker_lists();
     let names = kinds();
@@ -1313,11 +1412,9 @@ fn offer() -> Json {
     let mut text = String::new();
     let mut i: usize = 0;
     while i < names.len() {
-        let list = j::field(&lists,names[i].clone());
-        let mut n: usize = 0;
-        while n < list.len() && config::route_refusal(j::text(&j::item(&list,n),"provider"),j::text(&j::item(&list,n),"model")) != "" { n = n + 1; }
-        if n < list.len() {
-            text.push_str(format!("{}{} {}",if text == "" { "" } else { ", " },names[i],route_name(&j::item(&list,n))));
+        let list = order_kind_routes(cfg,names[i].clone(),&j::field(&lists,names[i].clone()));
+        if list.len() > 0 {
+            text.push_str(format!("{}{} {}",if text == "" { "" } else { ", " },names[i],route_name(&j::item(&list,0))));
             rows.push(j::strval(names[i].clone()));
         }
         i = i + 1;
@@ -1366,15 +1463,17 @@ fn routes_for(cfg: &Json, task: &Json) -> Json {
     let mut routes = j::arr();
     if named_model == "" && named_provider == "" {
         // A ban added later must not stop the work while the list has another route.
+        // For review workers, prefer an independent model ahead of the current session model.
         let list = j::field(&lists,kind.clone());
         let mut refusal = String::new();
         let mut i: usize = 0;
         while list.is_array() && i < list.len() {
             let r = j::item(&list,i);
             let no = config::route_refusal(j::text(&r,"provider"),j::text(&r,"model"));
-            if no == "" { routes.push(j::copy(&r)); } else if refusal == "" { refusal = no; }
+            if no != "" && refusal == "" { refusal = no; }
             i = i + 1;
         }
+        routes = order_kind_routes(cfg,kind.clone(),&list);
         if routes.len() == 0 && refusal != "" { j::put(&out,"error",refusal); return out; }
     } else {
         let named = config::named_route(named_provider,named_model.clone());
@@ -1496,7 +1595,7 @@ fn normalize_hub_action(raw: String) -> String {
 }
 
 fn format_help(cfg: &Json) -> String {
-    let off = offer();
+    let off = offer(cfg);
     let names = j::field(&off,"names");
     let has_kinds = names.is_array() && names.len() > 0;
     let route_line = if has_kinds {
@@ -1689,7 +1788,7 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         j::put(&job,"file",file.clone());
         j::put(&job,"stop",j::text(cfg,"stop"));
         j::put(&job,"bin",j::text(cfg,"self"));
-        job.set("shell-bin",j::field(cfg,"shell-bin"));
+        shell::hand_on(cfg,&job);
         job.set("index",j::num(i as i64));
         job.set("pipe-lock",j::field(cfg,"pipe-lock"));
         job.set("state-lock",j::field(cfg,"state-lock"));
@@ -1744,7 +1843,10 @@ fn cancel_run_workers(state: &Json) {
     while i < workers.len() {
         let w = j::item(&workers,i);
         let st = j::text(&w,"status");
-        if st == "running" || st == "queued" || st == "waiting" { j::put(&w,"status","cancelled"); }
+        if st == "running" || st == "queued" || st == "waiting" {
+            j::put(&w,"status","cancelled");
+            w.set("endedAt",j::num(std::time::unix_ms()));
+        }
         next.push(w);
         i = i + 1;
     }
@@ -2003,23 +2105,38 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     j::put(result,"content",j::dump(&run));
 }
 
-pub fn active_runs_snapshot(cfg: &Json) -> Json {
+pub fn active_runs_snapshot(cfg: &Json) -> Json { active_runs_in(cfg,j::text(cfg,"run-dir")) }
+
+// Redraws and idle ticks skip finished runs only while the same file is still there and unchanged.
+pub fn active_runs_in(cfg: &Json, dir: String) -> Json {
     let active = j::arr();
-    let dir = j::text(cfg,"run-dir");
     if dir == "" { return active; }
     let entries = std::fs::read_dir(dir.clone());
     if entries.is_err() { return active; }
     let names: Vec<String> = entries.unwrap();
+    let all = if cfg.get("ended-runs").is_object() { j::field(cfg,"ended-runs") } else { j::obj() };
+    let known = if all.get(dir.clone()).is_object() { j::field(&all,dir.clone()) } else { j::obj() };
+    let kept = j::obj();
+    let mut fresh = false;
     let mut i: usize = 0;
     while i < names.len() {
         let name = names[i].clone();
-        if name.starts_with("usap-") && name.ends_with(".json") && !name.ends_with(".jobs.json") {
-            let run = read_state(std::path::join(dir.clone(),name));
-            if j::text(&run,"state") == "running" {
-                active.push(run);
-            }
-        }
         i = i + 1;
+        if !name.starts_with("usap-") || !name.ends_with(".json") || name.ends_with(".jobs.json") { continue; }
+        let path = std::path::join(dir.clone(),name.clone());
+        let stamp = shell::file_stamp(path.clone());
+        if stamp != "" && j::text(&known,name.clone()) == stamp { j::put(&kept,name,stamp); continue; }
+        let run = read_state(path);
+        let state = j::text(&run,"state");
+        if state == "running" { active.push(run); }
+        // A file that could not be read says nothing: it is looked at again.
+        else if state != "" && stamp != "" { j::put(&kept,name,stamp); fresh = true; }
+    }
+    if fresh || kept.len() != known.len() {
+        // Folders of conversations that were left long ago are forgotten.
+        let next = if all.len() > 8 { j::obj() } else { all };
+        next.set(dir,kept);
+        cfg.set("ended-runs",next);
     }
     active
 }
@@ -2246,4 +2363,102 @@ fn mcp_receipts_defer_until_commit() {
     std::sync::atomic_drop(cancel);
     std::sync::channel_drop(cell);
     std::sync::mutex_drop(lock);
+}
+
+#[test]
+fn emergency_cleanup_tracks_switched_sessions() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-switch-{}",std::time::monotonic_ns()));
+    let cfg = j::obj();
+    let run = j::parse_json(r#"{"state":"running","workers":[]}"#);
+    run.set("pid",j::num(store::current_pid()));
+    run.set("startedAt",j::num(std::time::unix_ms()));
+    for name in ["first","second","third"].iter() {
+        let path = std::path::join(dir.clone(),name.clone());
+        j::put(&cfg,"session",path);
+        use_session(&cfg);
+        assert!(std::fs::create_dir_all(j::text(&cfg,"run-dir")).is_ok());
+        assert!(save_state(state_file(&cfg,"usap-1"),&run));
+    }
+    let ch = j::int(&cfg,"watch-runs");
+    let latest = j::parse_json(std::sync::channel_try_recv(ch).unwrap());
+    std::sync::channel_drop(ch);
+    assert_eq!(j::text(&latest,"session"),j::text(&cfg,"session"));
+    close_runs(&latest);
+    for name in ["first","second","third"].iter() {
+        assert_eq!(j::text(&read_state(format!("{}/{}.usap/usap-1.json",dir,name)),"state"),"cancelled");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_ended_run_is_read_once() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-runs-test-{}",std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    let cfg = j::obj();
+    j::put(&cfg,"run-dir",dir.clone());
+    let one = std::path::join(dir.clone(),"usap-1.json");
+    let two = std::path::join(dir.clone(),"usap-2.json");
+    assert!(std::fs::write_atomic(one.clone(),"{\"runId\":\"usap-1\",\"state\":\"completed\"}").is_ok());
+    assert!(std::fs::write_atomic(two.clone(),"{\"runId\":\"usap-2\",\"state\":\"running\"}").is_ok());
+    assert!(std::fs::write_atomic(std::path::join(dir.clone(),"usap-2.json.jobs.json"),"{\"state\":\"running\"}").is_ok());
+    assert_eq!(active_runs_snapshot(&cfg).len(),1);
+    let saved = j::field(&j::field(&cfg,"ended-runs"),dir.clone());
+    assert_eq!(j::text(&saved,"usap-1.json"),shell::file_stamp(one.clone()));
+    assert_eq!(active_runs_snapshot(&cfg).len(),1);
+    // A replacement under the same name must be read again.
+    assert!(std::fs::write_atomic(one.clone(),"{\"runId\":\"usap-1\",\"state\":\"running\"}").is_ok());
+    assert_eq!(active_runs_snapshot(&cfg).len(),2);
+    assert!(std::fs::write_atomic(one.clone(),"{\"runId\":\"usap-1\",\"state\":\"completed\"}").is_ok());
+    // A new run is seen, and the second one ends.
+    assert!(std::fs::write_atomic(std::path::join(dir.clone(),"usap-3.json"),"{\"runId\":\"usap-3\",\"state\":\"running\"}").is_ok());
+    assert!(std::fs::write_atomic(two,"{\"runId\":\"usap-2\",\"state\":\"failed\"}").is_ok());
+    let now = active_runs_snapshot(&cfg);
+    assert_eq!(now.len(),1);
+    assert_eq!(j::text(&j::item(&now,0),"runId"),"usap-3");
+    assert_eq!(j::field(&j::field(&cfg,"ended-runs"),dir.clone()).len(),2);
+    // A file that says nothing yet is looked at again, and names go when their files do.
+    assert!(std::fs::write_atomic(std::path::join(dir.clone(),"usap-4.json"),"{").is_ok());
+    let _ = std::fs::remove_file(one);
+    assert_eq!(active_runs_snapshot(&cfg).len(),1);
+    assert_eq!(j::field(&j::field(&cfg,"ended-runs"),dir.clone()).len(),1);
+    assert!(std::fs::write_atomic(std::path::join(dir.clone(),"usap-4.json"),"{\"runId\":\"usap-4\",\"state\":\"running\"}").is_ok());
+    assert_eq!(active_runs_snapshot(&cfg).len(),2);
+    // A Gauss that starts anew, or another conversation, knows nothing of it.
+    assert_eq!(active_runs_in(&cfg,std::path::join(dir.clone(),"none")).len(),0);
+    let other = j::obj();
+    j::put(&other,"run-dir",dir.clone());
+    assert_eq!(active_runs_snapshot(&other).len(),2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn review_kind_prefers_independent_model() {
+    let list = j::arr();
+    list.push(route_of(&j::strval("openai/alpha-high")));
+    list.push(route_of(&j::strval("anthropic/beta@high")));
+    list.push(route_of(&j::strval("gemini/gamma@medium")));
+    let cfg_alpha = j::parse_json("{\"provider\":\"openai\",\"model\":\"alpha-high\"}");
+    let rev = order_kind_routes(&cfg_alpha,String::from("review"),&list);
+    assert_eq!(rev.len(),3);
+    assert_eq!(j::text(&j::item(&rev,0),"model"),"beta");
+    assert_eq!(j::text(&j::item(&rev,1),"model"),"gamma");
+    assert_eq!(j::text(&j::item(&rev,2),"model"),"alpha-high");
+    // Effort suffix difference still counts as the same model.
+    let cfg_stem = j::parse_json("{\"provider\":\"gemini\",\"model\":\"alpha\"}");
+    let rev_stem = order_kind_routes(&cfg_stem,String::from("review"),&list);
+    assert_eq!(j::text(&j::item(&rev_stem,0),"model"),"beta");
+    // Gateway prefixes do not make an independent reviewer, but -max can be part of a model name.
+    let nested = j::parse_json(r#"{"model":"gateway/vendor/ALPHA-low"}"#);
+    assert!(same_session_model(&nested,&j::item(&list,0)));
+    assert!(same_session_model(&cfg_stem,&j::parse_json(r#"{"model":"vendor/alpha"}"#)));
+    assert!(!same_session_model(&cfg_stem,&j::parse_json(r#"{"model":"alpha-max"}"#)));
+    // Non-review kinds preserve configured order.
+    let def = order_kind_routes(&cfg_alpha,String::from("default"),&list);
+    assert_eq!(j::text(&j::item(&def,0),"model"),"alpha-high");
+    // Different session model keeps the first reviewer.
+    let cfg_other = j::parse_json("{\"provider\":\"anthropic\",\"model\":\"beta\"}");
+    let rev_other = order_kind_routes(&cfg_other,String::from("review"),&list);
+    assert_eq!(j::text(&j::item(&rev_other,0),"model"),"alpha-high");
+    assert_eq!(j::text(&j::item(&rev_other,1),"model"),"gamma");
+    assert_eq!(j::text(&j::item(&rev_other,2),"model"),"beta");
 }
