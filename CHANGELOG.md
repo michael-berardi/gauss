@@ -2,6 +2,13 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.11] - 2026-12-28
+
+The first published release with the changes of 2.3.10, which was tagged but not released.
+
+### Fixed
+- The daily cleanup also removes temporary folders of killed runs on Alpine Linux, where `ps` does not list the arguments of all processes.
+
 ## [2.3.10] - 2026-12-28
 
 ### Added

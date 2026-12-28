@@ -246,8 +246,17 @@ fn repair(dir: String) {
     }
 }
 
-// The arguments of every process, or "" when ps does not answer.
+// The arguments of every process, or "" when they cannot be read. The ps of BusyBox (Alpine) knows neither -A nor -ww, so Linux
+// is asked through /proc.
 fn processes() -> String {
+    if std::fs::is_dir("/proc/self") {
+        let mut all = String::new();
+        for name in names_in("/proc").iter() {
+            if name.parse_i64().is_err() { continue; }
+            if let Ok(args) = std::fs::read(format!("/proc/{}/cmdline",name)) { all.push_str(String::from_utf8_lossy(&args).replace("\0"," ")); all.push_str("\n"); }
+        }
+        return if all.trim() == "" { String::new() } else { all };
+    }
     let shown = std::process::run_timeout(if std::fs::is_file("/bin/ps") { "/bin/ps" } else { "/usr/bin/ps" },"-A -ww -o args=".split(" "),"/",3000);
     if shown.code == 0 { shown.stdout_str } else { String::new() }
 }
@@ -429,6 +438,7 @@ fn folders_of_a_killed_gauss_go() {
     aged(std::path::join(std::path::join(root.clone(),names[3].clone()),".owner"),old);
     let mut i: usize = 0;
     while i < 6 { aged(std::path::join(root.clone(),names[i].clone()),old); i = i + 1; }
+    assert!(processes().contains(std::env::args()[0].clone()), "the running programs are read");
     sweep_temp(root.clone(),old + 100000);
     let mut left = String::new();
     for name in names.iter() { left.push_str(if is_there(std::path::join(root.clone(),name.clone())) { "1" } else { "0" }); }
