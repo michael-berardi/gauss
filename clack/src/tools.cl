@@ -632,7 +632,11 @@ fn command(cfg: &Json, args: &Json) -> String {
     let prefix = if bin != "" && !use_pipes(cfg) {
         format!("{} --batch-shell ",shell_quote(bin))
     } else { String::new() };
-    format!("exec {}/bin/bash --noprofile --norc -c {} </dev/null",prefix,shell_quote(raw_command(args)))
+    let clack_dir = j::text(cfg,"clack-bin-dir");
+    let path_setup = if clack_dir != "" {
+        format!("PATH=\"$PATH\":{}; export PATH; ", shell_quote(clack_dir))
+    } else { String::new() };
+    format!("{}exec {}/bin/bash --noprofile --norc -c {} </dev/null",path_setup,prefix,shell_quote(raw_command(args)))
 }
 
 // Replace invalid UTF-8 byte sequences and NUL bytes with U+FFFD (�) in O(N) time
@@ -1039,7 +1043,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
                 bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t,longest_call(j::text(cfg,"provider")));
-                let hint = config::bash_hints(raw_command(&args));
+                let hint = config::bash_hints_for(cfg, raw_command(&args));
                 if hint != "" {
                     let mut body = j::text(&result,"content");
                     body.push_str(hint);

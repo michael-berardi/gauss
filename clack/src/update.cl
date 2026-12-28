@@ -219,10 +219,99 @@ pub fn notice(cfg: &Json) -> String {
     said
 }
 
-fn bin_dir() -> String {
-    let explicit = j::env("GAUSS_BIN_DIR");
-    if explicit == "" { return std::path::join(std::env::home_dir(), ".local/bin"); }
-    if explicit.starts_with("/") { explicit } else { std::path::join(std::env::current_dir(), explicit) }
+fn bin_dir() -> String { config::bin_dir() }
+
+fn clack_share_dir(bdir: String) -> String {
+    // Match Clack's runtime discovery in compiler/cas.c: <exe-dir>/../share/clack/runtime first, then $HOME/.local/share/clack/runtime.
+    if bdir != "" {
+        let clean = if bdir.len() > 1 && bdir.ends_with("/") { bdir.slice(0, bdir.len() - 1) } else { bdir };
+        let parent = std::path::parent(clean);
+        if parent != "" { return std::path::join(parent, "share/clack/runtime"); }
+    }
+    let h = std::env::home_dir();
+    if h == "" { return ""; }
+    std::path::join(h, ".local/share/clack/runtime")
+}
+
+fn fetch_clack_version(seconds: i64) -> String {
+    let given = strip_v(j::env("GAUSS_CLACK_VERSION"));
+    if given != "" { return if stable(given.clone()) { given } else { String::new() }; }
+    let mut url = j::env("GAUSS_CLACK_UPDATE_URL");
+    if url == "" { url = "https://api.github.com/repos/michael-berardi/clack/releases/latest"; }
+    let mut args: Vec<String> = Vec::new();
+    args.push(url);
+    args.push(format!("{}", seconds));
+    let res = sh_run("curl -fsSL -m \"$2\" -H 'User-Agent: gauss-clack-setup' \"$1\"", args, seconds * 1000 + 2000);
+    if !res.ok { return ""; }
+    let parsed = std::json::parse(res.stdout_str);
+    if parsed.is_err() { return ""; }
+    let answer = parsed.unwrap();
+    let version = if answer.is_object() { strip_v(j::text(&answer, "tag_name")) } else { String::new() };
+    if stable(version.clone()) { version } else { String::new() }
+}
+
+/// Downloads, SHA-256 verifies, and installs the Clack compiler + runtime next to Gauss. Returns "" on success or an error.
+pub fn install_clack() -> String {
+    if std::env::os() != "macos" || (std::env::arch() != "aarch64" && std::env::arch() != "arm64") { return "no prebuilt Clack package for this platform"; }
+    let platform = String::from("macos-arm64");
+    let bdir = bin_dir();
+    if homeless(bdir.clone()) || bdir == "" { return "HOME is not set; GAUSS_BIN_DIR names the folder to install to"; }
+    let sdir = clack_share_dir(bdir.clone());
+    if homeless(sdir.clone()) || sdir == "" { return "could not determine Clack runtime folder"; }
+    let ver = fetch_clack_version(15);
+    if ver == "" { return "could not resolve latest Clack release"; }
+    let mut base_url = j::env("GAUSS_CLACK_RELEASE_BASE_URL");
+    if base_url == "" { base_url = "https://github.com/michael-berardi/clack/releases/download"; }
+    let mut args: Vec<String> = Vec::new();
+    args.push(format!("{}/v{}", base_url, ver.clone()));
+    args.push(format!("clack-{}-{}.tar.gz", ver.clone(), platform));
+    args.push(bdir);
+    args.push(sdir);
+    args.push(ver);
+    let script = "set -eu; URL_BASE=\"$1\"; ASSET=\"$2\"; BIN_DIR=\"$3\"; RT_DIR=\"$4\"; VER=\"$5\"; WORK=$(mktemp -d); trap 'rm -rf \"$WORK\"; rm -f \"$BIN_DIR/.clack.new.$$\"' EXIT; trap 'exit 1' HUP INT TERM; curl -fsSL -m 15 \"$URL_BASE/SHA256SUMS\" -o \"$WORK/SHA256SUMS\"; EXPECTED=$(awk -v f=\"$ASSET\" '$2 == f || $2 == (\"*\" f) { print $1; exit }' \"$WORK/SHA256SUMS\"); [ -n \"$EXPECTED\" ] || { echo \"missing checksum for $ASSET\" >&2; exit 1; }; curl -fsSL -m 60 \"$URL_BASE/$ASSET\" -o \"$WORK/$ASSET\"; if command -v shasum >/dev/null 2>&1; then ACTUAL=$(shasum -a 256 \"$WORK/$ASSET\" | awk '{print $1}'); else ACTUAL=$(sha256sum \"$WORK/$ASSET\" | awk '{print $1}'); fi; [ \"$ACTUAL\" = \"$EXPECTED\" ] || { echo \"checksum mismatch for $ASSET\" >&2; exit 1; }; mkdir -p \"$WORK/unpacked\" \"$BIN_DIR\" \"$RT_DIR\"; tar -xzf \"$WORK/$ASSET\" -C \"$WORK/unpacked\"; PKG=\"$WORK/unpacked/clack-$VER\"; SRC=\"$PKG/bin/clack\"; [ -f \"$SRC\" ] || SRC=\"$WORK/unpacked/bin/clack\"; [ -f \"$SRC\" ] || { echo \"archive missing clack binary\" >&2; exit 1; }; chmod 755 \"$SRC\"; GOT=$(\"$SRC\" --version 2>&1) || GOT=\"\"; [ \"$GOT\" = \"clack $VER\" ] || { echo \"downloaded clack failed verification: $GOT\" >&2; exit 1; }; if [ -d \"$PKG/share/clack/runtime\" ]; then cp -f \"$PKG/share/clack/runtime\"/clack_* \"$RT_DIR/\"; fi; cp \"$SRC\" \"$BIN_DIR/.clack.new.$$\"; chmod 755 \"$BIN_DIR/.clack.new.$$\"; mv -f \"$BIN_DIR/.clack.new.$$\" \"$BIN_DIR/clack\"";
+    let res = sh_run(script, args, 90000);
+    if res.ok { return ""; }
+    let why = tui::sanitize(res.stderr_str.trim());
+    if why != "" { why } else { String::from("Clack install timed out") }
+}
+
+/// On first interactive setup without Clack, pulls and installs Clack in the background so startup never blocks on the network.
+/// When `GAUSS_AUTO_INSTALL_CLACK=1`, installs synchronously and enables `clackFirst` immediately.
+/// Fails soft so Gauss always works out of the box on clean or offline machines.
+pub fn ensure_clack(cfg: &Json) -> bool {
+    if config::find_clack() != "" { return true; }
+    if config::clack_disabled() || j::env("GAUSS_NO_CLACK") == "1" { return false; }
+    let forced = j::env("GAUSS_AUTO_INSTALL_CLACK") == "1";
+    if !forced {
+        if std::env::os() != "macos" || (std::env::arch() != "aarch64" && std::env::arch() != "arm64") { return false; }
+        if j::truth(cfg, "no-persist") || j::truth(cfg, "rpc") || j::truth(cfg, "json") || !store::at_a_terminal() { return false; }
+        let set = settings();
+        if !may_look(&set) { return false; }
+        let stamp_path = cache_path("clack-setup.json");
+        if homeless(stamp_path.clone()) { return false; }
+        let stamp = read_object(stamp_path.clone());
+        if within_a_day(j::int(&stamp, "attemptedAt")) { return false; }
+        let mut self_bin = j::text(cfg, "self");
+        if self_bin == "" { self_bin = shell::binary(); }
+        if self_bin == "" { return false; }
+        stamp.set("attemptedAt", j::num(std::time::unix_ms()));
+        if !write_object(stamp_path, &stamp) { return false; }
+        let mut args: Vec<String> = Vec::new();
+        args.push(self_bin);
+        let _ = sh_run("set -m; (nohup nice -n 10 \"$1\" update --clack --background </dev/null >/dev/null 2>&1 &)", args, 5000);
+        return false;
+    }
+    let wrong = install_clack();
+    if wrong == "" {
+        let found = config::find_clack();
+        if found != "" {
+            j::put(cfg, "clackPath", found.clone());
+            if config::on_path("clack") == "" { j::put(cfg, "clack-bin-dir", bin_dir()); }
+            cfg.set("clackFirst", j::flag(true));
+            return true;
+        }
+    }
+    false
 }
 
 pub fn replacement(cfg: &Json) -> String {
@@ -352,6 +441,27 @@ fn yes(question: String, otherwise: bool) -> bool {
 
 pub fn run(cfg: &Json) {
     let as_json = j::truth(cfg, "json");
+    if j::truth(cfg, "update-clack") {
+        if j::truth(cfg, "check") || j::truth(cfg, "update-rollback") || j::truth(cfg, "update-skip") || cfg.has("update-auto") {
+            j::fatal("update: --clack cannot be combined with --check, --rollback, --skip or --auto");
+        }
+        let wrong = install_clack();
+        if j::truth(cfg, "update-background") {
+            log(if wrong == "" { String::from("installed clack") } else { format!("clack was not installed: {}", wrong) });
+            return;
+        }
+        if wrong != "" { j::fatal(format!("update --clack failed: {}", wrong)); }
+        let installed = std::path::join(bin_dir(), "clack");
+        if as_json {
+            let out = j::obj();
+            out.set("clack_installed", j::flag(true));
+            j::put(&out, "path", installed);
+            println!("{}", j::dump(&out));
+        } else {
+            println!("Installed Clack to {}", installed);
+        }
+        return;
+    }
     if j::truth(cfg, "update-background") { background(); return; }
     if cfg.has("update-auto") { set_auto(j::text(cfg, "update-auto"), as_json); return; }
     if j::truth(cfg, "update-rollback") { roll_back(as_json); return; }

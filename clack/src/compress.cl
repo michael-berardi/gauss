@@ -112,6 +112,7 @@ pub fn doctor(cfg: &Json) {
     j::put(&info,"runtime",format!("clack {}",j::clack_version()));
     j::put(&info,"ultracompress",j::text(cfg,"ultracompress"));
     info.set("clackFirst", j::field(cfg,"clackFirst"));
+    info.set("clackBin", j::field(cfg,"clackPath"));
     info.set("clackiumFirst", j::field(cfg,"clackiumFirst"));
     let auth = codex_auth::read_auth();
     let providers = j::obj();
@@ -125,7 +126,8 @@ pub fn doctor(cfg: &Json) {
     info.set("providers",j::copy(&providers));
     if j::truth(cfg,"json") { println!("{}",j::dump(&info)); return; }
     println!("gauss {} · clack {}",j::version(),j::clack_version());
-    println!("Clack first: {} · Clackium first: {}",j::truth(cfg,"clackFirst"),j::truth(cfg,"clackiumFirst"));
+    let cpath = j::text(cfg,"clackPath");
+    println!("Clack first: {} ({}) · Clackium first: {}",j::truth(cfg,"clackFirst"),if cpath != "" { cpath } else { String::from("not installed") },j::truth(cfg,"clackiumFirst"));
     println!("Provider credentials / CLI availability:");
     let names = "anthropic openai openai-chat gemini openai-codex claude-code agy".split(" ");
     let mut i: usize = 0;

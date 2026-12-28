@@ -2,6 +2,16 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.4] - 2026-12-28
+
+### Added
+- **Out-of-the-box Clack setup:** `scripts/install.sh` and first-run interactive setup automatically download, SHA-256 verify, and install Clack (plus runtime) when absent on macOS arm64 (and `gauss update --clack` installs or refreshes it on demand), while failing soft so Gauss runs standalone with zero errors on offline or clean machines without Clack.
+- **Stronger Clack-first guidance & built-in bash hints:** upgraded the built-in `clackFirst` system prompt to explicitly prefer `clack -e` / `clack run` over inline `python3 -c`, `python3 - <<`, `node -e`, `perl -e`, and `ruby -e` (noting built-in `serde_json` and `std::fs`), and added non-blocking built-in `bashHints` that nudge inline non-Clack invocations back to Clack whenever `clackFirst` is active.
+- **Off-PATH Clack discovery:** Gauss detects Clack installed beside `gauss` (`$GAUSS_BIN_DIR` / `~/.local/bin`) and exports that directory to child tool shells when needed, and `gauss doctor` reports the resolved `clack` binary path.
+
+### Changed
+- Built with Clack `0.10.7`.
+
 ## [2.3.3] - 2026-12-27
 
 ### Added

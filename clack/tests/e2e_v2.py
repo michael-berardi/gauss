@@ -439,7 +439,7 @@ def test_native_defaults(c):
     prompt(True, False)
     (work / 'clackium').chmod(0o700)
     both = prompt(True, True)
-    assert 0 < len(both) - len(base) <= 120
+    assert 0 < len(both) - len(base) <= 220
     assert prompt(False, True, clackFirst=False, instructions='Project rule.').endswith('\nProject rule.')
     assert prompt(False, False, clackFirst=False, clackiumFirst=False) == base
     env['GAUSS_WORKER'] = '1'

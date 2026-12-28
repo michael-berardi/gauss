@@ -168,6 +168,7 @@ fn setup(cfg: &Json) {
     let bare = j::truth(cfg,"bare");
     if refusal != "" && !bare { agent::fail(refusal.clone()); }
     workspace(cfg);
+    let _ = update::ensure_clack(cfg);
     if j::int(cfg, "context") <= 0 {
         cfg.set("context", j::num(config::default_context_window(j::text(cfg, "model"))));
     }
@@ -247,7 +248,7 @@ fn main() {
         if flag == "update" { cfg.set("update", j::flag(true)); continue; }
         if flag == "sessions" { cfg.set("sessions", j::flag(true)); continue; }
         if flag == "config" { println!("{}", config::config_path()); return; }
-        if flag == "--rollback" || flag == "--skip" || flag == "--background" { cfg.set(format!("update-{}", flag.slice(2, flag.len())), j::flag(true)); continue; }
+        if flag == "--rollback" || flag == "--skip" || flag == "--background" || flag == "--clack" { cfg.set(format!("update-{}", flag.slice(2, flag.len())), j::flag(true)); continue; }
         if flag == "--auto" {
             let given = i < args.len() && !args[i].starts_with("-");
             j::put(&cfg, "update-auto", if given { args[i].clone() } else { String::from("status") });
@@ -298,8 +299,8 @@ fn main() {
     config::find_address(&cfg);
     j::put(&cfg, "ultracompress", compress::discover());
     if j::truth(&cfg, "update") { update::run(&cfg); return; }
-    if j::truth(&cfg, "check") || j::truth(&cfg, "update-rollback") || j::truth(&cfg, "update-skip") || j::truth(&cfg, "update-background") || cfg.has("update-auto") {
-        agent::fail("--check, --rollback, --skip and --auto belong to `gauss update`");
+    if j::truth(&cfg, "check") || j::truth(&cfg, "update-rollback") || j::truth(&cfg, "update-skip") || j::truth(&cfg, "update-background") || j::truth(&cfg, "update-clack") || cfg.has("update-auto") {
+        agent::fail("--check, --rollback, --skip, --clack and --auto belong to `gauss update`");
     }
     if j::truth(&cfg, "sessions") { config::print_sessions(!j::truth(&cfg, "no-persist")); return; }
     if j::truth(&cfg, "doctor") { compress::doctor(&cfg); return; }

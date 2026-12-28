@@ -150,12 +150,12 @@ The model keeps its plan with `todo`. A turn that would end while items are open
 
 ## Clack and Clackium defaults
 
-Gauss is written in Clack. The `clack` and `clackium` commands are optional. At startup, Gauss looks for each executable in the absolute directories on `PATH`, without running it. `gauss doctor` shows which preferences are active.
+Gauss is written in Clack and works standalone even without Clack installed. On macOS arm64, `scripts/install.sh` and first-run interactive setup automatically download, SHA-256 verify, and install Clack (plus its runtime) next to Gauss when absent (set `GAUSS_NO_CLACK=1` to skip, or run `gauss update --clack` on demand). If offline or on another platform, setup fails soft and Gauss continues normally. At startup, Gauss looks for `clack` on `PATH` or beside Gauss (`$GAUSS_BIN_DIR` / `~/.local/bin`), and `clackium` on `PATH`, without executing probes. `gauss doctor` shows which preferences are active.
 
-- With `clack`, Gauss defaults to Clack for scripting, data transforms and new CLI tools. Use `clack -e` for short scripts or `clack run file.cl` for longer ones.
+- With `clack`, Gauss defaults to Clack (`clack -e` or `clack run file.cl`) over inline Python, Node, Perl, or Ruby for JSON, file edits, directory scans, scripts, and new CLI tools, and attaches a non-blocking `[hint]` to inline non-Clack `bash` calls.
 - With `clackium`, Gauss defaults to headless web QA, screenshots, accessibility audits and extraction through Clackium.
 
-These are preferences, not restrictions. An existing project can still use its own tools. Each preference adds one short clause to the cached instructions for all providers and helpers. An absent tool adds nothing. There are no extra tool schemas or repeated reminders. Remove any equivalent local `instructions` or `bashHints` if you no longer need them.
+These are preferences, not restrictions. An existing project can still use its own tools. An absent tool adds nothing, and there are no extra tool schemas.
 
 To opt out of either preference, set its key to `false` in `config.json` and start a new Gauss process:
 
@@ -201,7 +201,7 @@ gauss-agy -p "Summarize repo architecture" --model <model-id> --output-format js
 
 ## Build from source
 
-Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.6 or later:
+Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.7 or later:
 
 ```sh
 git clone https://github.com/michael-berardi/gauss.git
