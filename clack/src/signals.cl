@@ -53,6 +53,9 @@ pub fn pid_alive(pid: i64) -> bool {
 /// Gauss was told to end.
 pub fn pending() -> bool { CAUGHT.load(Ordering::SeqCst) != 0 }
 
+/// The signal that ends Gauss.
+pub fn name() -> String { if CAUGHT.load(Ordering::SeqCst) == 1 { "SIGHUP" } else { "SIGTERM" } }
+
 pub fn waits_on(stream: i64) { STREAM.store(stream,Ordering::SeqCst); }
 
 pub fn leaving() { LEAVING.store(1,Ordering::SeqCst); }
@@ -172,7 +175,7 @@ fn watcher(inbox: i64) -> i64 {
         std::time::sleep_ms(50);
     }
     let cfg = j::parse_json(std::sync::channel_recv(runs).unwrap_or("{}"));
-    store::abandon(j::text(&cfg,"session"));
+    store::abandon(j::text(&cfg,"session"),format!("stopped by {}",name()));
     usap::close_runs(&cfg);
     if j::truth(&cfg,"tui") || std::io::is_tty() { std::term::raw_exit(); }
     end(sig);

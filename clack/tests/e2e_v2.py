@@ -497,7 +497,7 @@ def test_anthropic(c):
     assert path == '/v1/messages', path
     assert header(headers, 'x-api-key') == 'local' and header(headers, 'anthropic-version')
     names = [t['name'] for t in bodies[0]['tools']]
-    assert names == ['bash', 'todo', 'usap_subagents', 'usap_hub'], names
+    assert names == ['bash', 'todo', 'view_image', 'usap_subagents', 'usap_hub'], names
     assert bodies[0]['stream'] is True and bodies[0]['model'] == 'mock'
     result = tool_results(bodies[1]['messages'][-1])[0]
     assert result['tool_use_id'] == 'tool-0' and result['content'].startswith('anth-tool\n'), result
@@ -628,7 +628,7 @@ def check_agy_log(log, work):
     assert mcp['initialize'][0] == 200 and mcp['initialize'][1]['result']['serverInfo']['name'] == 'gauss-tools'
     assert mcp['notify'] in (200, 202, 204), mcp['notify']
     names = [t['name'] for t in mcp['list'][1]['result']['tools']]
-    assert names == ['bash', 'todo', 'usap_subagents', 'usap_hub'], names
+    assert names == ['bash', 'todo', 'view_image', 'usap_subagents', 'usap_hub'], names
     assert all('inputSchema' in t for t in mcp['list'][1]['result']['tools'])
     call = mcp['call'][1]['result']
     assert call['isError'] is False and 'agy-mcp-ran' in call['content'][0]['text'], call

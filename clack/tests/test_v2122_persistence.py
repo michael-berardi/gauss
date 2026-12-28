@@ -315,7 +315,7 @@ __attribute__((used, section("__DATA,__interpose"))) static struct { const void 
         for moment in ("found", "takes"):
             with self.subTest(moment=moment):
                 self.extra = self.held_at(moment)
-                self.lock(str(os.getpid()), 0)
+                self.lock("999999", 0)
                 proc = self.start_turn()
                 end = time.time() + 20
                 while not (self.dir / "held").exists() and proc.poll() is None and time.time() < end:

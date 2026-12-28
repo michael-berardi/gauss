@@ -288,7 +288,7 @@ fn launch(cfg: &Json, dir: String, stderr_path: String, input_path: String, mcp_
         argv.push("--mcp-config");
         argv.push(mcp_path);
         argv.push("--allowedTools");
-        argv.push("mcp__gauss-tools__bash,mcp__gauss-tools__todo,mcp__gauss-tools__usap_subagents,mcp__gauss-tools__usap_hub");
+        argv.push("mcp__gauss-tools__bash,mcp__gauss-tools__todo,mcp__gauss-tools__view_image,mcp__gauss-tools__usap_subagents,mcp__gauss-tools__usap_hub");
     }
     if sys_path != "" {
         argv.push("--system-prompt-file");
@@ -718,7 +718,10 @@ fn read_events(cfg: &Json, root: &Json, bridge: &Json, h: i64, state: &Json, pen
                                 if piece != "" {
                                     add_answer(state,piece.clone());
                                     // What the model said, without the CLI's own error messages.
-                                    if !synthetic { say(state,piece); }
+                                    if !synthetic {
+                                        j::put(cfg,"progress_said",store::tail_preview(piece.trim_c(),600));
+                                        say(state,piece);
+                                    }
                                 }
                             }
                             i = i + 1;
@@ -808,6 +811,7 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
     let mcp_path = std::path::join(tmp_dir.clone(),"mcp.json");
     let sys_path = std::path::join(tmp_dir.clone(),"system.txt");
     let cancel_file = std::path::join(tmp_dir.clone(),"bridge.cancel");
+    gc::claim(tmp_dir.clone());
     let bridge = agy::bridge_start(cfg,root,cancel_file.clone());
     if !bridge.has("server") {
         std::fs::remove_dir_all(tmp_dir);
@@ -904,6 +908,8 @@ fn attempt_claude(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64,
     let own = err_msg != "" && !j::truth(&state,"cli_said") && (said.contains(err_msg.clone()) || err_msg == tui_chrome::first_error_snippet(said,180));
     let gone = j::truth(&state,"credits") || j::text(&limits,"status") == "rejected" || (j::truth(&out,"leave") && !own);
     j::put(cfg,"verdict",if gone { "out" } else if own { "task" } else { "" });
+    // Only a limit has a time after which this login works again.
+    cfg.set("out_until",j::num(if gone && spent { j::int(&out,"until") } else { 0 }));
     std::fs::remove_dir_all(tmp_dir);
     out.set("ok", j::flag(false));
     out.set("mcp_called", j::flag(mcp_called));

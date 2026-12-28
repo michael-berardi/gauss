@@ -65,7 +65,7 @@ pub fn replace_file(path: String, body: String) -> bool {
 }
 
 // Makes a folder that only its owner may look into, and the ones above it that are missing.
-fn private_folder(dir: String) -> bool {
+pub fn private_folder(dir: String) -> bool {
     if dir == "" || std::fs::is_dir(dir.clone()) { return true; }
     let above = std::path::parent(dir.clone());
     if above != dir && !private_folder(above) { return false; }
@@ -255,11 +255,12 @@ fn reconcile_meta(meta_path: String, loaded: Option<&Json>) -> bool {
     if pid <= 0 || pid == current_pid() || other_gauss(pid,j::int(&meta,"updatedAtMs")) { return false; }
     j::put(&meta,"turnState","aborted");
     if j::text(&meta,"errorMessage") == "" { j::put(&meta,"errorMessage","process exited unexpectedly"); }
+    j::put(&meta,"abortReason","process exited unexpectedly");
     std::fs::write_atomic(meta_path,j::dump(&meta)).is_ok()
 }
 
 // What this Gauss leaves behind when a signal ends it in the middle of something that cannot be stopped.
-pub fn abandon(session: String) {
+pub fn abandon(session: String, reason: String) {
     if session == "" { return; }
     if is_dedicated_session_transcript(session.clone()) {
         let path = std::path::join(std::path::parent(session.clone()),"meta.json");
@@ -268,6 +269,7 @@ pub fn abandon(session: String) {
             let meta: Json = parsed.unwrap();
             if j::text(&meta,"turnState") == "running" && j::int(&meta,"pid") == current_pid() {
                 j::put(&meta,"turnState","aborted");
+                j::put(&meta,"abortReason",reason);
                 let _ = std::fs::write_atomic(path,j::dump(&meta));
             }
         }
@@ -324,7 +326,8 @@ pub fn write_meta_state(cfg: &Json, root: &Json, turn_state: String, err_msg: St
     j::put(&meta,"provider",j::text(cfg,"provider"));
     j::put(&meta,"model",j::text(cfg,"model"));
     j::put(&meta,"effort",j::text(cfg,"effort"));
-    j::put(&meta,"turnState",turn_state);
+    j::put(&meta,"turnState",turn_state.clone());
+    if turn_state == "aborted" && j::text(cfg,"abort_reason") != "" { j::put(&meta,"abortReason",j::text(cfg,"abort_reason")); }
     if err_msg != "" { j::put(&meta,"errorMessage",err_msg); }
     meta.set("updatedAtMs",j::num(std::time::unix_ms()));
     meta_usage(&meta,&j::field(cfg,"ui"));
@@ -538,6 +541,27 @@ pub fn end_steps(cfg: &Json) {
     cfg.remove("steps_head");
 }
 
+/// Copies the log of the running turn to the outputs of the session, where the cleanup of old sessions finds it. Returns the file
+/// and the lines of the calls that finished since the last reply; without a log "" and nothing.
+pub fn keep_steps(cfg: &Json) -> (String, Json) {
+    let lines = j::arr();
+    let path = j::text(cfg,"steps_file");
+    if path == "" { return (String::new(),lines); }
+    let raw = std::fs::read_to_string(path).unwrap_or("");
+    let mut out = lines;
+    for one in raw.split("\n").iter() {
+        let row = std::json::parse(one.clone());
+        if row.is_err() { continue; }
+        let step: Json = row.unwrap();
+        if step.has("answer") { out = j::arr(); }
+        if j::text(&step,"line") != "" { out.push(j::strval(j::text(&step,"line"))); }
+    }
+    let dir = std::path::join(std::path::parent(j::text(cfg,"session")),"out");
+    let file = std::path::join(dir.clone(),format!("interrupted-{}.jsonl",std::time::unix_ms()));
+    if raw == "" || !private_folder(dir) || !replace_private(file.clone(),raw) { return (String::new(),out); }
+    (file,out)
+}
+
 pub fn discard_steps(cfg: &Json) {
     end_steps(cfg);
     let path = steps_path(j::text(cfg,"session"));
@@ -672,6 +696,7 @@ pub fn prune(msgs: &Json) -> Json {
                 let note = format!("{}\n[pruned {} bytes] {}",preview(s.clone(),128),s.len(),j::text(&m,"out_path"));
                 j::put(&m,"content",note);
             }
+            m.remove("images");
         }
         kept.push(m);
     }

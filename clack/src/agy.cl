@@ -72,14 +72,14 @@ pub fn rpc_error(reply: &Json, code: i64, message: String) {
 }
 
 fn declared(name: String) -> bool {
-    name == "bash" || name == "todo" || name == "usap_subagents" || name == "usap_hub"
+    name == "bash" || name == "todo" || name == "view_image" || name == "usap_subagents" || name == "usap_hub"
 }
 
 fn bridge_allowed(name: String) -> bool {
     declared(name.clone()) || name == "load_tools"
 }
 
-const TOOL_NAMES: String = "bash, todo, usap_subagents, usap_hub";
+const TOOL_NAMES: String = "bash, todo, view_image, usap_subagents, usap_hub";
 
 // Models guess names such as read_file or list_tools. The answer says what there is, so the next call can be right.
 fn unknown_tool(name: String) -> String {
@@ -288,7 +288,10 @@ fn run_call(cfg: &Json, root: &Json, call: &Json) -> Json {
     let calls = j::single(item);
     let outputs = j::arr();
     tools::execute(root,&calls,&outputs,cfg,j::int(call,"turn"));
-    j::item(&outputs,0)
+    let out = j::item(&outputs,0);
+    // Read and encoded here, on the thread of the call: the bridge answers others meanwhile.
+    if out.has("images") { out.set("images",images::of_result(&out)); }
+    out
 }
 
 // Every steering message no client has taken yet, oldest first.
@@ -302,6 +305,18 @@ fn waiting_steers(cfg: &Json, state: &Json) -> Json {
     }
     state.set("steers",j::copy(&steers));
     steers
+}
+
+// A message that has no room beside a result goes into a file in the folder of this run, and the model is told how to read it.
+// Its shell results are cut at about 8 KB, so it reads in parts. "" when the file cannot be written.
+fn in_a_file(cfg: &Json, text: String) -> String {
+    let dir = std::path::parent(j::text(cfg,"bridge_cancel"));
+    if j::text(cfg,"bridge_cancel") == "" { return ""; }
+    let file = std::path::join(dir,format!("message-{}.txt",std::time::monotonic_ns()));
+    if !store::replace_private(file.clone(),text.clone()) { return ""; }
+    let part: usize = 7000;
+    let more = if text.len() > part { format!(", then tail -c +{} '{}' | head -c {} and so on",part + 1,file,part) } else { String::new() };
+    format!("\n\n[message from the user {}]\nIt has {} bytes and is in a file. Read all of it now, then answer it: head -c {} '{}'{}",j::text(cfg,"message_mark"),text.len(),part,file,more)
 }
 
 // Queue the answer; the main thread hears about it once it is sent. A steering message rides on a tool result, and it counts
@@ -344,14 +359,20 @@ fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json,
         let mut i: usize = 0;
         while i < waiting.len() {
             let message = j::item(&waiting,i);
-            // Never split or acknowledge an oversized message. It stays queued in order.
-            let note = format!("\n\n[message from the user {}]\n{}",j::text(cfg,"message_mark"),message.as_str());
+            let mut note = format!("\n\n[message from the user {}]\n{}",j::text(cfg,"message_mark"),message.as_str());
+            if rest.len() == 0 && short && tools::bridge_bytes(shown.clone()) + tools::bridge_bytes(note.clone()) > 9500 {
+                let told = in_a_file(cfg,message.as_str());
+                if told != "" { note = told; }
+            }
+            // What still has no room stays queued, in order.
             if rest.len() > 0 || (short && tools::bridge_bytes(shown.clone()) + tools::bridge_bytes(note.clone()) > 9500) { rest.push(message); }
             else { shown.push_str(note); steers.push(message); }
             i = i + 1;
         }
         if steers.len() > 0 && rest.len() == 0 { let _ = std::fs::remove_file(typed_mark(j::text(cfg,"bridge_cancel"))); }
         state.set("steers",rest);
+    } else if preview && !steers_in_flight(state) && waiting_steers(cfg,state).len() > 0 {
+        shown.push_str("\n[The user sent a message. It waits for a result that is not cut: make a small call, such as todo list, to get it.]");
     }
     let bmark = budget_mark(j::text(cfg,"bridge_cancel"));
     if j::text(cfg,"bridge_cancel") != "" && std::fs::exists(bmark.clone()) {
@@ -363,7 +384,21 @@ fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json,
         }
     }
     let result = j::obj();
-    result.set("content",j::single(j::block(shown)));
+    let parts = j::single(j::block(shown));
+    let pictures = j::field(out,"images");
+    let mut n: usize = 0;
+    while pictures.is_array() && n < pictures.len() {
+        let img = j::item(&pictures,n);
+        if j::text(&img,"type") == "image" {
+            let p = j::obj();
+            j::put(&p,"type","image");
+            j::put(&p,"mimeType",j::text(&img,"mime"));
+            j::put(&p,"data",j::text(&img,"data"));
+            parts.push(p);
+        } else { parts.push(img); }
+        n = n + 1;
+    }
+    result.set("content",parts);
     result.set("isError",j::flag(is_err));
     let reply = rpc_reply(call);
     reply.set("result",result);
@@ -1227,6 +1262,7 @@ fn acp_update(cfg: &Json, root: &Json, state: &Json, base_ui: &Json, update: &Js
             state.set("words",j::num(j::int(state,"words") + (chunk.trim_c().len() as i64)));
             let mut text = j::text(state,"text");
             text.push_str(chunk.clone());
+            if j::env("GAUSS_WORKER") == "1" { j::put(cfg,"progress_said",store::tail_preview(text.clone(),600)); }
             j::put(state,"text",text);
             let mut said = j::text(state,"answer");
             said.push_str(chunk);
@@ -1629,6 +1665,7 @@ pub fn agy_complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i6
     args.push(j::text(cfg,"cwd"));
     let base_ui = j::copy(&j::field(cfg,"ui"));
     let cancel_file = std::path::join(dir.clone(),"bridge.cancel");
+    gc::claim(dir.clone());
     let bridge = bridge_start(cfg,root,cancel_file);
     if !bridge.has("server") { std::fs::remove_dir_all(dir); return stream::provider_error(cfg,"agy: cannot start loopback MCP listener"); }
     let state = j::parse_json("{\"order\":[]}");

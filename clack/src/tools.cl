@@ -514,10 +514,38 @@ fn changes(before: &Json, after: &Json) -> Json {
     out
 }
 
+// The fields of a refused call, with those of the first entry of each list. Never what stands in them.
+fn received(args: &Json) -> String {
+    if !args.is_object() || args.len() == 0 { return "no fields"; }
+    let keys = args.keys();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < keys.len() && i < 12 {
+        let value = j::field(args,keys[i].clone());
+        let mut shown = store::preview(tui_chrome::clean_single(keys[i].clone()),40);
+        if value.is_array() {
+            let first = if value.len() > 0 { j::item(&value,0) } else { j::arr() };
+            let mut inner = String::new();
+            if first.is_object() {
+                let names = first.keys();
+                let mut n: usize = 0;
+                while n < names.len() && n < 8 { inner.push_str(format!("{}{}",if n > 0 { ", " } else { "" },store::preview(tui_chrome::clean_single(names[n].clone()),40))); n = n + 1; }
+            }
+            shown = if value.len() == 0 { format!("{} (empty)",shown) } else if inner != "" { format!("{} [{}]",shown,inner) } else { shown };
+        }
+        out.push_str(format!("{}{}",if i > 0 { ", " } else { "" },shown));
+        i = i + 1;
+    }
+    out
+}
+
 fn todo(root: &Json, args: &Json, result: &Json) {
+    // The steps below move fields around, and the error is to name what came.
+    let got = received(args);
     // A copy of its own: the steps below change entries in place.
     let before = j::parse_json(j::dump(&j::field(root,"todos")));
     let op = todo_step(root,args,result);
+    if j::truth(result,"is_error") { j::put(result,"content",format!("{} (received: {})",j::text(result,"content"),got)); }
     if !j::truth(result,"is_error") && (op == "add" || op == "append" || is_mut_op(op)) {
         j::put(result,"content",j::dump(&changes(&before,&j::field(root,"todos"))));
     }
@@ -751,16 +779,41 @@ pub fn bridge_excerpt(text: String, note: String, budget: usize) -> String {
     ""
 }
 
-fn bash_result(result: &Json, out: &Json, path: String, turn: i64, index: usize, timeout_ms: i64, most: i64, short: bool) {
+// Where a result that is too large for the model is kept whole: beside the conversation, or for a worker, which has none, in its
+// own temporary folder. That one goes when the worker ends. "" when nothing may be kept.
+fn keep_dir(cfg: &Json, worker: bool) -> String {
+    let path = j::text(cfg,"session");
+    if path != "" { return std::path::join(std::path::parent(path),"out"); }
+    if worker { temp_dir(cfg) } else { "" }
+}
+
+fn temp_dir(cfg: &Json) -> String {
+    let home = j::text(cfg,"run-dir");
+    if home == "" || !store::private_folder(home.clone()) { return ""; }
+    gc::claim(home.clone());
+    std::path::join(home,"out")
+}
+
+fn keep_whole(cfg: &Json, dir: String, file: String, raw: String) -> bool {
+    if dir == "" { return false; }
+    if j::text(cfg,"session") == "" { return store::replace_private(file,raw); }
+    std::fs::create_dir_all(dir).is_ok() && std::fs::write_atomic(file,raw).is_ok()
+}
+
+fn bash_result(cfg: &Json, result: &Json, out: &Json, turn: i64, index: usize, timeout_ms: i64, most: i64, short: bool) {
+    bash_result_of(cfg,j::env("GAUSS_WORKER") == "1",result,out,turn,index,timeout_ms,most,short);
+}
+
+fn bash_result_of(cfg: &Json, worker: bool, result: &Json, out: &Json, turn: i64, index: usize, timeout_ms: i64, most: i64, short: bool) {
     let raw = sanitize_utf8_lossy(format!("{}{}",j::text(out,"stdout"),j::text(out,"stderr")));
     let mut body = String::new();
     if raw.len() > 16384 || (short && bridge_bytes(raw.clone()) > 8200) {
-        let dir = std::path::join(std::path::parent(path.clone()),"out");
+        let dir = keep_dir(cfg,worker);
         let file = std::path::join(dir.clone(),format!("t{}_c{}.txt",turn,index));
-        let note = if path != "" && std::fs::create_dir_all(dir).is_ok() && std::fs::write_atomic(file.clone(),raw.clone()).is_ok() {
+        let note = if keep_whole(cfg,dir.clone(),file.clone(),raw.clone()) {
             j::put(result,"out_path",file.clone());
             format!("full output saved to {}",file)
-        } else if path == "" { String::from("full output not saved (--no-persist)") } else { String::from("full output not saved") };
+        } else if dir == "" { String::from("full output not saved (--no-persist)") } else { String::from("full output not saved") };
         if short { body = bridge_excerpt(raw.clone(),note,8200); }
         else {
             let head = store::preview(raw.clone(),9600);
@@ -792,9 +845,10 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let raw_timeout = j::int(job,"timeout_ms");
     let timeout_ms = if raw_timeout > 0 { raw_timeout } else { 170000 };
     let dir = std::path::join(std::env::temp_dir(),format!("gauss-bash-{}",agy::nonce()));
-    if std::fs::create_dir_all(dir.clone()).is_err() {
+    if !store::private_folder(dir.clone()) {
         return "[{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"the command did not run: Gauss could not create its temp folder. The disk may be full\"}]";
     }
+    gc::claim(dir.clone());
     let out_path = std::path::join(dir.clone(),"out.bin");
     let done_path = std::path::join(dir.clone(),"done");
     let mut argv: Vec<String> = Vec::new();
@@ -867,6 +921,8 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     }
     std::fs::remove_dir_all(dir);
     let mut stderr = String::new();
+    // A line of its own, also behind output that stopped in the middle of one.
+    if killed && stdout != "" && !stdout.ends_with("\n") { stderr.push_str("\n"); }
     if timed_out { stderr.push_str("process timeout exceeded"); }
     else if killed { stderr.push_str("cancelled"); }
     else if unsaved { stderr.push_str("\n[Gauss could not write in its temp folder. The disk may be full, and the output above cut]"); }
@@ -993,6 +1049,7 @@ pub fn tool_summary(name: String, args: &Json) -> String {
         if op == "" { op = j::text(args,"action"); }
         return op;
     }
+    if name == "view_image" { return j::text(args,"path"); }
     if name == "usap_subagents" {
         let g = j::text(args,"goal");
         if g != "" { return g; }
@@ -1086,7 +1143,7 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             if n < results.len() {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
-                bash_result(&result,&out,j::text(cfg,"session"),turn,i,job_t,longest_call(j::text(cfg,"provider")),short_bridge(cfg));
+                bash_result(cfg,&result,&out,turn,i,job_t,longest_call(j::text(cfg,"provider")),short_bridge(cfg));
                 let hint = config::bash_hints_for(cfg, raw_command(&args));
                 if hint != "" {
                     let mut body = j::text(&result,"content");
@@ -1099,6 +1156,10 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
             }
             n = n + 1;
         } else if name == "todo" { todo(root,&args,&result); }
+        else if name == "view_image" {
+            let dir = keep_dir(cfg,j::env("GAUSS_WORKER") == "1");
+            images::view(cfg,&args,&result,if dir != "" { dir } else { temp_dir(cfg) },format!("t{}_c{}",turn,i));
+        }
         else if name == "usap_subagents" { let _ = usap::dispatch(cfg,&args,&result); if !j::truth(cfg,"bridge_mode") { result.remove("atif_ref"); } }
         else if name == "usap_hub" { usap::hub(cfg,&args,&result); if !j::truth(cfg,"bridge_mode") { result.remove("atif_ref"); } }
         else if name == "bash" {
@@ -1128,6 +1189,12 @@ fn phase_tasks_and_bulk_ids() {
     let bad = j::obj();
     todo(&root,&j::parse_json(r#"{"action":"done","ids":[1,99]}"#),&bad);
     assert!(j::truth(&bad,"is_error"));
+    assert!(j::text(&bad,"content").ends_with("Nothing changed. (received: action, ids)"));
+    todo(&root,&j::parse_json(r#"{"action":"init","todos":[{"name":"secret words","state":"x"}],"notes":[]}"#),&bad);
+    assert!(j::text(&bad,"content").ends_with("(received: action, todos [name, state], notes (empty))"));
+    assert!(!j::text(&bad,"content").contains("secret words"));
+    todo(&root,&j::obj(),&bad);
+    assert!(j::text(&bad,"content").contains("(received: no fields)"));
     assert_eq!(open_count(&j::field(&root,"todos")),3);
     todo(&root,&j::parse_json(r#"{"action":"done","ids":[1,"2"]}"#),&result);
     assert_eq!(open_count(&j::field(&root,"todos")),1);
@@ -1218,8 +1285,9 @@ fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     out.set("exit_code", j::num(101));
     out.set("ok", j::flag(false));
     let res = j::obj();
-    bash_result(&res, &out, "", 1, 0, 120000, 600, false);
+    bash_result(&j::obj(), &res, &out, 1, 0, 120000, 600, false);
     let content = j::text(&res, "content");
+    assert!(content.contains("full output not saved (--no-persist)"));
     assert!(content.contains("HEAD_START"));
     assert!(content.contains("bytes omitted"));
     assert!(content.contains("error: could not compile crate"));
@@ -1232,14 +1300,51 @@ fn bash_detaches_tty_truncates_head_tail_and_reports_timeout() {
     tout.set("exit_code", j::num(-1));
     tout.set("ok", j::flag(false));
     let tres = j::obj();
-    bash_result(&tres, &tout, "", 2, 0, 120000, 600, false);
+    bash_result(&j::obj(), &tres, &tout, 2, 0, 120000, 600, false);
     let tc = j::text(&tres, "content");
     assert!(tc.contains("(max 600s)"));
     assert!(tc.contains("process timeout exceeded"));
     assert!(tc.contains("[timeout 120s · killed;"));
     assert!(tc.contains("nohup CMD </dev/null"));
-    bash_result(&tres, &tout, "", 2, 0, 170000, 170, false);
+    bash_result(&j::obj(), &tres, &tout, 2, 0, 170000, 170, false);
     assert!(!j::text(&tres,"content").contains("raise timeout_s"));
+}
+
+#[test]
+fn a_worker_keeps_large_output_in_its_own_folder() {
+    let home = std::path::join(std::env::temp_dir(),format!("gauss-keep-test-{}",std::time::monotonic_ns()));
+    let cfg = j::obj();
+    j::put(&cfg,"run-dir",home.clone());
+    let raw = format!("start\n{}middle line\n{}end\n","x".repeat(20000),"y".repeat(20000));
+    let out = j::parse_json(r#"{"ok":true,"exit_code":0,"stderr":""}"#);
+    j::put(&out,"stdout",raw.clone());
+    // Not through the variable: every test of this process would be a worker meanwhile.
+    let res = j::obj();
+    bash_result_of(&cfg,true,&res,&out,3,1,120000,600,false);
+    let file = j::text(&res,"out_path");
+    assert_eq!(file,std::path::join(home.clone(),"out/t3_c1.txt"));
+    assert!(j::text(&res,"content").contains(format!("full output saved to {}",file)));
+    assert_eq!(std::fs::read_to_string(file.clone()).unwrap(),raw);
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_stopped_command_says_so_on_its_own_line() {
+    let cfg = j::obj();
+    let job = j::parse_json(r#"{"cmd":"printf half; sleep 20","cwd":"/","timeout_ms":600}"#);
+    let row = j::item(&j::parse_json(run_cancellable_job(&cfg,&job,"")),0);
+    assert_eq!(j::text(&row,"stdout"),"half");
+    assert_eq!(j::text(&row,"stderr"),"\nprocess timeout exceeded");
+    let mark = std::path::join(std::env::temp_dir(),format!("gauss-stop-test-{}",std::time::monotonic_ns()));
+    j::put(&job,"cmd",format!("printf half; touch '{}'; sleep 20",mark));
+    job.set("timeout_ms",j::num(10000));
+    let gone = j::item(&j::parse_json(run_cancellable_job(&cfg,&job,mark.clone())),0);
+    assert_eq!(j::text(&gone,"stderr"),"\ncancelled");
+    let res = j::obj();
+    bash_result(&cfg,&res,&gone,1,0,10000,600,false);
+    assert_eq!(tui_chrome::step_failure(j::text(&res,"content"),120),"cancelled");
+    let _ = std::fs::remove_file(mark);
 }
 
 #[test]

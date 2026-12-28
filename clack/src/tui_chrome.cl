@@ -366,6 +366,54 @@ fn is_error_like_line(s: String) -> bool {
 fn is_snippet_noise_line(t: String) -> bool {
     t == "" || t.starts_with("[exit ") || t.starts_with("[hint]") || t.starts_with("[truncated") || t.starts_with("[... ")
         || t.starts_with("cargo:rerun-if-changed=") || t.starts_with("cargo:rerun-if-env-changed=")
+        || t.starts_with("# Subtest:") || passed_test(t.clone())
+        || t.starts_with("node:internal/") || t.starts_with("triggerUncaughtException(") || (t.starts_with("at ") && t.contains("node:internal/"))
+}
+
+// "ok 12 - keeps the error counter": the title of a test that passed.
+fn passed_test(t: String) -> bool {
+    if !t.starts_with("ok ") || t.len() < 4 { return false; }
+    let c = t.as_bytes()[3] as i64;
+    c >= 48 && c <= 57
+}
+
+// A line that is a failure and not only one that speaks of failing: a failed test, a panic, or an error under its own name.
+fn names_failure(t: String) -> bool {
+    if t.starts_with("not ok ") || t.contains("panic: ") { return true; }
+    let at: i64 = t.find(":");
+    if at < 6 { return false; }
+    let words = t.slice(0,at as usize).split(" [")[0].split(" ");
+    let parts = words[words.len() - 1].split(".");
+    let name = parts[parts.len() - 1].clone();
+    let first = if name.len() > 5 { name.as_bytes()[0] as i64 } else { 0 };
+    first >= 65 && first <= 90 && (name.ends_with("Error") || name.ends_with("Exception"))
+}
+
+// A reason that is too long loses folders before it loses words. What a panic says comes first: the path of a compiled snippet
+// alone can fill the line.
+fn fit_reason(t: String, lim: i64) -> String {
+    let mut out = t.clone();
+    if tui::width_of(out.clone()) > lim {
+        let words = t.split(" ");
+        out = "";
+        let mut i: usize = 0;
+        while i < words.len() {
+            out.push_str(format!("{}{}",if i > 0 { " " } else { "" },without_folders(words[i].clone())));
+            i = i + 1;
+        }
+    }
+    let at: i64 = out.find("panic: ");
+    if at > 40 { out = out.slice(at as usize,out.len()); }
+    tui::truncate(out,lim)
+}
+
+fn without_folders(word: String) -> String {
+    if word.len() <= 40 || !word.contains("/") || (word.contains("://") && !word.contains("file://")) { return word; }
+    let parts = word.split("/");
+    let name = parts[parts.len() - 1].clone();
+    if name == "" { return word; }
+    let first = word.slice(0,1);
+    if first == "'" || first == "\"" || first == "(" || first == "`" { format!("{}{}",first,name) } else { name }
 }
 
 // A Python traceback starts with a line that says nothing; the exception is its first line that is not indented.
@@ -382,16 +430,18 @@ fn traceback_reason(lines: &Vec<String>, from: usize) -> String {
 
 fn error_line(content: String) -> String {
     let lines: Vec<String> = content.lines();
+    let mut found = String::new();
     let mut i: usize = 0;
     while i < lines.len() {
         let t = clean_single(lines[i].clone());
-        if !is_snippet_noise_line(t.clone()) && is_error_like_line(t.clone()) {
+        if !is_snippet_noise_line(t.clone()) {
             if t.starts_with("Traceback (most recent call last)") { return traceback_reason(&lines,i); }
-            return t;
+            if names_failure(t.clone()) { return t; }
+            if found == "" && is_error_like_line(t.clone()) { found = t; }
         }
         i = i + 1;
     }
-    ""
+    found
 }
 
 fn first_plain_line(content: String) -> String {
@@ -409,7 +459,7 @@ fn first_plain_line(content: String) -> String {
 pub fn first_error_snippet(content: String, max_cols: i64) -> String {
     let lim = if max_cols < 12 { 12 } else { max_cols };
     let hit = error_line(content.clone());
-    tui::truncate(if hit != "" { hit } else { first_plain_line(content) }, lim)
+    fit_reason(if hit != "" { hit } else { first_plain_line(content) }, lim)
 }
 
 /// Why a step failed. Output that names no error is not shown as one; the exit status is. Empty when there was no output.
@@ -417,13 +467,17 @@ pub fn step_failure(content: String, max_cols: i64) -> String {
     let lim = if max_cols < 12 { 12 } else { max_cols };
     let lines: Vec<String> = content.trim_c().lines();
     let mut last = String::new();
+    let mut before = String::new();
     for line in lines.iter() {
         let t = line.trim_c();
         if t.starts_with("[exit ") { last = t; }
         else if t.starts_with("[timeout ") || t.starts_with("[cancelled") || t.starts_with("Not run: the user stopped") { return tui::truncate(t,lim); }
+        else if t != "" && !t.starts_with("[hint]") { before = t; }
     }
+    // What Gauss writes for a command it stopped. Until 2.3.8 it could stand right behind the last output.
+    if last == "[exit -1]" && before.ends_with("cancelled") { return "cancelled"; }
     let hit = error_line(content.clone());
-    if hit != "" { return tui::truncate(hit, lim); }
+    if hit != "" { return fit_reason(hit, lim); }
     let first = first_plain_line(content.clone());
     if first == "" || !last.starts_with("[exit ") || !last.ends_with("]") { return tui::truncate(first, lim); }
     format!("exit {}", last.slice(6, last.len() - 1))
@@ -5147,6 +5201,20 @@ fn chrome_mouse_click_and_focus_controls() {
     assert_eq!(step_failure("0 errors\npanic: check failed\n[exit 1]",80),"panic: check failed");
     assert_eq!(step_failure("0 failed\n10 errors\n[exit 1]",80),"10 errors");
     assert_eq!(step_failure("error: retry\n[timeout 2s · killed]\n[exit -1]",80),"[timeout 2s · killed]");
+    assert_eq!(step_failure("some output\ncancelled\n[exit -1]",120),"cancelled");
+    assert_eq!(step_failure("the job was cancelled\n[exit 3]",120),"exit 3");
+    // A title of a test and the frames of Node.js are not the reason.
+    let tap = "TAP version 13\n# Subtest: a counter error keeps its place\nok 1 - a counter error keeps its place\n# Subtest: adds\nnot ok 2 - adds\n  error: 'Expected values to be strictly equal'\n[exit 1]";
+    assert_eq!(step_failure(tap,120),"not ok 2 - adds");
+    let node = "node:internal/modules/run_main:123\n    triggerUncaughtException(\n    ^\n\nError [ERR_MODULE_NOT_FOUND]: Cannot find module 'x'\n    at node:internal/modules/esm:1\n[exit 1]";
+    assert_eq!(step_failure(node,120),"Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'x'");
+    assert_eq!(step_failure("2 checks failed earlier\n  TypeError: x is not a function\n[exit 1]",120),"TypeError: x is not a function");
+    // The path of a compiled snippet fills the line on its own.
+    let deep = format!("/Users/you/.cache/clack/cas/eval/e-{}.clack:1: panic: index out of bounds: index 6 >= length 1\n[exit 1]","0a".repeat(32));
+    assert_eq!(step_failure(deep,120),"panic: index out of bounds: index 6 >= length 1");
+    assert_eq!(step_failure("src/a.cl:12: panic: no value\n[exit 1]",120),"src/a.cl:12: panic: no value");
+    let far = format!("Error: cannot open '/Users/you/{}/notes.txt': no such file\n[exit 1]","deep/".repeat(24));
+    assert_eq!(step_failure(far,120),"Error: cannot open 'notes.txt': no such file");
     let fail = shown_call("a","bash","clack -e (+41 lines)",true,false,10,"SyntaxError: bad");
     let pass = shown_call("b","bash","clack -e (+41 lines)",true,true,15,"");
     let ambiguous = j::single(fail.clone());

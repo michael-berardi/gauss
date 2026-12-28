@@ -46,6 +46,8 @@ class Server(BaseHTTPRequestHandler):
             self.send_error(500, 'unexpected request')
             return
         chunks = self.server.fixtures.pop(0)
+        if callable(chunks):  # a reply that depends on the request
+            chunks = chunks(body)
         if chunks == 0:  # hang up before any header
             self.close_connection = True
             return
@@ -111,7 +113,7 @@ def test_parallel():
     assert 'Every bash call starts in ' + str(work) in system
     assert bodies[1]['system'] == bodies[0]['system']
     assert 'reply with just the result, in one sentence unless more is asked for' in system, 'a one-shot run'
-    assert [t['name'] for t in bodies[0]['tools']] == ['bash', 'todo', 'usap_subagents', 'usap_hub']
+    assert [t['name'] for t in bodies[0]['tools']] == ['bash', 'todo', 'view_image', 'usap_subagents', 'usap_hub']
     results = bodies[1]['messages'][-1]['content']
     assert [r['tool_use_id'] for r in results] == ['tool-0', 'tool-1', 'tool-2']
     assert [r['content'].splitlines()[0] for r in results] == ['1','2','3'], results
@@ -489,7 +491,7 @@ for line in sys.stdin:
             return json.load(urllib.request.urlopen(urllib.request.Request(server['url'],data,headers),timeout=4))
         assert call('initialize')['result']['serverInfo']['name'] == 'gauss-tools'
         names = [t['name'] for t in call('tools/list')['result']['tools']]
-        assert names == ['bash','todo','usap_subagents','usap_hub']
+        assert names == ['bash','todo','view_image','usap_subagents','usap_hub']
         guessed = call('tools/call',name='edit',arguments={})['result']
         assert guessed['isError'] is True and 'no tool named edit' in guessed['content'][0]['text'] and 'bash, todo' in guessed['content'][0]['text'], guessed
         assert 'error' in call('tools/call',name='bash',arguments='x')
@@ -522,9 +524,12 @@ print(json.dumps(dict(text=prompt.split('Task: ')[-1])))
 """)
     tasks = [dict(label=str(i),task='worker '+str(i),ownedPaths=['file'+str(i)]) for i in range(3)]
     dispatch = ('usap_subagents',dict(goal='check',tasksJson=json.dumps(tasks),background=True))
+    def wait_for_all(body):  # without runId a wait ends when the first worker does
+        run_id = json.loads(body['messages'][-1]['content'][0]['content'])['runId']
+        return anthropic(('usap_hub',dict(action='wait',runId=run_id,timeoutSeconds=5)))
     with patch.dict(os.environ, GAUSS_SELF_BIN=binary):
         out, bodies, _ = run('anthropic', anthropic(dispatch),
-            anthropic(('usap_hub',dict(action='wait',timeoutSeconds=5))), anthropic('done'),
+            wait_for_all, anthropic('done'),
             flags=['--no-persist','--effort','high','--max-parallel','2'])
     snapshot = json.loads(bodies[2]['messages'][-1]['content'][0]['content'])
     assert snapshot['state']=='completed',snapshot

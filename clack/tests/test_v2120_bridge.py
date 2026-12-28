@@ -102,7 +102,7 @@ OUT = Path("out.json")
 
 class Bridge(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="gauss-bridge-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="gauss-bridge-")).resolve()
         self.work = self.tmp / "work"
         self.work.mkdir()
         self.claude = self.tmp / "mock-claude"
@@ -210,7 +210,7 @@ text("ok")
 ''')
         self.run_once()
         tools = self.result()["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"bash", "usap_hub", "todo", "usap_subagents"})
+        self.assertEqual({t["name"] for t in tools}, {"bash", "usap_hub", "todo", "view_image", "usap_subagents"})
         self.assertEqual([t["name"] for t in tools if t.get("annotations", {}).get("readOnlyHint")], [])
 
     def test_max_parallel_bounds_bash(self) -> None:
@@ -389,6 +389,58 @@ time.sleep(0.5)
         finally:
             proc.kill(); proc.wait(); os.close(master)
         self.assertRegex(self.result()["result"]["content"][0]["text"], r"kept\n\[exit 0\]\n\n\[message from the user (\w{8})\]\nmake it blue\n\n\[message from the user \1\]\nno, make it green$")
+
+    def test_both_bridges_hand_over_an_opened_image(self) -> None:
+        gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="
+        for agy in (False, True):
+            self.client(f'''
+import base64
+Path("shot.gif").write_bytes(base64.b64decode("{gif}"))
+OUT.write_text(json.dumps([tool("view_image", {{"path": p}}, ident=i)[0]["result"] for i, p in enumerate((str(Path("shot.gif").resolve()), "gone.gif"), 2)]))
+text("ok")
+''', agy=agy)
+            proc = self.launch("--provider", self.provider)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            good, bad = self.result()
+            self.assertEqual(good["content"][1], {"type": "image", "mimeType": "image/gif", "data": gif})
+            self.assertFalse(good["isError"])
+            self.assertTrue(bad["isError"])
+            self.assertIn("there is no file", bad["content"][0]["text"])
+
+    def test_a_long_message_reaches_a_working_agy_as_a_file(self) -> None:
+        # Together with a result it would be over the limit of agy, however small the result is.
+        self.client('''
+runs = next(Path(os.environ["GAUSS_SESSIONS_DIR"]).glob("*")) / "transcript.json.usap"
+runs.mkdir(parents=True, exist_ok=True)
+(runs / "usap-1-1.json").write_text(json.dumps({"runId": "usap-1-1", "goal": "x" * 20000, "state": "completed", "workers": []}))
+Path("ready").write_text("1")
+time.sleep(4)
+cut = tool("usap_hub", {"action": "status", "runId": "usap-1-1"}, ident=2)[0]["result"]["content"][0]["text"]
+reply, raw = tool("bash", {"command": "printf kept"}, ident=3)
+got = reply["result"]["content"][0]["text"]
+name = got.split("head -c 7000 '")[1].split("'")[0]
+OUT.write_text(json.dumps([cut[-200:], got, len(raw.encode()), Path(name).read_text(), Path(name).stat().st_mode & 0o777]))
+text("ok")
+time.sleep(0.5)
+''', agy=True)
+        long = "please " + "read this " * 1300 + "to the end"
+        master, proc = self.tui()
+        try:
+            self.opened(master)
+            os.write(master, b"go\r")
+            self.pump(master, 8, lambda: (self.work / "ready").exists())
+            for at in range(0, len(long), 500):
+                os.write(master, long[at:at + 500].encode())
+                self.pump(master, 0.05)
+            os.write(master, b"\r")
+            self.pump(master, 12, lambda: (self.work / "out.json").exists() and (self.work / "out.json").stat().st_size > 0)
+        finally:
+            proc.kill(); proc.wait(); os.close(master)
+        cut, got, size, whole, mode = self.result()
+        self.assertIn("The user sent a message", cut)
+        self.assertTrue(got.startswith("kept\n[exit 0]"), got)
+        self.assertLess(size, 10240)
+        self.assertEqual((whole, mode), (long, 0o600))
 
     def test_messages_without_a_prompt_size_still_count(self) -> None:
         self.client('''
@@ -611,7 +663,7 @@ chunk(json.dumps([verdict, res["isError"], res["content"][0]["text"]])); done()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         verdict, is_error, text = json.loads(json.loads(proc.stdout)["text"])
         self.assertEqual((verdict, is_error), ("yes", True))
-        self.assertIn("no tool named read_file. The gauss-tools tools are: bash, todo, usap_subagents, usap_hub", text)
+        self.assertIn("no tool named read_file. The gauss-tools tools are: bash, todo, view_image, usap_subagents, usap_hub", text)
 
     def test_agy_goes_on_after_a_refused_call(self) -> None:
         proc = self.agy_mock('''
@@ -1013,6 +1065,7 @@ tool("todo", {"action": "init", "phases": [{"title": f"Phase {p}", "items": [f"t
 
     def test_the_panels_hold_still_while_steps_come_and_go(self) -> None:
         # Both boxes and the steps do not fit in a pane of this size; the boxes must shrink once, not vanish with every step.
+        # An opened Subagents box with 30 workers takes the rows of the to-do list.
         self.client(self.LIST + '''
 Path("ready").write_text("1")
 while not Path("go").exists() and os.getppid() > 1: time.sleep(0.05)
@@ -1024,8 +1077,9 @@ for n in range(3):
 Path("done").write_text("1")
 time.sleep(3)
 ''')
-        for cols, rows in ((66, 39), (66, 30), (120, 24), (66, 16), (48, 20), (48, 16)):
-            with self.subTest(cols=cols, rows=rows):
+        sizes = ((66, 39), (66, 30), (120, 24), (66, 16), (48, 20), (48, 16))
+        for cols, rows, workers_open in [(*size, True) for size in sizes] + [(*size, False) for size in sizes]:
+            with self.subTest(cols=cols, rows=rows, workers_open=workers_open):
                 for name in ("ready", "go", "done"): (self.work / name).unlink(missing_ok=True)
                 shutil.rmtree(self.tmp / "sessions", ignore_errors=True)
                 master, proc = self.tui(cols, rows)
@@ -1034,7 +1088,7 @@ time.sleep(3)
                     os.write(master, b"go\r")
                     self.pump(master, 8, lambda: (self.work / "ready").exists())
                     self.pump(master, 0.5)
-                    os.write(master, b"\x15")
+                    if workers_open: os.write(master, b"\x15")
                     self.pump(master, 1.2)
                     (self.work / "go").write_text("1")
                     raw = self.pump(master, 12, lambda: (self.work / "done").exists()).decode(errors="replace")
@@ -1050,7 +1104,7 @@ time.sleep(3)
                     shapes.add(tuple(end - start for start, end in zip(box, ends)))
                     places.add(len(lines) - box[0] if box else -1)
                 self.assertEqual(len(shapes), 1, f"the boxes changed size: {shapes}")
-                self.assertEqual(len(next(iter(shapes))), 2 if rows > 16 else 1, shapes)
+                self.assertEqual(len(next(iter(shapes))), 1 if workers_open or rows <= 16 else 2, shapes)
                 self.assertEqual(len(places), 1, places)
 
     def test_a_message_reaches_a_running_claude_as_a_message(self) -> None:

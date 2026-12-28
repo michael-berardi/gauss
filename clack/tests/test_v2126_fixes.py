@@ -329,7 +329,7 @@ done(os.environ.get("GAUSS_CLAUDE_CODE_RUN", "unset"))
         # CLAUDE.md files and hooks reach the model too, and may name the tools of Claude Code for the same work.
         self.client(LOGIN + 'OUT.write_text(json.dumps(Path(argv[argv.index("--system-prompt-file") + 1]).read_text()))\ndone("ok")\n')
         self.run_once()
-        self.assertIn("You run in Gauss, not in the Claude Code program: your tools are bash, todo, usap_subagents and usap_hub.", self.result())
+        self.assertIn("You run in Gauss, not in the Claude Code program: your tools are bash, todo, view_image, usap_subagents and usap_hub.", self.result())
 
     def test_a_message_like_a_command_reaches_the_model(self) -> None:
         self.client(LOGIN + '''

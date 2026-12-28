@@ -9,8 +9,11 @@ import json, os, shutil, subprocess, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-os.environ["GAUSS_CONFIG_DIR"] = "/nonexistent"  # nor may the lists and bans of whoever runs them count
 BIN = os.environ.get("GAUSS_BIN") or str(Path(__file__).resolve().parent.parent / ".clack-out" / "gauss")
+# A worker of Gauss that runs these tests hands them its own variables, and a worker may not delegate.
+for name in [n for n in os.environ if n.startswith("GAUSS_")]:
+    del os.environ[name]
+os.environ["GAUSS_CONFIG_DIR"] = "/nonexistent"  # nor may the lists and bans of whoever runs them count
 
 def anthropic_sse(*items):
     events = [{"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 0}}}]
@@ -91,6 +94,8 @@ def test_usap_dag_and_conflicts():
         msgs = body["messages"]
         first_txt = str(msgs[0]["content"])
         if "Worker label: worker-a" in first_txt:
+            # It owns a file, so without any work of its own it would hold worker-b back.
+            if len(msgs) == 1: return anthropic_sse(("bash", {"command": "echo alpha > shared.txt"}))
             with lock: worker_order.append("worker-a")
             return anthropic_sse("ALPHA_ARTIFACT_42")
         if "Worker label: worker-b" in first_txt:

@@ -491,11 +491,11 @@ fn find_worker_status(workers: &Json, lbl: String) -> String {
     ""
 }
 
-fn find_worker_output(workers: &Json, lbl: String) -> String {
+fn find_worker_text(workers: &Json, lbl: String, key: String) -> String {
     let mut i: usize = 0;
     while i < workers.len() {
         let row = j::item(workers,i);
-        if j::text(&row,"label") == lbl { return j::text(&row,"output"); }
+        if j::text(&row,"label") == lbl { return j::text(&row,key); }
         i = i + 1;
     }
     ""
@@ -541,11 +541,16 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
                 while k < keys.len() { j::put(&row,keys[k].clone(),j::text(job,keys[k].clone())); k = k + 1; }
                 if job.has("tried") { row.set("tried",j::field(job,"tried")); }
                 if job.has("used") { row.set("usage",j::field(job,"used")); }
+                if job.has("waited") { row.set("putLast",j::field(job,"waited")); }
                 if j::int(job,"final_turns") > 0 { row.set("turns",j::num(j::int(job,"final_turns"))); }
                 if j::int(job,"final_tool_calls") > 0 { row.set("toolCalls",j::num(j::int(job,"final_tool_calls"))); }
                 j::put(&row,"status",status.clone());
-                let verdict = review_verdict(output.clone());
+                let mut verdict = j::text(job,"outcome");
+                if verdict == "" && status == "completed" { verdict = review_verdict(output.clone()); }
+                if status == "completed" && did_nothing(job,&row) { verdict = "NO_WORK"; }
                 if verdict != "" { j::put(&row,"verdict",verdict); }
+                // Its answer holds this. What a stopped or failed worker said last is all there is of its work.
+                if status == "completed" { row.remove("said"); }
                 j::put(&row,"output",kept_output(&row,path.clone(),i as i64,output.clone()));
             }
             next.push(row);
@@ -566,11 +571,13 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
                     let deps = j::field(&row,"dependsOn");
                     let mut all_done = true;
                     let mut failed_dep = String::new();
+                    let mut idle_dep = false;
                     let mut di: usize = 0;
                     while di < deps.len() {
                         let dep_lbl = j::item(&deps,di).as_str();
                         let dst = find_worker_status(&next,dep_lbl.clone());
-                        if dst == "failed" || dst == "cancelled" {
+                        idle_dep = dst == "completed" && find_worker_text(&next,dep_lbl.clone(),"verdict") == "NO_WORK";
+                        if dst == "failed" || dst == "cancelled" || idle_dep {
                             failed_dep = dep_lbl;
                             all_done = false;
                             break;
@@ -581,7 +588,8 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
                     if failed_dep != "" {
                         j::put(&row,"status","cancelled");
                         row.set("endedAt",j::num(std::time::unix_ms()));
-                        j::put(&row,"output",format!("skipped: upstream dependency '{}' did not succeed",failed_dep));
+                        j::put(&row,"output",if idle_dep { format!("held back: '{}' did none of its work, see its output",failed_dep) } else { format!("skipped: upstream dependency '{}' did not succeed",failed_dep) });
+                        if idle_dep { run.set("held",j::flag(true)); }
                         progressed = true;
                     } else if all_done {
                         let key = format!("{}",wi);
@@ -593,7 +601,7 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
                             let mut ui: usize = 0;
                             while ui < deps.len() {
                                 let dl = j::item(&deps,ui).as_str();
-                                let whole = find_worker_output(&next,dl.clone());
+                                let whole = find_worker_text(&next,dl.clone(),"output");
                                 let mut dout = store::preview(whole.clone(),2048);
                                 if dout.len() < whole.len() { dout.push_str(format!("\n[cut here; the rest is in {}, worker {}]",path,dl)); }
                                 if dout != "" {
@@ -633,7 +641,7 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
         if !pending {
             finished = true;
             if cancelling { j::put(&run,"state","cancelled"); }
-            else if failed { j::put(&run,"state","failed"); }
+            else if failed || j::truth(&run,"held") { j::put(&run,"state","failed"); }
             else { j::put(&run,"state","completed"); }
         }
         saved = save_state(path.clone(),&run);
@@ -673,6 +681,8 @@ fn update_worker_progress(job: &Json, prog: &Json) {
                 if prog.has("toolCalls") { row.set("toolCalls",j::num(j::int(job,"final_tool_calls") + j::int(prog,"toolCalls"))); }
                 let lt = j::text(prog,"lastTool");
                 if lt != "" { j::put(&row,"lastTool",lt); }
+                if j::text(prog,"said") != "" { j::put(&row,"said",j::text(prog,"said")); }
+                if j::int(prog,"images") > 0 { row.set("imagesDelivered",j::num(j::int(prog,"images"))); }
                 let upd = j::int(prog,"updatedAt");
                 row.set("updatedAt",j::num(if upd > 0 { upd } else { std::time::unix_ms() }));
                 changed = true;
@@ -746,14 +756,145 @@ fn route_out(why: String) -> bool {
     let mut i: usize = 0;
     // A bare number may stand for anything, so it counts only where a provider's status stands.
     while i < codes.len() { if low.contains(format!("http {}:",codes[i])) || low.contains(format!("api error: {} ",codes[i])) { return true; } i = i + 1; }
-    let signs = "quota|rate limit|rate-limit|rate_limit|too many requests|resource_exhausted|payment required|account is available|_api_key or pass|sign in with codex|may not exist or you may not have access|model_not_found|not_found_error|unknown model|overloaded|sent nothing for|binary not found|(blockedmodels in".split("|");
+    let signs = "no reply from the server|quota|rate limit|rate-limit|rate_limit|too many requests|resource_exhausted|payment required|account is available|_api_key or pass|sign in with codex|may not exist or you may not have access|model_not_found|not_found_error|unknown model|overloaded|sent nothing for|binary not found|(blockedmodels in".split("|");
     i = 0;
     while i < signs.len() { if low.contains(signs[i].clone()) { return true; } i = i + 1; }
     false
 }
 
+// The provider will not do this task. Whether another one gets it is for the parent to decide: Gauss never sends flagged
+// content on by itself.
+fn declined(why: String) -> bool {
+    let low = why.to_lower();
+    let signs = "cyber_policy|content_policy|content policy|content_filter|content filter|safety_policy|usage policy|usage policies|prohibited_content|flagged for|blocked by safety|response was blocked".split("|");
+    let mut i: usize = 0;
+    while i < signs.len() { if low.contains(signs[i].clone()) { return true; } i = i + 1; }
+    false
+}
+
+// ---- Routes with a used-up plan, for every Gauss of this user ----
+
+fn cooldown_file() -> String { update::cache_path("route-cooldowns.json") }
+
+fn cooldown_key(route: &Json) -> String {
+    let dir = j::text(route,"config-dir");
+    let base = j::text(route,"base-url");
+    format!("{}{}{}",route_name(route),if dir != "" { format!(" {}",dir) } else { "" },if base != "" { format!(" {}",base) } else { "" })
+}
+
+// "Resets in 1h53m", "resets in 2 days 4 hours", "try again in 45 minutes": the time in ms, or 0.
+pub fn resets_in(why: String) -> i64 {
+    let low = why.to_lower();
+    let mut at: i64 = -1;
+    for lead in "resets in |reset in |reset after |try again in |retry in ".split("|").iter() {
+        if at < 0 { let hit: i64 = low.find(lead.clone()); if hit >= 0 { at = hit + lead.len() as i64; } }
+    }
+    if at < 0 { return 0; }
+    let b = low.as_bytes();
+    let mut i = at as usize;
+    let mut total: i64 = 0;
+    while i < b.len() {
+        while i < b.len() && ((b[i] as i64) == 32 || (b[i] as i64) == 44) { i = i + 1; }
+        let from = i;
+        let mut n: i64 = 0;
+        while i < b.len() && (b[i] as i64) >= 48 && (b[i] as i64) <= 57 && i - from < 9 { n = n * 10 + (b[i] as i64) - 48; i = i + 1; }
+        if i == from { break; }
+        // Parts of a second do not matter.
+        if i < b.len() && (b[i] as i64) == 46 { i = i + 1; while i < b.len() && (b[i] as i64) >= 48 && (b[i] as i64) <= 57 { i = i + 1; } }
+        if i < b.len() && (b[i] as i64) == 32 { i = i + 1; }
+        let word = i;
+        while i < b.len() && (b[i] as i64) >= 97 && (b[i] as i64) <= 122 { i = i + 1; }
+        let unit = low.slice(word,i);
+        let one: i64 = if unit == "d" || unit.starts_with("day") { 86400000 } else if unit == "h" || unit.starts_with("hour") || unit.starts_with("hr") { 3600000 }
+            else if unit == "m" || unit.starts_with("min") { 60000 } else if unit == "s" || unit.starts_with("sec") { 1000 } else { 0 };
+        if one == 0 { break; }
+        total = total + n * one;
+    }
+    total
+}
+
+// Only a used-up plan or a limit has a time after which the route works again; a missing sign-in has none.
+fn used_up(why: String) -> bool {
+    if claude_code::is_limit_error(why.clone()) { return true; }
+    let low = why.to_lower();
+    low.contains("quota") || low.contains("rate limit") || low.contains("rate_limit") || low.contains("http 429") || low.contains("too many requests") || low.contains("resource_exhausted")
+}
+
+// Until when the route of a failed worker is tried last, or 0. A provider that names no time gets ten minutes; a week is the
+// longest a plan waits.
+fn cools_until(why: String, named: i64, now: i64) -> i64 {
+    if !used_up(why.clone()) && named <= now { return 0; }
+    let told = resets_in(why);
+    let until = if told > 0 { now + told } else if named > now { named } else { now + 600000 };
+    if until > now + 604800000 { now + 604800000 } else { until }
+}
+
+fn cool(route: &Json, until: i64) {
+    // A session that saves nothing also leaves no word of its routes.
+    if !j::truth(route,"no-persist") { cool_in(cooldown_file(),route,until); }
+}
+
+fn cool_in(file: String, route: &Json, until: i64) {
+    let now = std::time::unix_ms();
+    let key = cooldown_key(route);
+    if until <= now && !update::read_object(file.clone()).has(key.clone()) { return; }
+    // Workers of several Gauss can end together. Each reads what the one before wrote; a drive without locks costs a second.
+    let mut held: i64 = -1;
+    let dir = std::path::parent(file.clone());
+    if dir.starts_with("/") && store::private_folder(dir.clone()) {
+        let mut tries: i64 = 100;
+        while held < 0 && tries > 0 { held = store::try_lock(dir.clone()); if held < 0 { std::time::sleep_ms(10); } tries = tries - 1; }
+    }
+    let all = update::read_object(file.clone());
+    let keys = all.keys();
+    let kept = j::obj();
+    let mut i: usize = 0;
+    while i < keys.len() { if keys[i] != key && j::int(&all,keys[i].clone()) > now { kept.set(keys[i].clone(),j::field(&all,keys[i].clone())); } i = i + 1; }
+    if until > now { kept.set(key,j::num(until)); }
+    let _ = update::write_object(file,&kept);
+    if held >= 0 { std::net::close(held); }
+}
+
+// What a task names itself stays first: only the routes behind it change places.
+fn cooled_behind(named: bool, routes: &Json, all: &Json, now: i64, waited: &Json) -> Json {
+    if !named || routes.len() < 2 { return cooled_last(routes,all,now,waited); }
+    let out = j::single(j::item(routes,0));
+    let rest = j::arr();
+    let mut i: usize = 1;
+    while i < routes.len() { rest.push(j::item(routes,i)); i = i + 1; }
+    let order = cooled_last(&rest,all,now,waited);
+    i = 0;
+    while i < order.len() { out.push(j::item(&order,i)); i = i + 1; }
+    out
+}
+
+// The routes that are out go behind the others and none is dropped: the plan may be back early, or be the only one there is.
+fn cooled_last(routes: &Json, all: &Json, now: i64, waited: &Json) -> Json {
+    let notes = j::arr();
+    let ready = j::arr();
+    let late = j::arr();
+    let mut i: usize = 0;
+    while i < routes.len() {
+        let r = j::item(routes,i);
+        let until = j::int(all,cooldown_key(&r));
+        if until > now && until <= now + 604800000 && routes.len() > 1 {
+            notes.push(j::strval(format!("{} is used up for {}",route_name(&r),span(until - now))));
+            late.push(r);
+        } else { ready.push(r); }
+        i = i + 1;
+    }
+    // With all of them out the order stays, and nothing was put behind anything.
+    if ready.len() == 0 { return j::copy(routes); }
+    i = 0;
+    while i < notes.len() { waited.push(j::item(&notes,i)); i = i + 1; }
+    i = 0;
+    while i < late.len() { ready.push(j::item(&late,i)); i = i + 1; }
+    ready
+}
+
 // The worker's own verdict on its provider counts more than the words of the error.
 fn hands_over(res: &Json) -> bool {
+    if declined(j::text(res,"why")) { return false; }
     let verdict = j::text(res,"verdict");
     if verdict != "" { verdict == "out" } else { route_out(j::text(res,"why")) }
 }
@@ -786,6 +927,12 @@ fn run_worker(first: &Json) {
         job.set("final_turns",j::num(turns));
         job.set("final_tool_calls",j::num(j::int(&job,"final_tool_calls") + j::int(&res,"toolCalls")));
         let why = j::text(&res,"why");
+        if j::truth(&res,"no_calls") { job.set("no_calls",j::flag(true)); } else { job.remove("no_calls"); }
+        if j::text(&res,"status") == "failed" {
+            if declined(why.clone()) { j::put(&job,"outcome","declined"); }
+            let until = if j::text(&res,"verdict") == "task" { 0 } else { cools_until(why.clone(),j::int(&res,"until"),std::time::unix_ms()) };
+            if until > 0 { cool(&job,until); }
+        } else { cool(&job,0); }
         let left = j::field(&job,"next");
         let exhausted = remaining_ms(&job) <= 0 || (cap > 0 && j::truth(&job,"turns-given") && turns >= cap);
         if exhausted || j::text(&res,"status") != "failed" || !left.is_array() || left.len() == 0 || !hands_over(&res) || !active(&job) {
@@ -915,6 +1062,9 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
     let mut stop_reason = String::new();
     let mut verdict = String::new();
     let mut said = String::new();
+    let mut last_tool = String::new();
+    let mut until: i64 = 0;
+    let mut counted = false;
     let mut json_turns: i64 = 0;
     let mut json_tool_calls: i64 = 0;
     let mut last_prog_ms: i64 = 0;
@@ -940,10 +1090,12 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
                         let err_out = if raw_output != "" { raw_output.clone() } else { json_output };
                         let hint = if j::truth(job,"provider-assumed") { format!(" (the task named model {} but no provider, so it ran on this session's provider, {})",j::text(job,"model"),j::text(job,"provider")) } else { String::new() };
                         // Partial progress is for the parent, never for deciding whether to change routes.
-                        let progress = if said != "" && !err_out.contains(said.clone()) { format!("\nThe last it said: {}",said) } else { String::new() };
+                        let progress = format!("{}{}",if said != "" && !err_out.contains(said.clone()) { format!("\nThe last it said: {}",said) } else { String::new() },if last_tool != "" && json_tool_calls > 0 { format!("\nIts last tool call: {}",last_tool) } else { String::new() });
                         res = ended("failed",format!("{}{}{}{}",line,if err_out != "" { format!(" {}",err_out) } else { String::new() },hint,progress),raw_output);
                         j::put(&res,"verdict",verdict);
+                        res.set("until",j::num(until));
                     }
+                    if counted && json_tool_calls == 0 { res.set("no_calls",j::flag(true)); }
                     if used.has("output") { res.set("used",used); }
                     if json_turns > 0 { res.set("turns",j::num(json_turns)); }
                     if json_tool_calls > 0 { res.set("toolCalls",j::num(json_tool_calls)); }
@@ -961,12 +1113,15 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
                             if j::int(&response,"turns") > json_turns { json_turns = j::int(&response,"turns"); }
                             // One turn on a Claude login is many requests, and the limit counts those.
                             if j::int(&response,"requests") > json_turns { json_turns = j::int(&response,"requests"); }
+                            if response.has("toolCalls") { counted = true; }
                             if j::int(&response,"toolCalls") > json_tool_calls { json_tool_calls = j::int(&response,"toolCalls"); }
                             let err_field = j::text(&response,"error");
                             if err_field != "" { raw_output = append_raw_line(raw_output, err_field); }
                         } else if response.is_object() && j::truth(&response,"workerProgress") {
                             if j::int(&response,"turns") > json_turns { json_turns = j::int(&response,"turns"); }
                             if j::int(&response,"toolCalls") > json_tool_calls { json_tool_calls = j::int(&response,"toolCalls"); }
+                            if j::text(&response,"lastTool") != "" && j::text(&response,"lastTool") != "starting" { last_tool = j::text(&response,"lastTool"); }
+                            if j::text(&response,"said") != "" { said = j::text(&response,"said"); }
                             let now = std::time::unix_ms();
                             let first_pid = !had_pid && j::int(&response,"pid") > 0;
                             if first_pid || j::truth(&response,"force") || now - last_prog_ms >= 2000 {
@@ -977,6 +1132,7 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
                         } else if response.is_object() && j::truth(&response,"workerFailed") {
                             used = cost_of(&j::field(&response,"usage"));
                             verdict = j::text(&response,"verdict");
+                            until = j::int(&response,"until");
                             if j::text(&response,"said") != "" { said = j::text(&response,"said"); }
                         } else {
                             raw_output = append_raw_line(raw_output, trimmed);
@@ -1028,6 +1184,9 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
                             if response.is_object() && j::truth(&response,"workerFailed") {
                                 if j::field(&response,"usage").is_object() { used = cost_of(&j::field(&response,"usage")); }
                                 if j::text(&response,"said") != "" { said = j::text(&response,"said"); }
+                            } else if response.is_object() && j::truth(&response,"workerProgress") {
+                                if j::text(&response,"said") != "" { said = j::text(&response,"said"); }
+                                if j::text(&response,"lastTool") != "" { last_tool = j::text(&response,"lastTool"); }
                             } else if response.is_object() && response.has("text") {
                                 if j::field(&response,"usage").is_object() { used = cost_of(&j::field(&response,"usage")); }
                                 if j::text(&response,"text") != "" { said = j::text(&response,"text"); }
@@ -1047,6 +1206,7 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
     std::fs::remove_file(halt);
     let mut note = if late { format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS); what it changed on disk is still there",span(limit)) } else { String::from("stopped before it finished; what it changed on disk is still there") };
     if said != "" { note.push_str(format!(". The last it said: {}",said)); }
+    if last_tool != "" && json_tool_calls > 0 { note.push_str(format!("\nIts last tool call: {}",last_tool)); }
     let mut res = ended("failed",note,"");
     res.set("turns",j::num(json_turns));
     res.set("toolCalls",j::num(json_tool_calls));
@@ -1267,10 +1427,30 @@ pub fn unread(cfg: &Json, run: &Json) -> bool {
     false
 }
 
+// Whether a run of this Gauss has a finished worker that no wait has returned yet.
+fn unheard(cfg: &Json, run: &Json) -> bool {
+    if j::int(run,"pid") != store::current_pid() || j::int(run,"startedAt") < j::int(cfg,"began") { return false; }
+    let shown = seen_results(cfg);
+    let workers = j::field(run,"workers");
+    let mut i: usize = 0;
+    while workers.is_array() && i < workers.len() {
+        let w = j::item(&workers,i);
+        let key = format!("{}/{}",j::text(run,"runId"),j::text(&w,"label"));
+        if finished(&w) && j::text(&w,"status") != "cancelled" && !shown.has(key.clone()) && !shown.has(format!("waited/{}",key)) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+/// The folder of a session in memory. It holds outputs of a worker and images it looked at.
+pub fn discard_temp(cfg: &Json) {
+    let dir = j::text(cfg,"run-dir");
+    if j::truth(cfg,"no-persist") && dir != "" { let _ = std::fs::remove_dir_all(dir); }
+}
+
 pub fn shutdown(cfg: &Json) {
     let queue = j::int(cfg,"queue");
     std::sync::channel_close(queue);
-    let dir = j::text(cfg,"run-dir");
     if signals::pending() {
         // Marked first: what a signal stopped was cancelled and did not fail.
         let lock = j::int(cfg,"state-lock");
@@ -1301,7 +1481,7 @@ pub fn shutdown(cfg: &Json) {
     std::sync::mutex_drop(j::int(cfg,"dispatch-lock"));
     std::fs::remove_file(j::text(cfg,"stop"));
     if made { gc::drop_empty(home); }
-    if j::truth(cfg,"no-persist") { std::fs::remove_dir_all(dir); }
+    discard_temp(cfg);
 }
 
 fn error(result: &Json, msg: String) {
@@ -1348,26 +1528,49 @@ fn cancelled(cfg: &Json) -> bool {
     (own != "" && std::fs::exists(own)) || (bridge != "" && std::fs::exists(bridge))
 }
 
+// Waits for several runs: the first one in which a worker or the whole run finishes ends it, and is the one returned.
+fn wait_first(cfg: &Json, paths: &Vec<String>, seconds: i64) -> Json {
+    let start = std::time::unix_ms();
+    let mut before: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < paths.len() { before.push(terminal_labels(&read_state(paths[i].clone()))); i = i + 1; }
+    while true {
+        i = 0;
+        while i < paths.len() {
+            let run = read_state(paths[i].clone());
+            if run.has("state") && (j::text(&run,"state") != "running" || has_new_terminal(&run,before[i].clone())) { return run; }
+            i = i + 1;
+        }
+        if std::time::unix_ms() - start >= seconds * 1000 || wait_stops(cfg) { break; }
+        std::time::sleep_ms(30);
+    }
+    read_state(paths[0].clone())
+}
+
+// Whether a wait for workers ends early: it was cancelled, or the user wrote. The workers go on.
+fn wait_stops(cfg: &Json) -> bool {
+    if cancelled(cfg) || !parent_alive() { return true; }
+    // The model answers the user now. The mark stays until it has the message.
+    let cancel_file = j::text(cfg,"bridge_cancel");
+    if cancel_file != "" && std::fs::exists(agy::typed_mark(cancel_file)) { return true; }
+    if j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode") {
+        tui_chrome::poll_steering(cfg);
+        return tui_chrome::steer_cancelled(cfg) || tui_chrome::has_message(cfg);
+    }
+    false
+}
+
 fn wait_run(cfg: &Json, path: String, seconds: i64, target_worker: String, wake_on_any: bool) -> Json {
     let start = std::time::unix_ms();
     let mut run = read_state(path.clone());
     let before_done = if wake_on_any { terminal_labels(&run) } else { String::new() };
-    let poll_ui = j::truth(cfg,"tui") && !j::truth(cfg,"bridge_mode");
-    let cancel_file = j::text(cfg,"bridge_cancel");
     while j::text(&run,"state") == "running" && std::time::unix_ms() - start < seconds * 1000 {
         if target_worker != "" {
             let st = find_worker_status(&j::field(&run,"workers"),target_worker.clone());
             if st == "" || is_terminal_status(st) { break; }
         }
         if wake_on_any && has_new_terminal(&run,before_done.clone()) { break; }
-        if cancelled(cfg) { break; }
-        if !parent_alive() { break; }
-        // The workers go on, and the model answers the user now. The mark stays until the model has the message.
-        if cancel_file != "" && std::fs::exists(agy::typed_mark(cancel_file.clone())) { break; }
-        if poll_ui {
-            tui_chrome::poll_steering(cfg);
-            if tui_chrome::steer_cancelled(cfg) || tui_chrome::has_message(cfg) { break; }
-        }
+        if wait_stops(cfg) { break; }
         std::time::sleep_ms(30);
         run = read_state(path.clone());
     }
@@ -1605,7 +1808,9 @@ fn routes_for(cfg: &Json, task: &Json) -> Json {
         done.push(r);
         n = n + 1;
     }
-    out.set("routes",done);
+    let waited = j::arr();
+    out.set("routes",cooled_behind(named_model != "",&done,&update::read_object(cooldown_file()),std::time::unix_ms(),&waited));
+    if waited.len() > 0 { out.set("waited",waited); }
     out
 }
 
@@ -1618,7 +1823,7 @@ fn take_route(job: &Json, route: &Json) {
 // Fields of other harnesses' worker tools. A parent that sent one must not believe it holds here.
 fn ignored_fields(args: &Json, tasks: &Json) -> Json {
     let seen = j::arr();
-    let known = "|goal|tasks|tasksJson|workers|workersJson|background|constraints|label|name|id|task|prompt|instructions|brief|description|kind|cwd|provider|model|effort|maxTurns|configDir|config-dir|baseUrl|base-url|ownedPaths|readPaths|dependsOn|action|op|runId|worker|timeout_s|timeoutSeconds|timeoutMs|any|until|waitFor|activeOnly|state|";
+    let known = "|goal|tasks|tasksJson|workers|workersJson|background|constraints|label|name|id|task|prompt|instructions|brief|description|kind|cwd|provider|model|effort|maxTurns|configDir|config-dir|baseUrl|base-url|ownedPaths|readPaths|images|dependsOn|action|op|runId|worker|timeout_s|timeoutSeconds|timeoutMs|any|until|waitFor|activeOnly|state|";
     let mut had = String::from("|");
     let mut i: usize = 0;
     while i <= tasks.len() {
@@ -1671,7 +1876,7 @@ fn format_help(cfg: &Json) -> String {
         format!("No worker kinds in {}; workers default to this session's provider/model ({}/{}).",config::config_path(),j::text(cfg,"provider"),j::text(cfg,"model"))
     };
     format!(
-        "USAP subagents usage:\n- usap_subagents({{ goal, tasks: [{{ label?, task, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, ownedPaths?, readPaths?, dependsOn? }}], background?, constraints?, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, tasksJson? }})\n- Single-worker shorthand: usap_subagents({{ task, label?, goal?, ... }}); workers/workersJson are aliases for tasks/tasksJson.\n- Run-level kind/provider/model/effort/configDir/baseUrl/cwd/maxTurns apply as defaults for every task unless overridden per task.\n- usap_hub({{ action: \"list\"|\"status\"|\"wait\"|\"cancel\"|\"help\", runId?, worker?, any?, activeOnly?, timeout_s? }}) (aliases: ls/runs -> list; get/inspect/check/poll/tail/logs/output/results -> status; await/join -> wait; stop/abort/kill -> cancel; routes/models/usage/? -> help; pass worker or any:true on wait to wake on a single worker).\n- {}\n- Supported providers: {}.",
+        "USAP subagents usage:\n- usap_subagents({{ goal, tasks: [{{ label?, task, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, ownedPaths?, readPaths?, images?, dependsOn? }}], background?, constraints?, kind?, provider?, model?, effort?, configDir?, baseUrl?, cwd?, maxTurns?, tasksJson? }})\n- Single-worker shorthand: usap_subagents({{ task, label?, goal?, ... }}); workers/workersJson are aliases for tasks/tasksJson.\n- Run-level kind/provider/model/effort/configDir/baseUrl/cwd/maxTurns apply as defaults for every task unless overridden per task.\n- usap_hub({{ action: \"list\"|\"status\"|\"wait\"|\"cancel\"|\"help\", runId?, worker?, any?, activeOnly?, timeout_s? }}) (aliases: ls/runs -> list; get/inspect/check/poll/tail/logs/output/results -> status; await/join -> wait; stop/abort/kill -> cancel; routes/models/usage/? -> help; pass worker or any:true on wait to wake on a single worker).\n- {}\n- Supported providers: {}.",
         route_line,
         config::providers().replace("|",", ")
     )
@@ -1783,6 +1988,7 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
             error(result,"usap_subagents: put ownedPaths and readPaths on each task, not at the batch root");
             return;
         }
+        if args.has("images") { error(result,"usap_subagents: put images on the task of each worker that is to see them, not at the batch root"); return; }
     }
     let mut tasks = j::field(args,"tasks");
     if !tasks.is_array() && args.has("workers") { tasks = j::field(args,"workers"); }
@@ -1793,7 +1999,7 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         tasks = parsed.unwrap();
     } else if !tasks.is_array() && has_single {
         let one = j::obj();
-        let copy_keys = "label name id task prompt instructions brief description kind provider model effort maxTurns configDir config-dir baseUrl base-url ownedPaths readPaths dependsOn".split(" ");
+        let copy_keys = "label name id task prompt instructions brief description kind provider model effort maxTurns configDir config-dir baseUrl base-url ownedPaths readPaths images dependsOn".split(" ");
         let mut ci: usize = 0;
         while ci < copy_keys.len() {
             let ck = copy_keys[ci].clone();
@@ -1859,6 +2065,10 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         if refusal != "" { error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,refusal)); return; }
         take_route(&job,&route);
         if j::truth(&chosen,"assumed") { job.set("provider-assumed",j::flag(true)); }
+        if chosen.has("waited") { job.set("waited",j::field(&chosen,"waited")); }
+        if j::truth(cfg,"no-persist") { job.set("no-persist",j::flag(true)); }
+        let shown = task_images(&eff_task,label.clone(),cwd.clone());
+        if shown.has("error") { error(result,j::text(&shown,"error")); return; }
         let next = j::arr();
         let mut ri: usize = 1;
         while ri < routes.len() { next.push(j::item(&routes,ri)); ri = ri + 1; }
@@ -1875,6 +2085,8 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         else { prompt.push_str("No ownedPaths assigned: read-only unless the parent assigns files.\n"); }
         if rpaths.is_array() && rpaths.len() > 0 { prompt.push_str(format!("Read-only paths: {}\n",j::dump(&rpaths))); }
         if rules != "" { prompt.push_str(format!("Constraints: {}\n",rules)); }
+        if j::text(&shown,"list") != "" { prompt.push_str(format!("Images attached to this message:\n{}",j::text(&shown,"list"))); }
+        prompt.push_str("If you cannot do the task, start your reply with BLOCKED: and say why.\n");
         prompt.push_str(format!("Task: {}",brief));
         j::put(&job,"prompt",prompt);
         j::put(&job,"file",file.clone());
@@ -1908,6 +2120,7 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         if j::truth(&job,"turns-given") { row.set("maxTurns",j::num(turns)); }
         if deps_json.len() > 0 { row.set("dependsOn",deps_json.clone()); }
         if np_json.len() > 0 { row.set("ownedPaths",np_json); }
+        if job.has("waited") { row.set("putLast",j::field(&job,"waited")); }
         row.set("startedAt",j::num(std::time::unix_ms()));
         workers.push(row);
 
@@ -1919,6 +2132,7 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
     if std::fs::create_dir_all(j::text(cfg,"run-dir")).is_err() {
         error(result,"cannot initialize worker state"); return;
     }
+    if j::truth(cfg,"no-persist") { gc::claim(j::text(cfg,"run-dir")); }
     // Write deferred jobs sidecar BEFORE publishing the run snapshot so failure leaves no orphan running run.
     if has_deferred {
         if !save_state(jobs_file_for(file.clone()),&deferred_jobs) {
@@ -1984,16 +2198,182 @@ fn first_chars(s: String, count: i64) -> String {
     s
 }
 
-// Execution success is not review approval. Recognize explicit verdicts and headings.
-fn review_verdict(output: String) -> String {
-    for line in output.lines().iter() {
-        let mut text = line.trim_c().replace("*","").replace("`","").replace("#","").trim_c().to_upper();
-        if text.starts_with("VERDICT:") { text = text.slice(8,text.len()).trim_c(); }
-        for word in "REQUEST_CHANGES PARTIAL BLOCKED".split(" ").iter() {
-            if text == word.clone() || text.starts_with(format!("{}:",word)) || text.starts_with(format!("{}.",word)) || text.starts_with(format!("{} —",word)) || text.starts_with(format!("{} -",word)) || text.starts_with(format!("{} RESULT",word)) { return word.clone(); }
+const NEGATIVE: String = "REJECT_WITH_FIXES|REQUEST_CHANGES|CHANGES_REQUESTED|NOT_APPROVED|VISUAL_FAIL|PARTIAL|BLOCKED|REJECTED|REJECT|DEFECT|FAILED|FAIL";
+
+fn part_of_word(b: &Vec<u8>, i: i64) -> bool {
+    if i < 0 || i >= b.len() as i64 { return false; }
+    let v = b[i as usize] as i64;
+    (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+}
+
+// Whether a verdict word can end before `rest`: a mark, nothing more, or a word that goes on about what was judged. In "FAIL
+// verdicts are recognized", "FAIL-CLOSED" and "FAIL, REJECT and DEFECT" the word only names something.
+fn ends_verdict(rest: String) -> bool {
+    let b = rest.as_bytes();
+    if b.len() == 0 { return true; }
+    let v = b[0] as i64;
+    if v >= 128 { return true; }
+    let mark = rest.slice(0,1);
+    if mark == "." { return !part_of_word(&b,1); }
+    if mark == "," {
+        let next = rest.slice(1,rest.len()).trim_c().to_upper();
+        return !is_positive(next.clone()) && !names_negative(next);
+    }
+    if mark != " " && mark != "\t" { return ":;!?)]\"'=/".contains(mark); }
+    let text = rest.trim_c().to_lower();
+    if text == "" { return true; }
+    let t = text.as_bytes();
+    if t[0] as i64 >= 128 || ":-(/[=".contains(text.slice(0,1)) { return true; }
+    // "DEFECT 3: ...", not "DEFECT 3 is fixed".
+    let mut i: usize = 0;
+    while i < t.len() && t[i] as i64 >= 48 && t[i] as i64 <= 57 { i = i + 1; }
+    if i > 0 { return i < t.len() && ":)".contains(text.slice(i,i + 1)); }
+    for word in "for on at in with by due because until pending waiting yet".split(" ").iter() { if text.starts_with(word.clone()) && !part_of_word(&t,word.len() as i64) { return true; } }
+    false
+}
+
+fn names_negative(up: String) -> bool {
+    let b = up.as_bytes();
+    for name in NEGATIVE.replace("_"," ").split("|").iter() { if up.starts_with(name.clone()) && !part_of_word(&b,name.len() as i64) { return true; } }
+    false
+}
+
+// The negative word at this place of the line, or "". "FAIL: 0" and "FAIL: none" only count.
+fn negative_at(line: String, at: usize) -> String {
+    let b = line.as_bytes();
+    for name in NEGATIVE.split("|").iter() {
+        let word = name.replace("_"," ");
+        let end = at + word.len();
+        if end > line.len() || line.slice(at,end) != word || part_of_word(&b,at as i64 - 1) || part_of_word(&b,end as i64) { continue; }
+        if !ends_verdict(line.slice(end,line.len())) { return ""; }
+        let mut rest = line.slice(end,line.len()).trim_c();
+        while rest.starts_with(":") || rest.starts_with("=") || rest.starts_with("—") || rest.starts_with("-") { rest = rest.slice(if rest.starts_with("—") { 3 } else { 1 },rest.len()).trim_c(); }
+        // Part of a choice: "PASS / FAIL".
+        if rest.starts_with("/") && word != "BLOCKED" { return ""; }
+        let low = rest.to_lower();
+        if low == "0" || low.starts_with("0 ") || low.starts_with("0.") || low.starts_with("0,") || low == "none" || low.starts_with("none ") || low.starts_with("none.") || low.starts_with("n/a") { return ""; }
+        if name == "FAILED" { return "FAIL"; }
+        if name == "REJECTED" { return "REJECT"; }
+        if name == "CHANGES_REQUESTED" { return "REQUEST_CHANGES"; }
+        return name.replace("NOT_APPROVED","NOT APPROVED").replace("VISUAL_FAIL","VISUAL FAIL");
+    }
+    ""
+}
+
+// A verdict that comes later in a line stands in capitals behind the name of what was reviewed: "site.example: FAIL".
+fn negative_behind(line: String) -> String { negative_after(line,": |— |- |; |are |is |get |gets ") }
+
+fn negative_after(line: String, leads: String) -> String {
+    for lead in leads.split("|").iter() {
+        let mut from: usize = 0;
+        while from < line.len() {
+            let hit: i64 = line.slice(from,line.len()).find(lead.clone());
+            if hit < 0 { break; }
+            from = from + hit as usize + lead.len();
+            let word = negative_at(line.clone(),from);
+            if word != "" { return word; }
         }
     }
     ""
+}
+
+fn is_positive(up: String) -> bool {
+    let b = up.as_bytes();
+    for word in "PASS|PASSED|PASSES|APPROVE|APPROVED|SHIP|LGTM".split("|").iter() { if up.starts_with(word.clone()) && !part_of_word(&b,word.len() as i64) { return true; } }
+    false
+}
+
+// Execution success is not review approval. A verdict stands in the opening lines or behind "Verdict:". Everything further down
+// is a report, which may well speak of failures.
+fn review_verdict(output: String) -> String {
+    let mut seen: i64 = 0;
+    let mut good = false;
+    let mut named = false;
+    let mut found = String::new();
+    for raw in output.lines().iter() {
+        let mut line = store::preview(raw.trim_c(),600).replace("*","").replace("`","").replace("#","").replace("_"," ").trim_c();
+        // A list mark or a sign such as a cross.
+        while line != "" && !part_of_word(&line.as_bytes(),0) && !line.starts_with("(") {
+            let v = line.as_bytes()[0] as i64;
+            line = line.slice(if v < 128 { 1 } else if v < 224 { 2 } else if v < 240 { 3 } else { 4 },line.len()).trim_c();
+        }
+        if line == "" { continue; }
+        seen = seen + 1;
+        let up = line.to_upper();
+        let at: i64 = up.find("VERDICT");
+        if named || (at >= 0 && at <= 40) {
+            let mut rest = if named { line.clone() } else { line.slice(at as usize + 7,line.len()) };
+            if !named && rest.to_lower().starts_with("s:") { rest = rest.slice(1,rest.len()); }
+            // "## Verdict" has it on the next line.
+            if !named && (rest == "" || rest == ":") { named = true; continue; }
+            if named || rest.starts_with(":") || rest.trim_c().starts_with("—") {
+                while rest.starts_with(":") || rest.starts_with(" ") || rest.starts_with("—") { rest = rest.slice(if rest.starts_with("—") { 3 } else { 1 },rest.len()); }
+                named = false;
+                let said = rest.to_upper();
+                // "PASS for a; FAIL for b" holds up b.
+                if is_positive(said.clone()) { return negative_after(rest,"; |, "); }
+                let mut word = negative_at(said,0);
+                if word == "" { word = negative_behind(rest); }
+                if word != "" { return word; }
+            } else {
+                let word = negative_at(rest.trim_c(),0);
+                if word != "" { return word; }
+            }
+            named = false;
+        }
+        if seen > 6 || found != "" { continue; }
+        if is_positive(up.clone()) { good = true; found = negative_after(line,"; |, "); continue; }
+        let mut word = negative_at(line.clone(),0);
+        if word == "" {
+            // In small letters it is a verdict only when nothing but a mark follows: "Fail.", not "Fail the build when".
+            let first = negative_at(up.clone(),0);
+            let rest = up.slice(first.len(),up.len());
+            if first != "" && (rest == "" || rest.starts_with(":") || rest.starts_with(".") || rest.starts_with(",") || rest.starts_with(" —") || rest.starts_with(" -") || rest.starts_with(" (")) { word = first; }
+        }
+        if word == "" && !good { word = negative_behind(line); }
+        found = word;
+    }
+    found
+}
+
+// The worker owned files, called no tool, and none of those files was written while it ran: it declined, or only talked.
+// Only a worker that reports its calls can be judged.
+fn did_nothing(job: &Json, row: &Json) -> bool {
+    if !j::truth(job,"no_calls") || j::int(row,"toolCalls") > 0 { return false; }
+    let owned = j::field(row,"ownedPaths");
+    if !owned.is_array() || owned.len() == 0 { return false; }
+    let since = j::int(row,"startedAt") / 1000;
+    let mut i: usize = 0;
+    while i < owned.len() { if gc::written_since(j::item(&owned,i).as_str(),since) { return false; } i = i + 1; }
+    true
+}
+
+// The images of a task, each checked before any worker starts. The worker finds them in its prompt by their quoted paths.
+fn task_images(task: &Json, label: String, cwd: String) -> Json {
+    let out = j::obj();
+    if !task.is_object() || !task.has("images") { return out; }
+    let given = j::field(task,"images");
+    let list = if given.is_str() { j::single(given) } else { given };
+    if !list.is_array() { j::put(&out,"error",format!("usap_subagents: worker '{}' images must be an array of file paths. No worker was started.",label)); return out; }
+    if list.len() > 20 { j::put(&out,"error",format!("usap_subagents: worker '{}' has {} images and may have 20. No worker was started.",label,list.len())); return out; }
+    let mut text = String::new();
+    let mut i: usize = 0;
+    while i < list.len() {
+        let value = list.at(i);
+        let mut path = if value.is_str() { expand_home(value.as_str().trim()) } else { String::new() };
+        if path.starts_with("file://") { path = path.slice(7,path.len()); }
+        let mut why = String::from("each entry must be the path of a file");
+        if path != "" {
+            if !path.starts_with("/") { path = std::path::join(cwd.clone(),path); }
+            why = images::attach_problem(path.clone());
+        }
+        if why == "" && path.contains("\"") { why = format!("the name of {} has a quotation mark in it; make a copy with another name",path); }
+        if why != "" { j::put(&out,"error",format!("usap_subagents: worker '{}' images: {}. No worker was started.",label,why)); return out; }
+        text.push_str(format!("\"{}\"\n",path));
+        i = i + 1;
+    }
+    j::put(&out,"list",text);
+    out
 }
 
 // Every poll would repeat what each finished worker said. An output is given whole once; after that it is cut, except for the
@@ -2025,9 +2405,11 @@ fn once_whole(cfg: &Json, run: &Json, asked: String, result: &Json) {
                     j::put(&w,"output",head);
                     j::put(&w,"outputShown",format!("cut here, shown before; usap_hub status with worker: {} gives it whole",label));
                 }
-            } else if !lost && !(tools::short_bridge(cfg) && w.has("outputFile")) {
-                if defer { pending.push(j::strval(key)); }
-                else { shown.set(key,j::flag(true)); }
+            } else if !lost {
+                // A preview of a long output is not the whole of it, but the next wait need not end for it again.
+                let mark = if tools::short_bridge(cfg) && w.has("outputFile") { format!("waited/{}",key) } else { key };
+                if defer { pending.push(j::strval(mark)); }
+                else { shown.set(mark,j::flag(true)); }
             }
         }
         next.push(w);
@@ -2076,6 +2458,8 @@ fn brief_run(run: &Json) -> Json {
         if w.has("verdict") { row.set("verdict",j::field(&w,"verdict")); }
         if w.has("turns") { row.set("turns",j::field(&w,"turns")); }
         if w.has("toolCalls") { row.set("toolCalls",j::field(&w,"toolCalls")); }
+        if w.has("imagesDelivered") { row.set("imagesDelivered",j::field(&w,"imagesDelivered")); }
+        if (st == "cancelled" || st == "failed") && j::text(&w,"lastTool") != "" { j::put(&row,"lastTool",j::text(&w,"lastTool")); }
         if st == "running" {
             if j::int(&w,"pid") > 0 { row.set("pid",j::num(j::int(&w,"pid"))); }
             if has_turn_cap(&w) { row.set("maxTurns",j::field(&w,"maxTurns")); }
@@ -2119,6 +2503,7 @@ pub fn bridge_summary(cfg: &Json, content: String) -> String {
     let id = j::text(&run,"runId");
     j::put(&summary,"runId",id.clone());
     j::put(&summary,"state",j::text(&run,"state"));
+    if run.has("alsoRunning") { summary.set("alsoRunning",j::field(&run,"alsoRunning")); }
     j::put(&summary,"runFile",state_file(cfg,id));
     j::put(&summary,"note",if j::truth(cfg,"no-persist") { "Preview; temporary files only (--no-persist)." } else { "Preview; see runFile or outputFile for full results." });
     let rows = j::arr();
@@ -2126,9 +2511,10 @@ pub fn bridge_summary(cfg: &Json, content: String) -> String {
     while i < workers.len() {
         let w = j::item(&workers,i);
         let row = j::obj();
-        for key in "label status verdict turns toolCalls outputFile".split(" ").iter() {
+        for key in "label status verdict turns toolCalls imagesDelivered lastTool putLast outputFile".split(" ").iter() {
             if w.has(key.clone()) { row.set(key.clone(),j::field(&w,key.clone())); }
         }
+        if j::text(&w,"output") == "" && j::text(&w,"said") != "" { j::put(&row,"said",store::preview(j::text(&w,"said"),400)); }
         let output = j::text(&w,"output");
         let room = 6500 / workers.len();
         if output != "" {
@@ -2183,6 +2569,10 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         return;
     }
     let mut active_ids: Vec<String> = Vec::new();
+    // The running runs a wait without runId watches, newest first; with a worker named, only those that have it.
+    let mut watched: Vec<String> = Vec::new();
+    // One with results that nobody has read ends the wait before it begins.
+    let mut ready = String::new();
     let runs = j::arr();
     let mut file = String::new();
     let mut recent = String::new();
@@ -2236,7 +2626,17 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
                     active_ids.push(j::text(&run,"runId"));
                     file = path;
                 }
-            } else if i == 0 { file = path; }
+            } else {
+                if i == 0 { file = path.clone(); }
+                if action == "wait" {
+                    let run = read_state(path.clone());
+                    if worker_filter == "" && ready == "" && unheard(cfg,&run) { ready = path.clone(); }
+                    if j::text(&run,"state") == "running" && (worker_filter == "" || find_worker_status(&j::field(&run,"workers"),worker_filter.clone()) != "") {
+                        watched.push(path);
+                        active_ids.push(j::text(&run,"runId"));
+                    }
+                }
+            }
             i = i + 1;
         }
     }
@@ -2245,6 +2645,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         error(result,if active_ids.len() == 0 { String::from("usap_hub: no active runs to cancel") } else { format!("usap_hub: specify runId to cancel one of the active runs: {}",active_ids.join(", ")) });
         return;
     }
+    if watched.len() > 0 { file = watched[0].clone(); }
     if file == "" {
         if id == "" { error(result,"usap_hub: this conversation has no runs yet"); }
         else if recent == "" { error(result,"usap_hub: unknown runId. This conversation has no runs yet."); }
@@ -2286,7 +2687,14 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     }
     let wake_on_any = action == "wait" && (j::truth(args,"any") || j::text(args,"until") == "any" || j::text(args,"waitFor") == "any");
     let wait_worker = if action == "wait" { worker_filter.clone() } else { String::new() };
-    let run = wait_run(cfg,file,timeout,wait_worker,wake_on_any);
+    let run = if ready != "" { read_state(ready) }
+        else if watched.len() > 0 && worker_filter == "" { wait_first(cfg,&watched,timeout) }
+        else { wait_run(cfg,file,timeout,wait_worker,wake_on_any) };
+    if watched.len() > 0 && worker_filter == "" {
+        let others = j::arr();
+        for one in active_ids.iter() { if *one != j::text(&run,"runId") { others.push(j::strval(one.clone())); } }
+        if others.len() > 0 { run.set("alsoRunning",others); }
+    }
     if (action == "status" || action == "wait") && worker_filter != "" {
         filter_worker_result(&run,worker_filter.clone(),result);
         // Given whole just now, so it counts as shown. The others stay as they are.
@@ -2734,4 +3142,223 @@ fn explicit_unlimited_worker_budget_survives_defaults() {
     assert_eq!(j::int(&effective_task(&limited,&unlimited),"maxTurns"),0);
     assert_eq!(j::int(&effective_task(&unlimited,&limited),"maxTurns"),5);
     assert!(!has_turn_cap(&j::obj()));
+}
+
+#[test]
+fn a_negative_review_has_a_verdict() {
+    let rows = "# FAIL — Do not cut over=FAIL|**FAIL**=FAIL|**FAIL.** Findings 1 to 3 need fixing before deploy.=FAIL|**FAIL for cutover at `afdbc0ed`: no P0s and two small P1s.**=FAIL|**FAIL on 0ebe89f:** items 1 and 2 pass=FAIL|Verdict: FAIL. Do not cut over commit 1a56fa3.=FAIL|**VERDICT: FAIL.** Most fixes hold and all 24 tests pass=FAIL|**Verdict: FAIL (3 High, 5 Medium)**=FAIL|**Overall: FAIL.** One passes with minor notes.=FAIL|## signoff-a — **FAIL (hold cutover)**=FAIL|**#45 one: FAIL. #46 two: FAIL.**=FAIL|All three sites are **REJECT_WITH_FIXES**, with 9 required fixes=REJECT_WITH_FIXES|**one.example: APPROVE. two.example: REJECT_WITH_FIXES**, with one line to revert.=REJECT_WITH_FIXES|**Verdicts:** `a.example` is **APPROVE**; `b.example` is **REJECT_WITH_FIXES**=REJECT_WITH_FIXES|DEFECT: Lines 3617–3619 use the wrong comparison=DEFECT|Defect (diff lines 567–581): containment is path-only=DEFECT|VISUAL FAIL: the logo is cut=VISUAL FAIL|Verdict: NOT APPROVED=NOT APPROVED|REJECT=REJECT|**REQUEST_CHANGES**: check the diff=REQUEST_CHANGES|PARTIAL: head=PARTIAL|BLOCKED: no access=BLOCKED|## Verdict\n\n**FAIL**=FAIL|Checks are finished.\n\nVerdict: fail=FAIL|❌ FAIL=FAIL|Verdict: FAILED=FAIL|FAILED: two tests=FAIL|REJECTED=REJECT|Verdict FAIL=FAIL|Verdict: CHANGES REQUESTED=REQUEST_CHANGES|Verdict: PASS for a; FAIL for b=FAIL|PASS for a, FAIL for b=FAIL|DEFECT 3: the wrong comparison=DEFECT|BLOCKED by the sandbox=BLOCKED|FAIL - see below=FAIL|FAIL ❌=FAIL|Status: FAILED=FAIL";
+    for row in rows.split("|").iter() {
+        let parts = row.split("=");
+        let got = review_verdict(parts[0].replace("\\n","\n"));
+        if got != parts[1] { println!("{} -> {}",parts[0],got); }
+        assert_eq!(got,parts[1].clone());
+    }
+    let none = "0 failed, 42 passed|FAILURE modes: three are covered|PASS|**PASS.** An earlier FAIL is fixed.|PASS: the checks that used to fail now pass|**VERDICT: PASS.** I found no real defects|Verdict: PASS\\nFAIL — none left|FAIL: 0\\nPASS: 14|FAIL: none|PASS / FAIL table below|SHIP: no defect worth blocking|All five defects are fixed and tested.|**No real defects found.**|Fail the build when the check is red.|Done.\\na\\nb\\nc\\nd\\ne\\nf\\nFAIL: an old log line|`clack test .` gives 257 passed, 0 failed|Partial list of the files|**APPROVE for all three sites**: every required fix is resolved|FAIL verdicts are now recognized by review_verdict.|Done: FAIL, REJECT and DEFECT are recognized.|FAIL-CLOSED check added to the upload.|BLOCKED status is now shown in the table.|Status: DEFECT 3 is fixed|All tests pass.\\n- login: FAIL before the change, PASS now|FAILED: 0|Failed tests: none|Verdict: PASS, FAIL and BLOCKED are shown|FAIL.md is written|The verdict FAIL is now read|Verdict: PASS. 12 passed, 0 failed";
+    for row in none.split("|").iter() {
+        let got = review_verdict(row.replace("\\n","\n"));
+        if got != "" { println!("{} -> {}",row,got); }
+        assert_eq!(got,"");
+    }
+}
+
+#[test]
+fn a_provider_that_declines_does_not_hand_over() {
+    let why = "gauss: openai-codex stream error: cyber_policy: This content was flagged for possible cybersecurity risk";
+    assert!(declined(why));
+    let res = ended("failed",why,why);
+    assert!(!hands_over(&res));
+    // Not even when the login looked used up at the same time.
+    j::put(&res,"verdict","out");
+    assert!(!hands_over(&res));
+    assert!(declined("gauss: claude-code failed: API Error: 400 Output is blocked by content filtering policy"));
+    assert!(!declined("gauss: anthropic HTTP 429: rate limited"));
+    assert!(route_out("gauss: openai-codex: no reply from the server: Couldn't resolve host name (tried 7 times)"));
+}
+
+#[test]
+fn a_used_up_route_goes_behind_the_others() {
+    let now: i64 = 1000000000000;
+    assert_eq!(resets_in("Individual quota reached. Resets in 1h53m."),6780000);
+    assert_eq!(resets_in("Resets in 2 days 4 hours"),187200000);
+    assert_eq!(resets_in("please try again in 7.66s"),7000);
+    assert_eq!(resets_in("resets in a while"),0);
+    assert_eq!(cools_until("Individual quota reached. Resets in 3h",0,now),now + 10800000);
+    assert_eq!(cools_until("You've hit your weekly limit",now + 5000000,now),now + 5000000);
+    assert_eq!(cools_until("HTTP 429: rate limited",0,now),now + 600000);
+    assert_eq!(cools_until("quota reached. Resets in 30d",0,now),now + 604800000);
+    assert_eq!(cools_until("gauss: sign in with codex",0,now),0);
+    let routes = j::arr();
+    for name in "agy/one gemini/two openai/three".split(" ").iter() { routes.push(route_of(&j::strval(name.clone()))); }
+    let all = j::obj();
+    all.set("agy/one",j::num(now + 5400000));
+    all.set("openai/three",j::num(now - 1));
+    let waited = j::arr();
+    let order = cooled_last(&routes,&all,now,&waited);
+    assert_eq!(j::text(&j::item(&order,0),"model"),"two");
+    assert_eq!(j::text(&j::item(&order,1),"model"),"three");
+    assert_eq!(j::text(&j::item(&order,2),"model"),"one");
+    assert_eq!(j::item(&waited,0).as_str(),"agy/one is used up for 90 minutes");
+    // The only route is tried all the same, and so are routes that are all out.
+    let none = j::arr();
+    assert_eq!(cooled_last(&j::single(j::item(&routes,0)),&all,now,&none).len(),1);
+    all.set("gemini/two",j::num(now + 1000));
+    all.set("openai/three",j::num(now + 1000));
+    assert_eq!(j::text(&j::item(&cooled_last(&routes,&all,now,&none),0),"model"),"one");
+    assert_eq!(none.len(),0);
+    // A task that names the model gets it, used up or not.
+    all.remove("openai/three");
+    let kept = cooled_behind(true,&routes,&all,now,&none);
+    let mut models = String::new();
+    for i in 0..3 { models.push_str(format!("{} ",j::text(&j::item(&kept,i as usize),"model"))); }
+    assert_eq!(models,"one three two ");
+}
+
+fn cool_one(inbox: i64) -> i64 {
+    let file = std::sync::channel_recv(inbox).unwrap();
+    let route = route_of(&j::strval(std::sync::channel_recv(inbox).unwrap()));
+    cool_in(file,&route,std::time::unix_ms() + 600000);
+    std::sync::channel_drop(inbox);
+    0
+}
+
+#[test]
+fn routes_that_run_out_together_are_all_kept() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-cool-{}",std::time::monotonic_ns()));
+    let file = std::path::join(dir.clone(),"route-cooldowns.json");
+    let mut threads: Vec<i64> = Vec::new();
+    for i in 0..12 {
+        let inbox = std::sync::channel_new();
+        std::sync::channel_send(inbox,file.clone());
+        std::sync::channel_send(inbox,format!("openai/m{}",i));
+        threads.push(std::thread::spawn(cool_one,inbox));
+    }
+    for t in threads.iter() { std::thread::join(*t); }
+    assert_eq!(update::read_object(file).len(),12);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_worker_that_did_nothing_is_told_apart() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-idle-{}",std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    let kept = std::path::join(dir.clone(),"report.md");
+    let job = j::parse_json(r#"{"no_calls":true}"#);
+    let row = j::obj();
+    row.set("ownedPaths",j::single(j::strval(kept.clone())));
+    row.set("startedAt",j::num(std::time::unix_ms() - 5000));
+    assert!(did_nothing(&job,&row));
+    assert!(std::fs::write_atomic(kept,"done").is_ok());
+    assert!(!did_nothing(&job,&row));
+    // Written before the worker started.
+    row.set("startedAt",j::num(std::time::unix_ms() + 5000));
+    assert!(did_nothing(&job,&row));
+    assert!(!did_nothing(&j::obj(),&row));
+    row.set("toolCalls",j::num(1));
+    assert!(!did_nothing(&job,&row));
+    let free = j::obj();
+    assert!(!did_nothing(&job,&free));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn images_of_a_task_are_checked_first() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-task-img-{}",std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    let shot = std::path::join(dir.clone(),"my shot.gif");
+    assert!(std::fs::write_atomic(shot.clone(),"GIF89a\u{1}\u{1}\u{1}\u{1}some picture").is_ok());
+    let ok = task_images(&j::parse_json(r#"{"images":["my shot.gif"]}"#),"a",dir.clone());
+    assert!(!ok.has("error"));
+    let blocks = images::user_content_blocks(format!("Images attached to this message:\n{}Task: look",j::text(&ok,"list")));
+    assert_eq!(blocks.len(),2);
+    assert_eq!(j::text(&j::item(&blocks,1),"path"),shot.clone());
+    for row in [r#"{"images":["gone.png"]}"#, r#"{"images":[3]}"#, r#"{"images":{"a":1}}"#].iter() {
+        let bad = task_images(&j::parse_json(row.clone()),"a",dir.clone());
+        assert!(j::text(&bad,"error").contains("worker 'a'"));
+        assert!(j::text(&bad,"error").ends_with("No worker was started."));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_wait_without_a_run_watches_all_that_run() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-wait-{}",std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    let cfg = j::obj();
+    j::put(&cfg,"run-dir",dir.clone());
+    cfg.set("state-lock",j::num(std::sync::mutex_new()));
+    let cell = std::sync::channel_new();
+    std::sync::channel_send(cell,"{}");
+    cfg.set("shown-ch",j::num(cell));
+    let busy = r#"{"runId":"ID","state":"running","workers":[{"label":"a","status":"running"},{"label":"b","status":"running"}]}"#;
+    for id in "usap-1001 usap-1002".split(" ").iter() { assert!(save_state(state_file(&cfg,id.clone()),&j::parse_json(busy.replace("ID",id.clone())))); }
+    // The newest run is over: it must not end the wait at once.
+    assert!(save_state(state_file(&cfg,"usap-1003"),&j::parse_json(r#"{"runId":"usap-1003","state":"completed","workers":[{"label":"z","status":"completed","output":"old"}]}"#)));
+    let out = j::obj();
+    let start = std::time::unix_ms();
+    hub(&cfg,&j::parse_json(r#"{"action":"wait","timeout_s":1}"#),&out);
+    assert!(std::time::unix_ms() - start >= 900);
+    let run = j::parse_json(j::text(&out,"content"));
+    assert_eq!(j::text(&run,"runId"),"usap-1002");
+    assert_eq!(j::dump(&j::field(&run,"alsoRunning")),"[\"usap-1001\"]");
+    // A worker of the older run ends while the wait goes on.
+    let inbox = std::sync::channel_new();
+    std::sync::channel_send(inbox,state_file(&cfg,"usap-1001"));
+    let later = std::thread::spawn(finish_one,inbox);
+    assert!(later > 0);
+    let begun = std::time::unix_ms();
+    hub(&cfg,&j::parse_json(r#"{"action":"wait","timeout_s":10}"#),&out);
+    std::thread::join(later);
+    assert!(std::time::unix_ms() - begun < 5000);
+    let first = j::parse_json(j::text(&out,"content"));
+    assert_eq!(j::text(&first,"runId"),"usap-1001");
+    assert_eq!(j::text(&first,"state"),"running");
+    // A worker is found in the run that has it.
+    hub(&cfg,&j::parse_json(r#"{"action":"status","runId":"usap-1001","worker":"a"}"#),&out);
+    assert!(j::text(&out,"content").contains("\"done\""));
+    // The same with a single run.
+    for id in "usap-1001 usap-1003".split(" ").iter() { let _ = std::fs::remove_file(state_file(&cfg,id.clone())); }
+    let next = std::sync::channel_new();
+    std::sync::channel_send(next,state_file(&cfg,"usap-1002"));
+    let one = std::thread::spawn(finish_one,next);
+    let since = std::time::unix_ms();
+    hub(&cfg,&j::parse_json(r#"{"action":"wait","timeout_s":10}"#),&out);
+    std::thread::join(one);
+    assert!(std::time::unix_ms() - since < 5000);
+    let only = j::parse_json(j::text(&out,"content"));
+    assert_eq!(j::text(&only,"state"),"running");
+    assert!(!only.has("alsoRunning"));
+    // A run of this Gauss that ended before the wait began ends it at once, and only once.
+    let early = j::parse_json(r#"{"runId":"usap-1000","state":"completed","workers":[{"label":"e","status":"completed","output":"early"}]}"#);
+    early.set("pid",j::num(store::current_pid()));
+    assert!(save_state(state_file(&cfg,"usap-1000"),&early));
+    let asked = std::time::unix_ms();
+    hub(&cfg,&j::parse_json(r#"{"action":"wait","timeout_s":3}"#),&out);
+    assert!(std::time::unix_ms() - asked < 1000);
+    assert!(j::text(&out,"content").contains("early") && j::text(&out,"content").contains("\"alsoRunning\":[\"usap-1002\"]"));
+    hub(&cfg,&j::parse_json(r#"{"action":"wait","timeout_s":1}"#),&out);
+    assert_eq!(j::text(&j::parse_json(j::text(&out,"content")),"runId"),"usap-1002");
+    std::fs::remove_dir_all(dir);
+}
+
+fn finish_one(inbox: i64) -> i64 {
+    let file = std::sync::channel_recv(inbox).unwrap();
+    std::time::sleep_ms(400);
+    let run = read_state(file.clone());
+    let a = j::parse_json(r#"{"label":"a","status":"completed","output":"done"}"#);
+    let next = j::single(a);
+    next.push(j::item(&j::field(&run,"workers"),1));
+    run.set("workers",next);
+    let _ = save_state(file,&run);
+    std::sync::channel_drop(inbox);
+    0
+}
+
+#[test]
+fn a_cancelled_worker_keeps_its_last_words() {
+    let state = j::parse_json(r#"{"runId":"usap-1","state":"running","workers":[{"label":"a","status":"running","said":"half of it is done","lastTool":"bash: make","toolCalls":42}]}"#);
+    cancel_run_workers(&state,false);
+    let row = j::item(&j::field(&state,"workers"),0);
+    assert_eq!(j::text(&row,"status"),"cancelled");
+    assert_eq!(j::text(&row,"said"),"half of it is done");
+    assert_eq!(j::text(&j::item(&j::field(&brief_run(&state),"workers"),0),"lastTool"),"bash: make");
 }

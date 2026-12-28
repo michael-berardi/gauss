@@ -2,6 +2,27 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.10] - 2026-12-28
+
+### Added
+- **Images during the work:** `view_image` opens a PNG, JPEG, GIF or WebP file with every provider, Claude Code and Antigravity included. Tasks of `usap_subagents` take `images: [paths]`, checked before any worker starts, and a run records `imagesDelivered`. An image that is damaged or over 8000 pixels on a side is refused by name, and one the provider refuses is taken out so the conversation goes on.
+- **Verdicts that match the review:** `FAIL`, `VISUAL FAIL`, `REJECT`, `REJECT_WITH_FIXES`, `DEFECT` and `NOT APPROVED` at the start of a report are recorded. `NO_WORK` marks a worker that called no tool and left its `ownedPaths` unchanged, and holds back what depends on it. `declined` marks a policy refusal of the provider, which is never sent on to another model.
+- **Used-up routes go last:** the reset time of a limit is remembered for all sessions, so new workers start on a route that works.
+
+### Fixed
+- `usap_hub wait` without `runId` watches every running run, not only the newest one.
+- A worker waits out a lost connection for up to three minutes, then hands over to the next route.
+- Large command output of a worker is kept in its temporary folder and can be read until the worker ends.
+- A stopped or failed worker keeps its last words and its last tool call. An aborted turn records why in `meta.json`.
+- After an interrupted turn the model gets a list of older commands that may have changed something, and the file with every call.
+- A long message reaches a working `agy` run as a file instead of waiting for the next turn.
+- The reason of a failed step skips test titles and Node.js frames, prefers `not ok` and error names, keeps the text of a panic behind a long path, and says `cancelled` instead of `exit -1`.
+- A rejected `todo` call names the fields it received.
+- The daily cleanup closes turns and runs of dead sessions, and removes temporary folders of killed runs and what the Node.js releases installed.
+
+### Changed
+- Built with Clack `0.10.10`, which is also the version bundled in the release archives.
+
 ## [2.3.9] - 2026-12-28
 
 ### Fixed

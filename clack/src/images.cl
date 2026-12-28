@@ -2,6 +2,28 @@
 // Supports single-quoted, double-quoted, backslash-escaped, and bare absolute/tilde image paths
 // (including macOS screenshot names with U+202F narrow no-break spaces).
 use crate::j::Blank;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+// The pictures the model got in this turn: those attached to its prompt, and those it opened with view_image. A process has one
+// turn at a time, and the calls of a bridge run on threads with a copy of cfg.
+static ATTACHED: AtomicI64 = AtomicI64::new(0);
+static VIEWED: AtomicI64 = AtomicI64::new(0);
+
+// Providers take 5 MB of base64 for one picture, which is this many bytes in the file.
+const MOST_BYTES: i64 = 3750000;
+const MOST_VIEWS: i64 = 50;
+// One request carries at most so many opened pictures, the newest ones. More than 20 make some providers refuse large ones.
+const KEPT_VIEWS: i64 = 20;
+const KEPT_BYTES: i64 = 15000000;
+// Providers refuse a picture with a longer side, whatever its size in bytes.
+const MOST_SIDE: i64 = 8000;
+
+pub fn begin_turn(attached: i64) {
+    ATTACHED.store(attached,Ordering::SeqCst);
+    VIEWED.store(0,Ordering::SeqCst);
+}
+
+pub fn delivered() -> i64 { ATTACHED.load(Ordering::SeqCst) + VIEWED.load(Ordering::SeqCst) }
 
 fn is_image_ext(path: String) -> bool {
     let low = path.to_lower();
@@ -25,6 +47,44 @@ pub fn detect_mime(bytes: &Vec<u8>) -> String {
         return "image/webp";
     }
     ""
+}
+
+fn number(b: &Vec<u8>, at: usize, count: usize, big: bool) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: usize = 0;
+    while i < count { n = n * 256 + b[if big { at + i } else { at + count - 1 - i }] as i64; i = i + 1; }
+    n
+}
+
+// Width and height from the header of the picture, both 0 when it has none that can be read.
+fn sides(b: &Vec<u8>) -> Vec<i64> {
+    let mut w: i64 = 0;
+    let mut h: i64 = 0;
+    let n = b.len();
+    let mime = detect_mime(b);
+    if mime == "image/png" && n >= 24 && number(b,12,4,true) == 1229472850 { w = number(b,16,4,true); h = number(b,20,4,true); }
+    if mime == "image/gif" { w = number(b,6,2,false); h = number(b,8,2,false); }
+    if mime == "image/webp" && n >= 30 {
+        let kind = b[15] as i64;
+        // "VP8 ", "VP8L" and "VP8X"
+        if kind == 32 && number(b,23,3,true) == 10289450 { w = number(b,26,2,false) % 16384; h = number(b,28,2,false) % 16384; }
+        if kind == 76 && b[20] as i64 == 47 { let bits = number(b,21,4,false); w = bits % 16384 + 1; h = bits / 16384 % 16384 + 1; }
+        if kind == 88 { w = number(b,24,3,false) + 1; h = number(b,27,3,false) + 1; }
+    }
+    if mime == "image/jpeg" {
+        let mut i: usize = 2;
+        while i + 9 < n && b[i] as i64 == 255 {
+            let mark = b[i + 1] as i64;
+            if mark == 255 { i = i + 1; continue; }
+            if mark >= 192 && mark <= 207 && mark != 196 && mark != 200 && mark != 204 { h = number(b,i + 5,2,true); w = number(b,i + 7,2,true); break; }
+            // The picture itself starts, and nothing said how large it is.
+            if mark == 218 || mark == 217 { break; }
+            i = i + 2 + number(b,i + 2,2,true) as usize;
+        }
+    }
+    let mut out: Vec<i64> = Vec::new();
+    if w > 0 && h > 0 { out.push(w); out.push(h); } else { out.push(0); out.push(0); }
+    out
 }
 
 pub fn encode_base64(bytes: &Vec<u8>) -> String {
@@ -53,9 +113,8 @@ pub fn encode_base64(bytes: &Vec<u8>) -> String {
 
 fn expand_home(path: String) -> String {
     if path.starts_with("~/") {
-        let mut home = j::env("HOME");
-        if home == "" { home = std::env::home_dir(); }
-        if home != "" { return std::path::join(home, path.slice(2, path.len())); }
+        let home = usap::expand_home("~");
+        if home != "~" { return std::path::join(home, path.slice(2, path.len())); }
     }
     path
 }
@@ -106,6 +165,132 @@ fn valid_image_file(candidate: String) -> String {
     let bytes: Vec<u8> = bytes_res.unwrap();
     if detect_mime(&bytes) == "" { return ""; }
     path
+}
+
+// Why this file cannot be shown to a model, or "".
+pub fn problem(path: String, most: i64) -> String {
+    if std::fs::metadata(path.clone()).is_err() { return format!("there is no file {}",path); }
+    if std::fs::is_dir(path.clone()) { return format!("{} is a folder, not an image",path); }
+    if !std::fs::is_file(path.clone()) { return format!("{} is not a regular file",path); }
+    let size = std::fs::file_size(path.clone());
+    if size > most { return format!("{} has {} bytes and the limit is {}; make a smaller copy first",path,size,most); }
+    let read = std::fs::read_bytes(path.clone());
+    if read.is_err() { return format!("{} cannot be read",path); }
+    let bytes: Vec<u8> = read.unwrap();
+    if detect_mime(&bytes) == "" { return format!("{} is not a PNG, JPEG, GIF or WebP image",path); }
+    let side = sides(&bytes);
+    if side[0] == 0 { return format!("{} is damaged: its header names no width and height",path); }
+    if side[0] > MOST_SIDE || side[1] > MOST_SIDE { return format!("{} is {}x{} pixels and the limit is {} on a side; make a smaller copy or cut it into parts first",path,side[0],side[1],MOST_SIDE); }
+    ""
+}
+
+// An image a worker starts with goes into its prompt as a path, so it also needs the name of one.
+pub fn attach_problem(path: String) -> String {
+    let why = problem(path.clone(),20971520);
+    if why != "" { return why; }
+    if !is_image_ext(path.clone()) { return format!("{} needs a name ending in .png, .jpg, .jpeg, .gif or .webp",path); }
+    ""
+}
+
+/// The view_image tool. The result names a copy in `dir`, when there is one: a screenshot is often written again under its old
+/// name, and an earlier result must not change with it.
+pub fn view(cfg: &Json, args: &Json, result: &Json, dir: String, name: String) {
+    let mut path = j::text(args,"path").trim_c();
+    if path.starts_with("file://") { path = path.slice(7,path.len()); }
+    path = expand_home(path);
+    let why = if path == "" { String::from("path must name an image file; example: {\"path\":\"shot.png\"}") }
+        else {
+            if !path.starts_with("/") { path = std::path::join(j::text(cfg,"cwd"),path.clone()); }
+            problem(path.clone(),MOST_BYTES)
+        };
+    if why != "" { refuse(result,why); return; }
+    if VIEWED.fetch_add(1,Ordering::SeqCst) >= MOST_VIEWS {
+        VIEWED.fetch_sub(1,Ordering::SeqCst);
+        refuse(result,format!("{} images were opened in this turn, and that is the limit",MOST_VIEWS));
+        return;
+    }
+    let mut from = path.clone();
+    if dir != "" && store::private_folder(dir.clone()) {
+        let kept = std::path::join(dir,format!("{}-{}",name,std::path::file_name(path.clone())));
+        if std::fs::copy(path.clone(),kept.clone()).is_ok() { from = kept; }
+    }
+    let img = j::obj();
+    j::put(&img,"type","image");
+    j::put(&img,"path",from);
+    result.set("images",j::single(img));
+    j::put(result,"content",format!("Image {} ({} bytes)",path,std::fs::file_size(path.clone())));
+}
+
+fn refuse(result: &Json, why: String) {
+    j::put(result,"content",format!("view_image: {}",why));
+    result.set("is_error",j::flag(true));
+}
+
+/// The pictures of a tool result with their data, or a line of text for one that is gone.
+pub fn of_result(msg: &Json) -> Json {
+    let out = j::arr();
+    let list = j::field(msg,"images");
+    let mut i: usize = 0;
+    while list.is_array() && i < list.len() { out.push(resolve_image_block(&j::item(&list,i))); i = i + 1; }
+    out
+}
+
+/// Whether a tool result in these messages shows a picture.
+pub fn has_views(msgs: &Json) -> bool {
+    let mut i: usize = 0;
+    while i < msgs.len() { if j::item(msgs,i).get("images").is_array() { return true; } i = i + 1; }
+    false
+}
+
+/// The messages without the opened pictures, for a provider that refused a request with them. The result says so.
+pub fn without_views(msgs: &Json) -> Json {
+    let out = j::arr();
+    let mut i: usize = 0;
+    while i < msgs.len() {
+        let m = j::copy(&j::item(msgs,i));
+        if m.get("images").is_array() {
+            m.remove("images");
+            j::put(&m,"content",format!("{}\n[not shown: the provider refused a request with this image]",j::text(&m,"content")));
+        }
+        out.push(m);
+        i = i + 1;
+    }
+    out
+}
+
+/// The messages with only the newest opened pictures that one request can carry. Those attached to a message count as well.
+pub fn newest_views(msgs: &Json) -> Json {
+    let mut count: i64 = 0;
+    let mut k: usize = 0;
+    while k < msgs.len() { count = count + crate::images::count(&j::item(msgs,k)) as i64; k = k + 1; }
+    if count > KEPT_VIEWS - 1 { count = KEPT_VIEWS - 1; }
+    let mut bytes: i64 = 0;
+    let mut first = msgs.len();
+    let mut over = false;
+    while first > 0 && !over {
+        first = first - 1;
+        let list = j::field(&j::item(msgs,first),"images");
+        let mut n: usize = 0;
+        while list.is_array() && n < list.len() {
+            count = count + 1;
+            bytes = bytes + std::fs::file_size(j::text(&j::item(&list,n),"path"));
+            n = n + 1;
+        }
+        over = count > KEPT_VIEWS || bytes > KEPT_BYTES;
+    }
+    if !over { return j::copy(msgs); }
+    let out = j::arr();
+    let mut i: usize = 0;
+    while i < msgs.len() {
+        let m = j::item(msgs,i);
+        if i <= first && m.get("images").is_array() {
+            m.remove("images");
+            j::put(&m,"content",format!("{}\n[left out here to make room; open it again if needed]",j::text(&m,"content")));
+        }
+        out.push(m);
+        i = i + 1;
+    }
+    out
 }
 
 // A path copied from the screen has the line breaks and the indent of the pane in it. A break inside a word joins its halves, one
@@ -347,6 +532,77 @@ fn base64_and_magic_vectors() {
     png.push(0); png.push(0); png.push(0); png.push(13);
     assert_eq!(detect_mime(&png), "image/png");
     assert_eq!(encode_base64(&png), "iVBORw0KGgoAAAAN");
+}
+
+#[test]
+fn view_image_opens_images_and_names_what_is_wrong() {
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-view-test-{}", std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    let shot = std::path::join(dir.clone(), "shot.gif");
+    assert!(std::fs::write_atomic(shot.clone(), "GIF89a\u{1}\u{1}\u{1}\u{1}first picture").is_ok());
+    assert!(std::fs::write_atomic(std::path::join(dir.clone(), "note.png"), "only some words").is_ok());
+    let cfg = j::obj();
+    j::put(&cfg, "cwd", dir.clone());
+    let kept = std::path::join(dir.clone(), "out");
+    begin_turn(1);
+    let ok = j::obj();
+    view(&cfg, &j::parse_json(r#"{"path":"shot.gif"}"#), &ok, kept, "t1_c0");
+    assert!(!j::truth(&ok, "is_error"));
+    assert_eq!(delivered(), 2);
+    // The file is written again; the earlier result still shows what the model saw.
+    assert!(std::fs::write_atomic(shot, "GIF89a\u{1}\u{1}\u{1}\u{1}second one").is_ok());
+    let seen = j::item(&of_result(&ok), 0);
+    assert_eq!(j::text(&seen, "mime"), "image/gif");
+    assert_eq!(j::text(&seen, "data"), "R0lGODlhAQEBAWZpcnN0IHBpY3R1cmU=");
+    // 26144 pixels wide.
+    assert!(std::fs::write_atomic(std::path::join(dir.clone(), "wide.gif"), "GIF89a f\u{1}\u{1} a wide one").is_ok());
+    assert!(std::fs::write_atomic(std::path::join(dir.clone(), "flat.gif"), "GIF89a\u{0}\u{0}\u{0}\u{0} nothing").is_ok());
+    for row in ["{}|path must name", "{\"path\":\"none.png\"}|there is no file", "{\"path\":\".\"}|is a folder", "{\"path\":\"note.png\"}|is not a PNG, JPEG, GIF or WebP", "{\"path\":\"wide.gif\"}|is 26144x257 pixels and the limit is 8000", "{\"path\":\"flat.gif\"}|is damaged"].iter() {
+        let parts = row.split("|");
+        let bad = j::obj();
+        view(&cfg, &j::parse_json(parts[0].clone()), &bad, "", "x");
+        assert!(j::truth(&bad, "is_error"));
+        assert!(j::text(&bad, "content").starts_with("view_image: "));
+        assert!(j::text(&bad, "content").contains(parts[1].clone()));
+    }
+    assert!(problem(std::path::join(dir.clone(), "shot.gif"), 13).contains("the limit is 13"));
+    assert_eq!(delivered(), 2);
+    let msgs = j::arr();
+    let mut i: i64 = 0;
+    while i < 22 {
+        let m = j::message("tool", j::strval("Image"));
+        m.set("images", j::field(&ok, "images"));
+        msgs.push(m);
+        i = i + 1;
+    }
+    let fit = newest_views(&msgs);
+    assert!(!j::item(&fit, 1).has("images"));
+    assert!(j::text(&j::item(&fit, 1), "content").contains("open it again"));
+    assert!(j::item(&fit, 2).has("images"));
+    // A picture of the user takes one of the places.
+    msgs.push(j::message("user", j::single(j::parse_json(r#"{"type":"image","path":"/x.png"}"#))));
+    let fewer = newest_views(&msgs);
+    assert!(!j::item(&fewer, 2).has("images") && j::item(&fewer, 3).has("images"));
+    let none = without_views(&msgs);
+    assert!(has_views(&msgs) && !has_views(&none));
+    assert!(j::text(&j::item(&none, 5), "content").contains("the provider refused a request with this image"));
+    assert_eq!(count(&j::item(&none, 22)), 1);
+    begin_turn(0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_sides_of_a_picture_are_in_its_header() {
+    let rows = "89504e470d0a1a0a0000000d494844520000078000002ee00802000000=1920x12000|89504e470d0a1a0a6a756e6b6a756e6b6a756e6b6a756e6b=0x0|89504e470d0a1a0a00000000=0x0|ffd8ffe000044a46ffc0001108012c019003012200=400x300|ffd8ffda000c0301000211031100=0x0|524946460000000057454250565038200000000000000 09d012a40013002=320x560|52494646000000005745425056503 84c000000002f3f412f000000000000=320x190|52494646000000005745425056503858000000000000 0000ff0f00ff0300=4096x1024|ffd8ffffffffffffffffffff=0x0";
+    for row in rows.split("|").iter() {
+        let parts = row.split("=");
+        let hex = parts[0].replace(" ","");
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < hex.len() { bytes.push(i64::from_str_radix(hex.slice(i,i + 2),16).unwrap() as u8); i = i + 2; }
+        let got = sides(&bytes);
+        assert_eq!(format!("{}x{}",got[0],got[1]),parts[1].clone());
+    }
 }
 
 #[test]

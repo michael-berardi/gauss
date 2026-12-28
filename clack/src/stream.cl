@@ -480,15 +480,12 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     if status <= 0 {
         state.set("retry",j::flag(true));
         let detail = hide_keys(hide_own_key(error.clone(),j::text(cfg,"api-key")));
+        if no_connection(detail.clone()) { state.set("outage",j::flag(true)); }
         if detail != "" { return format!("{}: no reply from the server: {}",provider,detail); }
         return format!("{}: no reply from the server",provider);
     }
     let failed = check_status(provider.clone(),status);
-    if failed != "" {
-        state.set("retry",j::flag(status == 429 || status >= 500));
-        if status == 429 { state.set("rate_limited",j::flag(true)); }
-        return failed;
-    }
+    if failed != "" { note_status(state,status,error,""); return failed; }
     if error != "" { state.set("retry",j::flag(true)); return format!("{}: stream transport failed: {}",provider,hide_keys(tui::truncate(error.trim_c(),160))); }
     if cancel_ch >= 0 && std::sync::channel_try_recv(cancel_ch).is_some() {
         j::put(state,"cancelled","1");
@@ -502,6 +499,66 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
     if let Some(thought) = reasoning { j::put(state,"reasoning_content",thought); }
     j::put(state,"text",text);
     ""
+}
+
+// What a refused request leaves for the next step. The body may quote a key, so only the time in it is kept.
+fn note_status(state: &Json, status: i64, body: String, heads: String) {
+    state.set("status",j::num(status));
+    state.set("retry",j::flag(status == 429 || status >= 500));
+    if status != 429 { return; }
+    state.set("rate_limited",j::flag(true));
+    let now = std::time::unix_ms();
+    let wait = limit_ends_in(body,heads,now);
+    if wait > 0 { state.set("until",j::num(now + wait)); }
+}
+
+// In how many ms a limit ends, as the reply to a 429 says it: in words, in a field of its JSON, or in Retry-After. 0 when it does not.
+fn limit_ends_in(body: String, heads: String, now: i64) -> i64 {
+    let mut most = usap::resets_in(body.clone());
+    let parsed = std::json::parse(body);
+    if parsed.is_ok() { most = longest_wait(&parsed.unwrap(),most,now,0); }
+    if most > 0 { return most; }
+    let all = std::json::parse(heads);
+    if all.is_ok() { longest_wait(&all.unwrap(),0,now,0) } else { 0 }
+}
+
+fn longest_wait(v: &Json, found: i64, now: i64, depth: i64) -> i64 {
+    let mut most = found;
+    if depth > 6 { return most; }
+    if v.is_array() {
+        let mut i: usize = 0;
+        while i < v.len() { most = longest_wait(&j::item(v,i),most,now,depth + 1); i = i + 1; }
+    }
+    if !v.is_object() { return most; }
+    for key in v.keys().iter() {
+        let one = j::field(v,key.clone());
+        if one.is_object() || one.is_array() { most = longest_wait(&one,most,now,depth + 1); continue; }
+        let mut said = if one.is_str() { j::text(v,key.clone()).trim_c() } else { j::dump(&one) };
+        if said.ends_with("s") { said = said.slice(0,said.len() - 1); }
+        let secs = said.split(".")[0].parse_i64().unwrap_or(0);
+        if secs <= 0 || secs > 100000000000 { continue; }
+        let low = key.to_lower().replace("_","").replace("-","");
+        let ms = if low == "resetsinseconds" || low == "retryafter" || low == "retryafterseconds" || low == "retrydelay" { secs * 1000 }
+            else if low == "resetsat" { secs * 1000 - now } else { 0 };
+        if ms > most { most = ms; }
+    }
+    most
+}
+
+#[test]
+fn the_time_a_limit_ends_is_read_from_the_reply() {
+    let now: i64 = 1700000000000;
+    for row in ["{\"error\":{\"message\":\"Quota used up. Resets in 1h53m\"}}|6780000", "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":7200,\"resets_at\":1700007200}}|7200000",
+        "{\"error\":{\"resets_at\":1700000060}}|60000", "[{\"error\":{\"details\":[{\"retryDelay\":\"34.5s\"}]}}]|34000", "Too many requests, try again in 45 minutes|2700000", "{\"error\":{\"message\":\"slow down\",\"code\":429}}|0", "|0"].iter() {
+        let parts = row.split("|");
+        assert_eq!(format!("{}",limit_ends_in(parts[0].clone(),"{}",now)),parts[1].clone());
+    }
+    assert_eq!(limit_ends_in("slow down","{\"retry-after\":\"90\"}",now),90000);
+    assert_eq!(limit_ends_in("slow down","{\"retry-after\":\"Wed, 21 Oct 2026 07:28:00 GMT\"}",now),0);
+    // The body itself goes nowhere.
+    let state = j::obj();
+    note_status(&state,429,"key sk-123 is out. Resets in 2h","{}");
+    assert!(j::int(&state,"until") > std::time::unix_ms() + 7000000 && !j::dump(&state).contains("sk-"));
 }
 
 fn settle(provider: String, state: &Json) -> String {
@@ -522,11 +579,7 @@ fn unstreamed(cfg: &Json, msgs: &Json, state: &Json) -> String {
     let response = std::http::request("POST",endpoint(cfg,false),headers(cfg,false),j::dump(&body),reply_timeout());
     if !response.ok { state.set("retry",j::flag(true)); return "HTTP transport failure"; }
     let refused = check_status(provider.clone(),response.status);
-    if refused != "" {
-        state.set("retry",j::flag(response.status == 429 || response.status >= 500));
-        if response.status == 429 { state.set("rate_limited",j::flag(true)); }
-        return refused;
-    }
+    if refused != "" { note_status(state,response.status,response.body,response.headers); return refused; }
     let parsed = std::json::parse(response.body);
     if parsed.is_err() { return "invalid JSON response"; }
     let event: Json = parsed.unwrap();
@@ -623,6 +676,21 @@ pub fn provider_error(cfg: &Json, message: String) -> Json {
     j::arr()
 }
 
+// The request never got to the server. A server that is only slow is another matter: it may be at work on the reply.
+fn no_connection(detail: String) -> bool {
+    let low = detail.to_lower();
+    // A connection that is cut was made first, and the provider may have taken the request.
+    if low.contains("reset") { return false; }
+    low.contains("resolve") || low.contains("connect") || low.contains("network") || low.contains("unreachable") || low.contains("no route")
+}
+
+// How long to wait after the n-th failure to connect, counted from 0, or -1 to give up. A worker has nobody who sends its task
+// again, so it outlasts an outage of about three minutes; anybody else hears of it sooner.
+fn outage_wait(n: i64, patient: bool) -> i64 {
+    let waits = "2000 5000 15000 30000 60000 60000".split(" ");
+    if n < (if patient { 6 } else { 3 }) { waits[n as usize].parse_i64().unwrap_or(-1) } else { -1 }
+}
+
 // Wait before sending a request again; false when the user or the parent stopped it meanwhile.
 pub fn pause(cfg: &Json, ms: i64) -> bool {
     let until = std::time::unix_ms() + ms;
@@ -638,35 +706,55 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
     let provider = j::text(cfg,"provider");
     if provider == "agy" { return agy::agy_complete(cfg,root,msgs,total,turn); }
     if provider == "claude-code" { return claude_code::claude_complete(cfg,root,msgs,total,turn); }
-    let retries = j::env("GAUSS_MAX_RETRIES").trim_c().parse_i64().unwrap_or(2);
+    let set_retries = j::env("GAUSS_MAX_RETRIES").trim_c().parse_i64().unwrap_or(-1);
+    let retries = if set_retries >= 0 { set_retries } else { 2 };
     let mut state = j::obj();
     let mut tried: i64 = 0;
+    let mut outages: i64 = 0;
+    let mut sent = j::copy(msgs);
+    let mut bare = false;
     cfg.set("unstreamed",j::flag(false));
+    cfg.set("out_until",j::num(0));
     while true {
         state = j::parse_json("{\"order\":[]}");
-        if j::truth(cfg,"tui") || j::env("GAUSS_WORKER") == "1" { state = cancellable_http(cfg,msgs); }
+        if j::truth(cfg,"tui") || j::env("GAUSS_WORKER") == "1" { state = cancellable_http(cfg,&sent); }
         else {
-            let problem = http_response(cfg,msgs,&state,-1,-1);
+            let problem = http_response(cfg,&sent,&state,-1,-1);
             j::put(&state,"problem",problem);
         }
         let error = j::text(&state,"problem");
         // Tools run only after a complete reply, so a failed request can be sent again, unless its text is already on screen.
         let shown = j::truth(&state,"text_seen") && (j::truth(cfg,"tui") || (!j::truth(cfg,"json") && !j::truth(cfg,"print-mode") && !j::truth(cfg,"print-stdin")));
-        let again = error != "" && j::truth(&state,"retry") && !shown && tried < retries;
+        let away = if j::truth(&state,"outage") { outage_wait(outages,j::env("GAUSS_WORKER") == "1") } else { -1 };
+        let left = if j::truth(&state,"outage") && set_retries < 0 { away > 0 } else { tried - (if set_retries < 0 { outages } else { 0 }) < retries };
+        let again = error != "" && j::truth(&state,"retry") && !shown && left;
         let raw_override = j::env("GAUSS_RETRY_MS").trim_c().parse_i64().unwrap_or(0);
         let retry_override = if raw_override > 60000 { 60000 } else { raw_override };
         let wait_ms = if retry_override > 0 { retry_override }
+            else if away > 0 { away }
             else if j::truth(&state,"rate_limited") { if tried == 0 { 2000 } else if tried == 1 { 5000 } else { 10000 } }
             else { if tried == 0 { 1500 } else { 5000 } };
+        if again && wait_ms >= 15000 && j::truth(cfg,"tui") { tui_chrome::render_note(cfg,format!("No connection to the provider. Trying again in {} seconds.",wait_ms / 1000),"warning"); }
         if j::text(&state,"cancelled") != "" || (again && !pause(cfg,wait_ms)) || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
             j::put(cfg,"phase","stopped");
             return j::arr();
         }
         if error == "" { break; }
+        // One opened picture that the provider does not take would end this turn and every later one. It gets the request once more
+        // without them; the conversation loses them only when that was the reason.
+        let status = j::int(&state,"status");
+        if !bare && (status == 400 || status == 413 || status == 415 || status == 422) && images::has_views(&sent) {
+            sent = images::without_views(&sent);
+            bare = true;
+            continue;
+        }
+        if !again { cfg.set("out_until",j::num(j::int(&state,"until"))); }
         if !again { return provider_error(cfg,if tried > 0 { format!("{} (tried {} times)",error,tried + 1) } else { error }); }
         tried = tried + 1;
+        if j::truth(&state,"outage") { outages = outages + 1; }
         cfg.set("unstreamed",j::field(&state,"unstreamed"));
     }
+    if bare { root.set("messages",images::without_views(&j::field(root,"messages"))); }
     let text = j::text(&state,"text");
     if j::truth(cfg,"tui") && text != "" { agent::display(cfg,text.clone()); }
     finish(cfg,state,text,total,turn)
@@ -785,4 +873,16 @@ fn chat_reasoning_is_not_display_text() {
     assert_eq!(chat_delta(&state,&first,&mut reasoning),"");
     assert_eq!(chat_delta(&state,&second,&mut reasoning),"");
     assert_eq!(reasoning.unwrap(),"one two");
+}
+
+#[test]
+fn an_outage_is_waited_out() {
+    for text in "Couldn't resolve host name|Couldn't connect to server|Connection refused|Network is unreachable|SSL connect error".split("|").iter() { assert!(no_connection(text.clone())); }
+    for text in "Timeout was reached|Recv failure: Connection reset by peer|OpenSSL SSL_read: Connection reset by peer, errno 54".split("|").iter() { assert!(!no_connection(text.clone())); }
+    let mut total: i64 = 0;
+    let mut n: i64 = 0;
+    while outage_wait(n,true) > 0 { assert!(n == 0 || outage_wait(n,true) >= outage_wait(n - 1,true)); total = total + outage_wait(n,true); n = n + 1; }
+    assert_eq!(total,172000);
+    assert_eq!(outage_wait(2,false),15000);
+    assert_eq!(outage_wait(3,false),-1);
 }

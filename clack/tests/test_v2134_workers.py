@@ -348,7 +348,7 @@ text("ok")
         self.mock('put({"rows": rows(start([{"label": "a", "task": "t", "model": "tools"}], constraints="Touch no tests.")), "own": Path(argv[argv.index("--system-prompt-file") + 1]).read_text()})\ntext("ok")\n')
         self.run_once()
         got = self.result()
-        self.assertEqual(got["rows"]["a"]["output"], "bash todo")
+        self.assertEqual(got["rows"]["a"]["output"], "bash todo view_image")
         told = self.ran()[0]
         self.assertIn("Constraints: Touch no tests.", told["prompt"])
         self.assertNotIn("usap_", told["system"])

@@ -37,6 +37,9 @@ pub fn report_worker_progress(cfg: &Json, last_tool: String, force: bool) {
     let tcalls = if j::int(cfg,"live_tool_calls") > j::int(cfg,"tool_calls") { j::int(cfg,"live_tool_calls") } else { j::int(cfg,"tool_calls") };
     ev.set("toolCalls",j::num(tcalls));
     if tool != "" { j::put(&ev,"lastTool",tool); }
+    // The parent keeps this for a worker that is stopped or ends without a word.
+    if j::text(cfg,"progress_said") != "" { j::put(&ev,"said",store::tail_preview(j::text(cfg,"progress_said"),600)); }
+    if images::delivered() > 0 { ev.set("images",j::num(images::delivered())); }
     ev.set("updatedAt",j::num(now));
     println!("{}",j::dump(&ev));
     std::io::flush();
@@ -420,19 +423,68 @@ fn step_room(cfg: &Json) -> usize {
 }
 
 // The newest finished tool calls of a claude-code or agy run that fit the room, oldest first.
-fn work_log(cfg: &Json, room: usize) -> String {
+fn work_log(cfg: &Json, room: usize) -> String { work_log_with(cfg,room,false) }
+
+// How many of the newest lines fit the room.
+fn fitting(work: &Json, room: usize) -> usize {
+    let mut size: usize = 0;
+    let mut i = work.len();
+    while i > 0 {
+        let line = j::item(work,i - 1).as_str();
+        if size + line.len() > room { break; }
+        size = size + line.len() + 1;
+        i = i - 1;
+    }
+    work.len() - i
+}
+
+// With `keep`, calls that are left out go into a file, and those that may have changed something are named here.
+fn work_log_with(cfg: &Json, room: usize, keep: bool) -> String {
     let work = j::field(cfg,"work");
     if work.len() == 0 { return ""; }
     let mut log = String::new();
-    let mut i = work.len();
-    while i > 0 {
-        let line = j::item(&work,i - 1).as_str();
-        if log.len() + line.len() > room { break; }
-        log = if log == "" { line } else { format!("{}\n{}",line,log) };
-        i = i - 1;
-    }
+    let mut i = work.len() - fitting(&work,room);
     let left_out = (i as i64) + j::int(cfg,"work_dropped");
-    format!("{}\n{}",if left_out > 0 { format!(" {} earlier calls are left out.",left_out) } else { String::new() },log)
+    let mut lead = if left_out > 0 { format!(" {} earlier calls are left out.",left_out) } else { String::new() };
+    if keep && left_out > 0 {
+        let (file,lines) = store::keep_steps(cfg);
+        if file != "" { lead.push_str(format!(" Every call is in {}, one JSON object a line.",file)); }
+        // The file has all of them; without one the newest 64 calls are known.
+        let whole = lines.len() as i64 >= left_out;
+        let from = if whole { lines } else { work.clone() };
+        lead.push_str(changed_index(&from,if whole { left_out as usize } else { i }));
+    }
+    while i < work.len() { log = if log == "" { j::item(&work,i).as_str() } else { format!("{}\n{}",log,j::item(&work,i).as_str()) }; i = i + 1; }
+    format!("{}\n{}",lead,log)
+}
+
+// Whether a shell command may have changed something. It only picks what a list names, so a doubtful one counts.
+fn may_change(cmd: String) -> bool {
+    let c = format!(" {} ",cmd.replace("\n"," ; ").replace("(","( ").replace("2>&1","").replace("2>/dev/null","").replace(">/dev/null",""));
+    let signs = " > | >> |>>| >\"| rm | mv | cp | mkdir | touch | ln | tee | chmod | chown | kill | pkill | patch | truncate | rsync | sed -i| perl -i| perl -pi|git add|git commit|git push|git merge|git rebase|git reset|git checkout|git switch|git restore|git stash|git apply|git am |git tag|git cherry-pick|git revert|git clean|git worktree|git rm|git mv| install| uninstall|deploy|publish|release|migrate| upload| -X POST| -X PUT| -X DELETE| -X PATCH|write_text|writeFile|fs::write|write_atomic|unlink|INSERT |UPDATE |DELETE ".split("|");
+    let mut i: usize = 0;
+    while i < signs.len() { if c.contains(signs[i].clone()) { return true; } i = i + 1; }
+    false
+}
+
+// One short line for each of the first `count` calls that may have changed something; of many, the newest.
+fn changed_index(lines: &Json, count: usize) -> String {
+    let mut list = String::new();
+    let mut more: i64 = 0;
+    let mut i = if count < lines.len() { count } else { lines.len() };
+    while i > 0 {
+        i = i - 1;
+        let line = j::item(lines,i).as_str();
+        if !line.starts_with("- bash: ") { continue; }
+        let cmd = line.slice(8,line.len()).split("\n  => ")[0].clone();
+        if !may_change(cmd.clone()) { continue; }
+        if list.len() > 4000 { more = more + 1; continue; }
+        let flat = cmd.replace("\n  "," ; ");
+        let short = store::preview(flat.clone(),140);
+        list = format!("\n- {}{}{}",short,if short.len() < flat.len() { "..." } else { "" },list);
+    }
+    if list == "" { return ""; }
+    format!(" Those of them that may have changed something{}:{}\nThe newest calls:",if more > 0 { format!(", without {} older ones",more) } else { String::new() },list)
 }
 
 fn forget_partial(cfg: &Json) {
@@ -458,7 +510,7 @@ fn keep_partial(cfg: &Json, fitted: &Json, text: String, why: String, most: i64)
         msg.set("timestamp",j::num(std::time::unix_ms()));
         fitted.push(msg);
     }
-    let log = work_log(cfg,room);
+    let log = work_log_with(cfg,room,true);
     if log != "" {
         // The error itself stays out: a provider message can quote a credential, and this goes back to the model.
         let note = format!("[interrupted turn] The run above was {} before it finished. Its tool calls did run, in the order they finished:{}",why,log);
@@ -477,12 +529,21 @@ fn finalize_turn(cfg: &Json, root: &Json, path: String, msgs: Json, state: Strin
     store::save(path,root);
     store::note_saved(cfg);
     store::end_steps(cfg);
+    j::put(cfg,"abort_reason",if state == "aborted" { why_stopped(cfg) } else { String::new() });
     store::write_meta_state(cfg,root,state,err_msg.clone());
     store::release_turn_lock(cfg);
     tui_chrome::end_turn_steering(cfg);
     if !j::truth(cfg,"tui") && err_msg != "" {
+        // It ends here, not in usap::shutdown.
+        usap::discard_temp(cfg);
         fail(err_msg);
     }
+}
+
+fn why_stopped(cfg: &Json) -> String {
+    if signals::pending() { return format!("stopped by {}",signals::name()); }
+    if tui_chrome::steer_cancelled(cfg) { return "stopped by the user"; }
+    if j::env("GAUSS_WORKER") == "1" { "stopped by the parent, or the parent ended" } else { "stopped by the user" }
 }
 
 // Workers go on when a turn is stopped, and may finish between two turns.
@@ -503,12 +564,46 @@ fn workers_open(cfg: &Json, told: i64) -> String {
     if told == 0 || (told < 3 && open.contains("still runs")) { open } else { "" }
 }
 
+#[test]
+fn calls_left_out_of_an_interrupted_turn_are_kept_and_named() {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-kept-steps-{}",std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    let cfg = j::obj();
+    j::put(&cfg,"session",std::path::join(dir.clone(),"transcript.json"));
+    let root = j::parse_json("{\"messages\":[],\"turn\":0}");
+    store::begin_steps(&cfg,&root);
+    forget_partial(&cfg);
+    let mut n: i64 = 0;
+    while n < 80 {
+        let cmd = if n == 3 { String::from("git commit -am 'first part'") } else { format!("cat file-{}",n) };
+        let line = agy::work_line("bash",cmd,"x".repeat(200),false);
+        log_call(&cfg,&root,format!("c{}",n),"bash","",line.clone());
+        agy::keep_work(&cfg,line);
+        n = n + 1;
+    }
+    let msgs = j::arr();
+    keep_partial(&cfg,&msgs,"half done","stopped",4000);
+    let note = j::plain(&j::blocks(&j::item(&msgs,1)));
+    assert!(note.contains("earlier calls are left out"));
+    // The commit was the fourth call: the list in memory had lost it, the file has not.
+    assert!(note.contains("\n- git commit -am 'first part'\n"));
+    assert!(!note.contains("\n- cat file-1\n"));
+    assert!(note.contains("cat file-79"));
+    store::end_steps(&cfg);
+    let file = note.split("Every call is in ")[1].split(",")[0].clone();
+    assert!(std::fs::read_to_string(file).unwrap().contains("cat file-0"));
+    for cmd in "echo a > b|sed -i s/a/b/ f|rm -rf x|git push|cd a && mkdir b".split("|").iter() { assert!(may_change(cmd.clone())); }
+    for cmd in "ls -la 2>/dev/null|grep -n rm_all f|git status|make test 2>&1".split("|").iter() { assert!(!may_change(cmd.clone())); }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // For the parent of a worker that failed or was halted: what it cost, its last words, and whether the provider is out.
 fn tell_parent(cfg: &Json, usage: &Json, said: String) {
     if j::env("GAUSS_WORKER") != "1" || !j::truth(cfg,"json") || j::truth(cfg,"rpc") { return; }
     let info = j::parse_json("{\"workerFailed\":true}");
     report_worker_progress(cfg,"",true);
     j::put(&info,"verdict",j::text(cfg,"verdict"));
+    if j::int(cfg,"out_until") > 0 { info.set("until",j::num(j::int(cfg,"out_until"))); }
     info.set("usage",j::copy(usage));
     let trimmed = said.trim_c();
     if trimmed != "" { j::put(&info,"said",store::tail_preview(trimmed,2000)); }
@@ -553,7 +648,9 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     if !resume {
         let user_blocks = images::user_content_blocks(prompt.clone());
         worker_news(cfg,&msgs);
-        msgs.push(j::message("user",user_blocks));
+        let asked = j::message("user",user_blocks);
+        images::begin_turn(images::count(&asked) as i64);
+        msgs.push(asked);
         ui_transcript::emit_user(cfg,prompt);
     } else {
         cfg.set("tool_calls",j::field(&checkpoint,"tool_calls"));
@@ -677,7 +774,7 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             n = n + 1;
         }
         let text = j::plain(&blocks);
-        if text.trim_c() != "" { latest = text.clone(); }
+        if text.trim_c() != "" { latest = text.clone(); j::put(cfg,"progress_said",store::tail_preview(text.trim_c(),600)); }
         if tui_chrome::steer_cancelled(cfg) {
             ui_transcript::emit_end(cfg,"aborted","");
             if cfg.has("reasoning_content") { cfg.remove("reasoning_content"); }
