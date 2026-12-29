@@ -44,7 +44,7 @@ extern "C" fn caught(sig: i32) {
 }
 
 pub fn pid_alive(pid: i64) -> bool {
-    if pid <= 1 || pid > 2147483647 { return false; }
+    if pid < 1 || pid > 2147483647 { return false; }
     // Only ESRCH means there is no such process. In particular EPERM is not evidence of death.
     if unsafe { send_signal(pid as i32,0) } == 0 { return true; }
     std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) != 3
@@ -57,6 +57,11 @@ pub fn pending() -> bool { CAUGHT.load(Ordering::SeqCst) != 0 }
 pub fn name() -> String { if CAUGHT.load(Ordering::SeqCst) == 1 { "SIGHUP" } else { "SIGTERM" } }
 
 pub fn waits_on(stream: i64) { STREAM.store(stream,Ordering::SeqCst); }
+
+static DRAINING: AtomicI64 = AtomicI64::new(0);
+
+pub fn set_draining(on: bool) { DRAINING.store(if on { 1 } else { 0 }, Ordering::SeqCst); }
+pub fn draining() -> bool { DRAINING.load(Ordering::SeqCst) != 0 }
 
 pub fn leaving() { LEAVING.store(1,Ordering::SeqCst); }
 
@@ -116,10 +121,137 @@ pub fn watch(cfg: &Json) {
 
 // The process groups of the commands Gauss runs itself. Workers are left out: each one ends its own provider and commands when it
 // is told to, or finds that Gauss has gone.
+// Parse (ppid, pgrp) from Linux /proc/<pid>/stat after the last ')' of comm.
+// Exact NUL-delimited entry match in Linux /proc/<pid>/environ (never matches substrings).
+fn environ_has_entry(hay: &Vec<u8>, entry: String) -> bool {
+    let nb = entry.as_bytes();
+    if nb.len() == 0 || hay.len() < nb.len() { return false; }
+    let mut i: usize = 0;
+    while i < hay.len() {
+        let start = i;
+        while i < hay.len() && hay[i] != 0 { i = i + 1; }
+        if i - start == nb.len() {
+            let mut k: usize = 0;
+            while k < nb.len() && hay[start + k] == nb[k] { k = k + 1; }
+            if k == nb.len() { return true; }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Matches Gauss's /bin/sh -c 'env ... GAUSS_WORKER=1 ... GAUSS_WORKER_HALT=...' worker wrapper in Linux /proc/<pid>/cmdline.
+fn cmdline_is_worker(raw: &Vec<u8>) -> bool {
+    let mut parts: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < raw.len() && parts.len() < 4 {
+        let start = i;
+        while i < raw.len() && raw[i] != 0 { i = i + 1; }
+        let mut s = String::new();
+        let mut k = start;
+        while k < i {
+            let b = raw[k];
+            if b >= 32 && b < 127 { s.push(b as char); }
+            k = k + 1;
+        }
+        parts.push(s);
+        i = i + 1;
+    }
+    if parts.len() < 3 { return false; }
+    let sh = parts[0].clone();
+    if sh != "sh" && !sh.ends_with("/sh") { return false; }
+    if parts[1] != "-c" { return false; }
+    let body = parts[2].clone();
+    body.contains("GAUSS_WORKER=1 ") && body.contains("GAUSS_WORKER_HALT=")
+}
+
+fn proc_env_is_worker(pid_str: String) -> bool {
+    let raw = std::fs::read_bytes(format!("/proc/{}/environ", pid_str));
+    if raw.is_ok() {
+        let bytes: Vec<u8> = raw.unwrap();
+        if environ_has_entry(&bytes, String::from("GAUSS_WORKER=1")) { return true; }
+    }
+    let cmd = std::fs::read_bytes(format!("/proc/{}/cmdline", pid_str));
+    if cmd.is_ok() {
+        let cbytes: Vec<u8> = cmd.unwrap();
+        if cmdline_is_worker(&cbytes) { return true; }
+    }
+    false
+}
+
+// Byte-safe parser for Linux /proc/<pid>/stat after the last ')' of comm (handles spaces, ')' and non-UTF-8 in comm).
+fn proc_stat_ppid_pgrp_bytes(bytes: &Vec<u8>) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut close: i64 = -1;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] as i64 == 41 { close = i as i64; }
+        i = i + 1;
+    }
+    if close < 0 || (close as usize) + 2 >= bytes.len() { return out; }
+    let mut pos: usize = (close as usize) + 1;
+    let mut field_idx: i64 = 0;
+    let mut ppid: i64 = 0;
+    let mut pgrp: i64 = 0;
+    while pos < bytes.len() && field_idx < 3 {
+        while pos < bytes.len() && (bytes[pos] as i64 == 32 || bytes[pos] as i64 == 9) { pos = pos + 1; }
+        if pos >= bytes.len() { break; }
+        let fstart = pos;
+        let mut neg = false;
+        let mut val: i64 = 0;
+        let mut digits: i64 = 0;
+        if bytes[pos] as i64 == 45 { neg = true; pos = pos + 1; }
+        while pos < bytes.len() && bytes[pos] as i64 != 32 && bytes[pos] as i64 != 9 && bytes[pos] as i64 != 10 {
+            let b = bytes[pos] as i64;
+            if b >= 48 && b <= 57 { val = val * 10 + (b - 48); digits = digits + 1; }
+            pos = pos + 1;
+        }
+        if pos == fstart { break; }
+        if field_idx == 1 {
+            if digits == 0 { return out; }
+            ppid = if neg { 0 - val } else { val };
+        } else if field_idx == 2 {
+            if digits == 0 { return out; }
+            pgrp = if neg { 0 - val } else { val };
+        }
+        field_idx = field_idx + 1;
+    }
+    if field_idx < 3 { return out; }
+    out.push(ppid);
+    out.push(pgrp);
+    out
+}
+
+fn proc_stat_ppid_pgrp(stat_text: String) -> Vec<i64> {
+    let bytes = stat_text.as_bytes();
+    proc_stat_ppid_pgrp_bytes(&bytes)
+}
+
+// The process groups of the commands Gauss runs itself. On Linux (including Alpine BusyBox where ps lacks -A),
+// read /proc directly; if /proc cannot be read or on BSD/macOS, fall back to ps -A.
 fn command_groups(workers: bool) -> Vec<i64> {
     let mut out: Vec<i64> = Vec::new();
     let me = store::current_pid();
+    if std::fs::is_dir("/proc/self") {
+        let entries = std::fs::read_dir_names("/proc");
+        if entries.is_ok() {
+            let names: Vec<String> = entries.unwrap();
+            for name in names.iter() {
+                let pid = name.parse_i64().unwrap_or(0);
+                if pid <= 1 { continue; }
+                let stat_res = std::fs::read_bytes(format!("/proc/{}/stat", name));
+                if stat_res.is_err() { continue; }
+                let sb: Vec<u8> = stat_res.unwrap();
+                let pair = proc_stat_ppid_pgrp_bytes(&sb);
+                if pair.len() < 2 || pair[0] != me || pair[1] != pid { continue; }
+                if !workers && proc_env_is_worker(name.clone()) { continue; }
+                out.push(pid);
+            }
+            return out;
+        }
+    }
     let shown = std::process::run_timeout(if std::fs::is_file("/bin/ps") { "/bin/ps" } else { "/usr/bin/ps" },"-A -o pid= -o ppid= -o pgid= -o args=".split(" "),"/",500);
+    if shown.code != 0 { return out; }
     for line in shown.stdout_str.split("\n") {
         let mut words: Vec<String> = Vec::new();
         for word in line.split(" ") { if word != "" && words.len() < 4 { words.push(word); } }
@@ -176,7 +308,8 @@ fn watcher(inbox: i64) -> i64 {
     }
     let cfg = j::parse_json(std::sync::channel_recv(runs).unwrap_or("{}"));
     store::abandon(j::text(&cfg,"session"),format!("stopped by {}",name()));
-    usap::close_runs(&cfg);
+    // Mark runs cancelled without deleting claims before end(sig) terminates the process.
+    usap::freeze_runs_before_drain(&cfg);
     if j::truth(&cfg,"tui") || std::io::is_tty() { std::term::raw_exit(); }
     end(sig);
     0
@@ -195,6 +328,48 @@ pub fn finish() {
         std::io::flush();
         end(CAUGHT.load(Ordering::SeqCst) as i32);
     }
+}
+
+#[test]
+fn proc_stat_parser_handles_parens_and_spaces_in_comm() {
+    let p = proc_stat_ppid_pgrp(String::from("4210 (sh (sub) 1) S 4200 4210 4200 0 -1"));
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0], 4200);
+    assert_eq!(p[1], 4210);
+    // Non-UTF-8 byte (0xff) in comm still parses ppid/pgrp cleanly.
+    let mut raw: Vec<u8> = "4210 (x".as_bytes();
+    raw.push(255 as u8);
+    for b in ") S 4200 4210 4200\n".as_bytes().iter() { raw.push(*b); }
+    let p2 = proc_stat_ppid_pgrp_bytes(&raw);
+    assert_eq!(p2.len(), 2);
+    assert_eq!(p2[0], 4200);
+    assert_eq!(p2[1], 4210);
+    let bad = proc_stat_ppid_pgrp(String::from("malformed"));
+    assert_eq!(bad.len(), 0);
+    // Exact NUL-delimited environ match rejects substrings.
+    let mut env_exact: Vec<u8> = "A=1".as_bytes();
+    env_exact.push(0 as u8);
+    for b in "GAUSS_WORKER=1".as_bytes().iter() { env_exact.push(*b); }
+    env_exact.push(0 as u8);
+    assert!(environ_has_entry(&env_exact, String::from("GAUSS_WORKER=1")));
+    let env_sub: Vec<u8> = "NOTE=GAUSS_WORKER=1_EXTRA".as_bytes();
+    assert!(!environ_has_entry(&env_sub, String::from("GAUSS_WORKER=1")));
+    let mut cmd_ok: Vec<u8> = Vec::new();
+    for b in "/bin/sh".as_bytes().iter() { cmd_ok.push(*b); }
+    cmd_ok.push(0);
+    for b in "-c".as_bytes().iter() { cmd_ok.push(*b); }
+    cmd_ok.push(0);
+    for b in "env GAUSS_WORKER=1 GAUSS_PARENT_PID=9 GAUSS_WORKER_HALT=\"$0\" \"$@\"".as_bytes().iter() { cmd_ok.push(*b); }
+    cmd_ok.push(0);
+    assert!(cmdline_is_worker(&cmd_ok));
+    let mut cmd_no: Vec<u8> = Vec::new();
+    for b in "/bin/sh".as_bytes().iter() { cmd_no.push(*b); }
+    cmd_no.push(0);
+    for b in "-c".as_bytes().iter() { cmd_no.push(*b); }
+    cmd_no.push(0);
+    for b in "echo GAUSS_WORKER=1".as_bytes().iter() { cmd_no.push(*b); }
+    cmd_no.push(0);
+    assert!(!cmdline_is_worker(&cmd_no));
 }
 
 #[test]

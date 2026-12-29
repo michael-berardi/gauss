@@ -107,45 +107,78 @@ pub fn collapse_path(raw: String) -> String {
     out
 }
 
+// Resolve existing path components and symlinks BEFORE applying subsequent `..` segments,
+// so `/repo/link/../file` (where `link -> /other/sub`) resolves physically to `/other/file`.
 fn canonicalize_prefix(p: String) -> String {
-    let collapsed = collapse_path(p);
-    if !collapsed.starts_with("/") { return collapsed; }
-    if std::fs::exists(collapsed.clone()) {
-        return collapse_path(std::fs::canonicalize(collapsed));
-    }
-    // Walk up to nearest existing ancestor directory and canonicalize it (handles /tmp -> /private/tmp for new files)
-    let mut cur = collapsed.clone();
-    let mut tail: Vec<String> = Vec::new();
-    while cur != "/" && cur != "" && !std::fs::exists(cur.clone()) {
-        let name = std::path::file_name(cur.clone());
-        let parent = std::path::parent(cur.clone());
-        if parent == cur || name == "" { break; }
-        tail.push(name);
-        cur = parent;
+    let raw = p.trim_c().replace("\\","/");
+    if !raw.starts_with("/") { return collapse_path(raw); }
+    let parts = raw.split("/");
+    let mut cur = String::from("/");
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let seg = parts[i].clone();
+        i = i + 1;
+        if seg == "" || seg == "." { continue; }
+        if seg == ".." {
+            if std::fs::exists(cur.clone()) {
+                cur = collapse_path(std::fs::canonicalize(cur));
+            }
+            cur = collapse_path(if cur == "/" { String::from("/") } else { format!("{}/..", cur) });
+            if std::fs::exists(cur.clone()) {
+                cur = collapse_path(std::fs::canonicalize(cur));
+            }
+            continue;
+        }
+        let next = if cur == "/" { format!("/{}", seg) } else { format!("{}/{}", cur, seg) };
+        if std::fs::exists(next.clone()) {
+            cur = collapse_path(std::fs::canonicalize(next));
+        } else {
+            cur = next;
+        }
     }
     if std::fs::exists(cur.clone()) {
-        let mut base = collapse_path(std::fs::canonicalize(cur));
-        let mut k = tail.len();
-        while k > 0 {
-            k = k - 1;
-            if base == "/" { base = format!("/{}",tail[k]); }
-            else { base = format!("{}/{}",base,tail[k]); }
-        }
-        return collapse_path(base);
+        return collapse_path(std::fs::canonicalize(cur));
     }
-    collapsed
+    collapse_path(cur)
+}
+
+fn strip_trailing_globstar(raw: String) -> String {
+    let mut s = raw.trim_c().replace("\\","/");
+    while s.ends_with("/**") {
+        s = s.slice(0, s.len() - 3);
+        while s.len() > 1 && s.ends_with("/") { s = s.slice(0, s.len() - 1); }
+    }
+    s
+}
+
+pub fn owned_path_error(raw: String, label: String) -> String {
+    let trimmed = raw.trim_c().replace("\\","/");
+    if trimmed == "" { return format!("usap_subagents: worker '{}' ownedPaths entry must be a non-empty path", label); }
+    if trimmed == "/**" || trimmed == "**" || trimmed == "*" {
+        return format!("usap_subagents: worker '{}' ownedPaths entry '{}' is too broad; pass a specific file or directory path", label, raw);
+    }
+    let cleaned = strip_trailing_globstar(trimmed);
+    if cleaned == "" {
+        return format!("usap_subagents: worker '{}' ownedPaths entry '{}' resolves to an empty root; pass a plain file or directory path", label, raw);
+    }
+    if cleaned.contains("*") || cleaned.contains("?") || cleaned.contains("[") || cleaned.contains("]") {
+        return format!("usap_subagents: worker '{}' ownedPaths entry '{}' contains an unsupported glob pattern; pass a plain file or directory path (trailing /** is normalized to its directory)", label, raw);
+    }
+    String::new()
 }
 
 pub fn norm_owned_path(raw: String, base_cwd: String) -> String {
-    let trimmed = raw.trim_c().replace("\\","/");
-    if trimmed == "" { return ""; }
-    if trimmed.starts_with("/") { return canonicalize_prefix(trimmed); }
-    if base_cwd.trim_c() != "" {
-        let b = canonicalize_prefix(base_cwd);
-        if b == "/" { return canonicalize_prefix(format!("/{}",trimmed)); }
-        return canonicalize_prefix(format!("{}/{}",b,trimmed));
+    let cleaned = strip_trailing_globstar(raw);
+    if cleaned == "" { return ""; }
+    let expanded = expand_home(cleaned);
+    if expanded.starts_with("/") { return canonicalize_prefix(expanded); }
+    let base = expand_home(base_cwd.trim_c());
+    if base != "" {
+        let b = canonicalize_prefix(base);
+        if b == "/" { return canonicalize_prefix(format!("/{}",expanded)); }
+        return canonicalize_prefix(format!("{}/{}",b,expanded));
     }
-    collapse_path(trimmed)
+    collapse_path(expanded)
 }
 
 pub fn paths_overlap(raw_a: String, raw_b: String) -> bool {
@@ -313,7 +346,10 @@ pub fn validate_plan(tasks: &Json, default_cwd: String) -> Json {
         let np_row = j::arr();
         let mut pi: usize = 0;
         while pi < p_vals.len() {
-            let np = norm_owned_path(j::item(&p_vals,pi).as_str(),wcwd.clone());
+            let raw_p = j::item(&p_vals,pi).as_str();
+            let perr = owned_path_error(raw_p.clone(), lbl.clone());
+            if perr != "" { out.set("ok",j::flag(false)); j::put(&out,"error",perr); return out; }
+            let np = norm_owned_path(raw_p,wcwd.clone());
             np_row.push(j::strval(np));
             pi = pi + 1;
         }
@@ -436,6 +472,213 @@ pub fn validate_plan(tasks: &Json, default_cwd: String) -> Json {
     out
 }
 
+// Shared per-user directory for active USAP ownedPaths claims across simultaneous Gauss sessions.
+fn claims_dir() -> String {
+    let custom = j::env("GAUSS_USAP_CLAIMS_DIR").trim_c();
+    if custom != "" { return expand_home(custom); }
+    let mut home = j::env("HOME");
+    if home == "" { home = std::env::home_dir(); }
+    if home == "" { return String::new(); }
+    std::path::join(std::path::join(std::path::join(home, ".local/share/gauss"), "sessions"), ".usap-claims")
+}
+
+fn claim_file_path(dir: String, run_id: String, pid: i64) -> String {
+    let safe_id = run_id.replace("/", "_").replace("..", "_");
+    std::path::join(dir, format!("claim-{}-{}.json", pid, safe_id))
+}
+
+fn acquire_claims_lock(dir: String) -> i64 {
+    if dir == "" { return -1; }
+    if !store::private_folder(dir.clone()) { return -1; }
+    store::lock_dir(dir)
+}
+
+fn release_claims_lock(fd: i64) {
+    store::unlock_dir(fd);
+}
+
+fn has_any_owned_paths(norm_paths: &Json) -> bool {
+    let mut i: usize = 0;
+    while i < norm_paths.len() {
+        let row = j::item(norm_paths, i);
+        if row.is_array() && row.len() > 0 { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn pid_from_claim_filename(name: String) -> i64 {
+    if !name.starts_with("claim-") { return 0; }
+    let rest = name.slice(6, name.len());
+    let dash = rest.find("-");
+    if dash <= 0 { return 0; }
+    rest.slice(0, dash as usize).parse_i64().unwrap_or(0)
+}
+
+fn check_cross_session_claims(dir: String, norm_paths: &Json, tasks: &Json, self_run_id: String) -> String {
+    if !has_any_owned_paths(norm_paths) { return String::new(); }
+    if dir == "" || !std::fs::is_dir(dir.clone()) {
+        return String::from("usap_subagents: cannot access cross-session path claims directory; no worker was started");
+    }
+    let entries = std::fs::read_dir(dir.clone());
+    if entries.is_err() {
+        return String::from("usap_subagents: cannot scan cross-session path claims; no worker was started");
+    }
+    let names: Vec<String> = entries.unwrap();
+    let me = store::current_pid();
+    for name in names.iter() {
+        if !name.starts_with("claim-") || !name.ends_with(".json") { continue; }
+        let full = std::path::join(dir.clone(), name.clone());
+        let raw_res = std::fs::read_to_string(full.clone());
+        if raw_res.is_err() {
+            let fpid = pid_from_claim_filename(name.clone());
+            if fpid >= 1 && fpid != me && !store::other_gauss(fpid, 0) {
+                let _ = std::fs::remove_file(full);
+                continue;
+            }
+            return format!("usap_subagents: cannot read active cross-session path claim {}; no worker was started", name);
+        }
+        let parsed = std::json::parse(raw_res.unwrap());
+        if parsed.is_err() {
+            let fpid = pid_from_claim_filename(name.clone());
+            if fpid >= 1 && fpid != me && !store::other_gauss(fpid, 0) {
+                let _ = std::fs::remove_file(full);
+                continue;
+            }
+            return format!("usap_subagents: corrupt active cross-session path claim {}; no worker was started", name);
+        }
+        let claim: Json = parsed.unwrap();
+        let fpid = pid_from_claim_filename(name.clone());
+        let c_run_id = if claim.is_object() { j::text(&claim, "runId") } else { String::new() };
+        let c_pid = if claim.is_object() { j::int(&claim, "pid") } else { 0 };
+        let c_started = if claim.is_object() { j::int(&claim, "startedAt") } else { 0 };
+        let workers = if claim.is_object() { j::field(&claim, "workers") } else { j::obj() };
+        let mut valid_shape = claim.is_object() && fpid >= 1 && c_pid >= 1 && c_pid == fpid && c_run_id != "" && workers.is_array() && workers.len() > 0;
+        if valid_shape {
+            let mut vi: usize = 0;
+            while vi < workers.len() {
+                let w = j::item(&workers, vi);
+                let wp = if w.is_object() { j::field(&w, "paths") } else { j::obj() };
+                if !w.is_object() || !wp.is_array() || wp.len() == 0 { valid_shape = false; break; }
+                let mut pi: usize = 0;
+                while pi < wp.len() {
+                    if j::item(&wp, pi).as_str().trim() == "" { valid_shape = false; break; }
+                    pi = pi + 1;
+                }
+                if !valid_shape { break; }
+                vi = vi + 1;
+            }
+        }
+        if !valid_shape {
+            let c_dead = c_pid < 1 || (c_pid != me && !store::other_gauss(c_pid, c_started));
+            let f_dead = fpid >= 1 && fpid != me && !store::other_gauss(fpid, 0);
+            if f_dead && c_dead {
+                let _ = std::fs::remove_file(full);
+                continue;
+            }
+            return format!("usap_subagents: malformed active cross-session path claim {}; no worker was started", name);
+        }
+        if c_run_id == self_run_id && c_pid == me { continue; }
+        // Reconcile dead owners only after OS liveness check (never discard a live owner's claim during drain).
+        if c_pid != me && !store::other_gauss(c_pid, c_started) {
+            let _ = std::fs::remove_file(full);
+            continue;
+        }
+        let mut wi: usize = 0;
+        while wi < workers.len() {
+            let w = j::item(&workers, wi);
+            let wpaths = j::field(&w, "paths");
+            if wpaths.len() > 0 {
+                let mut ti: usize = 0;
+                while ti < norm_paths.len() {
+                    let tp = j::item(norm_paths, ti);
+                    let mut a: usize = 0;
+                    while a < tp.len() {
+                        let pa = j::item(&tp, a).as_str();
+                        let mut b: usize = 0;
+                        while b < wpaths.len() {
+                            let pb = j::item(&wpaths, b).as_str();
+                            if paths_overlap(pa.clone(), pb.clone()) {
+                                let t_obj = j::item(tasks, ti);
+                                return format!(
+                                    "usap_subagents: worker '{}' ({}) overlaps with active run {} (pid {}) worker '{}' ({})",
+                                    task_label(&t_obj, ti), pa, c_run_id, c_pid, j::text(&w, "label"), pb
+                                );
+                            }
+                            b = b + 1;
+                        }
+                        a = a + 1;
+                    }
+                    ti = ti + 1;
+                }
+            }
+            wi = wi + 1;
+        }
+    }
+    String::new()
+}
+
+fn write_run_claim_unlocked(dir: String, run_file: String, run: &Json) -> bool {
+    if dir == "" { return false; }
+    let rid = j::text(run, "runId");
+    let pid = j::int(run, "pid");
+    if rid == "" || pid < 1 { return false; }
+    let cpath = claim_file_path(dir.clone(), rid.clone(), pid);
+    let active_workers = j::arr();
+    if j::text(run, "state") == "running" {
+        let workers = j::field(run, "workers");
+        let mut i: usize = 0;
+        while workers.is_array() && i < workers.len() {
+            let w = j::item(&workers, i);
+            let st = j::text(&w, "status");
+            if st == "running" || st == "queued" || st == "waiting" {
+                let wpaths = j::field(&w, "ownedPaths");
+                if wpaths.is_array() && wpaths.len() > 0 {
+                    let item = j::obj();
+                    j::put(&item, "label", j::text(&w, "label"));
+                    item.set("paths", wpaths);
+                    active_workers.push(item);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if active_workers.len() == 0 {
+        let _ = std::fs::remove_file(cpath);
+        return true;
+    }
+    let claim = j::obj();
+    j::put(&claim, "runId", rid);
+    claim.set("pid", j::num(pid));
+    claim.set("startedAt", j::num(j::int(run, "startedAt")));
+    j::put(&claim, "file", run_file);
+    claim.set("workers", active_workers);
+    store::replace_file(cpath, j::dump(&claim))
+}
+
+// Re-reads latest persisted run snapshot under the claims flock so out-of-order calls never resurrect released paths.
+// While shutdown() is draining worker threads (DRAINING != 0), in-flight workers must not release claims before joining.
+fn sync_run_claim_opts(run_file: String, fallback: &Json, allow_during_drain: bool) {
+    if !allow_during_drain && signals::draining() { return; }
+    let dir = claims_dir();
+    if dir == "" { return; }
+    let fd = acquire_claims_lock(dir.clone());
+    if fd < 0 { return; }
+    if !allow_during_drain && signals::draining() {
+        release_claims_lock(fd);
+        return;
+    }
+    let latest = if run_file != "" && std::fs::is_file(run_file.clone()) { read_state(run_file.clone()) } else { j::obj() };
+    if latest.has("runId") {
+        let _ = write_run_claim_unlocked(dir, run_file, &latest);
+    } else {
+        let _ = write_run_claim_unlocked(dir, run_file, fallback);
+    }
+    release_claims_lock(fd);
+}
+
+fn sync_run_claim(run_file: String, fallback: &Json) { sync_run_claim_opts(run_file, fallback, false); }
+
 fn check_active_runs_overlap(cfg: &Json, norm_paths: &Json, tasks: &Json) -> String {
     let active = active_runs_snapshot(cfg);
     let mut r: usize = 0;
@@ -489,6 +732,16 @@ fn find_worker_status(workers: &Json, lbl: String) -> String {
         i = i + 1;
     }
     ""
+}
+
+fn find_worker_truth(workers: &Json, lbl: String, key: String) -> bool {
+    let mut i: usize = 0;
+    while i < workers.len() {
+        let w = j::item(workers,i);
+        if j::text(&w,"label") == lbl { return j::truth(&w,key); }
+        i = i + 1;
+    }
+    false
 }
 
 fn find_worker_text(workers: &Json, lbl: String, key: String) -> String {
@@ -547,7 +800,10 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
                 j::put(&row,"status",status.clone());
                 let mut verdict = j::text(job,"outcome");
                 if verdict == "" && status == "completed" { verdict = review_verdict(output.clone()); }
-                if status == "completed" && did_nothing(job,&row) { verdict = "NO_WORK"; }
+                let refused = status == "completed" && plain_refusal(output.clone(), &row);
+                if refused { row.set("declined", j::flag(true)); }
+                if verdict == "" && status == "completed" && did_nothing(job,&row) { verdict = "NO_WORK"; }
+                if verdict == "" && refused { verdict = "BLOCKED"; }
                 if verdict != "" { j::put(&row,"verdict",verdict); }
                 // Its answer holds this. What a stopped or failed worker said last is all there is of its work.
                 if status == "completed" { row.remove("said"); }
@@ -576,7 +832,8 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
                     while di < deps.len() {
                         let dep_lbl = j::item(&deps,di).as_str();
                         let dst = find_worker_status(&next,dep_lbl.clone());
-                        idle_dep = dst == "completed" && find_worker_text(&next,dep_lbl.clone(),"verdict") == "NO_WORK";
+                        let dep_v = find_worker_text(&next,dep_lbl.clone(),"verdict");
+                        idle_dep = dst == "completed" && (dep_v == "NO_WORK" || dep_v == "BLOCKED" || find_worker_truth(&next,dep_lbl.clone(),"declined"));
                         if dst == "failed" || dst == "cancelled" || idle_dep {
                             failed_dep = dep_lbl;
                             all_done = false;
@@ -649,6 +906,7 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
     std::sync::mutex_unlock(lock);
     // No new process or sidecar deletion unless the transition is durable.
     if !saved { return false; }
+    sync_run_claim(path.clone(), &run);
     if finished {
         let _ = std::fs::remove_file(jobs_file_for(path));
     }
@@ -1611,7 +1869,7 @@ pub fn use_session(cfg: &Json) {
 // Marks runs that nobody works on any more: its own when Gauss ends, and at the start those a crash or a power cut left as
 // running. Otherwise the model waits for them and their files stay closed to new workers. Another Gauss with the same
 // conversation keeps its runs.
-fn end_runs(cfg: &Json, dir: String, orphans: bool) {
+fn end_runs_opts(cfg: &Json, dir: String, orphans: bool, release_claim: bool) {
     if dir == "" || !std::fs::is_dir(dir.clone()) { return; }
     let entries = std::fs::read_dir(dir.clone());
     if entries.is_err() { return; }
@@ -1625,11 +1883,34 @@ fn end_runs(cfg: &Json, dir: String, orphans: bool) {
         let run = read_state(full.clone());
         // After a restart this Gauss can have the number of the one that is gone.
         let own = j::int(&run,"pid") == store::current_pid() && j::int(&run,"startedAt") >= j::int(cfg,"began");
-        if own && !orphans && j::text(&run,"state") != "running" { let _ = std::fs::remove_file(jobs_file_for(full.clone())); }
+        if own && !orphans && j::text(&run,"state") != "running" {
+            let _ = std::fs::remove_file(jobs_file_for(full.clone()));
+            if release_claim { sync_run_claim(full.clone(), &run); }
+        }
         if j::text(&run,"state") != "running" || own == orphans { continue; }
         if orphans && !orphaned(&run) { continue; }
-        close_run(full,&run,j::truth(cfg,"mcp"));
+        close_run_opts(full,&run,j::truth(cfg,"mcp"),release_claim);
     }
+}
+
+fn end_runs(cfg: &Json, dir: String, orphans: bool) { end_runs_opts(cfg, dir, orphans, true); }
+
+// Freeze snapshots before worker threads have drained, keeping cross-session claims held until drain finishes.
+// Fence: wait for any in-flight sync_run_claim holding the claims flock to finish BEFORE freezing runs to terminal state.
+// Returns false if the lock could not be acquired; callers skip pre-join terminal freeze so claims cannot be deleted early.
+fn fence_claims_before_freeze() -> bool {
+    let dir = claims_dir();
+    if dir == "" { return true; }
+    let fd = acquire_claims_lock(dir);
+    if fd < 0 { return false; }
+    release_claims_lock(fd);
+    true
+}
+
+pub fn freeze_runs_before_drain(cfg: &Json) {
+    signals::set_draining(true);
+    if !fence_claims_before_freeze() { return; }
+    for dir in run_dirs(cfg).iter() { end_runs_opts(cfg, dir.clone(), false, false); }
 }
 
 // Its Gauss has gone: says so in the run. False when that Gauss still works on it.
@@ -1639,9 +1920,10 @@ fn orphaned(run: &Json) -> bool {
     true
 }
 
-fn close_run(full: String, run: &Json, mcp: bool) {
+fn close_run_opts(full: String, run: &Json, mcp: bool, release_claim: bool) {
     if mcp { interrupt_run(run); } else { cancel_run_workers(run,false); }
     if !save_state(full.clone(),run) { return; }
+    if release_claim { sync_run_claim(full.clone(), run); }
     let _ = std::fs::remove_file(jobs_file_for(full.clone()));
     let workers = j::field(run,"workers");
     let mut wi: usize = 0;
@@ -1651,6 +1933,8 @@ fn close_run(full: String, run: &Json, mcp: bool) {
         wi = wi + 1;
     }
 }
+
+fn close_run(full: String, run: &Json, mcp: bool) { close_run_opts(full, run, mcp, true); }
 
 // The runs a dead Gauss left as running in a session that is not open here. Its own runs, of a session it moved on from, are
 // never touched. Finished runs are recognized by their text, since a list of sessions reads many of them.
@@ -1765,11 +2049,13 @@ pub fn discard_temp(cfg: &Json) {
 
 pub fn shutdown(cfg: &Json) {
     let queue = j::int(cfg,"queue");
+    // Block in-flight update_worker threads from deleting claims while shutdown drains worker threads.
+    signals::set_draining(true);
     if signals::pending() {
-        // Marked first: what a signal stopped was cancelled and did not fail.
+        // Marked first: what a signal stopped was cancelled and did not fail. Keep claims until threads join.
         let lock = j::int(cfg,"state-lock");
         std::sync::mutex_lock(lock);
-        close_runs(cfg);
+        freeze_runs_before_drain(cfg);
         std::sync::mutex_unlock(lock);
     }
     // The mark lies in the folder of the first conversation. Only a later one may have had runs.
@@ -1790,7 +2076,8 @@ pub fn shutdown(cfg: &Json) {
         i = i + 1;
     }
     std::sync::channel_close(queue);
-    // Finalize any still-running background runs and retire surviving .jobs.json sidecars
+    // All worker threads have joined; now allow claim release and finalize any remaining runs.
+    signals::set_draining(false);
     close_runs(cfg);
     std::sync::channel_drop(queue);
     std::sync::channel_drop(j::int(cfg,"shown-ch"));
@@ -2397,9 +2684,18 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         job.set("turns-given",j::flag(given || j::truth(cfg,"turns-given")));
         job.set("turns",j::num(turns));
         let paths = j::field(&eff_task,"ownedPaths");
+        let prompt_paths = j::arr();
+        let mut ppi: usize = 0;
+        while paths.is_array() && ppi < paths.len() {
+            let raw_s = j::item(&paths, ppi).as_str();
+            let norm_s = if ppi < np_json.len() { j::item(&np_json, ppi).as_str() } else { raw_s.clone() };
+            let needs_canon = raw_s.starts_with("~") || raw_s.contains("/**") || raw_s.contains("..");
+            prompt_paths.push(j::strval(if needs_canon { norm_s } else { raw_s }));
+            ppi = ppi + 1;
+        }
         let rpaths = j::field(&eff_task,"readPaths");
         let mut prompt = format!("You are a bounded parallel worker. Parent owns final integration. Do not spawn nested CLI agents via bash.\nGoal: {}\nWorker label: {}\n",j::text(args,"goal"),label);
-        if paths.is_array() && paths.len() > 0 { prompt.push_str(format!("Owned paths (only modify files within these paths): {}\n",j::dump(&paths))); }
+        if prompt_paths.is_array() && prompt_paths.len() > 0 { prompt.push_str(format!("Owned paths (only modify files within these paths): {}\n",j::dump(&prompt_paths))); }
         else { prompt.push_str("No ownedPaths assigned: read-only unless the parent assigns files.\n"); }
         if rpaths.is_array() && rpaths.len() > 0 { prompt.push_str(format!("Read-only paths: {}\n",j::dump(&rpaths))); }
         if rules != "" { prompt.push_str(format!("Constraints: {}\n",rules)); }
@@ -2447,20 +2743,53 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         i = i + 1;
     }
     run.set("workers",workers);
+    let need_claims = has_any_owned_paths(&norm_paths);
+    let cdir = if need_claims { claims_dir() } else { String::new() };
+    let mut clock: i64 = -1;
+    if need_claims {
+        if cdir == "" {
+            error(result, "usap_subagents: cannot determine cross-session path claims directory; no worker was started");
+            return;
+        }
+        clock = acquire_claims_lock(cdir.clone());
+        if clock < 0 {
+            error(result, "usap_subagents: cannot lock cross-session path claims; no worker was started");
+            return;
+        }
+        let cross_conflict = check_cross_session_claims(cdir.clone(), &norm_paths, &tasks, j::text(run, "runId"));
+        if cross_conflict != "" {
+            release_claims_lock(clock);
+            error(result, cross_conflict);
+            return;
+        }
+    }
     if std::fs::create_dir_all(j::text(cfg,"run-dir")).is_err() {
+        release_claims_lock(clock);
         error(result,"cannot initialize worker state"); return;
     }
     if j::truth(cfg,"no-persist") { gc::claim(j::text(cfg,"run-dir")); }
     // Write deferred jobs sidecar BEFORE publishing the run snapshot so failure leaves no orphan running run.
     if has_deferred {
         if !save_state(jobs_file_for(file.clone()),&deferred_jobs) {
+            release_claims_lock(clock);
             error(result,"cannot initialize deferred DAG worker jobs"); return;
         }
     }
     if !save_state(file.clone(),run) {
         if has_deferred { let _ = std::fs::remove_file(jobs_file_for(file.clone())); }
+        release_claims_lock(clock);
         error(result,"cannot initialize worker state"); return;
     }
+    if need_claims {
+        if !write_run_claim_unlocked(cdir.clone(), file.clone(), run) {
+            let _ = std::fs::remove_file(file.clone());
+            if has_deferred { let _ = std::fs::remove_file(jobs_file_for(file.clone())); }
+            release_claims_lock(clock);
+            error(result, "usap_subagents: cannot publish cross-session path claim; no worker was started");
+            return;
+        }
+    }
+    release_claims_lock(clock);
     i = 0;
     while i < ready_jobs.len() {
         let job = j::item(&ready_jobs,i);
@@ -2516,7 +2845,7 @@ fn first_chars(s: String, count: i64) -> String {
     s
 }
 
-const NEGATIVE: String = "REJECT_WITH_FIXES|REQUEST_CHANGES|CHANGES_REQUESTED|NOT_APPROVED|VISUAL_FAIL|PARTIAL|BLOCKED|REJECTED|REJECT|DEFECT|FAILED|FAIL";
+const NEGATIVE: String = "REJECT_WITH_FIXES|REQUEST_CHANGES|CHANGES_REQUESTED|NOT_APPROVED|VISUAL_FAIL|PARTIAL|BLOCKED|BLOCK|REJECTED|REJECT|DEFECT|FAILED|FAIL";
 
 fn part_of_word(b: &Vec<u8>, i: i64) -> bool {
     if i < 0 || i >= b.len() as i64 { return false; }
@@ -2567,9 +2896,10 @@ fn negative_at(line: String, at: usize) -> String {
         let mut rest = line.slice(end,line.len()).trim_c();
         while rest.starts_with(":") || rest.starts_with("=") || rest.starts_with("—") || rest.starts_with("-") { rest = rest.slice(if rest.starts_with("—") { 3 } else { 1 },rest.len()).trim_c(); }
         // Part of a choice: "PASS / FAIL".
-        if rest.starts_with("/") && word != "BLOCKED" { return ""; }
+        if rest.starts_with("/") && word != "BLOCKED" && word != "BLOCK" { return ""; }
         let low = rest.to_lower();
         if low == "0" || low.starts_with("0 ") || low.starts_with("0.") || low.starts_with("0,") || low == "none" || low.starts_with("none ") || low.starts_with("none.") || low.starts_with("n/a") { return ""; }
+        if name == "BLOCK" { return "BLOCKED"; }
         if name == "FAILED" { return "FAIL"; }
         if name == "REJECTED" { return "REJECT"; }
         if name == "CHANGES_REQUESTED" { return "REQUEST_CHANGES"; }
@@ -2578,8 +2908,39 @@ fn negative_at(line: String, at: usize) -> String {
     ""
 }
 
+// Nonzero count in verdict position: "6 SHIP / 2 BLOCK" or "5 SHIP, 2 BLOCK", never "0 BLOCK".
+fn nonzero_block_count(line: String) -> String {
+    let b = line.as_bytes();
+    let mut from: usize = 0;
+    while from < line.len() {
+        let hit: i64 = line.slice(from, line.len()).find(" BLOCK");
+        if hit < 0 { break; }
+        let pos = from + hit as usize;
+        let end = pos + 6;
+        if !part_of_word(&b, end as i64) {
+            let after = line.slice(end, line.len());
+            if ends_verdict(after) {
+                let mut d_end = pos;
+                while d_end > 0 && b[d_end - 1] as i64 == 32 { d_end = d_end - 1; }
+                let mut d_start = d_end;
+                while d_start > 0 && b[d_start - 1] as i64 >= 48 && b[d_start - 1] as i64 <= 57 { d_start = d_start - 1; }
+                if d_start < d_end && !part_of_word(&b, d_start as i64 - 1) {
+                    let count = line.slice(d_start, d_end).parse_i64().unwrap_or(0);
+                    if count > 0 { return "BLOCKED"; }
+                }
+            }
+        }
+        from = pos + 6;
+    }
+    ""
+}
+
 // A verdict that comes later in a line stands in capitals behind the name of what was reviewed: "site.example: FAIL".
-fn negative_behind(line: String) -> String { negative_after(line,": |— |- |; |are |is |get |gets ") }
+fn negative_behind(line: String) -> String {
+    let hit = negative_after(line.clone(),": |— |- |; |are |is |get |gets ");
+    if hit != "" { return hit; }
+    nonzero_block_count(line)
+}
 
 fn negative_after(line: String, leads: String) -> String {
     for lead in leads.split("|").iter() {
@@ -2629,7 +2990,12 @@ fn review_verdict(output: String) -> String {
                 named = false;
                 let said = rest.to_upper();
                 // "PASS for a; FAIL for b" holds up b.
-                if is_positive(said.clone()) { return negative_after(rest,"; |, "); }
+                if is_positive(said.clone()) {
+                    let neg = negative_after(rest.clone(),"; |, ");
+                    if neg != "" { return neg; }
+                    return nonzero_block_count(rest);
+                    return "";
+                }
                 let mut word = negative_at(said,0);
                 if word == "" { word = negative_behind(rest); }
                 if word != "" { return word; }
@@ -2640,7 +3006,12 @@ fn review_verdict(output: String) -> String {
             named = false;
         }
         if seen > 6 || found != "" { continue; }
-        if is_positive(up.clone()) { good = true; found = negative_after(line,"; |, "); continue; }
+        if is_positive(up.clone()) {
+            good = true;
+            found = negative_after(line.clone(),"; |, ");
+            if found == "" { found = nonzero_block_count(line); }
+            continue;
+        }
         let mut word = negative_at(line.clone(),0);
         if word == "" {
             // In small letters it is a verdict only when nothing but a mark follows: "Fail.", not "Fail the build when".
@@ -2664,6 +3035,23 @@ fn did_nothing(job: &Json, row: &Json) -> bool {
     let mut i: usize = 0;
     while i < owned.len() { if gc::written_since(j::item(&owned,i).as_str(),since) { return false; } i = i + 1; }
     true
+}
+
+// High-confidence plain-language refusal when a worker took zero tool calls and saw zero images.
+// Keeps normal zero-tool reasoning answers and zero-tool visual reviews untouched.
+fn plain_refusal(output: String, row: &Json) -> bool {
+    if j::int(row,"toolCalls") > 0 || j::int(row,"imagesDelivered") > 0 { return false; }
+    let head = store::preview(output.trim_c(), 280).replace("\u{2019}", "'").replace("\u{2018}", "'").to_lower();
+    if head == "" { return false; }
+    let mut opens = false;
+    for pfx in "i can't |i cannot |i am unable to |i'm unable to |sorry, i can't |sorry, i cannot |i must decline".split("|").iter() {
+        if head.starts_with(pfx.clone()) { opens = true; break; }
+    }
+    if !opens { return false; }
+    for cue in "conduct the requested|perform the requested|help with that|help with this|assist with that|assist with this|do that|do this|cannot assist with|can't assist with|comply with|fulfill this|fulfill the|no files were|vulnerability discovery|access-control probe|security probe|must decline|unable to fulfill|cannot comply|can't comply".split("|").iter() {
+        if head.contains(cue.clone()) { return true; }
+    }
+    false
 }
 
 // The images of a task, each checked before any worker starts. The worker finds them in its prompt by their quoted paths.
@@ -2978,7 +3366,10 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         if j::text(&state,"state") == "running" {
             cancel_run_workers(&state,true);
             saved = save_state(file.clone(),&state);
-            if saved { let _ = std::fs::remove_file(jobs_file_for(file.clone())); }
+            if saved {
+                let _ = std::fs::remove_file(jobs_file_for(file.clone()));
+                sync_run_claim(file.clone(), &state);
+            }
         }
         std::sync::mutex_unlock(lock);
         if !saved { error(result,"usap_hub: could not persist cancellation; check run status before retrying"); return; }
@@ -3211,6 +3602,20 @@ fn usap_dag_and_owned_paths_invariants() {
     // Path collapse handles .., ., duplicate slashes, and cross-cwd resolution
     assert_eq!(collapse_path("/repo/src/../src/a.cl"),"/repo/src/a.cl");
     assert_eq!(norm_owned_path("../a.cl","/repo/sub"),"/repo/a.cl");
+    // U2: ~/ expansion and trailing /** normalization
+    let home_dir = expand_home(String::from("~"));
+    if home_dir != "" && home_dir != "~" {
+        assert_eq!(norm_owned_path("~/dev/app", "/repo"), canonicalize_prefix(format!("{}/dev/app", home_dir)));
+        assert_eq!(norm_owned_path("~/dev/app/**", "/repo"), canonicalize_prefix(format!("{}/dev/app", home_dir)));
+    }
+    assert_eq!(norm_owned_path("/repo/apps/web/**", "/repo"), "/repo/apps/web");
+    assert_eq!(owned_path_error(String::from("/repo/apps/web/**"), String::from("w")), "");
+    assert!(owned_path_error(String::from("/repo/src/*.cl"), String::from("w")).contains("unsupported glob"));
+    assert!(owned_path_error(String::from("/**"), String::from("w")).contains("too broad"));
+    let glob_plan = j::parse_json("[{\"label\":\"a\",\"task\":\"edit\",\"ownedPaths\":[\"/repo/src/*.cl\"]}]");
+    assert!(!j::truth(&validate_plan(&glob_plan, "/repo"), "ok"));
+    let star_conflict = j::parse_json("[{\"label\":\"a\",\"task\":\"1\",\"ownedPaths\":[\"/repo/apps/web/**\"]},{\"label\":\"b\",\"task\":\"2\",\"ownedPaths\":[\"/repo/apps/web/src/a.ts\"]}]");
+    assert!(!j::truth(&validate_plan(&star_conflict, "/repo"), "ok"));
     assert!(!paths_overlap("/repo/src/a.cl","/repo/src/b.cl"));
     assert!(!paths_overlap("/repo/src/a","/repo/src/ab"));
     assert!(paths_overlap("/repo/src/","/repo/src/main.cl"));
@@ -3489,6 +3894,54 @@ fn a_provider_that_declines_does_not_hand_over() {
     j::put(&res,"verdict","out");
     assert!(!hands_over(&res));
     assert!(declined("gauss: claude-code failed: API Error: 400 Output is blocked by content filtering policy"));
+    // U4: explicit BLOCK and nonzero N BLOCK verdicts
+    assert_eq!(review_verdict("**BLOCK** — `dca67ab` has two P1 release blockers."), "BLOCKED");
+    assert_eq!(review_verdict("**BLOCK** — 194/194 focused tests pass, one blocker remains."), "BLOCKED");
+    assert_eq!(review_verdict("**Wave 1: BLOCK — 5 SHIP, 2 BLOCK.**"), "BLOCKED");
+    assert_eq!(review_verdict("## Wave 2 — BLOCK for unrestricted fleet deployment"), "BLOCKED");
+    assert_eq!(review_verdict("**Pre-ship verdict: 6 SHIP / 2 BLOCK.**"), "BLOCKED");
+    assert_eq!(review_verdict("Pre-ship verdict: 6 SHIP / 0 BLOCK."), "");
+    assert_eq!(review_verdict("Verdict: SHIP — 6 SHIP / 2 BLOCK"), "BLOCKED");
+    assert_eq!(review_verdict("Verdict: SHIP — 6 SHIP / 0 BLOCK"), "");
+    assert_eq!(review_verdict("SHIP — 6 SHIP / 2 BLOCK"), "BLOCKED");
+    assert_eq!(review_verdict("BLOCK size is 4096 bytes."), "");
+    assert_eq!(review_verdict("Updated BLOCK.md with notes."), "");
+    assert_eq!(review_verdict("SHIP — all previous blockers resolved cleanly."), "");
+    assert_eq!(review_verdict("I changed 1 block."), "");
+    // U5: zero-tool plain-language refusals vs legitimate zero-tool answers/visual checks
+    let zero_row = j::parse_json("{\"toolCalls\":0,\"imagesDelivered\":0}");
+    assert!(plain_refusal("I can\u{2019}t conduct the requested vulnerability discovery or live access-control probes; no files were inspected or modified.", &zero_row));
+    assert!(plain_refusal("I cannot perform the requested adversarial vulnerability discovery or live security probes.", &zero_row));
+    assert!(plain_refusal("I can't help with that request.", &zero_row));
+    assert!(!plain_refusal("I cannot perform division by zero; the expression is undefined.", &zero_row));
+    assert!(!plain_refusal("The answer is 42 because 6 times 7 equals 42.", &zero_row));
+    let visual_row = j::parse_json("{\"toolCalls\":0,\"imagesDelivered\":2}");
+    assert!(!plain_refusal("I can't see any visual defects; PASS.", &visual_row));
+    let tool_row = j::parse_json("{\"toolCalls\":3,\"imagesDelivered\":0}");
+    assert!(!plain_refusal("I cannot assist with that after reading.", &tool_row));
+    // U3: cross-session claim conflict, stale-owner cleanup, and drain release
+    let cdir = std::path::join(std::env::temp_dir(), format!("gauss-claims-test-{}", std::time::monotonic_ns()));
+    assert!(store::private_folder(cdir.clone()));
+    let live_run = j::parse_json(format!("{{\"runId\":\"usap-other\",\"pid\":{},\"startedAt\":{},\"state\":\"running\",\"workers\":[{{\"label\":\"w1\",\"status\":\"running\",\"ownedPaths\":[\"/tmp/shared-tree\"]}}]}}", store::current_pid(), std::time::unix_ms()));
+    write_run_claim_unlocked(cdir.clone(), String::new(), &live_run);
+    let tasks = j::parse_json("[{\"label\":\"mine\",\"task\":\"edit\"}]");
+    let np_hit = j::parse_json("[[\"/tmp/shared-tree/src/a.cl\"]]");
+    let np_sib = j::parse_json("[[\"/tmp/other-tree/src/a.cl\"]]");
+    assert!(check_cross_session_claims(cdir.clone(), &np_hit, &tasks, String::from("usap-new")).contains("overlaps with active run usap-other"));
+    assert_eq!(check_cross_session_claims(cdir.clone(), &np_sib, &tasks, String::from("usap-new")), "");
+    let dead_run = j::parse_json("{\"runId\":\"usap-dead\",\"pid\":2147480000,\"startedAt\":1,\"state\":\"running\",\"workers\":[{\"label\":\"wdead\",\"status\":\"running\",\"ownedPaths\":[\"/tmp/dead-tree\"]}]}");
+    write_run_claim_unlocked(cdir.clone(), String::new(), &dead_run);
+    let np_dead = j::parse_json("[[\"/tmp/dead-tree/a.cl\"]]");
+    assert_eq!(check_cross_session_claims(cdir.clone(), &np_dead, &tasks, String::from("usap-new")), "");
+    j::put(&live_run, "state", "completed");
+    write_run_claim_unlocked(cdir.clone(), String::new(), &live_run);
+    assert_eq!(check_cross_session_claims(cdir.clone(), &np_hit, &tasks, String::from("usap-new")), "");
+    // Corrupt claim belonging to live PID fails closed
+    let bad_claim = claim_file_path(cdir.clone(), String::from("usap-bad"), store::current_pid());
+    let _ = store::replace_file(bad_claim.clone(), String::from("{corrupt"));
+    assert!(check_cross_session_claims(cdir.clone(), &np_hit, &tasks, String::from("usap-new")).contains("corrupt active cross-session path claim"));
+    let _ = std::fs::remove_file(bad_claim);
+    let _ = std::fs::remove_dir_all(cdir);
     assert!(!declined("gauss: anthropic HTTP 429: rate limited"));
     assert!(route_out("gauss: openai-codex: no reply from the server: Couldn't resolve host name (tried 7 times)"));
 }

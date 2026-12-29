@@ -370,16 +370,22 @@ fn is_snippet_noise_line(t: String) -> bool {
         || t.starts_with("node:internal/") || t.starts_with("triggerUncaughtException(") || (t.starts_with("at ") && t.contains("node:internal/"))
 }
 
-// "ok 12 - keeps the error counter": the title of a test that passed.
+// "ok 12 - keeps the error counter" or "PASS foo_error_test": the title of a test that passed.
 fn passed_test(t: String) -> bool {
+    if t.starts_with("PASS ") || t.starts_with("PASS:") || t.starts_with("PASSED ") || t.starts_with("✓ ") { return true; }
     if !t.starts_with("ok ") || t.len() < 4 { return false; }
     let c = t.as_bytes()[3] as i64;
     c >= 48 && c <= 57
 }
 
-// A line that is a failure and not only one that speaks of failing: a failed test, a panic, or an error under its own name.
+// A line that is a failure and not only one that speaks of failing: a failed test, a panic, a compiler/CLI error, or a typed error.
 fn names_failure(t: String) -> bool {
-    if t.starts_with("not ok ") || t.contains("panic: ") { return true; }
+    if t.starts_with("not ok ") || t.starts_with("FAIL ") || t.starts_with("FAIL:")
+        || t.starts_with("error[") || t.starts_with("error:")
+        || t.contains(": error:") || t.contains(": fatal error:")
+        || t.contains("panic: ") {
+        return true;
+    }
     let at: i64 = t.find(":");
     if at < 6 { return false; }
     let words = t.slice(0,at as usize).split(" [")[0].split(" ");
@@ -479,7 +485,8 @@ pub fn step_failure(content: String, max_cols: i64) -> String {
     let hit = error_line(content.clone());
     if hit != "" { return fit_reason(hit, lim); }
     let first = first_plain_line(content.clone());
-    if first == "" || !last.starts_with("[exit ") || !last.ends_with("]") { return tui::truncate(first, lim); }
+    if !last.starts_with("[exit ") || !last.ends_with("]") { return tui::truncate(first, lim); }
+    if before == "" && last == "[exit 1]" { return String::new(); }
     format!("exit {}", last.slice(6, last.len() - 1))
 }
 
@@ -528,7 +535,12 @@ fn is_grep_no_match_call(c: &Json) -> bool {
     if j::truth(c, "ok") { return false; }
     if clean_single(j::text(c, "name")) != "bash" { return false; }
     if clean_single(j::text(c, "err")) != "" { return false; }
-    let sm = clean_single(j::text(c, "summary")).to_lower();
+    let mut sm = clean_single(j::text(c, "summary")).to_lower();
+    if sm.starts_with("timeout ") {
+        let rest = sm.slice(8, sm.len()).trim_c();
+        let sp = rest.find(" ");
+        if sp > 0 { sm = rest.slice((sp as usize) + 1, rest.len()).trim_c(); }
+    }
     sm.starts_with("grep ") || sm.starts_with("rg ") || sm.starts_with("egrep ") || sm.starts_with("fgrep ")
 }
 
@@ -1476,7 +1488,8 @@ pub fn slash_menu_rows_with_models(buf: String, current_effort: String, hint: St
 
     if !buf.starts_with("/") || buf.contains(" ") || buf.contains("\n") {
         if hint != "" {
-            rows.push(format!("{}{}", pad_s, p_style(tui::truncate(hint, w - pad_w), "dim", false, color)));
+            let text = if hint.starts_with("◆ ") { hint } else { format!("◆ {}", hint) };
+            rows.push(format!("{}{}", pad_s, p_style(tui::truncate(text, w - pad_w), "dim", false, color)));
         }
         return rows;
     }
@@ -5219,6 +5232,18 @@ fn chrome_mouse_click_and_focus_controls() {
     let node = "node:internal/modules/run_main:123\n    triggerUncaughtException(\n    ^\n\nError [ERR_MODULE_NOT_FOUND]: Cannot find module 'x'\n    at node:internal/modules/esm:1\n[exit 1]";
     assert_eq!(step_failure(node,120),"Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'x'");
     assert_eq!(step_failure("2 checks failed earlier\n  TypeError: x is not a function\n[exit 1]",120),"TypeError: x is not a function");
+    assert_eq!(step_failure("PASS claude_code::claude_auth_error_detection (7469000 ns)\n130 passed; 0 failed\ntest_subagents_panel.py: error: unrecognized arguments: --bin\n[exit 2]",120),"test_subagents_panel.py: error: unrecognized arguments: --bin");
+    assert_eq!(step_failure("PASS rpc (36 ms) — --rpc: ping, prompt, todos, error codes -32601, shutdown exit 0\n[exit 1]",120),"exit 1");
+    assert_eq!(step_failure("PASS [page-wiping-error-handler-disarmed]\n[exit 1]",120),"exit 1");
+    let rg_to = shown_call("g","bash","timeout 120 rg -n \"foo\" src/",true,false,10,"");
+    assert!(is_grep_no_match_call(&rg_to));
+    assert_eq!(step_failure("\n[exit 124]", 80), "exit 124");
+    assert_eq!(step_failure("\n[exit 2]", 80), "exit 2");
+    let rg_timeout = shown_call("g2","bash","timeout 120 rg -n \"foo\" src/",true,false,120000,"exit 124");
+    assert!(!is_grep_no_match_call(&rg_timeout));
+    let hint_rows = slash_menu_rows("", "high", "Reload queued · waiting for a safe pause", 50, false);
+    assert_eq!(hint_rows.len(), 1);
+    assert!(hint_rows[0].trim_c().starts_with("◆ Reload queued"));
     // The path of a compiled snippet fills the line on its own.
     let deep = format!("/srv/users/.cache/clack/cas/eval/e-{}.clack:1: panic: index out of bounds: index 6 >= length 1\n[exit 1]","0a".repeat(32));
     assert_eq!(step_failure(deep,120),"panic: index out of bounds: index 6 >= length 1");

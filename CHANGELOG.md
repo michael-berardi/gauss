@@ -2,6 +2,17 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.14] - 2026-12-29
+
+### Fixed
+- **Rebuilt on Clack 0.10.11** (`std::http::sse_headers`, SSE idle timeout, inferred-owner drop checks).
+- **SSE `Retry-After` rate-limit cooldowns (`clack/src/stream.cl`)**: read HTTP response headers via `std::http::sse_headers` on 429/rate-limit SSE responses so header-only `Retry-After` / `x-ratelimit-reset-*` limits set accurate cooldown windows instead of falling back to defaults.
+- **Cross-session USAP path claims (`clack/src/usap.cl`, `clack/src/store.cl`, `clack/src/signals.cl`)**: added OS-flocked, fail-closed cross-session `ownedPaths` claims with shutdown drain fencing so concurrent sessions cannot silently edit overlapping paths, malformed claims fail closed, and claims are held until worker threads join.
+- **USAP path canonicalization & globbing (`clack/src/usap.cl`)**: properly expand `~/` and strip trailing `/**` globs and resolve symlinked parent paths before checking `ownedPaths` overlap.
+- **USAP review verdicts & plain refusals (`clack/src/usap.cl`)**: catch nonzero `BLOCK` counts even on positive-leading summary lines (`Verdict: SHIP — 6 SHIP / 2 BLOCK`), classify zero-tool plain refusals as `BLOCKED` / `declined` (preserving `NO_WORK` for owned-path zero-work workers), and hold back downstream DAG dependents on `NO_WORK`, `BLOCKED`, or declined upstreams.
+- **Linux worker signal isolation (`clack/src/signals.cl`)**: detect worker `/bin/sh -c` wrappers via `/proc/<pid>/cmdline` as well as `/proc/<pid>/environ` so worker process groups receive their full shutdown grace window on Linux.
+- **TUI reload footer prefix (`clack/src/tui_chrome.cl`)**: prefix the reload/exit hint with `◆` so terminal pane-delivery detectors never misclassify it as a multiline user draft and delay incoming messages.
+
 ## [2.3.13] - 2026-12-28
 
 ### Fixed

@@ -460,9 +460,30 @@ fn unguard(fd: i64) {
     std::net::close(fd);
 }
 
-fn make_lock(lpath: String) -> bool {
+pub fn make_lock(lpath: String) -> bool {
     let made = unsafe { mkdir(address(&lpath),448) };
     made == 0
+}
+
+// OS-managed exclusive flock on a directory (or lock file); kernel releases automatically on exit/crash.
+// Returns fd >= 0 on success, or -1 on failure (never falls back to another path).
+pub fn lock_dir(dir: String) -> i64 {
+    let fd = open_file(dir, 0);
+    if fd < 0 { return -1; }
+    let mut tries: i64 = 5000;
+    while tries > 0 {
+        if unsafe { flock(fd as i32, 6) } == 0 { return fd; }
+        std::time::sleep_ms(1);
+        tries = tries - 1;
+    }
+    std::net::close(fd);
+    -1
+}
+
+pub fn unlock_dir(fd: i64) {
+    if fd < 0 { return; }
+    let _ = unsafe { flock(fd as i32, 8) };
+    std::net::close(fd);
 }
 
 // Gauss before 2.1.22 does not ask for the guard, so the folder can be another one at any moment. It is never moved or removed
