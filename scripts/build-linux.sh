@@ -34,6 +34,9 @@ mkdir -p "$1"; OUT=$(cd "$1" && pwd -P)
 # A Docker on a Mac may share the home folder only, not the temporary one.
 WORK=$(mktemp -d "$PWD/.linux-build.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 mkdir "$WORK/src" "$WORK/out"
 git archive HEAD | tar -x -C "$WORK/src"
 git clone -q --depth 1 --branch "$TAG" "${CLACK_REPO:-https://github.com/michael-berardi/clack}" "$WORK/clack" 2>/dev/null ||

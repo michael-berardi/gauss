@@ -553,22 +553,176 @@ fn command_head_idx(words: &Vec<String>) -> usize {
     let mut k: usize = 0;
     while k < words.len() {
         let w = words[k].clone();
-        if is_env_assign(w.clone()) || w == "env" || w == "command" || w == "exec" || w == "time" { k = k + 1; continue; }
+        let base = std::path::file_name(w.clone());
+        if is_env_assign(w.clone()) || base == "env" || w == "command" || w == "exec" || w == "time" || w == "nohup" || w == "nice" || base == "sudo" || w == "if" || w == "then" || w == "else" || w == "elif" || w == "do" || w == "while" || w == "until" || w == "!" || w == "(" || w == "{" {
+            k = k + 1;
+            if base == "env" {
+                while k < words.len() && (words[k].starts_with("-") || is_env_assign(words[k].clone())) {
+                    if words[k] == "-u" && k + 1 < words.len() { k = k + 2; continue; }
+                    k = k + 1;
+                }
+            } else if base == "sudo" {
+                while k < words.len() && (words[k].starts_with("-") || is_env_assign(words[k].clone())) {
+                    let sw = words[k].clone();
+                    if (sw == "-u" || sw == "-g" || sw == "-h" || sw == "-p" || sw == "-C" || sw == "-D") && k + 1 < words.len() { k = k + 2; continue; }
+                    k = k + 1;
+                }
+            }
+            continue;
+        }
         if w == "timeout" && k + 2 < words.len() { k = k + 2; continue; }
+        if base == "uv" && k + 2 < words.len() && words[k + 1] == "run" {
+            k = k + 2;
+            while k < words.len() && words[k].starts_with("-") { k = k + 1; }
+            continue;
+        }
+        if (base == "npx" || base == "pnpx") && k + 1 < words.len() {
+            k = k + 1;
+            while k < words.len() && words[k].starts_with("-") { k = k + 1; }
+            continue;
+        }
         break;
     }
     k
 }
 
-fn uses_clack_script(cmd: String) -> bool {
-    let segs = split_segments(strip_heredoc_bodies(cmd));
+fn is_python_bin(name: String) -> bool {
+    if name == "python" || name == "python3" { return true; }
+    if name.starts_with("python3.") && name.len() > 8 {
+        let rest = name.slice(8, name.len());
+        let b = rest.as_bytes();
+        let mut i: usize = 0;
+        while i < b.len() { if b[i] < 48 || b[i] > 57 { return false; } i = i + 1; }
+        return true;
+    }
+    false
+}
+
+fn flag_has_char(flag: String, target: u8) -> bool {
+    if !flag.starts_with("-") || flag.starts_with("--") || flag.len() < 2 { return false; }
+    let b = flag.as_bytes();
+    let mut i: usize = 1;
+    while i < b.len() { if b[i] == target { return true; } i = i + 1; }
+    false
+}
+
+fn extract_cmd_substs(s: String) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i: usize = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i + 1 < n {
+        if in_dq && b[i] == 92 { i = i + 2; continue; }
+        if !in_dq && b[i] == 39 { in_sq = !in_sq; i = i + 1; continue; }
+        if !in_sq && b[i] == 34 { in_dq = !in_dq; i = i + 1; continue; }
+        if !in_sq && b[i] == 36 && b[i + 1] == 40 {
+            let start = i + 2;
+            let mut j = start;
+            let mut depth: i64 = 1;
+            let mut q: u8 = 0;
+            while j < n && depth > 0 {
+                let c = b[j];
+                if q == 0 {
+                    if c == 39 || c == 34 { q = c; }
+                    else if c == 40 { depth = depth + 1; }
+                    else if c == 41 { depth = depth - 1; if depth == 0 { break; } }
+                } else {
+                    if c == 92 && q == 34 && j + 1 < n { j = j + 2; continue; }
+                    if c == q { q = 0; }
+                }
+                j = j + 1;
+            }
+            if j > start { out.push(s.slice(start, j)); }
+            i = j + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn uses_inline_depth(cmd: String, depth: i64) -> bool {
+    if cmd == "" || depth > 3 { return false; }
+    let stripped = strip_heredoc_bodies(cmd);
+    let substs = extract_cmd_substs(stripped.clone());
+    let mut si: usize = 0;
+    while si < substs.len() {
+        if uses_inline_depth(substs[si].clone(), depth + 1) { return true; }
+        si = si + 1;
+    }
+    let segs = split_segments(stripped);
     let mut s: usize = 0;
     while s < segs.len() {
         let words = segment_words(segs[s].clone());
         let k = command_head_idx(&words);
-        if k + 1 < words.len() && std::path::file_name(words[k].clone()) == "clack" {
-            let a1 = words[k + 1].clone();
-            if a1 == "-e" || a1 == "--eval" || a1 == "run" { return true; }
+        if k + 1 < words.len() {
+            let head = std::path::file_name(words[k].clone());
+            if head == "sh" || head == "bash" || head == "zsh" {
+                let mut p: usize = k + 1;
+                while p + 1 < words.len() {
+                    if flag_has_char(words[p].clone(), 99) {
+                        let mut inner = words[p + 1].clone();
+                        if inner.len() >= 2 && ((inner.starts_with("\"") && inner.ends_with("\"")) || (inner.starts_with("'") && inner.ends_with("'"))) {
+                            inner = inner.slice(1, inner.len() - 1);
+                        }
+                        if uses_inline_depth(inner, depth + 1) { return true; }
+                        break;
+                    }
+                    if (words[p] == "-o" || words[p] == "+o") && p + 2 < words.len() { p = p + 2; continue; }
+                    if !words[p].starts_with("-") { break; }
+                    p = p + 1;
+                }
+            } else if is_python_bin(head.clone()) {
+                let mut p: usize = k + 1;
+                while p < words.len() {
+                    let w = words[p].clone();
+                    if w == "--" { break; }
+                    if w == "-m" || w == "-W" || w == "-X" { p = p + 2; continue; }
+                    if w.starts_with("-m") || w.starts_with("-W") || w.starts_with("-X") { p = p + 1; continue; }
+                    if w == "-" || w.starts_with("<<") || flag_has_char(w.clone(), 99) { return true; }
+                    if !w.starts_with("-") { break; }
+                    p = p + 1;
+                }
+            } else if head == "node" || head == "bun" || head == "deno" || head == "tsx" {
+                let mut p: usize = k + 1;
+                while p < words.len() {
+                    let w = words[p].clone();
+                    if w == "--" { break; }
+                    if w == "-e" || w == "-p" || w == "-pe" || w == "--eval" || w == "--print" || w == "eval" || w.starts_with("--input-type") || w.starts_with("<<") || w == "-" || flag_has_char(w.clone(), 101) {
+                        return true;
+                    }
+                    if !w.starts_with("-") { break; }
+                    p = p + 1;
+                }
+            } else if head == "perl" {
+                let mut p: usize = k + 1;
+                while p < words.len() {
+                    let w = words[p].clone();
+                    if w == "--" { break; }
+                    if w.starts_with("<<") { return true; }
+                    if !w.starts_with("-") { break; }
+                    if w == "-M" || w == "-m" || w == "-I" { p = p + 2; continue; }
+                    if w.starts_with("-M") || w.starts_with("-m") || w.starts_with("-I") || w.starts_with("-i") { p = p + 1; continue; }
+                    if flag_has_char(w.clone(), 101) || flag_has_char(w.clone(), 69) { return true; }
+                    p = p + 1;
+                }
+            } else if head == "ruby" {
+                let mut p: usize = k + 1;
+                while p < words.len() {
+                    let w = words[p].clone();
+                    if w == "--" { break; }
+                    if w.starts_with("<<") { return true; }
+                    if !w.starts_with("-") { break; }
+                    if w.starts_with("-r") || w.starts_with("-I") {
+                        if w == "-r" || w == "-I" { p = p + 2; continue; }
+                        p = p + 1; continue;
+                    }
+                    if flag_has_char(w.clone(), 101) { return true; }
+                    p = p + 1;
+                }
+            }
         }
         s = s + 1;
     }
@@ -577,42 +731,7 @@ fn uses_clack_script(cmd: String) -> bool {
 
 /// True when a shell command directly invokes inline python/node/perl/ruby rather than a script file.
 pub fn uses_inline_other_lang(cmd: String) -> bool {
-    if cmd == "" { return false; }
-    let segs = split_segments(strip_heredoc_bodies(cmd));
-    let mut s: usize = 0;
-    while s < segs.len() {
-        let words = segment_words(segs[s].clone());
-        let k = command_head_idx(&words);
-        if k + 1 < words.len() {
-            let head = std::path::file_name(words[k].clone());
-            let a1 = words[k + 1].clone();
-            let a2 = if k + 2 < words.len() { words[k + 2].clone() } else { String::new() };
-            if head == "python3" || head == "python" {
-                if a1 == "-c" || a1.starts_with("<<") || (a1 == "-" && a2.starts_with("<<")) {
-                    return true;
-                }
-                if (a1 == "-u" || a1 == "-B" || a1 == "-I" || a1 == "-S") && (a2 == "-c" || a2.starts_with("<<") || a2 == "-") {
-                    return true;
-                }
-            } else if head == "node" {
-                if a1 == "-e" || a1 == "-p" || a1 == "--eval" || a1 == "--print" || a1.starts_with("--input-type") || a1.starts_with("<<") || (a1 == "-" && a2.starts_with("<<")) {
-                    return true;
-                }
-            } else if head == "perl" {
-                let mut p: usize = k + 1;
-                while p < words.len() {
-                    let w = words[p].clone();
-                    if !w.starts_with("-") { break; }
-                    if w == "-e" || w == "-E" || w == "-pe" || w == "-ne" || w == "-pi" && p + 1 < words.len() && words[p + 1] == "-e" { return true; }
-                    p = p + 1;
-                }
-            } else if head == "ruby" {
-                if a1 == "-e" || a1 == "-pe" || a1 == "-ne" { return true; }
-            }
-        }
-        s = s + 1;
-    }
-    false
+    uses_inline_depth(cmd, 0)
 }
 
 // Match a launch, not a help/auth check or a command quoted in a script.
@@ -635,8 +754,8 @@ pub fn bash_hints_for(cfg: &Json, cmd: String) -> String {
     if launches_agent(cmd.clone()) {
         out.push_str(if j::env("GAUSS_WORKER") == "1" { "\n[hint] Workers must not spawn nested CLI agents via bash. Report any need for delegation to the parent." } else { "\n[hint] Prefer usap_subagents and usap_hub over launching CLI agents via bash." });
     }
-    if j::truth(cfg, "clackFirst") && uses_inline_other_lang(cmd.clone()) && !uses_clack_script(cmd.clone()) {
-        let nudge = "Clack is installed: prefer `clack -e` (use `clack -e - << 'EOF'` or `clack run file.cl` for multiline or quote-heavy scripts) over inline python/node/perl/ruby for JSON, file edits, and scripts (`serde_json` and `std::fs` are built in).";
+    if j::truth(cfg, "clackFirst") && uses_inline_other_lang(cmd.clone()) {
+        let nudge = "Clack is installed: prefer `clack -e` (use `clack -e - << 'EOF'` or `clack run file.cl` for multiline or any quotes) over inline python/node/perl/ruby for JSON, file edits, and scripts (`serde_json`, `std::fs`, and `std::fs::replace_once` are built in).";
         if !out.contains("clack -e") {
             out.push_str(format!("\n[hint] {}", nudge));
         }
@@ -1046,6 +1165,35 @@ fn test_bash_hints_and_instructions_defaults() {
     assert_eq!(bash_hints_for(&cfg_off, "python3 -c 'print(1)'".to_string()), "");
     assert_eq!(bash_hints_for(&cfg_on, "python3 scripts/check.py".to_string()), "");
     assert!(bash_hints_for(&cfg_on, "python3 -c 'print(\"clack -e\")'".to_string()).contains("clack -e"));
+    // F1 expanded inline detection
+    assert!(uses_inline_other_lang("python3 -Ic 'print(1)'".to_string()));
+    assert!(uses_inline_other_lang("python3 -u -B -c 'print(1)'".to_string()));
+    assert!(uses_inline_other_lang("python3 - \"$A\" <<'E'\nprint(1)\nE".to_string()));
+    assert!(uses_inline_other_lang("cat f | python3 -".to_string()));
+    assert!(uses_inline_other_lang("python3.12 -c 'print(1)'".to_string()));
+    assert!(uses_inline_other_lang("/usr/bin/env python3 -c 'print(1)'".to_string()));
+    assert!(uses_inline_other_lang("uv run python -c 'print(1)'".to_string()));
+    assert!(uses_inline_other_lang("echo \"$(python3 -c 'print(1)')\"".to_string()));
+    assert!(uses_inline_other_lang("bash -c \"python3 -c 'print(1)'\"".to_string()));
+    assert!(uses_inline_other_lang("node -pe '1+1'".to_string()));
+    assert!(uses_inline_other_lang("node --no-warnings -e 'console.log(1)'".to_string()));
+    assert!(uses_inline_other_lang("npx tsx -e 'console.log(1)'".to_string()));
+    assert!(uses_inline_other_lang("bun -e 'console.log(1)'".to_string()));
+    assert!(uses_inline_other_lang("perl -0pe 's/a/b/' f".to_string()));
+    assert!(uses_inline_other_lang("perl -lane 'print $F[0]' f".to_string()));
+    assert!(uses_inline_other_lang("ruby -rjson -e 'puts 1'".to_string()));
+    // F2 mixed clack -e + inline python still triggers hint
+    assert!(bash_hints_for(&cfg_on, "clack -e 'println!(1)' && python3 -c 'print(2)'".to_string()).contains("clack -e"));
+    assert!(uses_inline_other_lang("bash -ec \"python3 -c 'print(1)'\"".to_string()));
+    assert!(uses_inline_other_lang("sudo -u root python3 -c 'print(1)'".to_string()));
+    assert!(uses_inline_other_lang("echo \"don't $(python3 -c 'print(1)')\"".to_string()));
+    assert!(!uses_inline_other_lang("python3 -Xtracemalloc s.py".to_string()));
+    assert!(!uses_inline_other_lang("python3 -Wdefault::DeprecationWarning s.py".to_string()));
+    assert!(!uses_inline_other_lang("python3 -mpy_compile s.py".to_string()));
+    assert!(!uses_inline_other_lang("perl -MData::Dumper s.pl".to_string()));
+    assert!(!uses_inline_other_lang("perl -i.release s.pl".to_string()));
+    assert!(!uses_inline_other_lang("ruby -Ilib/test file.rb".to_string()));
+    assert!(uses_inline_other_lang("bash -o pipefail -c \"python3 -c 'print(1)'\"".to_string()));
     std::env::set_var("GAUSS_CONFIG_DIR", prev);
     let _ = std::fs::remove_dir_all(dir);
 }

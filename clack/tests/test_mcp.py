@@ -331,9 +331,9 @@ while ! test -e release; do sleep .03; done
         self.assertTrue(error, text)
         self.assertIn(a, text)
         self.assertIn(b, text)
-        text, error = client.tool('usap_hub', action='cancel', runId=a, worker='worker-1')
+        text, error = client.tool('usap_hub', action='cancel', runId=a, worker='no-such-worker')
         self.assertTrue(error, text)
-        self.assertIn('worker', text)
+        self.assertIn('unknown worker', text)
         ident = client.send('tools/call', {'name': 'usap_hub', 'arguments': {'action': 'cancel', 'runId': a}})
         deadline = time.monotonic() + 2
         while not (self.work / 'draining').exists() and time.monotonic() < deadline:

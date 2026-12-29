@@ -1,6 +1,6 @@
-pub fn version() -> String { "2.3.16" }
+pub fn version() -> String { "2.3.17" }
 // The Clack release this binary is built with; test_gauss_clack.sh fails when it differs from the compiler.
-pub fn clack_version() -> String { "0.10.11" }
+pub fn clack_version() -> String { "0.10.12" }
 pub fn strval(s: String) -> Json { std::Json::str(s) }
 pub fn num(i: i64) -> Json { parse_json(format!("{}",i)) }
 pub fn flag(b: bool) -> Json { std::Json::bool(b) }

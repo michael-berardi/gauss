@@ -776,9 +776,12 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
     let mut saved = false;
     std::sync::mutex_lock(lock);
     let run = read_state(path.clone());
-    let cancelling = j::truth(&run,"cancelRequested");
-    if j::text(&run,"state") == "running" && !(cancelling && (requested == "running" || requested == "queued")) {
-        let status = if cancelling { String::from("cancelled") } else { requested };
+    let idx_w = j::int(job,"index");
+    let run_cancelling = j::truth(&run,"cancelRequested");
+    let w_cancelling = worker_cancel_requested(&run, idx_w);
+    let worker_cancelling = run_cancelling || w_cancelling;
+    if j::text(&run,"state") == "running" && !(worker_cancelling && (requested == "running" || requested == "queued")) {
+        let status = if worker_cancelling { String::from("cancelled") } else { requested };
         let workers = j::field(&run,"workers");
         let mut next = j::arr();
         let mut i: usize = 0;
@@ -886,20 +889,23 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
 
         let mut pending = false;
         let mut failed = false;
+        let mut completed = false;
         i = 0;
         while i < next.len() {
             let row = j::item(&next,i);
             let s = j::text(&row,"status");
             if s == "running" || s == "queued" || s == "waiting" { pending = true; }
             if s == "failed" { failed = true; }
+            if s == "completed" { completed = true; }
             i = i + 1;
         }
         run.set("workers",next);
         if !pending {
             finished = true;
-            if cancelling { j::put(&run,"state","cancelled"); }
+            if run_cancelling { j::put(&run,"state","cancelled"); }
             else if failed || j::truth(&run,"held") { j::put(&run,"state","failed"); }
-            else { j::put(&run,"state","completed"); }
+            else if completed { j::put(&run,"state","completed"); }
+            else { j::put(&run,"state","cancelled"); }
         }
         saved = save_state(path.clone(),&run);
     }
@@ -909,6 +915,7 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
     sync_run_claim(path.clone(), &run);
     if finished {
         let _ = std::fs::remove_file(jobs_file_for(path));
+        remove_temp_images(&run);
     }
     if queue > 0 {
         let mut qi: usize = 0;
@@ -956,9 +963,18 @@ fn update_worker_progress(job: &Json, prog: &Json) {
     std::sync::mutex_unlock(lock);
 }
 
+fn worker_cancel_requested(run: &Json, idx: i64) -> bool {
+    let workers = j::field(run,"workers");
+    if !workers.is_array() || idx < 0 || (idx as usize) >= workers.len() { return false; }
+    let w = j::item(&workers, idx as usize);
+    j::truth(&w,"cancelRequested") || j::text(&w,"status") == "cancelled"
+}
+
 fn active(job: &Json) -> bool {
-    let run = read_state(j::text(job,"file"));
-    j::text(&run,"state") == "running" && !j::truth(&run,"cancelRequested") && !std::fs::exists(j::text(job,"stop"))
+    let file = j::text(job,"file");
+    let idx = j::int(job,"index");
+    let run = read_state(file.clone());
+    j::text(&run,"state") == "running" && !j::truth(&run,"cancelRequested") && !worker_cancel_requested(&run, idx) && !std::fs::exists(j::text(job,"stop")) && !std::fs::exists(format!("{}.halt-{}", file, idx))
 }
 
 pub fn parent_alive() -> bool {
@@ -1925,6 +1941,7 @@ fn close_run_opts(full: String, run: &Json, mcp: bool, release_claim: bool) {
     if !save_state(full.clone(),run) { return; }
     if release_claim { sync_run_claim(full.clone(), run); }
     let _ = std::fs::remove_file(jobs_file_for(full.clone()));
+    remove_temp_images(run);
     let workers = j::field(run,"workers");
     let mut wi: usize = 0;
     while workers.is_array() && wi < workers.len() {
@@ -2639,41 +2656,48 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
     let rules = if given.is_str() { given.as_str() } else if given.is_array() && given.len() > 0 { j::dump(&given) } else { String::new() };
     let ready_jobs = j::arr();
     let deferred_jobs = j::obj();
+    let temp_images = j::arr();
     let mut has_deferred = false;
     let workers = j::arr();
     let mut i: usize = 0;
     while i < tasks.len() {
         let task = j::item(&tasks,i);
         if !task.is_object() && !task.is_str() {
+            remove_paths_arr(&temp_images);
             error(result,"each worker needs a task object (if your MCP client dropped nested objects in tasks to null, pass tasksJson as a JSON-encoded string instead)");
             return;
         }
         let eff_task = effective_task(args,&task);
         let brief = task_brief(&eff_task);
-        if brief.trim_c() == "" { error(result,"each worker needs a task"); return; }
+        if brief.trim_c() == "" { remove_paths_arr(&temp_images); error(result,"each worker needs a task"); return; }
         let cwd = resolve_worker_cwd(&eff_task,default_cwd.clone());
         let label = task_label(&eff_task,i);
-        if !std::fs::is_dir(cwd.clone()) { error(result,format!("worker {}: there is no folder {} (its cwd). No worker was started.",label,cwd)); return; }
+        if !std::fs::is_dir(cwd.clone()) { remove_paths_arr(&temp_images); error(result,format!("worker {}: there is no folder {} (its cwd). No worker was started.",label,cwd)); return; }
         let wave = j::item(&waves,i).as_i64();
         let deps_json = j::item(&plan_deps,i);
         let np_json = j::item(&norm_paths,i);
 
         let job = j::obj();
         let chosen = routes_for(cfg,&eff_task);
-        if chosen.has("error") { error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,j::text(&chosen,"error"))); return; }
+        if chosen.has("error") { remove_paths_arr(&temp_images); error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,j::text(&chosen,"error"))); return; }
         let routes = j::field(&chosen,"routes");
         let route = j::item(&routes,0);
         let provider = j::text(&route,"provider");
-        if !config::known_provider(provider.clone()) { error(result,format!("worker {}: {}; use one of {}",label,if provider == "" { String::from("no provider named") } else { format!("there is no provider {}",provider) },config::providers().replace("|",", "))); return; }
+        if !config::known_provider(provider.clone()) { remove_paths_arr(&temp_images); error(result,format!("worker {}: {}; use one of {}",label,if provider == "" { String::from("no provider named") } else { format!("there is no provider {}",provider) },config::providers().replace("|",", "))); return; }
         // Nothing is queued before every task has passed. The worker reads its model the same way.
         let refusal = config::route_refusal(provider.clone(),config::named_route(provider.clone(),j::text(&route,"model"))[1].clone());
-        if refusal != "" { error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,refusal)); return; }
+        if refusal != "" { remove_paths_arr(&temp_images); error(result,format!("usap_subagents: worker '{}': {}. No worker was started.",label,refusal)); return; }
         take_route(&job,&route);
         if j::truth(&chosen,"assumed") { job.set("provider-assumed",j::flag(true)); }
         if chosen.has("waited") { job.set("waited",j::field(&chosen,"waited")); }
         if j::truth(cfg,"no-persist") { job.set("no-persist",j::flag(true)); }
-        let shown = task_images(&eff_task,label.clone(),cwd.clone());
-        if shown.has("error") { error(result,j::text(&shown,"error")); return; }
+        let shown = task_images(&eff_task,label.clone(),cwd.clone(),j::text(cfg,"run-dir"));
+        let created_imgs = j::field(&shown,"tempImages");
+        if created_imgs.is_array() {
+            let mut ti: usize = 0;
+            while ti < created_imgs.len() { temp_images.push(j::item(&created_imgs,ti)); ti = ti + 1; }
+        }
+        if shown.has("error") { remove_paths_arr(&temp_images); error(result,j::text(&shown,"error")); return; }
         let next = j::arr();
         let mut ri: usize = 1;
         while ri < routes.len() { next.push(j::item(&routes,ri)); ri = ri + 1; }
@@ -2743,28 +2767,33 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
         i = i + 1;
     }
     run.set("workers",workers);
+    if temp_images.len() > 0 { run.set("tempImages", temp_images.clone()); }
     let need_claims = has_any_owned_paths(&norm_paths);
     let cdir = if need_claims { claims_dir() } else { String::new() };
     let mut clock: i64 = -1;
     if need_claims {
         if cdir == "" {
+            remove_paths_arr(&temp_images);
             error(result, "usap_subagents: cannot determine cross-session path claims directory; no worker was started");
             return;
         }
         clock = acquire_claims_lock(cdir.clone());
         if clock < 0 {
+            remove_paths_arr(&temp_images);
             error(result, "usap_subagents: cannot lock cross-session path claims; no worker was started");
             return;
         }
         let cross_conflict = check_cross_session_claims(cdir.clone(), &norm_paths, &tasks, j::text(run, "runId"));
         if cross_conflict != "" {
             release_claims_lock(clock);
+            remove_paths_arr(&temp_images);
             error(result, cross_conflict);
             return;
         }
     }
     if std::fs::create_dir_all(j::text(cfg,"run-dir")).is_err() {
         release_claims_lock(clock);
+        remove_paths_arr(&temp_images);
         error(result,"cannot initialize worker state"); return;
     }
     if j::truth(cfg,"no-persist") { gc::claim(j::text(cfg,"run-dir")); }
@@ -2772,12 +2801,14 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
     if has_deferred {
         if !save_state(jobs_file_for(file.clone()),&deferred_jobs) {
             release_claims_lock(clock);
+            remove_paths_arr(&temp_images);
             error(result,"cannot initialize deferred DAG worker jobs"); return;
         }
     }
     if !save_state(file.clone(),run) {
         if has_deferred { let _ = std::fs::remove_file(jobs_file_for(file.clone())); }
         release_claims_lock(clock);
+        remove_paths_arr(&temp_images);
         error(result,"cannot initialize worker state"); return;
     }
     if need_claims {
@@ -2785,6 +2816,7 @@ fn publish(cfg: &Json, args: &Json, result: &Json, run: &Json, has_single: bool)
             let _ = std::fs::remove_file(file.clone());
             if has_deferred { let _ = std::fs::remove_file(jobs_file_for(file.clone())); }
             release_claims_lock(clock);
+            remove_paths_arr(&temp_images);
             error(result, "usap_subagents: cannot publish cross-session path claim; no worker was started");
             return;
         }
@@ -3054,14 +3086,31 @@ fn plain_refusal(output: String, row: &Json) -> bool {
     false
 }
 
+fn remove_paths_arr(arr: &Json) {
+    if !arr.is_array() { return; }
+    let mut i: usize = 0;
+    while i < arr.len() {
+        let p = j::item(arr, i).as_str();
+        if p != "" { let _ = std::fs::remove_file(p); }
+        i = i + 1;
+    }
+}
+
+fn remove_temp_images(run: &Json) {
+    if run.is_object() && run.has("tempImages") {
+        remove_paths_arr(&j::field(run, "tempImages"));
+    }
+}
+
 // The images of a task, each checked before any worker starts. The worker finds them in its prompt by their quoted paths.
-fn task_images(task: &Json, label: String, cwd: String) -> Json {
+fn task_images(task: &Json, label: String, cwd: String, run_dir: String) -> Json {
     let out = j::obj();
     if !task.is_object() || !task.has("images") { return out; }
     let given = j::field(task,"images");
     let list = if given.is_str() { j::single(given) } else { given };
     if !list.is_array() { j::put(&out,"error",format!("usap_subagents: worker '{}' images must be an array of file paths. No worker was started.",label)); return out; }
     if list.len() > 20 { j::put(&out,"error",format!("usap_subagents: worker '{}' has {} images and may have 20. No worker was started.",label,list.len())); return out; }
+    let temps = j::arr();
     let mut text = String::new();
     let mut i: usize = 0;
     while i < list.len() {
@@ -3072,12 +3121,25 @@ fn task_images(task: &Json, label: String, cwd: String) -> Json {
         if path != "" {
             if !path.starts_with("/") { path = std::path::join(cwd.clone(),path); }
             why = images::attach_problem(path.clone());
+            if why != "" && run_dir != "" {
+                let fit = images::shrink_to_fit(path.clone(), 20971520, run_dir.clone(), format!("usap-{}-{}", label, i));
+                if fit != "" {
+                    temps.push(j::strval(fit.clone()));
+                    path = fit;
+                    why = images::attach_problem(path.clone());
+                }
+            }
         }
         if why == "" && path.contains("\"") { why = format!("the name of {} has a quotation mark in it; make a copy with another name",path); }
-        if why != "" { j::put(&out,"error",format!("usap_subagents: worker '{}' images: {}. No worker was started.",label,why)); return out; }
+        if why != "" {
+            remove_paths_arr(&temps);
+            j::put(&out,"error",format!("usap_subagents: worker '{}' images: {}. No worker was started.",label,why));
+            return out;
+        }
         text.push_str(format!("\"{}\"\n",path));
         i = i + 1;
     }
+    if temps.len() > 0 { out.set("tempImages", temps); }
     j::put(&out,"list",text);
     out
 }
@@ -3270,10 +3332,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
     }
     let id = j::text(args,"runId");
     let worker_filter = j::text(args,"worker");
-    if action == "cancel" && args.has("worker") {
-        error(result,"usap_hub: cancel does not support worker; specify runId to cancel an entire run");
-        return;
-    }
+    let cancel_worker = if action == "cancel" { worker_filter.clone() } else { String::new() };
     let mut active_ids: Vec<String> = Vec::new();
     // The running runs a wait without runId watches, newest first; with a worker named, only those that have it.
     let mut watched: Vec<String> = Vec::new();
@@ -3328,7 +3387,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
                 if i < 3 { recent.push_str(format!(" {}",name.slice(0,name.len() - 5))); }
             } else if action == "cancel" {
                 let run = read_state(path.clone());
-                if j::text(&run,"state") == "running" {
+                if j::text(&run,"state") == "running" && (cancel_worker == "" || find_worker_status(&j::field(&run,"workers"), cancel_worker.clone()) != "") {
                     active_ids.push(j::text(&run,"runId"));
                     file = path;
                 }
@@ -3363,7 +3422,95 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         std::sync::mutex_lock(lock);
         let state = read_state(file.clone());
         let mut saved = state.has("state");
-        if j::text(&state,"state") == "running" {
+        let mut unknown_w = false;
+        let mut halt_to_write = String::new();
+        if cancel_worker != "" {
+            let workers = j::field(&state,"workers");
+            let mut found_idx: i64 = -1;
+            let mut wi: usize = 0;
+            while workers.is_array() && wi < workers.len() {
+                if j::text(&j::item(&workers,wi),"label") == cancel_worker { found_idx = wi as i64; break; }
+                wi = wi + 1;
+            }
+            if found_idx < 0 {
+                unknown_w = true;
+            } else if j::text(&state,"state") == "running" {
+                let next = j::arr();
+                let mut i: usize = 0;
+                while i < workers.len() {
+                    let w = j::item(&workers,i);
+                    if (i as i64) == found_idx {
+                        let st = j::text(&w,"status");
+                        w.set("cancelRequested", j::flag(true));
+                        if st == "running" {
+                            halt_to_write = format!("{}.halt-{}", file, found_idx);
+                        } else if st == "queued" || st == "waiting" {
+                            j::put(&w,"status","cancelled");
+                            w.set("endedAt",j::num(std::time::unix_ms()));
+                            j::put(&w,"output","cancelled by user");
+                        }
+                    }
+                    next.push(w);
+                    i = i + 1;
+                }
+                // Cancel downstream dependents waiting on any now-cancelled worker.
+                let mut progressed = true;
+                let mut cur = next;
+                while progressed {
+                    progressed = false;
+                    let rebuilt = j::arr();
+                    let mut j_i: usize = 0;
+                    while j_i < cur.len() {
+                        let row = j::item(&cur,j_i);
+                        if j::text(&row,"status") == "waiting" {
+                            let deps = j::field(&row,"dependsOn");
+                            let mut bad = String::new();
+                            let mut di: usize = 0;
+                            while deps.is_array() && di < deps.len() {
+                                let dl = j::item(&deps,di).as_str();
+                                if find_worker_status(&cur, dl.clone()) == "cancelled" { bad = dl; break; }
+                                di = di + 1;
+                            }
+                            if bad != "" {
+                                j::put(&row,"status","cancelled");
+                                row.set("endedAt",j::num(std::time::unix_ms()));
+                                j::put(&row,"output",format!("skipped: upstream dependency '{}' was cancelled",bad));
+                                progressed = true;
+                            }
+                        }
+                        rebuilt.push(row);
+                        j_i = j_i + 1;
+                    }
+                    cur = rebuilt;
+                }
+                // Check if any active worker remains in this run.
+                let mut any_active = false;
+                let mut any_failed = false;
+                let mut any_completed = false;
+                let mut ci: usize = 0;
+                while ci < cur.len() {
+                    let st = j::text(&j::item(&cur,ci),"status");
+                    if st == "running" || st == "queued" || st == "waiting" { any_active = true; }
+                    if st == "failed" { any_failed = true; }
+                    if st == "completed" { any_completed = true; }
+                    ci = ci + 1;
+                }
+                state.set("workers", cur);
+                if !any_active {
+                    j::put(&state,"state",if any_failed || j::truth(&state,"held") { "failed" } else if any_completed { "completed" } else { "cancelled" });
+                    state.set("endedAt", j::num(std::time::unix_ms()));
+                }
+                saved = save_state(file.clone(), &state);
+                if saved {
+                    if halt_to_write != "" { let _ = std::fs::write_atomic(halt_to_write.clone(), ""); }
+                    if !any_active {
+                        let _ = std::fs::remove_file(jobs_file_for(file.clone()));
+                        remove_temp_images(&state);
+                    }
+                    sync_run_claim(file.clone(), &state);
+                }
+            }
+        } else if j::text(&state,"state") == "running" {
             cancel_run_workers(&state,true);
             saved = save_state(file.clone(),&state);
             if saved {
@@ -3372,6 +3519,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
             }
         }
         std::sync::mutex_unlock(lock);
+        if unknown_w { error(result,format!("usap_hub: unknown worker {}",cancel_worker)); return; }
         if !saved { error(result,"usap_hub: could not persist cancellation; check run status before retrying"); return; }
     }
     let mut timeout: i64 = if action == "cancel" { 4 } else { 0 };
@@ -3395,7 +3543,7 @@ pub fn hub(cfg: &Json, args: &Json, result: &Json) {
         }
     }
     let wake_on_any = action == "wait" && (j::truth(args,"any") || j::text(args,"until") == "any" || j::text(args,"waitFor") == "any");
-    let wait_worker = if action == "wait" { worker_filter.clone() } else { String::new() };
+    let wait_worker = if action == "wait" || action == "cancel" { worker_filter.clone() } else { String::new() };
     let run = if ready != "" { read_state(ready) }
         else if watched.len() > 0 && worker_filter == "" { wait_first(cfg,&watched,timeout) }
         else { wait_run(cfg,file,timeout,wait_worker,wake_on_any) };
@@ -4037,13 +4185,13 @@ fn images_of_a_task_are_checked_first() {
     assert!(std::fs::create_dir_all(dir.clone()).is_ok());
     let shot = std::path::join(dir.clone(),"my shot.gif");
     assert!(std::fs::write_atomic(shot.clone(),"GIF89a\u{1}\u{1}\u{1}\u{1}some picture").is_ok());
-    let ok = task_images(&j::parse_json(r#"{"images":["my shot.gif"]}"#),"a",dir.clone());
+    let ok = task_images(&j::parse_json(r#"{"images":["my shot.gif"]}"#),"a",dir.clone(),dir.clone());
     assert!(!ok.has("error"));
     let blocks = images::user_content_blocks(format!("Images attached to this message:\n{}Task: look",j::text(&ok,"list")));
     assert_eq!(blocks.len(),2);
     assert_eq!(j::text(&j::item(&blocks,1),"path"),shot.clone());
     for row in [r#"{"images":["gone.png"]}"#, r#"{"images":[3]}"#, r#"{"images":{"a":1}}"#].iter() {
-        let bad = task_images(&j::parse_json(row.clone()),"a",dir.clone());
+        let bad = task_images(&j::parse_json(row.clone()),"a",dir.clone(),dir.clone());
         assert!(j::text(&bad,"error").contains("worker 'a'"));
         assert!(j::text(&bad,"error").ends_with("No worker was started."));
     }

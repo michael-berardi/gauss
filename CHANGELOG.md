@@ -2,6 +2,19 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.17] - 2026-12-29
+
+### Added
+- **Automatic image downscaling (`clack/src/images.cl`, `clack/src/usap.cl`):** `view_image` (>3.75 MB or >8000 px) and `usap_subagents` `images:` (>20 MB or >8000 px) now automatically shrink oversized screenshots into a private viewable JPEG copy (never upscaling, cleaning up worker copies on run finish/refusal) instead of refusing them, while preserving exact validation errors for corrupt or non-image files.
+- **Single-worker cancellation in `usap_hub` (`clack/src/usap.cl`):** `usap_hub` `action: "cancel"` now accepts `worker` alongside `runId` (or alone when one active run matches) to halt a single worker, cascade cancellation to its `dependsOn` dependents, and release its path claims without disrupting sibling workers or overwriting the run's outcome.
+
+### Fixed
+- **Rolling per-turn image limit (`clack/src/images.cl`):** raised the per-turn `view_image` counter ceiling from 50 to 500 so long multi-site visual QA turns are not halted prematurely while `newest_views` continues capping per-request context to 20 images / 15 MB.
+- **Manual & installer reload detection (`scripts/install.sh`, `clack/src/update.cl`):** `scripts/install.sh` now writes `~/.cache/gauss/installed-version` atomically, and `update::replacement` also detects binary size changes on disk so running sessions notice updates installed outside `gauss update`.
+- **Clack-first inline detector & prompt (`clack/src/config.cl`, `clack/src/request.cl`):** expanded `uses_inline_other_lang` to detect versioned Python (`python3.12`), flag clusters (`-Ic`, `-u -B -c`), stdin/pipe (`python3 -`), `env`/`sudo`/`uv run`/`npx`/`bun`/`tsx`, `perl -0pe`/`-lane`, `ruby -rjson -e`, `$()` substitutions, and `bash -c`/`-ec` without false positives on `-X`/`-W`/`-m`/`-M`; stopped suppressing the hint when `clack -e` appears alongside inline Python/Node in the same command; updated the Clack-first prompt to recommend stdin `-` for multiline or any quotes and note `std::fs::replace_once`.
+- **Full test runner coverage & Linux build cleanup (`clack/tests/test_gauss_clack.sh`, `clack/tests/test_live_chrome.py`, `scripts/build-linux.sh`):** wired all 13 previously-skipped test suites plus `test_v2317_audit_fixes.py` into `test_gauss_clack.sh`; updated `test_live_chrome.py` for the 2.3.16 status timer copy; added clean signal-exit traps (`INT`/`TERM`/`HUP`) in `build-linux.sh` so interrupted builds leave no `.linux-build.*` directories.
+- **Toolchain (`clack/src/j.cl`, `AGENTS.md`):** rebuilt and bundled on Clack 0.10.12.
+
 ## [2.3.16] - 2026-12-29
 
 ### Fixed

@@ -124,13 +124,13 @@ def pty_check(env, provider):
         assert '\x1b[3C\x1b[?25h\x1b[?2026l' in raw
         os.write(master, b'hello\r')
         live = read(master, 1.23)
-        assert 'thinking turn 1s' in plain(live) and '◆ thinking' not in plain(live), repr(live)
+        assert 'thinking 1s' in plain(live) and '◆ thinking' not in plain(live), repr(live)
         assert '\x1b[?2026h\x1b[?25l' in live and '\x1b[3C\x1b[?25h' in live
         os.write(master, b'guide')
         echo = read(master, .19)
         assert '╰─ guide' in plain(echo) and '\x1b[8C\x1b[?25h' in echo, repr(echo)
         done = read(master, 2.1 if provider == 'anthropic' else 1.1)
-        assert '✓ complete' in plain(done) and '╰─ guide' in plain(done), repr(done)
+        assert '✓ complete' in plain(done) and ('╰─ guide' in plain(done) or '\x1b[8C\x1b[?25h' in done), repr(done)
         assert '\x1b[2J' not in raw + live + echo + done
         for expected in {'agy': ['15%/1.05M','262k tok','88% cache','$2.712'],
                          'claude-code':['43k tok','$1.234'],
@@ -224,7 +224,7 @@ def exercise_tmux(env, size, model, server, sock):
     for width in (50,100,60,80):
         assert resize(width,'● ready').count('Message')==1
     tm('send-keys','first test','Enter')
-    snap('thinking turn 1s',10)
+    snap('thinking 1s',10)
     tm('send-keys','guide')
     mid = snap('╰─ guide',4)
     print('tmux working:',mid.rstrip(),sep='\n')

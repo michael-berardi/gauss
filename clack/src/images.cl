@@ -11,7 +11,7 @@ static VIEWED: AtomicI64 = AtomicI64::new(0);
 
 // Providers take 5 MB of base64 for one picture, which is this many bytes in the file.
 const MOST_BYTES: i64 = 3750000;
-const MOST_VIEWS: i64 = 50;
+const MOST_VIEWS: i64 = 500;
 // One request carries at most so many opened pictures, the newest ones. More than 20 make some providers refuse large ones.
 const KEPT_VIEWS: i64 = 20;
 const KEPT_BYTES: i64 = 15000000;
@@ -184,6 +184,75 @@ pub fn problem(path: String, most: i64) -> String {
     ""
 }
 
+// True when the only reason `problem` refused this image is its byte size or pixel dimensions.
+// Returns max(width, height) when the only reason `problem` refused this image is its byte size or pixel dimensions; 0 otherwise.
+fn oversized_max_side(path: String, most: i64) -> i64 {
+    if std::fs::metadata(path.clone()).is_err() || !std::fs::is_file(path.clone()) { return 0; }
+    let size = std::fs::file_size(path.clone());
+    // Hard 100 MB ceiling before reading into memory so multi-GB files never exhaust RAM.
+    if size <= 0 || size > 104857600 { return 0; }
+    let read = std::fs::read_bytes(path.clone());
+    if read.is_err() { return 0; }
+    let bytes: Vec<u8> = read.unwrap();
+    if detect_mime(&bytes) == "" { return 0; }
+    let side = sides(&bytes);
+    if side[0] <= 0 || side[1] <= 0 { return 0; }
+    if size > most || side[0] > MOST_SIDE || side[1] > MOST_SIDE {
+        if side[0] > side[1] { side[0] } else { side[1] }
+    } else { 0 }
+}
+
+fn try_resize_cmd(src: String, dst: String, max_side: i64, quality: i64) -> bool {
+    let mut args: Vec<String> = Vec::new();
+    args.push(src);
+    args.push(dst.clone());
+    args.push(format!("{}", max_side));
+    args.push(format!("{}", quality));
+    let cmd = if std::env::os() == "macos" {
+        "sips -Z \"$3\" -s format jpeg -s formatOptions \"$4\" \"$1\" --out \"$2\" >/dev/null 2>&1"
+    } else {
+        "if command -v magick >/dev/null 2>&1; then magick \"${1}[0]\" -resize \"${3}x${3}>\" -quality \"$4\" \"$2\" >/dev/null 2>&1; elif command -v convert >/dev/null 2>&1; then convert \"${1}[0]\" -resize \"${3}x${3}>\" -quality \"$4\" \"$2\" >/dev/null 2>&1; elif command -v ffmpeg >/dev/null 2>&1; then ffmpeg -y -v error -i \"$1\" -frames:v 1 -vf \"scale='min(iw,$3)':'min(ih,$3)':force_original_aspect_ratio=decrease\" -q:v 4 \"$2\" >/dev/null 2>&1; else exit 1; fi"
+    };
+    let mut sh_args: Vec<String> = Vec::new();
+    sh_args.push("-c");
+    sh_args.push(cmd);
+    sh_args.push("gauss-img-resize");
+    sh_args.push(args[0].clone());
+    sh_args.push(args[1].clone());
+    sh_args.push(args[2].clone());
+    sh_args.push(args[3].clone());
+    let res = std::process::run_timeout("/bin/sh", sh_args, "", 15000);
+    res.ok && std::fs::is_file(dst)
+}
+
+/// Automatically shrinks an oversized image into `dest_dir` so it fits within `most` bytes and `MOST_SIDE` pixels.
+/// Returns the resized file path on success, or "" if the image cannot be decoded/resized.
+pub fn shrink_to_fit(path: String, most: i64, dest_dir: String, tag: String) -> String {
+    let src_max = oversized_max_side(path.clone(), most);
+    if src_max <= 0 { return ""; }
+    let base_dir = if dest_dir != "" && store::private_folder(dest_dir.clone()) { dest_dir } else { std::env::temp_dir() };
+    let clean_tag = tag.replace("/", "_").replace(" ", "_").replace("\"", "");
+    let dst = std::path::join(base_dir, format!("{}-fit-{}.jpg", clean_tag, std::time::monotonic_ns()));
+    let steps = ["7200:85", "4096:82", "2800:76", "2000:70", "1400:62"];
+    let mut i: usize = 0;
+    while i < steps.len() {
+        let parts = steps[i].split(":");
+        let step_s: i64 = parts[0].parse().unwrap_or(2800);
+        // Never upscale smaller images when only byte size exceeded the limit.
+        let max_s: i64 = if step_s < src_max { step_s } else { src_max };
+        let qual: i64 = parts[1].parse().unwrap_or(75);
+        let _ = std::fs::remove_file(dst.clone());
+        if try_resize_cmd(path.clone(), dst.clone(), max_s, qual) {
+            if problem(dst.clone(), most) == "" {
+                return dst;
+            }
+        }
+        i = i + 1;
+    }
+    let _ = std::fs::remove_file(dst);
+    ""
+}
+
 // An image a worker starts with goes into its prompt as a path, so it also needs the name of one.
 pub fn attach_problem(path: String) -> String {
     let why = problem(path.clone(),20971520);
@@ -198,11 +267,20 @@ pub fn view(cfg: &Json, args: &Json, result: &Json, dir: String, name: String) {
     let mut path = j::text(args,"path").trim_c();
     if path.starts_with("file://") { path = path.slice(7,path.len()); }
     path = expand_home(path);
-    let why = if path == "" { String::from("path must name an image file; example: {\"path\":\"shot.png\"}") }
+    let mut resized_from = String::new();
+    let mut why = if path == "" { String::from("path must name an image file; example: {\"path\":\"shot.png\"}") }
         else {
             if !path.starts_with("/") { path = std::path::join(j::text(cfg,"cwd"),path.clone()); }
             problem(path.clone(),MOST_BYTES)
         };
+    if why != "" && path != "" {
+        let fit = shrink_to_fit(path.clone(), MOST_BYTES, dir.clone(), name.clone());
+        if fit != "" {
+            resized_from = format!("auto-resized from {} bytes", std::fs::file_size(path.clone()));
+            path = fit;
+            why = String::new();
+        }
+    }
     if why != "" { refuse(result,why); return; }
     if VIEWED.fetch_add(1,Ordering::SeqCst) >= MOST_VIEWS {
         VIEWED.fetch_sub(1,Ordering::SeqCst);
@@ -210,15 +288,20 @@ pub fn view(cfg: &Json, args: &Json, result: &Json, dir: String, name: String) {
         return;
     }
     let mut from = path.clone();
-    if dir != "" && store::private_folder(dir.clone()) {
+    if resized_from == "" && dir != "" && store::private_folder(dir.clone()) {
         let kept = std::path::join(dir,format!("{}-{}",name,std::path::file_name(path.clone())));
         if std::fs::copy(path.clone(),kept.clone()).is_ok() { from = kept; }
     }
     let img = j::obj();
     j::put(&img,"type","image");
-    j::put(&img,"path",from);
+    j::put(&img,"path",from.clone());
     result.set("images",j::single(img));
-    j::put(result,"content",format!("Image {} ({} bytes)",path,std::fs::file_size(path.clone())));
+    let sz = std::fs::file_size(from);
+    if resized_from != "" {
+        j::put(result,"content",format!("Image {} ({} bytes, {})",path,sz,resized_from));
+    } else {
+        j::put(result,"content",format!("Image {} ({} bytes)",path,sz));
+    }
 }
 
 fn refuse(result: &Json, why: String) {

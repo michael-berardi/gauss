@@ -97,6 +97,11 @@ if [ -n "$HAD" ] && [ "$HAD" != "gauss $VER" ]; then
 fi
 mv -f "$TMP_BIN" "$BIN_DIR/gauss"
 ln -sfn "$BIN_DIR/gauss" "$BIN_DIR/gauss-claude"
+CACHE_DIR="${GAUSS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/gauss}"
+if [ -n "$HOME" ] || [ -n "${GAUSS_CACHE_DIR:-}" ]; then
+  mkdir -p "$CACHE_DIR" 2>/dev/null || true
+  printf '%s\n' "$VER" > "$CACHE_DIR/.installed-version.$$" 2>/dev/null && chmod 600 "$CACHE_DIR/.installed-version.$$" 2>/dev/null && mv -f "$CACHE_DIR/.installed-version.$$" "$CACHE_DIR/installed-version" 2>/dev/null || rm -f "$CACHE_DIR/.installed-version.$$" 2>/dev/null || true
+fi
 ln -sfn "$BIN_DIR/gauss" "$BIN_DIR/gauss-agy"
 
 # Install the bundled Clack binary alongside Gauss (keeping any strictly newer Clack already in $BIN_DIR).

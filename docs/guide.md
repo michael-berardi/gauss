@@ -62,7 +62,7 @@ With `claude-code`, Claude Code also loads your own `CLAUDE.md`, memory, plugins
 
 You can write while Gauss works. The model gets your message with the next result, so a command that is running ends first. A wait for helpers ends at once. With `agy`, a message that is too long to go with a result reaches the model as a private temporary file.
 
-Name an image file in your message, or drop it into the terminal, and the model sees it. It opens images it makes or finds, such as a screenshot, with `view_image`: PNG, JPEG, GIF or WebP up to 3.75 MB and 8000 pixels on a side, at most 50 in one turn. If the provider refuses a request with such an image, Gauss sends it once more without the opened images and tells the model.
+Name an image file in your message, or drop it into the terminal, and the model sees it. It opens images it makes or finds, such as a screenshot, with `view_image`: PNG, JPEG, GIF or WebP up to 3.75 MB and 8000 pixels on a side (larger images are automatically shrunk into a viewable JPEG copy), at most 500 in one turn (each request carries up to the 20 newest). If the provider refuses a request with such an image, Gauss sends it once more without the opened images and tells the model.
 
 On a light background set `GAUSS_THEME=light`. Gauss finds that out by itself where the terminal sets `COLORFGBG`.
 

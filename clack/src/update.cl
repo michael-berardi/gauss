@@ -326,12 +326,25 @@ pub fn ensure_clack(cfg: &Json) -> bool {
 pub fn replacement(cfg: &Json) -> String {
     let bin = std::path::join(bin_dir(),"gauss");
     if j::text(cfg,"self") != bin || homeless(bin.clone()) { return ""; }
+    let cur_size = std::fs::file_size(bin.clone());
+    if !cfg.has("self_bin_size") { cfg.set("self_bin_size", j::num(cur_size)); }
     let path = cache_path("installed-version");
-    if homeless(path.clone()) || !std::fs::is_file(path.clone()) || std::fs::file_size(path.clone()) > 48 { return ""; }
-    let ver = std::fs::read_to_string(path).unwrap_or("").trim();
-    if ver == j::text(cfg,"reload_seen") || !newer(ver.clone()) { return ""; }
-    j::put(cfg,"reload_seen",ver.clone());
-    if installed_version() == ver { return ver; }
+    if !homeless(path.clone()) && std::fs::is_file(path.clone()) && std::fs::file_size(path.clone()) <= 48 {
+        let ver = std::fs::read_to_string(path.clone()).unwrap_or("").trim();
+        if ver != "" && ver != j::text(cfg,"reload_seen") && newer(ver.clone()) {
+            j::put(cfg,"reload_seen",ver.clone());
+            if installed_version() == ver { return ver; }
+        }
+    }
+    if cur_size > 0 && cur_size != j::int(cfg,"self_bin_size") {
+        cfg.set("self_bin_size", j::num(cur_size));
+        let ver = installed_version();
+        if ver != "" && ver != j::text(cfg,"reload_seen") && newer(ver.clone()) {
+            j::put(cfg,"reload_seen",ver.clone());
+            if !homeless(path.clone()) { let _ = store::replace_file(path, format!("{}\n", ver)); }
+            return ver;
+        }
+    }
     ""
 }
 
@@ -526,4 +539,30 @@ fn test_compare_versions() {
     assert_eq!(compare_versions("2.0.1", "2.0.0"), 1);
     assert_eq!(compare_versions("v2.0.1", "v2.1.0"), -1);
     assert_eq!(compare_versions("2.10.0", "2.2.0"), 1);
+}
+
+#[test]
+fn replacement_detects_binary_change_without_marker() {
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-upd-repl-{}", std::time::monotonic_ns()));
+    let bin_d = std::path::join(dir.clone(), "bin");
+    let cache_d = std::path::join(dir.clone(), "cache");
+    assert!(std::fs::create_dir_all(bin_d.clone()).is_ok());
+    assert!(std::fs::create_dir_all(cache_d.clone()).is_ok());
+    let fake_bin = std::path::join(bin_d.clone(), "gauss");
+    assert!(std::fs::write_atomic(fake_bin.clone(), "#!/bin/sh\necho 'gauss 2.3.17'\n").is_ok());
+    let _ = std::process::run("/bin/chmod", vec!["755", fake_bin.clone()], "");
+    let prev_bin = j::env("GAUSS_BIN_DIR");
+    let prev_cache = j::env("GAUSS_CACHE_DIR");
+    std::env::set_var("GAUSS_BIN_DIR", bin_d.clone());
+    std::env::set_var("GAUSS_CACHE_DIR", cache_d.clone());
+    let cfg = j::obj();
+    j::put(&cfg, "self", fake_bin.clone());
+    assert_eq!(replacement(&cfg), "");
+    assert!(std::fs::write_atomic(fake_bin.clone(), "#!/bin/sh\n# replaced manually\necho 'gauss 9.9.9'\n").is_ok());
+    let _ = std::process::run("/bin/chmod", vec!["755", fake_bin.clone()], "");
+    assert_eq!(replacement(&cfg), "9.9.9");
+    assert_eq!(std::fs::read_to_string(std::path::join(cache_d.clone(), "installed-version")).unwrap_or("").trim(), "9.9.9");
+    std::env::set_var("GAUSS_BIN_DIR", prev_bin);
+    std::env::set_var("GAUSS_CACHE_DIR", prev_cache);
+    let _ = std::fs::remove_dir_all(dir);
 }
