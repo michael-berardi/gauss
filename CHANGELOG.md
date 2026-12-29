@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.15] - 2026-12-29
+
+### Fixed
+- Align root `clack.toml` version with `clack/Clack.toml` for the full signed release build (all 2.3.14 fixes included).
+
 ## [2.3.14] - 2026-12-29
 
 ### Fixed
