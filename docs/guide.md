@@ -215,7 +215,7 @@ gauss-agy -p "Summarize repo architecture" --model <model-id> --output-format js
 
 ## Build from source
 
-Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.10 or later:
+Gauss needs [Clack](https://github.com/michael-berardi/clack) 0.10.11 or later:
 
 ```sh
 git clone https://github.com/michael-berardi/gauss.git
