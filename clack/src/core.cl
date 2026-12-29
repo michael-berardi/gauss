@@ -102,6 +102,17 @@ pub fn usap_wave_bound(wave: i64, task_count: i64) -> i64
     if wave >= task_count { task_count - 1 } else { wave }
 }
 
+// Total concurrent USAP subagents across all usage providers: at least 64
+// (8 providers x 8 workers, or 3 providers x 8 = 24+) and at least per_provider * 4.
+#[total]
+pub fn usap_total_workers(per_provider: i64) -> i64
+    ensures { result >= 64 && result <= 128 }
+{
+    let p = if per_provider < 1 { 1 } else if per_provider > 32 { 32 } else { per_provider };
+    let scaled = p * 4;
+    if scaled > 64 { if scaled > 128 { 128 } else { scaled } } else { 64 }
+}
+
 // USAP batch size invariant: 1..=32 workers per run.
 #[total]
 pub fn usap_batch_valid(n: i64) -> i64
@@ -127,6 +138,10 @@ fn bounds() {
     assert_eq!(turn_cap(1001), 1000);
     assert_eq!(parallel(100, 4), 4);
     assert_eq!(parallel(50, 60), 32);
+    assert_eq!(usap_total_workers(1), 64);
+    assert_eq!(usap_total_workers(8), 64);
+    assert_eq!(usap_total_workers(20), 80);
+    assert_eq!(usap_total_workers(32), 128);
     assert_eq!(longest(true), 170);
     assert_eq!(longest(false), 600);
     assert_eq!(deadline(0, true), 120000);

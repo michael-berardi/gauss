@@ -76,7 +76,7 @@ fn usage() {
     println!("  -C, --cwd <dir>             Working directory for commands");
     println!("  --max-turns <n>             0 for unlimited or 1–1000 (default 400)");
     println!("  --max-parallel <n>          Concurrent Bash commands (default 4, cap 32)");
-    println!("  --max-workers <n>           Concurrent subagents (default 8, cap 32)");
+    println!("  --max-workers <n>           Concurrent subagents per provider (default 8, cap 32)");
     println!("  --context-window <n>        Override context window size in tokens");
     println!("  --max-output-tokens <n>     Output cap for openai-chat or Anthropic (latter defaults to 16384)");
     println!("  --atif <path>               Export ATIF-v1.7 after each step (or GAUSS_ATIF_PATH)");

@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.12] - 2026-12-28
+
+### Fixed
+- **Per-provider subagent concurrency (`clack/src/usap.cl`)**: `--max-workers` (default 8, cap 32) now applies per usage provider instead of across a single shared pool, within a shared global cap of `max(64, 4 × --max-workers)` (bounded at 128) with fair round-robin scheduling across providers and cross-provider failover re-queuing (so three providers can run 24 subagents at once, and queuing on one provider does not block workers targeting another while global capacity remains).
+
 ## [2.3.11] - 2026-12-28
 
 The first published release with the changes of 2.3.10, which was tagged but not released.

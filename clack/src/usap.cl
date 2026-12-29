@@ -524,7 +524,7 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
     std::sync::mutex_lock(lock);
     let run = read_state(path.clone());
     let cancelling = j::truth(&run,"cancelRequested");
-    if j::text(&run,"state") == "running" && !(cancelling && requested == "running") {
+    if j::text(&run,"state") == "running" && !(cancelling && (requested == "running" || requested == "queued")) {
         let status = if cancelling { String::from("cancelled") } else { requested };
         let workers = j::field(&run,"workers");
         let mut next = j::arr();
@@ -535,7 +535,7 @@ fn update_worker(job: &Json, requested: String, output: String) -> bool {
                 if status == "running" {
                     if !job.has("tried") { row.set("startedAt",j::num(std::time::unix_ms())); }
                 }
-                else { row.set("endedAt",j::num(std::time::unix_ms())); }
+                else if status != "queued" { row.set("endedAt",j::num(std::time::unix_ms())); }
                 let mut keys = "provider model effort".split(" ");
                 let mut k: usize = 0;
                 while k < keys.len() { j::put(&row,keys[k].clone(),j::text(job,keys[k].clone())); k = k + 1; }
@@ -906,11 +906,13 @@ fn remaining_ms(job: &Json) -> i64 {
 fn run_worker(first: &Json) {
     if !active(first) { return; }
     let job = j::copy(first);
-    job.set("start_ns",j::num(std::time::monotonic_ns()));
-    job.set("limit_ms",j::num(worker_limit_ms()));
-    let mut spent = j::obj();
-    let cap = j::int(first,"turns");
-    let mut attempt_no: i64 = 0;
+    if !job.has("base_prompt") { j::put(&job,"base_prompt",j::text(first,"prompt")); }
+    if j::int(&job,"start_ns") <= 0 { job.set("start_ns",j::num(std::time::monotonic_ns())); }
+    if j::int(&job,"limit_ms") <= 0 { job.set("limit_ms",j::num(worker_limit_ms())); }
+    if !job.has("turn_cap") { job.set("turn_cap",j::num(j::int(first,"turns"))); }
+    let mut spent = if job.has("used") { j::field(&job,"used") } else { j::obj() };
+    let cap = j::int(&job,"turn_cap");
+    let mut attempt_no: i64 = j::int(&job,"attempt");
     while true {
         let left_turns = if cap == 0 { 0 } else { cap - j::int(&job,"final_turns") };
         job.set("turns",j::num(left_turns));
@@ -939,6 +941,7 @@ fn run_worker(first: &Json) {
             let _ = update_worker(&job,j::text(&res,"status"),j::text(&res,"output"));
             return;
         }
+        let old_bucket = provider_bucket(j::text(&job,"provider"),j::text(&job,"base-url"));
         let here = route_name(&job);
         let said = store::preview(why,300);
         let tried = if job.has("tried") { j::field(&job,"tried") } else { j::arr() };
@@ -950,7 +953,18 @@ fn run_worker(first: &Json) {
         let mut i: usize = 1;
         while i < left.len() { rest.push(j::item(&left,i)); i = i + 1; }
         job.set("next",rest);
-        j::put(&job,"prompt",format!("{}\n\n[An earlier worker on this task ({}) had to stop: {}. Check what it left behind and repeat nothing that is done.]",j::text(first,"prompt"),here,said));
+        j::put(&job,"prompt",format!("{}\n\n[An earlier worker on this task ({}) had to stop: {}. Check what it left behind and repeat nothing that is done.]",j::text(&job,"base_prompt"),here,said));
+        let new_bucket = provider_bucket(j::text(&job,"provider"),j::text(&job,"base-url"));
+        let queue = j::int(&job,"queue");
+        if new_bucket != old_bucket && queue > 0 {
+            job.set("attempt",j::num(attempt_no));
+            if !update_worker(&job,"queued","") {
+                let _ = update_worker(&job,"failed","Worker stopped before failover: cancelled or state could not be saved.");
+                return;
+            }
+            std::sync::channel_send(queue,j::dump(&job));
+            return;
+        }
     }
 }
 
@@ -1214,12 +1228,312 @@ fn run_attempt(job: &Json, prompt_file: String, prompt: String) -> Json {
     res
 }
 
-fn worker_loop(channel: i64) -> i64 {
-    while true {
-        match std::sync::channel_recv(channel) {
-            Some(raw) => { let job = j::parse_json(raw); run_worker(&job); }
-            None => { break; }
+/// Usage provider bucket for per-provider worker concurrency.
+/// Each distinct provider (and custom endpoint base URL, if set) gets its own
+/// per-provider worker cap (--max-workers) within the shared global cap.
+pub fn provider_bucket(provider: String, base_url: String) -> String {
+    let mut p = provider.trim_c().to_lower();
+    if p == "antigravity" { p = String::from("agy"); }
+    let mut u = base_url.trim_c();
+    while u.ends_with("/") { u = u.slice(0, u.len() - 1); }
+    if p == "" { p = String::from("default"); }
+    if u != "" { return format!("{}|{}", p, u); }
+    p
+}
+
+fn order_contains(order: &Json, bucket: String) -> bool {
+    let mut i: usize = 0;
+    while order.is_array() && i < order.len() {
+        if j::item(order, i).as_str() == bucket { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn push_pending(pending: &Json, order: &Json, bucket: String, raw: String) {
+    let list = if pending.has(bucket.clone()) && pending.get(bucket.clone()).is_array() {
+        j::field(pending, bucket.clone())
+    } else {
+        j::arr()
+    };
+    list.push(j::strval(raw));
+    pending.set(bucket.clone(), list);
+    if !order_contains(order, bucket.clone()) {
+        order.push(j::strval(bucket));
+    }
+}
+
+fn shift_pending(pending: &Json, bucket: String) -> String {
+    if !pending.has(bucket.clone()) { return String::new(); }
+    let list = j::field(pending, bucket.clone());
+    if !list.is_array() || list.len() == 0 {
+        pending.remove(bucket);
+        return String::new();
+    }
+    let first = j::item(&list, 0).as_str();
+    if list.len() == 1 {
+        pending.remove(bucket);
+    } else {
+        let rest = j::arr();
+        let mut i: usize = 1;
+        while i < list.len() { rest.push(j::item(&list, i)); i = i + 1; }
+        pending.set(bucket, rest);
+    }
+    first
+}
+
+fn job_expired(job: &Json) -> bool {
+    j::int(job, "start_ns") > 0 && j::int(job, "limit_ms") > 0 && remaining_ms(job) <= 0
+}
+
+// Fail any queued failover jobs whose worker deadline elapsed while waiting,
+// keeping the rotating bucket queue compact.
+fn sweep_expired_pending(pending: &Json, order: &Json) -> Json {
+    let next_order = j::arr();
+    let mut oi: usize = 0;
+    while order.is_array() && oi < order.len() {
+        let bk = j::item(order, oi).as_str();
+        oi = oi + 1;
+        if !pending.has(bk.clone()) { continue; }
+        let list = j::field(pending, bk.clone());
+        let kept = j::arr();
+        let mut i: usize = 0;
+        while list.is_array() && i < list.len() {
+            let raw = j::item(&list, i).as_str();
+            let job = j::parse_json(raw.clone());
+            if !active(&job) {
+                // Already cancelled; drop silently.
+            } else if job_expired(&job) {
+                let lim = j::int(&job, "limit_ms");
+                let _ = update_worker(&job, "failed", format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS) while waiting for failover capacity", span(lim)));
+            } else {
+                kept.push(j::strval(raw));
+            }
+            i = i + 1;
         }
+        if kept.len() > 0 {
+            pending.set(bk.clone(), kept);
+            next_order.push(j::strval(bk));
+        } else {
+            pending.remove(bk);
+        }
+    }
+    next_order
+}
+
+// Stable rotating FIFO bucket scheduler: scans `order` from front to back for
+// the first bucket under `per_provider`, pops its next job, and rotates that
+// bucket to the back only if it still has pending jobs (or removes it when empty).
+fn pop_fair_pending(state: &Json, pending: &Json, order: &Json) -> Json {
+    let out = j::obj();
+    let per_provider = j::int(state, "per_provider");
+    let act = j::field(state, "active");
+    let mut chosen_idx: i64 = -1;
+    let mut chosen_bk = String::new();
+    let mut chosen_raw = String::new();
+    let mut i: usize = 0;
+    while order.is_array() && i < order.len() {
+        let bk = j::item(order, i).as_str();
+        if pending.has(bk.clone()) && j::int(&act, bk.clone()) < per_provider {
+            let raw = shift_pending(pending, bk.clone());
+            if raw != "" {
+                chosen_idx = i as i64;
+                chosen_bk = bk;
+                chosen_raw = raw;
+                break;
+            }
+        }
+        i = i + 1;
+    }
+    if chosen_idx < 0 {
+        out.set("order", order.clone());
+        return out;
+    }
+    let next_order = j::arr();
+    let mut j_idx: usize = 0;
+    while j_idx < order.len() {
+        if (j_idx as i64) != chosen_idx {
+            let bk = j::item(order, j_idx).as_str();
+            if pending.has(bk.clone()) { next_order.push(j::strval(bk)); }
+        }
+        j_idx = j_idx + 1;
+    }
+    if pending.has(chosen_bk.clone()) {
+        next_order.push(j::strval(chosen_bk.clone()));
+    }
+    j::put(&out, "bucket", chosen_bk);
+    j::put(&out, "raw", chosen_raw);
+    out.set("order", next_order);
+    out
+}
+
+fn worker_thread(inbox: i64) -> i64 {
+    let raw = std::sync::channel_recv(inbox).unwrap_or("");
+    std::sync::channel_drop(inbox);
+    if raw == "" { return 0; }
+    let env = j::parse_json(raw);
+    let job = j::field(&env, "job");
+    let sched = j::int(&env, "sched_queue");
+    let bucket = j::text(&env, "bucket");
+    let slot = j::text(&env, "slot");
+    run_worker(&job);
+    if sched > 0 {
+        let done = j::obj();
+        j::put(&done, "sched", "done");
+        j::put(&done, "bucket", bucket);
+        j::put(&done, "slot", slot);
+        std::sync::channel_send(sched, j::dump(&done));
+    }
+    0
+}
+
+fn launch_scheduled(state: &Json, sched_queue: i64, bucket: String, raw_job: String) -> bool {
+    let job = j::parse_json(raw_job);
+    if !active(&job) { return false; }
+    if job_expired(&job) {
+        let lim = j::int(&job, "limit_ms");
+        let _ = update_worker(&job, "failed", format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS) while waiting for failover capacity", span(lim)));
+        return false;
+    }
+    let inbox = std::sync::channel_new();
+    let slot_id = j::int(state, "next_slot") + 1;
+    state.set("next_slot", j::num(slot_id));
+    let slot = format!("{}", slot_id);
+    let env = j::obj();
+    env.set("job", job.clone());
+    env.set("sched_queue", j::num(sched_queue));
+    j::put(&env, "bucket", bucket.clone());
+    j::put(&env, "slot", slot.clone());
+    std::sync::channel_send(inbox, j::dump(&env));
+    let tid = std::thread::spawn(worker_thread, inbox);
+    if tid > 0 {
+        let tids = j::field(state, "tids");
+        tids.set(slot, j::num(tid));
+        state.set("tids", tids);
+        let act = j::field(state, "active");
+        act.set(bucket.clone(), j::num(j::int(&act, bucket) + 1));
+        state.set("active", act);
+        state.set("total_active", j::num(j::int(state, "total_active") + 1));
+        return true;
+    }
+    std::sync::channel_drop(inbox);
+    let _ = update_worker(&job, "failed", "could not start worker thread");
+    false
+}
+
+fn drain_pending(state: &Json, pending: &Json, order: Json, sched_queue: i64) -> Json {
+    let mut cur_order = sweep_expired_pending(pending, &order);
+    let total_cap = j::int(state, "total_cap");
+    while j::int(state, "total_active") < total_cap {
+        let picked = pop_fair_pending(state, pending, &cur_order);
+        cur_order = j::field(&picked, "order");
+        let bk = j::text(&picked, "bucket");
+        let next_raw = j::text(&picked, "raw");
+        if bk == "" || next_raw == "" { break; }
+        let _ = launch_scheduled(state, sched_queue, bk, next_raw);
+    }
+    cur_order
+}
+
+fn has_timed_pending(pending: &Json, order: &Json) -> bool {
+    let mut oi: usize = 0;
+    while order.is_array() && oi < order.len() {
+        let bk = j::item(order, oi).as_str();
+        oi = oi + 1;
+        if !pending.has(bk.clone()) { continue; }
+        let list = j::field(pending, bk);
+        let mut i: usize = 0;
+        while list.is_array() && i < list.len() {
+            let job = j::parse_json(j::item(&list, i).as_str());
+            if j::int(&job, "start_ns") > 0 && j::int(&job, "limit_ms") > 0 { return true; }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+fn scheduler_loop(channel: i64) -> i64 {
+    let state = j::obj();
+    state.set("per_provider", j::num(8));
+    state.set("total_cap", j::num(64));
+    state.set("total_active", j::num(0));
+    state.set("next_slot", j::num(0));
+    state.set("active", j::obj());
+    state.set("tids", j::obj());
+    let pending = j::obj();
+    let mut order = j::arr();
+    while true {
+        let mut got = String::new();
+        let mut closed = false;
+        if has_timed_pending(&pending, &order) {
+            match std::sync::channel_try_recv(channel) {
+                Some(raw) => { got = raw; }
+                None => {
+                    order = sweep_expired_pending(&pending, &order);
+                    if has_timed_pending(&pending, &order) { std::time::sleep_ms(50); }
+                    continue;
+                }
+            }
+        } else {
+            match std::sync::channel_recv(channel) {
+                Some(raw) => { got = raw; }
+                None => { closed = true; }
+            }
+        }
+        if closed { break; }
+        let raw = got;
+        let msg = j::parse_json(raw.clone());
+                let cmd = j::text(&msg, "sched");
+                if cmd == "config" {
+                    let pp = j::int(&msg, "per_provider");
+                    let tc = j::int(&msg, "total_cap");
+                    if pp > 0 { state.set("per_provider", j::num(pp)); }
+                    if tc > 0 { state.set("total_cap", j::num(tc)); }
+                } else if cmd == "stop" {
+                    break;
+                } else if cmd == "done" {
+                    let bucket = j::text(&msg, "bucket");
+                    let slot = j::text(&msg, "slot");
+                    let tids = j::field(&state, "tids");
+                    if tids.has(slot.clone()) {
+                        let tid = j::int(&tids, slot.clone());
+                        tids.remove(slot);
+                        state.set("tids", tids);
+                        if tid > 0 { std::thread::join(tid); }
+                    }
+                    let act = j::field(&state, "active");
+                    let cur = j::int(&act, bucket.clone());
+                    if cur > 1 { act.set(bucket.clone(), j::num(cur - 1)); }
+                    else { act.remove(bucket.clone()); }
+                    state.set("active", act);
+                    let ta = j::int(&state, "total_active");
+                    state.set("total_active", j::num(if ta > 0 { ta - 1 } else { 0 }));
+                    order = drain_pending(&state, &pending, order, channel);
+                } else {
+                    order = sweep_expired_pending(&pending, &order);
+                    let bucket = provider_bucket(j::text(&msg, "provider"), j::text(&msg, "base-url"));
+                    let per_provider = j::int(&state, "per_provider");
+                    let total_cap = j::int(&state, "total_cap");
+                    let cur = j::int(&j::field(&state, "active"), bucket.clone());
+                    if cur < per_provider && j::int(&state, "total_active") < total_cap {
+                        let _ = launch_scheduled(&state, channel, bucket, raw);
+                    } else if active(&msg) {
+                        if job_expired(&msg) {
+                            let lim = j::int(&msg, "limit_ms");
+                            let _ = update_worker(&msg, "failed", format!("stopped at the limit of {} for one worker (GAUSS_WORKER_LIMIT_MS) while waiting for failover capacity", span(lim)));
+                        } else {
+                            push_pending(&pending, &order, bucket, raw);
+                        }
+                    }
+                }
+    }
+    let tids = j::field(&state, "tids");
+    let keys = tids.keys();
+    let mut ki: usize = 0;
+    while ki < keys.len() {
+        let tid = j::int(&tids, keys[ki].clone());
+        if tid > 0 { std::thread::join(tid); }
+        ki = ki + 1;
     }
     0
 }
@@ -1236,7 +1550,7 @@ pub fn seen_results(cfg: &Json) -> Json {
     j::parse_json(raw)
 }
 
-// A single bounded queue across *all* background runs in this session.
+// Per-provider worker scheduler shared across all background runs in this session.
 pub fn init(cfg: &Json, argv0: String) {
     if !shell::begin(cfg) { j::fatal("cannot locate Gauss to run isolated commands"); }
     let mut bin = j::env("GAUSS_SELF_BIN");
@@ -1262,13 +1576,14 @@ pub fn init(cfg: &Json, argv0: String) {
     }
     let threads = j::arr();
     if j::env("GAUSS_WORKER") != "1" {
-        let limit = core::parallel(j::int(cfg,"max-workers"),32);
-        let mut i: i64 = 0;
-        while i < limit {
-            let t = std::thread::spawn(worker_loop,queue);
-            if t > 0 { threads.push(j::num(t)); }
-            i = i + 1;
-        }
+        let per_provider = core::parallel(j::int(cfg,"max-workers"),32);
+        let sched_cfg = j::obj();
+        j::put(&sched_cfg,"sched","config");
+        sched_cfg.set("per_provider",j::num(per_provider));
+        sched_cfg.set("total_cap",j::num(core::usap_total_workers(per_provider)));
+        std::sync::channel_send(queue,j::dump(&sched_cfg));
+        let t = std::thread::spawn(scheduler_loop,queue);
+        if t > 0 { threads.push(j::num(t)); }
     }
     cfg.set("threads",threads);
     if !cfg.has("began") { cfg.set("began",j::num(std::time::unix_ms())); }
@@ -1450,7 +1765,6 @@ pub fn discard_temp(cfg: &Json) {
 
 pub fn shutdown(cfg: &Json) {
     let queue = j::int(cfg,"queue");
-    std::sync::channel_close(queue);
     if signals::pending() {
         // Marked first: what a signal stopped was cancelled and did not fail.
         let lock = j::int(cfg,"state-lock");
@@ -1466,12 +1780,16 @@ pub fn shutdown(cfg: &Json) {
         if made { made = std::fs::create_dir_all(home.clone()).is_ok(); }
     }
     if std::fs::is_dir(home.clone()) { std::fs::write_atomic(j::text(cfg,"stop"),""); }
+    let stop_msg = j::obj();
+    j::put(&stop_msg,"sched","stop");
+    std::sync::channel_send(queue,j::dump(&stop_msg));
     let threads = j::field(cfg,"threads");
     let mut i: usize = 0;
     while i < threads.len() {
         std::thread::join(threads.at(i).as_i64());
         i = i + 1;
     }
+    std::sync::channel_close(queue);
     // Finalize any still-running background runs and retire surviving .jobs.json sidecars
     close_runs(cfg);
     std::sync::channel_drop(queue);
@@ -3361,4 +3679,86 @@ fn a_cancelled_worker_keeps_its_last_words() {
     assert_eq!(j::text(&row,"status"),"cancelled");
     assert_eq!(j::text(&row,"said"),"half of it is done");
     assert_eq!(j::text(&j::item(&j::field(&brief_run(&state),"workers"),0),"lastTool"),"bash: make");
+}
+
+
+#[test]
+fn provider_buckets_and_pending_queues_are_isolated() {
+    assert_eq!(provider_bucket("prov-a", ""), "prov-a");
+    assert_eq!(provider_bucket("antigravity", ""), "agy");
+    assert_eq!(provider_bucket("prov-b", "http://127.0.0.1:8080/v1/"), "prov-b|http://127.0.0.1:8080/v1");
+    assert_eq!(provider_bucket("prov-b", "https://api.example.com/v1"), "prov-b|https://api.example.com/v1");
+    assert_eq!(provider_bucket("", ""), "default");
+
+    // Rotating bucket queue yields strict A, B, C, A order even when B empties (singleton) and is replenished later.
+    let pending = j::obj();
+    let mut order = j::arr();
+    push_pending(&pending, &order, "prov-a", "a1");
+    push_pending(&pending, &order, "prov-a", "a2");
+    push_pending(&pending, &order, "prov-b", "b1");
+    push_pending(&pending, &order, "prov-c", "c1");
+    let state = j::obj();
+    state.set("per_provider", j::num(2));
+    state.set("active", j::obj());
+
+    let mut picked: Vec<String> = Vec::new();
+    let mut step: i64 = 0;
+    while step < 4 {
+        let p = pop_fair_pending(&state, &pending, &order);
+        order = j::field(&p, "order");
+        picked.push(j::text(&p, "raw"));
+        step = step + 1;
+    }
+    assert_eq!(picked[0], "a1");
+    assert_eq!(picked[1], "b1");
+    assert_eq!(picked[2], "c1");
+    assert_eq!(picked[3], "a2");
+    assert_eq!(order.len(), 0);
+
+    // Replenishing a previously emptied bucket appends it cleanly to the queue.
+    push_pending(&pending, &order, "prov-b", "b2");
+    let p2 = pop_fair_pending(&state, &pending, &order);
+    assert_eq!(j::text(&p2, "raw"), "b2");
+    assert_eq!(j::field(&p2, "order").len(), 0);
+}
+
+
+#[test]
+fn timed_pending_failover_expires_and_cascades_dag() {
+    let dir = std::path::join(std::env::temp_dir(), format!("gauss-failover-exp-{}", std::time::monotonic_ns()));
+    assert!(std::fs::create_dir_all(dir.clone()).is_ok());
+    let file = std::path::join(dir.clone(), "usap-1.json");
+    let stop = std::path::join(dir.clone(), ".stop");
+    let lock = std::sync::mutex_new();
+    let run = j::parse_json(r#"{"runId":"usap-1","state":"running","workers":[{"label":"failover","status":"queued","provider":"prov-b"},{"label":"after","status":"waiting","dependsOn":["failover"],"provider":"prov-c"}]}"#);
+    assert!(save_state(file.clone(), &run));
+
+    let job = j::obj();
+    j::put(&job, "file", file.clone());
+    j::put(&job, "stop", stop);
+    job.set("index", j::num(0));
+    job.set("state-lock", j::num(lock));
+    job.set("queue", j::num(0));
+    j::put(&job, "provider", "prov-b");
+    job.set("start_ns", j::num(std::time::monotonic_ns() - 5000000000));
+    job.set("limit_ms", j::num(1000));
+
+    let pending = j::obj();
+    let order = j::arr();
+    push_pending(&pending, &order, "prov-b", j::dump(&job));
+    assert!(has_timed_pending(&pending, &order));
+    let next_order = sweep_expired_pending(&pending, &order);
+    assert_eq!(next_order.len(), 0);
+    assert!(!has_timed_pending(&pending, &next_order));
+
+    let after = read_state(file);
+    assert_eq!(j::text(&after, "state"), "failed");
+    let ws = j::field(&after, "workers");
+    assert_eq!(j::text(&j::item(&ws, 0), "status"), "failed");
+    assert!(j::text(&j::item(&ws, 0), "output").contains("GAUSS_WORKER_LIMIT_MS"));
+    assert_eq!(j::text(&j::item(&ws, 1), "status"), "cancelled");
+    assert!(j::text(&j::item(&ws, 1), "output").contains("upstream dependency 'failover'"));
+
+    std::sync::mutex_drop(lock);
+    let _ = std::fs::remove_dir_all(dir);
 }
