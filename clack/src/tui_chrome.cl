@@ -830,7 +830,7 @@ fn usap_worker_content(wk: &Json, inner: i64, now_ms: i64, color: bool) -> Strin
     )
 }
 
-fn usap_counts(runs: &Json, active_rows: &Json, all_rows: &Json) -> Json {
+fn usap_counts(runs: &Json, all_rows: &Json) -> Json {
     let mut working: i64 = 0;
     let mut queued: i64 = 0;
     let mut done: i64 = 0;
@@ -847,8 +847,8 @@ fn usap_counts(runs: &Json, active_rows: &Json, all_rows: &Json) -> Json {
             let st = j::text(&wk, "status");
             j::put(&wk, "label", usap_title(&wk, goal.clone(), workers.len() == 1));
             total = total + 1;
-            if st == "running" { working = working + 1; active_rows.push(wk.clone()); }
-            else if st == "queued" || st == "waiting" { queued = queued + 1; active_rows.push(wk.clone()); }
+            if st == "running" { working = working + 1; }
+            else if st == "queued" || st == "waiting" { queued = queued + 1; }
             else if st == "completed" || st == "done" { done = done + 1; }
             else if usap_stopped(st) { failed = failed + 1; }
             all_rows.push(wk);
@@ -937,9 +937,8 @@ fn usap_box_fit(runs: &Json, width: i64, color: bool, expanded: bool, max_rows: 
     let w = clamp_cols(width);
     if w < 24 { return String::new(); }
     let inner = w - 4;
-    let active_rows = j::arr();
     let all_rows = j::arr();
-    let c = usap_counts(runs, &active_rows, &all_rows);
+    let c = usap_counts(runs, &all_rows);
     if j::int(&c, "total") == 0 || (j::int(&c, "working") == 0 && j::int(&c, "queued") == 0) { return String::new(); }
 
     let horiz = rep("─", w - 2);
@@ -950,10 +949,11 @@ fn usap_box_fit(runs: &Json, width: i64, color: bool, expanded: bool, max_rows: 
         let goal = if runs.len() == 1 { clean_single(j::text(&j::item(runs, 0), "goal")) } else { String::new() };
         let named = all_rows.len() == 1 && j::text(&j::item(&all_rows, 0), "label") == goal;
         if with_goal && goal != "" && !named { out.push_str(format!("\n{}", box_frame_row(p_style(tui::truncate(goal, inner), "muted", false, color), inner, color))); }
-        // A pane too low for all of them keeps the ones that still work in view.
-        let rows = if all_rows.len() as i64 > max_rows { working_first(&active_rows, &all_rows) } else { all_rows };
+        // In-progress workers always come first, with completed workers grouped at the bottom.
+        let rows = order_usap_rows(&all_rows, 3);
         append_usap_rows(&mut out, &rows, max_rows as usize, inner, now_ms, "more workers", color);
     } else {
+        let active_rows = order_usap_rows(&all_rows, 1);
         let cap: i64 = if w < 70 { 3 } else { USAP_PREVIEW };
         append_usap_rows(&mut out, &active_rows, (if max_rows < cap { max_rows } else { cap }) as usize, inner, now_ms, "more · Ctrl+U to expand", color);
     }
@@ -961,16 +961,26 @@ fn usap_box_fit(runs: &Json, width: i64, color: bool, expanded: bool, max_rows: 
     out
 }
 
-fn working_first(active_rows: &Json, all_rows: &Json) -> Json {
-    let rows = j::copy(active_rows);
-    let mut i: usize = 0;
-    while i < all_rows.len() {
-        let wk = j::item(all_rows, i);
-        let st = j::text(&wk, "status");
-        if st != "running" && st != "queued" && st != "waiting" { rows.push(wk); }
-        i = i + 1;
+fn usap_row_rank(st: String) -> i64 {
+    if st == "running" { return 0; }
+    if st == "queued" || st == "waiting" { return 1; }
+    if st == "completed" || st == "done" { return 3; }
+    2
+}
+
+fn order_usap_rows(rows: &Json, max_rank: i64) -> Json {
+    let out = j::arr();
+    let mut rank: i64 = 0;
+    while rank <= max_rank {
+        let mut i: usize = 0;
+        while i < rows.len() {
+            let wk = j::item(rows, i);
+            if usap_row_rank(j::text(&wk, "status")) == rank { out.push(wk); }
+            i = i + 1;
+        }
+        rank = rank + 1;
     }
-    rows
+    out
 }
 
 // ---- 6. Rounded TODO panel box (exact match to Steak Pi / Node Gauss src/tui/todo-panel.js) ----
@@ -5915,4 +5925,45 @@ fn an_open_subagents_panel_gets_its_rows_before_the_todo_list() {
     assert!(box_rows(low.clone()) <= 12 && low.contains("+3 more workers") && !low.contains("audit-page-02") && low.contains("audit-page-08"));
     let shut = fit_panels(&runs, &todos, 50, false, false, true, 40);
     assert!(j::text(&shut, "usap").contains("+6 more · Ctrl+U") && j::text(&shut, "todo").contains("step 12;"));
+}
+
+#[test]
+fn subagents_panel_groups_running_first_and_completed_at_bottom() {
+    let mixed = j::parse_json(r#"[{"runId":"usap-1","goal":"Mixed batch","workers":[
+        {"label":"done-1","model":"m","status":"completed"},
+        {"label":"wait-1","model":"m","status":"queued"},
+        {"label":"work-1","model":"m","status":"running","startedAt":1},
+        {"label":"fail-1","model":"m","status":"failed"},
+        {"label":"done-2","model":"m","status":"done"},
+        {"label":"work-2","model":"m","status":"running","startedAt":1},
+        {"label":"wait-2","model":"m","status":"waiting"},
+        {"label":"done-3","model":"m","status":"completed"}
+    ]}]"#);
+    let open = usap_box_text_opt(&mixed, 70, false, true);
+    let labels = j::arr();
+    for line in open.split("\n").iter() {
+        if line.contains("done-") || line.contains("wait-") || line.contains("work-") || line.contains("fail-") {
+            if line.contains("work-1") { labels.push(j::strval("work-1")); }
+            else if line.contains("work-2") { labels.push(j::strval("work-2")); }
+            else if line.contains("wait-1") { labels.push(j::strval("wait-1")); }
+            else if line.contains("wait-2") { labels.push(j::strval("wait-2")); }
+            else if line.contains("fail-1") { labels.push(j::strval("fail-1")); }
+            else if line.contains("done-1") { labels.push(j::strval("done-1")); }
+            else if line.contains("done-2") { labels.push(j::strval("done-2")); }
+            else if line.contains("done-3") { labels.push(j::strval("done-3")); }
+        }
+    }
+    assert_eq!(j::dump(&labels), r#"["work-1","work-2","wait-1","wait-2","fail-1","done-1","done-2","done-3"]"#);
+
+    // Collapsed view also puts in-progress workers before queued/waiting workers.
+    let shut = usap_box_text_opt(&mixed, 70, false, false);
+    let active = j::arr();
+    for line in shut.split("\n").iter() {
+        if line.contains("work-1") { active.push(j::strval("work-1")); }
+        else if line.contains("work-2") { active.push(j::strval("work-2")); }
+        else if line.contains("wait-1") { active.push(j::strval("wait-1")); }
+        else if line.contains("wait-2") { active.push(j::strval("wait-2")); }
+    }
+    assert_eq!(j::dump(&active), r#"["work-1","work-2","wait-1","wait-2"]"#);
+    assert!(!shut.contains("done-") && !shut.contains("fail-"));
 }

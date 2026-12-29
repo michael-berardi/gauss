@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.13] - 2026-12-28
+
+### Fixed
+- **Subagents TUI ordering (`clack/src/tui_chrome.cl`)**: always group in-progress workers first (followed by queued/waiting and stopped/failed) and place completed workers together at the bottom of the Subagents panel instead of mixing completed and running rows.
+
 ## [2.3.12] - 2026-12-28
 
 ### Fixed
