@@ -1243,7 +1243,7 @@ fn identity(model: String, effort: String, phase: String, ms: i64, w: i64, color
     if phase == "thinking" || phase == "responding" || phase == "running" {
         st = phase;
         tone = "accent";
-        el = format!("turn {}",fmt_elapsed_short(ms));
+        el = fmt_elapsed_short(ms);
     } else if phase == "complete" {
         st = "✓ complete";
         if ms >= 1000 { el = fmt_elapsed_short(ms); }
@@ -5067,7 +5067,8 @@ fn chrome_status_band_and_meter() {
     }
     let narrow = status_band_text("very-long-model-identifier-v9", "high", "thinking", 4000, &m, 36, false);
     let rows = narrow.split("\n");
-    assert!(rows[0].contains("thinking turn 4s"));
+    assert!(rows[0].contains("thinking 4s"));
+    assert!(!rows[0].contains("turn "));
     assert!(!rows[0].contains("◆"));
     assert!(tui::width_of(rows[0].clone()) <= 36);
     assert!(tui::width_of(rows[1].clone()) <= 36);

@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.16] - 2026-12-29
+
+### Fixed
+- **Status band timer copy (`clack/src/tui_chrome.cl`)**: remove the redundant word `turn` before the elapsed counter (`running 2h 30m` / `thinking 4s` instead of `running turn 2h 30m`), keeping the footer concise and compatible with terminal activity parsers.
+
 ## [2.3.15] - 2026-12-29
 
 ### Fixed

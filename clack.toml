@@ -1,5 +1,5 @@
 [package]
 name = "gauss"
-version = "2.3.15"
+version = "2.3.16"
 edition = "2026"
 entry = "clack/src/main.cl"
