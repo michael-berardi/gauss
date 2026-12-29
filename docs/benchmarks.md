@@ -16,7 +16,20 @@ The intervals are from ParetoBench 0.10.0, which does not count repeats of one t
 
 **Hard tasks.** The 15 tasks of ParetoBench's hard set (programs that hang, long builds, huge output, long specifications, broken merges), twice each, with Gauss 2.1.31. On Sonnet 5.6 Gauss solved 29 of 30 and Claude Code 30 of 30; Gauss cost 0.63 (0.51 to 0.74) times as much. On Haiku 5.5 Gauss solved 26 of 30 and Claude Code 29 of 30, at 0.72 (0.54 to 0.88) times the cost. Two repeats are too few to rank them on ability. [Every miss is explained](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md#hard-tasks).
 
-## Size, start and memory of the native program (2.1.27)
+## Native binary footprint and startup (2.3.17)
+
+Measured on 2026-12-29 on macOS (Apple Silicon) against the signed release binary (`2,174,528` bytes, built with Clack 0.10.12):
+
+| Metric | Gauss 2.3.17 |
+|---|---:|
+| Executable on disk | 2.2 MB (2.07 MiB) |
+| Idle physical footprint (10 s, median of 5 cold starts) | 2.8 MB |
+| Idle resident memory (RSS, median of 5 cold starts) | 7.7 MB |
+| `--version`, fastest of 300 (`bench_v2.py`) | 4.2 ms |
+| Peak memory (`--version`) | 6.4 MB |
+| Peak memory (tool turn) | 9.9 MB |
+
+## Historical comparison: Node.js vs. native program (2.1.27)
 
 | Metric | Node.js version | Native program | Difference |
 |---|---:|---:|---:|
