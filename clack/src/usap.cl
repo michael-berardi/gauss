@@ -161,7 +161,7 @@ pub fn owned_path_error(raw: String, label: String) -> String {
     if cleaned == "" {
         return format!("usap_subagents: worker '{}' ownedPaths entry '{}' resolves to an empty root; pass a plain file or directory path", label, raw);
     }
-    if cleaned.contains("*") || cleaned.contains("?") || cleaned.contains("[") || cleaned.contains("]") {
+    if cleaned.contains("*") || cleaned.contains("?") {
         return format!("usap_subagents: worker '{}' ownedPaths entry '{}' contains an unsupported glob pattern; pass a plain file or directory path (trailing /** is normalized to its directory)", label, raw);
     }
     String::new()
@@ -3242,7 +3242,8 @@ fn brief_run(run: &Json) -> Json {
 }
 
 // When the full result cannot fit in one MCP response, keep it valid JSON
-// and point at the unabridged state. No preview produces a read receipt.
+// and point at the unabridged state. Delivered previews record waited/ receipts
+// so finish-guard/worker reminders clear without collapsing repeat status calls.
 pub fn bridge_summary(cfg: &Json, content: String) -> String {
     let parsed = std::json::parse(content.clone());
     if parsed.is_err() { return tools::bridge_excerpt(content,"bridge preview",8704); }
@@ -3678,7 +3679,8 @@ pub fn open_runs(cfg: &Json, once: String) -> String {
             let w = j::item(&workers,n);
             let st = j::text(&w,"status");
             if st != "running" && st != "queued" && st != "waiting" { done = done + 1; }
-            if st != "cancelled" && finished(&w) && !shown.has(format!("{}/{}",id,j::text(&w,"label"))) { unread.push_str(format!("{}{}",if unread == "" { "" } else { ", " },j::text(&w,"label"))); }
+            let key = format!("{}/{}",id,j::text(&w,"label"));
+            if st != "cancelled" && finished(&w) && !shown.has(key.clone()) && !shown.has(format!("waited/{}",key)) { unread.push_str(format!("{}{}",if unread == "" { "" } else { ", " },j::text(&w,"label"))); }
             n = n + 1;
         }
         let what = if state == "running" { format!("still runs ({} of {} workers done)",done,workers.len()) } else if unread != "" { format!("has finished, not read yet: {}",unread) } else { String::new() };
@@ -3758,6 +3760,10 @@ fn usap_dag_and_owned_paths_invariants() {
     }
     assert_eq!(norm_owned_path("/repo/apps/web/**", "/repo"), "/repo/apps/web");
     assert_eq!(owned_path_error(String::from("/repo/apps/web/**"), String::from("w")), "");
+    assert_eq!(owned_path_error(String::from("site/src/views/herramientas/[slug]/VisaToolPageClient.tsx"), String::from("w")), "");
+    assert_eq!(owned_path_error(String::from("src/routes/[[...catchall]]/page.tsx"), String::from("w")), "");
+    assert!(paths_overlap("/repo/src/pages/[slug]/index.tsx", "/repo/src/pages/[slug]"));
+    assert!(!paths_overlap("/repo/src/pages/[slug]/index.tsx", "/repo/src/pages/[id]/index.tsx"));
     assert!(owned_path_error(String::from("/repo/src/*.cl"), String::from("w")).contains("unsupported glob"));
     assert!(owned_path_error(String::from("/**"), String::from("w")).contains("too broad"));
     let glob_plan = j::parse_json("[{\"label\":\"a\",\"task\":\"edit\",\"ownedPaths\":[\"/repo/src/*.cl\"]}]");

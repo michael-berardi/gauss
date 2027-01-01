@@ -582,6 +582,47 @@ text('ok')
             self.assertTrue(row['output'].endswith('tail'))
             self.assertGreater(Path(row['outputFile']).stat().st_size, 16384)
 
+    def test_agy_hub_preview_clears_finish_guard_at_10kb_and_17kb(self):
+        worker = self.tmp / 'worker_big'
+        worker.write_text('''#!/usr/bin/env python3
+import json, sys, time
+time.sleep(.3)
+size = 17500 if "17k" in sys.argv[-1] else 10500
+print(json.dumps({"text":"PASS: head " + "x" * size + " tail", "turns":1, "toolCalls":2}))
+''')
+        worker.chmod(0o700)
+        self.extra['GAUSS_SELF_BIN'] = str(worker)
+        self.client(r'''
+prompts = json.loads(OUT.read_text()) if OUT.exists() else []
+prompts.append(asked['params']['prompt'])
+OUT.write_text(json.dumps(prompts))
+if len(prompts) > 1:
+    text('unexpected guard')
+    sys.exit()
+def run(name, **args):
+    reply, raw = tool(name, args)
+    assert len(raw.encode()) < 10240
+    return json.loads(reply['result']['content'][0]['text'])
+r10 = run('usap_subagents', task='report 10k', label='ten', background=True)['runId']
+w10 = run('usap_hub', action='wait', runId=r10)
+s10 = run('usap_hub', action='status', runId=r10)
+r17 = run('usap_subagents', task='report 17k', label='seventeen', background=True)['runId']
+w17 = run('usap_hub', action='wait', runId=r17)
+s17 = run('usap_hub', action='status', runId=r17)
+(OUT.parent / 'hub.json').write_text(json.dumps([w10, s10, w17, s17]))
+text('all read')
+''', agy=True)
+        proc = self.launch_agy_once()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        prompts = self.result()
+        self.assertEqual(len(prompts), 1, f'finish guard fired falsely: {prompts}')
+        w10, s10, w17, s17 = json.loads((self.work / 'hub.json').read_text())
+        for resp in (w10, s10, w17, s17):
+            row = resp['workers'][0]
+            self.assertNotIn('outputShown', row)
+        self.assertNotIn('outputFile', w10['workers'][0])
+        self.assertGreater(Path(w17['workers'][0]['outputFile']).stat().st_size, 16384)
+
     def test_agy_transport_failure_after_success_resumes_once_from_log(self):
         self.client(r'''
 with OUT.open('a') as log: log.write(json.dumps(asked['params']['prompt']) + '\n')

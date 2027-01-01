@@ -322,6 +322,24 @@ fn in_a_file(cfg: &Json, text: String) -> String {
 // Queue the answer; the main thread hears about it once it is sent. A steering message rides on a tool result, and it counts
 // as delivered only when a client that is certainly connected took that result; otherwise it waits, in order, for the next
 // call or the next turn.
+fn attach_mcp_receipts(is_usap: bool, preview: bool, closed: bool, has_receipts: bool) -> bool {
+    (!preview || is_usap) && !closed && has_receipts
+}
+
+fn preview_receipts(receipts: &Json, preview: bool) -> Json {
+    if !preview || !receipts.is_array() { return receipts.clone(); }
+    let out = j::arr();
+    let mut i: usize = 0;
+    while i < receipts.len() {
+        let key = receipts.at(i).as_str();
+        if key != "" {
+            out.push(j::strval(if key.starts_with("waited/") { key } else { format!("waited/{}",key) }));
+        }
+        i = i + 1;
+    }
+    out
+}
+
 fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json, answer: bool) {
     let fd = j::int(call,"fd");
     let content = j::text(out,"content");
@@ -343,16 +361,18 @@ fn call_finished(cfg: &Json, root: &Json, call: &Json, out: &Json, state: &Json,
     let closed = client_finished(fd);
     let short = tools::short_bridge(cfg);
     let mut shown = content;
+    let is_usap = j::text(call,"name").starts_with("usap_");
     let preview = short && tools::bridge_bytes(shown.clone()) > 8704;
     if preview {
-        shown = if j::text(call,"name").starts_with("usap_") { usap::bridge_summary(cfg,shown) }
+        shown = if is_usap { usap::bridge_summary(cfg,shown) }
             else { tools::bridge_excerpt(shown,"bridge preview",8704) };
-    } else if !closed && out.has("mcp_receipts") {
-        ev.set("mcp_receipts",j::field(out,"mcp_receipts"));
+    }
+    if attach_mcp_receipts(is_usap, preview, closed, out.has("mcp_receipts")) {
+        ev.set("mcp_receipts",preview_receipts(&j::field(out,"mcp_receipts"), preview));
     }
     let steers = j::arr();
-    // A preview can fit in the socket even when its reader has stopped. As with read receipts,
-    // leave steering queued for a complete answer instead of acknowledging it on a preview.
+    // A preview can fit in the socket even when its reader has stopped; leave steering queued
+    // for a complete answer instead of acknowledging it on a preview.
     if !preview && !closed && !steers_in_flight(state) {
         let waiting = waiting_steers(cfg,state);
         let rest = j::arr();
@@ -1822,4 +1842,20 @@ fn unfinished_record_counts_only_when_it_grows() {
     assert!(!scan_transcript(&state));
     assert_eq!(j::int(&j::field(&state,"cursor"),"output"),7);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn usap_bridge_preview_attaches_mcp_receipts_only_when_open() {
+    assert!(attach_mcp_receipts(true, true, false, true));
+    assert!(attach_mcp_receipts(true, false, false, true));
+    assert!(!attach_mcp_receipts(true, true, true, true));
+    assert!(!attach_mcp_receipts(true, true, false, false));
+    assert!(!attach_mcp_receipts(false, true, false, true));
+    assert!(attach_mcp_receipts(false, false, false, true));
+    let raw = j::parse_json(r#"["usap-1/a","waited/usap-1/b"]"#);
+    let prev = preview_receipts(&raw, true);
+    assert_eq!(prev.at(0).as_str(), "waited/usap-1/a");
+    assert_eq!(prev.at(1).as_str(), "waited/usap-1/b");
+    let full = preview_receipts(&raw, false);
+    assert_eq!(full.at(0).as_str(), "usap-1/a");
 }

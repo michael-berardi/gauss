@@ -1,6 +1,6 @@
 # Gauss (Clack Native Implementation)
 
-`gauss` compiles directly from the root `clack.toml` (`entry = "clack/src/main.cl"`) with Clack 0.10.12 or later:
+`gauss` compiles directly from the root `clack.toml` (`entry = "clack/src/main.cl"`) with Clack 0.10.13 or later:
 
 ```sh
 clack verify .

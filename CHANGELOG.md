@@ -2,6 +2,13 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.18] - 2027-01-01
+
+### Fixed
+- **Allow bracketed dynamic-route paths in `usap_subagents` `ownedPaths` (`clack/src/usap.cl`):** paths containing literal `[` and `]` (such as Next.js, Astro, SvelteKit, and Click `[slug]` / `[[...catchall]]` routes) are accepted instead of being rejected as unsupported glob patterns, while `*` and `?` wildcards (outside trailing `/**`) remain rejected.
+- **Commit `usap_hub` read receipts on delivered AGY bridge previews (`clack/src/agy.cl`):** when an AGY bridge `usap_hub` `wait`/`status` response exceeds the 8.7 KiB short-bridge budget and is delivered as a `bridge_summary` (with `runFile`/`outputFile` paths), Gauss now attaches and commits `mcp_receipts` once written to the open bridge socket — preventing repeated false `[finish guard]` and `[workers]` "has finished, not read yet" reminders on large worker reports.
+- **Clack 0.10.13 toolchain & bundle:** rebuilt and bundled with Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls).
+
 ## [2.3.17] - 2026-12-29
 
 ### Added
