@@ -273,7 +273,24 @@ fn is_name(code: String) -> bool {
 }
 
 fn temporary(code: String) -> bool {
-    code.contains("server_error") || code.contains("api_error") || code.contains("overloaded") || code.contains("unavailable") || code.contains("internal") || code.contains("timeout")
+    code.contains("server_error") || code.contains("api_error") || code.contains("overloaded")
+        || code.contains("unavailable") || code.contains("internal") || code.contains("timeout")
+        || code.contains("bad_gateway") || code.contains("502") || code.contains("503")
+        || code.contains("504") || code.contains("529")
+}
+
+fn is_context_overflow(status: i64, body: String) -> bool {
+    if status != 400 && status != 413 && status != 422 { return false; }
+    let b = body.to_lower();
+    if b.contains("rate_limit") || b.contains("rate limit") || b.contains("per minute")
+        || b.contains("per second") || b.contains("per hour") || b.contains("per day")
+        || b.contains("quota") || b.contains("too_many_requests") { return false; }
+    b.contains("context_length_exceeded") || b.contains("maximum context length")
+        || b.contains("prompt is too long") || b.contains("prompt_too_long")
+        || b.contains("input is too long") || b.contains("exceeds the context window")
+        || b.contains("context window exceeded") || b.contains("context_window_exceeded")
+        || b.contains("request_too_large") || b.contains("exceeds maximum input")
+        || (status == 413 && (b.contains("too large") || b.contains("context") || b.contains("prompt")))
 }
 
 // Keep what the provider said about a failed stream, and whether the same request can succeed a moment later.
@@ -295,6 +312,7 @@ fn note_failure(cfg: &Json, state: &Json, ev: &Json) {
     let sounds = code == "" && !words.contains("limit") && !words.contains("not retry")
         && (words.contains("overloaded") || words.contains("retry your request") || words.contains("temporarily unavailable"));
     if number >= 500 || temporary(code.to_lower()) || sounds { state.set("retry",j::flag(true)); }
+    if is_context_overflow(400,format!("{} {}",code,words)) { state.set("overflow",j::flag(true)); }
     let key = j::text(cfg,"api-key");
     code = hide_own_key(code,key.clone());
     if !is_name(code.clone()) { code = hide_keys(code); }
@@ -348,7 +366,14 @@ fn canonical(cfg: &Json, state: Json, text: String, turn: i64) -> Json {
         blocks.push(b);
         i = i + 1;
     }
-    if blocks.len() == 0 { return provider_error(cfg,if limit { "the reply reached the output limit before it said anything" } else { "provider returned an empty response" }); }
+    if blocks.len() == 0 {
+        if !limit && state.has("reasoning_content") && j::text(&state,"reasoning_content").trim_c() != "" {
+            cfg.set("reasoning_content",j::field(&state,"reasoning_content"));
+            cfg.set("thinking_only",j::flag(true));
+            return j::arr();
+        }
+        return provider_error(cfg,if limit { "the reply reached the output limit before it said anything" } else { "provider returned an empty response" });
+    }
     if state.has("reasoning_content") { cfg.set("reasoning_content",j::field(&state,"reasoning_content")); }
     cfg.set("bad_calls",bad);
     cfg.set("at_limit",j::flag(limit));
@@ -506,6 +531,7 @@ fn http_response(cfg: &Json, msgs: &Json, state: &Json, events: i64, cancel_ch: 
 fn note_status(state: &Json, status: i64, body: String, heads: String) {
     state.set("status",j::num(status));
     state.set("retry",j::flag(status == 429 || status >= 500));
+    if is_context_overflow(status,body.clone()) { state.set("overflow",j::flag(true)); }
     if status != 429 { return; }
     state.set("rate_limited",j::flag(true));
     let now = std::time::unix_ms();
@@ -708,12 +734,15 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
     if provider == "agy" { return agy::agy_complete(cfg,root,msgs,total,turn); }
     if provider == "claude-code" { return claude_code::claude_complete(cfg,root,msgs,total,turn); }
     let set_retries = j::env("GAUSS_MAX_RETRIES").trim_c().parse_i64().unwrap_or(-1);
-    let retries = if set_retries >= 0 { set_retries } else { 2 };
+    let retries = if set_retries >= 0 { set_retries } else { 4 };
     let mut state = j::obj();
     let mut tried: i64 = 0;
     let mut outages: i64 = 0;
     let mut sent = j::copy(msgs);
     let mut bare = false;
+    let mut compacted_retry = false;
+    let mut compacted_raw = j::arr();
+    cfg.remove("overflow_base");
     cfg.set("unstreamed",j::flag(false));
     cfg.set("out_until",j::num(0));
     while true {
@@ -731,11 +760,18 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
         let again = error != "" && j::truth(&state,"retry") && !shown && left;
         let raw_override = j::env("GAUSS_RETRY_MS").trim_c().parse_i64().unwrap_or(0);
         let retry_override = if raw_override > 60000 { 60000 } else { raw_override };
+        let hinted = j::int(&state,"until") - std::time::unix_ms();
+        let retry_after_ms = if j::truth(&state,"rate_limited") && hinted >= 500 && hinted <= 60000 { hinted } else { 0 };
         let wait_ms = if retry_override > 0 { retry_override }
             else if away > 0 { away }
-            else if j::truth(&state,"rate_limited") { if tried == 0 { 2000 } else if tried == 1 { 5000 } else { 10000 } }
-            else { if tried == 0 { 1500 } else { 5000 } };
-        if again && wait_ms >= 15000 && j::truth(cfg,"tui") { tui_chrome::render_note(cfg,format!("No connection to the provider. Trying again in {} seconds.",wait_ms / 1000),"warning"); }
+            else if retry_after_ms > 0 { retry_after_ms }
+            else if j::truth(&state,"rate_limited") { if tried == 0 { 2000 } else if tried == 1 { 4000 } else if tried == 2 { 8000 } else { 12000 } }
+            else { if tried == 0 { 1500 } else if tried == 1 { 3000 } else if tried == 2 { 6000 } else { 10000 } };
+        if again && wait_ms >= 15000 && j::truth(cfg,"tui") {
+            let notice = if away > 0 { format!("No connection to the provider. Trying again in {} seconds.",wait_ms / 1000) }
+                else { format!("Rate limited by the provider. Trying again in {} seconds.",wait_ms / 1000) };
+            tui_chrome::render_note(cfg,notice,"warning");
+        }
         if j::text(&state,"cancelled") != "" || (again && !pause(cfg,wait_ms)) || tui_chrome::steer_cancelled(cfg) || !usap::parent_alive() {
             j::put(cfg,"phase","stopped");
             return j::arr();
@@ -749,6 +785,25 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
             bare = true;
             continue;
         }
+        // Provider context-overflow refusal: compact clean transcript once and retry rather than aborting.
+        if !compacted_retry && j::truth(&state,"overflow") {
+            let raw_msgs = j::field(root,"messages");
+            if raw_msgs.len() > 2 {
+                let before_bytes = j::dump(&raw_msgs).len();
+                let mut smaller = compress::fit_context(cfg,&raw_msgs,true);
+                if j::dump(&smaller).len() >= before_bytes {
+                    let half = store::estimate(before_bytes as i64) / 2;
+                    smaller = store::compact(&raw_msgs,if half < 4096 { 4096 } else { half });
+                }
+                if j::dump(&smaller).len() < before_bytes {
+                    compacted_raw = smaller;
+                    sent = agent::with_notes(&compacted_raw);
+                    if bare { sent = images::without_views(&sent); }
+                    compacted_retry = true;
+                    continue;
+                }
+            }
+        }
         if !again { cfg.set("out_until",j::num(j::int(&state,"until"))); }
         if !again { return provider_error(cfg,if tried > 0 { format!("{} (tried {} times)",error,tried + 1) } else { error }); }
         tried = tried + 1;
@@ -756,6 +811,11 @@ pub fn complete(cfg: &Json, root: &Json, msgs: &Json, total: &Json, turn: i64) -
         cfg.set("unstreamed",j::field(&state,"unstreamed"));
     }
     if bare { root.set("messages",images::without_views(&j::field(root,"messages"))); }
+    if compacted_retry {
+        let saved = if bare { images::without_views(&compacted_raw) } else { compacted_raw };
+        cfg.set("overflow_base",j::num(saved.len() as i64));
+        root.set("messages",saved);
+    }
     let text = j::text(&state,"text");
     if j::truth(cfg,"tui") && text != "" { agent::display(cfg,text.clone()); }
     finish(cfg,state,text,total,turn)

@@ -667,8 +667,10 @@ fn todo_step(root: &Json, args: &Json, result: &Json) -> String {
 
 pub fn raw_command(args: &Json) -> String {
     let cmd = j::text(args,"command");
-    if cmd == "" { return j::text(args,"cmd"); }
-    cmd
+    if cmd != "" { return cmd; }
+    let alt = j::text(args,"cmd");
+    if alt != "" { return alt; }
+    j::text(args,"script")
 }
 
 fn use_pipes(cfg: &Json) -> bool {
@@ -686,8 +688,9 @@ fn command(cfg: &Json, args: &Json) -> String {
     let path_setup = if clack_dir != "" {
         format!("PATH=\"${{PATH:+$PATH:}}\"{}; export PATH; ", shell_quote(clack_dir))
     } else { String::new() };
+    let quiet_env = "PAGER=\"${PAGER:-cat}\"; GIT_PAGER=\"${GIT_PAGER:-cat}\"; MANPAGER=\"${MANPAGER:-cat}\"; PIP_PROGRESS_BAR=\"${PIP_PROGRESS_BAR:-off}\"; TQDM_DISABLE=\"${TQDM_DISABLE:-1}\"; export PAGER GIT_PAGER MANPAGER PIP_PROGRESS_BAR TQDM_DISABLE; ";
     let sh = if store::can_run(String::from("/bin/bash")) { "/bin/bash --noprofile --norc" } else { "/bin/sh" };
-    format!("{}exec {}{} -c {} </dev/null",path_setup,prefix,sh,shell_quote(raw_command(args)))
+    format!("{}{}exec {}{} -c {} </dev/null",path_setup,quiet_env,prefix,sh,shell_quote(raw_command(args)))
 }
 
 // Replace invalid UTF-8 byte sequences and NUL bytes with U+FFFD (�) in O(N) time
@@ -753,6 +756,12 @@ fn time_limit(args: &Json, provider: String) -> i64 {
     let mut timeout = j::int(args,"timeout_ms");
     let seconds = j::int(args,"timeout_s");
     if timeout == 0 && seconds > 0 { timeout = if seconds > 600 { 600000 } else { seconds * 1000 }; }
+    if timeout == 0 {
+        let generic = j::int(args,"timeout");
+        if generic > 0 {
+            timeout = if generic > 3600 { generic } else if generic > 600 { 600000 } else { generic * 1000 };
+        }
+    }
     core::deadline(timeout,hurried(provider))
 }
 
@@ -763,15 +772,108 @@ pub fn short_bridge(cfg: &Json) -> bool {
     j::truth(cfg,"bridge_mode") && j::text(cfg,"provider") == "agy"
 }
 
+// Collapse real terminal progress-bar runs (>=3 bare `\r` frames on a line) while preserving CRLF (`\r\n`)
+// and short `\r` lines intact so nothing can be silently hidden.
+pub fn collapse_cr(raw: String) -> String {
+    if !raw.contains("\r") { return raw; }
+    let lines = raw.split("\n");
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if i > 0 { out.push_str("\n"); }
+        let line = lines[i].clone();
+        let has_crlf = line.ends_with("\r");
+        let core_line = if has_crlf { line.slice(0,line.len() - 1) } else { line.clone() };
+        if core_line.contains("\r") {
+            let segs = core_line.split("\r");
+            if segs.len() >= 4 {
+                let mut k = segs.len();
+                let mut picked = String::new();
+                while k > 0 {
+                    k = k - 1;
+                    if segs[k] != "" { picked = segs[k].clone(); break; }
+                }
+                let dropped = segs.len() - 1;
+                out.push_str(format!("[progress: {} frames collapsed] {}",dropped,picked));
+                if has_crlf { out.push_str("\r"); }
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn line_count(text: String) -> i64 {
+    if text == "" { return 0; }
+    let b = text.as_bytes();
+    let mut n: i64 = 1;
+    let mut i: usize = 0;
+    while i < b.len() {
+        if (b[i] as i64) == 10 && i + 1 < b.len() { n = n + 1; }
+        i = i + 1;
+    }
+    n
+}
+
+// Keep 1/3 head + 2/3 tail on line boundaries (UTF-8 safe), preserving stack traces & test summaries at the tail.
+fn head_line_cut(text: String, budget: usize) -> String {
+    let raw = store::preview(text,budget);
+    let b = raw.as_bytes();
+    let mut i = b.len();
+    let min_keep = budget / 2;
+    while i > min_keep {
+        i = i - 1;
+        if (b[i] as i64) == 10 { return raw.slice(0,i + 1); }
+    }
+    raw
+}
+
+fn tail_line_cut(text: String, budget: usize) -> String {
+    let raw = store::tail_preview(text,budget);
+    let b = raw.as_bytes();
+    let max_skip = budget / 2;
+    let mut i: usize = 0;
+    while i < b.len() && i < max_skip {
+        if (b[i] as i64) == 10 { return raw.slice(i + 1,b.len()); }
+        i = i + 1;
+    }
+    raw
+}
+
+fn format_truncated(raw: String, head_budget: usize, tail_budget: usize, note: String, file: String) -> String {
+    let head = head_line_cut(raw.clone(),head_budget);
+    let tail = tail_line_cut(raw.clone(),tail_budget);
+    let omitted = if raw.len() > head.len() + tail.len() { raw.len() - head.len() - tail.len() } else { 0 };
+    let total_lines = line_count(raw.clone());
+    let head_lines = line_count(head.clone());
+    let tail_lines = line_count(tail.clone());
+    let first_omitted = if head == "" { 1 } else if head.ends_with("\n") { head_lines + 1 } else { head_lines };
+    let tail_offset = if raw.len() >= tail.len() { raw.len() - tail.len() } else { 0 };
+    let rb = raw.as_bytes();
+    let tail_mid = tail_offset > 0 && tail_offset < rb.len() && (rb[tail_offset - 1] as i64) != 10;
+    let last_raw = total_lines - tail_lines + (if tail_mid { 1 } else { 0 });
+    let last_omitted = if last_raw < first_omitted { first_omitted } else { last_raw };
+    let extra = if file != "" {
+        format!(" (lines {}-{} of {}; grep -n or sed -n '{},{}p')",first_omitted,last_omitted,total_lines,first_omitted,last_omitted)
+    } else {
+        format!(" (lines {}-{} of {})",first_omitted,last_omitted,total_lines)
+    };
+    let lead = if head.ends_with("\n") || head == "" { "" } else { "\n" };
+    format!("{}{}[... {} bytes omitted; {}]{}\n{}",head,lead,omitted,note,extra,tail)
+}
+
 // Include the retrieval note in the budget. Never split a Unicode scalar.
 pub fn bridge_excerpt(text: String, note: String, budget: usize) -> String {
     let mut room = if budget > 64 { budget - 64 } else { 0 };
     if room > text.len() { room = text.len(); }
     while true {
-        let head = store::preview(text.clone(),room * 3 / 5);
-        let tail = store::tail_preview(text.clone(),room * 2 / 5);
-        let skipped = if text.len() > head.len() + tail.len() { text.len() - head.len() - tail.len() } else { 0 };
-        let body = format!("{}\n[... {} bytes omitted; {}]\n{}",head,skipped,note,tail);
+        let head_room = room / 3;
+        let tail_room = room - head_room;
+        let body = format_truncated(text.clone(),head_room,tail_room,note.clone(),String::new());
         let size = bridge_bytes(body.clone());
         if size <= budget || room == 0 { return body; }
         room = room * budget / size;
@@ -806,21 +908,21 @@ fn bash_result(cfg: &Json, result: &Json, out: &Json, turn: i64, index: usize, t
 
 fn bash_result_of(cfg: &Json, worker: bool, result: &Json, out: &Json, turn: i64, index: usize, timeout_ms: i64, most: i64, short: bool) {
     let raw = sanitize_utf8_lossy(format!("{}{}",j::text(out,"stdout"),j::text(out,"stderr")));
+    let shown = collapse_cr(raw.clone());
     let mut body = String::new();
-    if raw.len() > 16384 || (short && bridge_bytes(raw.clone()) > 8200) {
+    if shown.len() > 16384 || (short && bridge_bytes(shown.clone()) > 8200) {
         let dir = keep_dir(cfg,worker);
         let file = std::path::join(dir.clone(),format!("t{}_c{}.txt",turn,index));
-        let note = if keep_whole(cfg,dir.clone(),file.clone(),raw.clone()) {
+        let saved = keep_whole(cfg,dir.clone(),file.clone(),raw.clone());
+        let note = if saved {
             j::put(result,"out_path",file.clone());
             format!("full output saved to {}",file)
         } else if dir == "" { String::from("full output not saved (--no-persist)") } else { String::from("full output not saved") };
-        if short { body = bridge_excerpt(raw.clone(),note,8200); }
+        if short { body = bridge_excerpt(shown.clone(),note,8200); }
         else {
-            let head = store::preview(raw.clone(),9600);
-            let tail = store::tail_preview(raw.clone(),6400);
-            body = format!("{}\n[... {} bytes omitted; {}]\n{}",head,raw.len() - head.len() - tail.len(),note,tail);
+            body = format_truncated(shown.clone(),5350,10700,note,if saved { file } else { String::new() });
         }
-    } else { body.push_str(raw.clone()); }
+    } else { body.push_str(shown.clone()); }
     let ok = j::truth(out,"ok");
     let code = j::int(out,"exit_code");
     if !ok && code == -1 && raw.contains("process timeout exceeded") {
@@ -938,10 +1040,39 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
 
 // The runtime batch queue cannot be stopped between commands. Give it one command at a time and keep the
 // waiting jobs here, so a signal, Escape or a worker cancellation can stop the queue before the next launch.
+fn run_batch_file_backed(job: &Json) -> String {
+    let dir = std::path::join(std::env::temp_dir(),format!("gauss-bash-{}",agy::nonce()));
+    if !store::private_folder(dir.clone()) {
+        return std::process::run_batch(j::dump(&j::single(j::copy(job))),1);
+    }
+    gc::claim(dir.clone());
+    let out_path = std::path::join(dir.clone(),"out.bin");
+    let wrapped = j::copy(job);
+    let inner = j::text(job,"cmd");
+    // Redirect stdout/stderr to a regular file before exec so unredirected background children
+    // never hold run_batch's pipe open (and never get SIGPIPE after unlink).
+    j::put(&wrapped,"cmd",format!("exec >{} 2>&1; {}",shell_quote(out_path.clone()),inner));
+    let raw = std::process::run_batch(j::dump(&j::single(wrapped)),1);
+    let mut captured = String::new();
+    if std::fs::is_file(out_path.clone()) {
+        let r = std::fs::read_to_string(out_path.clone());
+        if r.is_ok() { captured = sanitize_utf8_lossy(r.unwrap()); }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let rows = job_results(raw.clone());
+    if rows.len() == 0 { return raw; }
+    let entry = j::item(&rows,0);
+    let existing = j::text(&entry,"stdout");
+    if captured != "" {
+        j::put(&entry,"stdout",if existing != "" { format!("{}{}",captured,existing) } else { captured });
+    }
+    j::dump(&j::single(entry))
+}
+
 fn run_one(cfg: &Json, job: &Json) -> String {
     if stopped(cfg) { return "[]"; }
     if use_pipes(cfg) { return run_cancellable_job(cfg,job,j::text(cfg,"bridge_cancel")); }
-    std::process::run_batch(j::dump(&j::single(j::copy(job))),1)
+    run_batch_file_backed(job)
 }
 
 fn job_worker(inbox: i64) -> i64 {
@@ -1144,7 +1275,30 @@ pub fn execute(root: &Json, calls: &Json, msgs: &Json, cfg: &Json, turn: i64) {
                 let out = j::item(&results,n);
                 let job_t = if n < jobs.len() { j::int(&j::item(&jobs,n),"timeout_ms") } else { 0 };
                 bash_result(cfg,&result,&out,turn,i,job_t,longest_call(j::text(cfg,"provider")),short_bridge(cfg));
-                let hint = config::bash_hints_for(cfg, raw_command(&args));
+                let cmd_key = raw_command(&args);
+                let out_body = j::text(&result,"content");
+                let raw_empty = j::text(&out,"stdout").trim_c() == "" && j::text(&out,"stderr").trim_c() == "";
+                let loopable = calls.len() == 1 && (!j::truth(&out,"ok") || raw_empty);
+                if loopable {
+                    let sig = format!("{}\n---\n{}",cmd_key,out_body);
+                    if sig == j::text(cfg,"last_bash_sig") {
+                        let reps = j::int(cfg,"last_bash_rep") + 1;
+                        cfg.set("last_bash_rep",j::num(reps));
+                        if reps >= 3 {
+                            let warn = format!("\n[loop warning] Repeated the same command {} times with identical output; change approach.",reps);
+                            let mut body = j::text(&result,"content");
+                            if !short_bridge(cfg) || bridge_bytes(body.clone()) + bridge_bytes(warn.clone()) <= 8704 { body.push_str(warn); }
+                            j::put(&result,"content",body);
+                        }
+                    } else {
+                        j::put(cfg,"last_bash_sig",sig);
+                        cfg.set("last_bash_rep",j::num(1));
+                    }
+                } else {
+                    j::put(cfg,"last_bash_sig","");
+                    cfg.set("last_bash_rep",j::num(0));
+                }
+                let hint = config::bash_hints_for(cfg, cmd_key);
                 if hint != "" {
                     let mut body = j::text(&result,"content");
                     if !short_bridge(cfg) || bridge_bytes(body.clone()) + bridge_bytes(hint.clone()) <= 8704 { body.push_str(hint); }

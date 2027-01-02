@@ -387,7 +387,7 @@ pub fn take_back(cfg: &Json, row: &Json) -> String {
 
 // The messages as the model reads them: progress notes come before the answer they led to, the tool calls of that run before
 // the user's next words. A message of its own would read as if the user had sent it.
-fn with_notes(msgs: &Json) -> Json {
+pub fn with_notes(msgs: &Json) -> Json {
     let out = j::arr();
     let mut log = String::new();
     let mut i: usize = 0;
@@ -644,6 +644,10 @@ pub fn run_prompt(cfg: &Json, root: &Json, prompt: String) {
     cfg.set("tool_calls",j::num(0));
     cfg.set("live_tool_calls",j::num(0));
     cfg.remove("turns_used");
+    cfg.remove("last_bash_sig");
+    cfg.set("last_bash_rep",j::num(0));
+    cfg.set("empty_retries",j::num(0));
+    cfg.remove("reasoning_content");
     report_worker_progress(cfg,"starting",true);
     if !resume {
         let user_blocks = images::user_content_blocks(prompt.clone());
@@ -687,6 +691,60 @@ fn remind_todos(cfg: &Json, root: &Json, fitted: &Json, more: bool) -> bool {
     false
 }
 
+fn handle_go_on(cfg: &Json, fitted: &Json) -> bool {
+    if !j::truth(cfg,"go_on") || tui_chrome::steer_cancelled(cfg) {
+        cfg.remove("go_on");
+        return false;
+    }
+    cfg.remove("go_on");
+    let from = if j::text(cfg,"go_from") != "" { j::text(cfg,"go_from") } else { "another login" };
+    cfg.remove("go_from");
+    let hint = j::text(cfg,"go_hint");
+    cfg.remove("go_hint");
+    keep_partial(cfg,fitted,j::text(cfg,"partial"),"stopped by the provider",48000);
+    let go_text = if hint != "" { format!("[same turn, {}] {}",from,hint) } else { format!("[same turn, {}] Go on with the work from where that run stopped. Check what its last call left behind and repeat nothing that is done.",from) };
+    let go = j::message("user",j::single(j::block(go_text)));
+    go.set("interrupted",j::flag(true));
+    fitted.push(go);
+    let _ = inject_steering(cfg,fitted);
+    true
+}
+
+fn step_base(cfg: &Json, fallback: usize) -> usize {
+    if cfg.has("overflow_base") {
+        let b = j::int(cfg,"overflow_base") as usize;
+        cfg.remove("overflow_base");
+        return b;
+    }
+    fallback
+}
+
+fn recover_thinking_only(cfg: &Json, fitted: &Json, own_loop: bool, more: bool, trace: &mut Option<atif::Trace>, base: usize, usage: &Json) -> bool {
+    if !j::truth(cfg,"thinking_only") || tui_chrome::steer_cancelled(cfg) {
+        cfg.remove("thinking_only");
+        cfg.remove("reasoning_content");
+        return false;
+    }
+    cfg.remove("thinking_only");
+    let retries = j::int(cfg,"empty_retries");
+    if !more || retries >= 2 {
+        cfg.remove("reasoning_content");
+        let _ = stream::provider_error(cfg,"provider returned reasoning without a visible answer or tool call");
+        return false;
+    }
+    if own_loop { tally(cfg,1,0); }
+    cfg.set("empty_retries",j::num(retries + 1));
+    let reply = reply_message(cfg,j::single(j::block("[thinking only]")),String::new(),String::new());
+    if cfg.has("reasoning_content") {
+        reply.set("reasoning_content",j::field(cfg,"reasoning_content"));
+        cfg.remove("reasoning_content");
+    }
+    fitted.push(reply);
+    fitted.push(j::message("user",j::single(j::block("[empty reply] You produced reasoning without a tool call or visible answer. Continue and finish the task."))));
+    if let Some(t) = trace { atif::completed(t,cfg,fitted,base,usage); }
+    true
+}
+
 fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, checkpoint: Json) {
     let mut msgs = initial;
     let mut trajectory = if cfg.has("atif") { Some(atif::begin(cfg,&msgs,&usage)) } else { None };
@@ -727,25 +785,9 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
         let blocks = stream::complete(cfg,root,&with_notes(&request_msgs),&usage,serial);
         let fitted = j::field(root,"messages");
         keep_delivered(cfg,&fitted);
-        if blocks.len() == 0 && j::truth(cfg,"go_on") && !tui_chrome::steer_cancelled(cfg) {
-            // The login of that run is at its limit and the next one takes over, or agy lost the conversation. The new run knows only
-            // what is written here.
-            cfg.remove("go_on");
-            let from = if j::text(cfg,"go_from") != "" { j::text(cfg,"go_from") } else { "another login" };
-            cfg.remove("go_from");
-            let hint = j::text(cfg,"go_hint");
-            cfg.remove("go_hint");
-            keep_partial(cfg,&fitted,j::text(cfg,"partial"),"stopped by the provider",48000);
-            let go_text = if hint != "" { format!("[same turn, {}] {}",from,hint) } else { format!("[same turn, {}] Go on with the work from where that run stopped. Check what its last call left behind and repeat nothing that is done.",from) };
-            let go = j::message("user",j::single(j::block(go_text)));
-            go.set("interrupted",j::flag(true));
-            fitted.push(go);
-            let _ = inject_steering(cfg,&fitted);
-            msgs = fitted;
-            turn = turn - 1;
-            continue;
-        }
-        cfg.remove("go_on");
+        if blocks.len() == 0 && handle_go_on(cfg,&fitted) { msgs = fitted; turn = turn - 1; continue; }
+        let atif_base = step_base(cfg,request_msgs.len());
+        if blocks.len() == 0 && recover_thinking_only(cfg,&fitted,own_loop,more,&mut trajectory,atif_base,&usage) { msgs = fitted; continue; }
         if own_loop { tally(cfg,1,0); }
         if blocks.len() == 0 && j::truth(cfg,"turns_used") {
             keep_partial(cfg,&fitted,j::text(cfg,"partial"),"stopped at the turn limit",16000);
@@ -811,7 +853,8 @@ fn run_steps(cfg: &Json, root: &Json, initial: Json, usage: Json, path: String, 
             tools::execute(root,&calls,&fitted,cfg,serial);
             cfg.remove("bad_calls");
         }
-        if let Some(trace) = &mut trajectory { atif::completed(trace,cfg,&fitted,request_msgs.len(),&usage); }
+        cfg.set("empty_retries",j::num(0));
+        if let Some(trace) = &mut trajectory { atif::completed(trace,cfg,&fitted,atif_base,&usage); }
         if exhausted { msgs = fitted; break; }
         if calls.len() > 0 {
             if own_loop && j::env("GAUSS_WORKER") == "1" && j::truth(cfg,"turns-given") && max >= 4 {

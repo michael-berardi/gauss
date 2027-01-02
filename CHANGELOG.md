@@ -2,6 +2,20 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.19] - 2027-01-02
+
+### Added
+- **Context-overflow auto-compaction recovery (`clack/src/stream.cl`, `clack/src/agent.cl`):** HTTP 400/413/422 context-length refusals now compact the clean session transcript once and retry instead of aborting the turn, preserving ATIF-v1.7 step indices and avoiding stacked preambles while strictly excluding rate-limit errors.
+- **Thinking-only reply recovery (`clack/src/stream.cl`, `clack/src/agent.cl`, `clack/src/store.cl`):** when a reasoning model emits reasoning tokens without visible text or tool calls (and did not hit the output limit), Gauss nudges up to 2 consecutive times, preserves ATIF steps, uses provider-safe non-empty history blocks, and resets the counter after useful turns.
+- **Consecutive failing/empty bash doom-loop guard (`clack/src/tools.cl`):** appends a lightweight `[loop warning]` after 3+ consecutive identical single-command bash failures or empty outputs, without false positives on parallel calls or non-empty polling.
+- **Cross-harness tool argument aliases (`clack/src/tools.cl`, `clack/src/images.cl`):** `bash` accepts `script` alongside `command`/`cmd` and `timeout` (seconds up to 3600, ms above 3600) alongside `timeout_s`/`timeout_ms`; `view_image` accepts `file_path`, `filePath`, `file`, and `image_path`.
+- **Non-interactive quiet shell defaults (`clack/src/tools.cl`):** exports `PAGER=cat`, `GIT_PAGER=cat`, `MANPAGER=cat`, `PIP_PROGRESS_BAR=off`, and `TQDM_DISABLE=1` when unset to prevent pager hangs and progress noise without overriding user env vars.
+
+### Changed
+- **File-backed batch bash stdio (`clack/src/tools.cl`):** standard `bash` runs now redirect stdout/stderr to a GC-claimed private temp file before `exec`, so unredirected background daemons (`cmd &`) never hang the tool call or die of `SIGPIPE` after cleanup.
+- **Tail-prioritized output shaping (`clack/src/tools.cl`):** collapses long terminal `\r` progress runs (`>=3` frames) transparently while keeping CRLF, short `\r` lines, and saved raw output files intact; truncates large outputs at 1/3 head + 2/3 tail on line boundaries with line-range and `grep -n`/`sed -n` hints while preserving `[... N bytes omitted; <note>]`.
+- **Transient retry resilience & `max_tokens` alignment (`clack/src/stream.cl`, `clack/src/request.cl`, `clack/src/compress.cl`):** bumps default transient retries from 2 to 4 (honoring short `Retry-After` up to 60s), clamps `max_tokens` when tight to prevent strict-gateway 400s, and reserves Anthropic's default 16384 output budget plus system prompt bytes in `compress::fit_context` so compaction fires before output caps shrink.
+
 ## [2.3.18] - 2027-01-01
 
 ### Fixed

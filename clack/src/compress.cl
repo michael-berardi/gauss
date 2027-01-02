@@ -94,10 +94,14 @@ fn external(cfg: &Json, msgs: &Json, limit: i64) -> Json {
 
 pub fn fit_context(cfg: &Json, msgs: &Json, force: bool) -> Json {
     let size = core::window(j::int(cfg,"context"));
-    let limit = if size >= 8192 && size <= 2000000 {
-        let reserve = core::reply_reserve(size,j::int(cfg,"max-output"));
+    let raw_out = j::int(cfg,"max-output");
+    let eff_out = if raw_out > 0 { raw_out } else if j::text(cfg,"provider") == "anthropic" { 16384 } else { 0 };
+    let sys_toks = store::estimate(request::instructions(cfg,msgs).len() as i64);
+    let base_limit = if size >= 8192 && size <= 2000000 {
+        let reserve = core::reply_reserve(size,eff_out);
         if reserve >= 1 && reserve <= 1000000 && reserve <= size - 4096 { core::budget(size,reserve) } else { size - 4096 }
     } else { size - 4096 };
+    let limit = if base_limit > sys_toks + 4096 { base_limit - sys_toks } else { 4096 };
     if force || store::estimate(j::dump(msgs).len() as i64) > limit {
         let next = external(cfg,msgs,limit);
         if next.len() > 0 {

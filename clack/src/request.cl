@@ -434,16 +434,25 @@ pub fn payload(cfg: &Json, all: &Json, stream: bool) -> Json {
     body.set("tools",tools);
     j::put(&body,"model",j::text(cfg,"model"));
     body.set("stream",j::flag(stream));
+    let est_in = store::estimate((system.len() + j::dump(msgs).len()) as i64);
+    let cw = j::int(cfg,"context");
+    let room_left = if cw > 0 { core::window(cw) - est_in - 256 } else { 0 };
     if provider == "anthropic" {
         let header = j::block(system);
         header.set("cache_control",ephemeral());
         body.set("system",j::single(header));
         let most = j::int(cfg,"max-output");
-        body.set("max_tokens",j::num(if most > 0 { most } else { 16384 }));
+        let mut cap = if most > 0 { most } else { 16384 };
+        if cw > 0 && room_left < cap { cap = if room_left < 1024 { 1024 } else { room_left }; }
+        body.set("max_tokens",j::num(cap));
         body.set("messages",pinned(grouped(msgs,false)));
     } else if provider == "openai-chat" {
         if stream { body.set("stream_options",j::parse_json("{\"include_usage\":true}")); }
-        if cfg.has("max-output") && j::int(cfg,"max-output") > 0 { body.set("max_tokens",j::field(cfg,"max-output")); }
+        if cfg.has("max-output") && j::int(cfg,"max-output") > 0 {
+            let mut cap = j::int(cfg,"max-output");
+            if cw > 0 && room_left < cap { cap = if room_left < 1024 { 1024 } else { room_left }; }
+            body.set("max_tokens",j::num(cap));
+        }
         let effort = j::text(cfg,"effort");
         if effort != "" && effort.to_lower() != "default" { j::put(&body,"reasoning_effort",effort); }
         body.set("messages",openai_messages(msgs,true,system));

@@ -265,6 +265,10 @@ pub fn attach_problem(path: String) -> String {
 /// name, and an earlier result must not change with it.
 pub fn view(cfg: &Json, args: &Json, result: &Json, dir: String, name: String) {
     let mut path = j::text(args,"path").trim_c();
+    if path == "" { path = j::text(args,"file_path").trim_c(); }
+    if path == "" { path = j::text(args,"filePath").trim_c(); }
+    if path == "" { path = j::text(args,"file").trim_c(); }
+    if path == "" { path = j::text(args,"image_path").trim_c(); }
     if path.starts_with("file://") { path = path.slice(7,path.len()); }
     path = expand_home(path);
     let mut resized_from = String::new();

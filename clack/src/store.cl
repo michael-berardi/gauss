@@ -748,6 +748,7 @@ pub fn reminder(text: String) -> bool {
     text.starts_with("[finish guard] You have open todos.") || text.starts_with("[finish guard] Your workers are not finished with:")
         || text.starts_with("[turn budget] 3 turns remaining") || text.starts_with("[turn budget] Final turn")
         || text.starts_with("[output limit] Your reply was cut off there.") || text.starts_with("[compacted: UltraCompress]\n")
+        || text.starts_with("[empty reply]")
 }
 
 pub fn request_text(m: &Json) -> String {
