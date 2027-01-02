@@ -652,7 +652,12 @@ fn bridge_loop(channel: i64) -> i64 {
             None => {}
         }
         let replies = j::field(&state,"outs");
-        if readable(listener,if calls.len() + replies.len() > 0 { 10 } else { 50 }) {
+        let mut accepted: i64 = 0;
+        let drain_start = std::time::unix_ms();
+        let mut wait_ms: i32 = if calls.len() + replies.len() > 0 { 10 } else { 50 };
+        while accepted < 16 && (accepted == 0 || std::time::unix_ms() - drain_start < 250) && readable(listener,wait_ms) {
+            wait_ms = 0;
+            accepted = accepted + 1;
             let fd = std::net::tcp_accept(listener);
             if fd >= 0 {
                 bound_writes(fd);
@@ -1032,19 +1037,20 @@ fn scan_transcript(state: &Json) -> bool {
     cursor.set("size",j::num(size));
     state.set("cursor",j::copy(&cursor));
     if size <= offset || size - offset > 67108864 { return grew; }
-    let mut args: Vec<String> = Vec::new();
-    args.push("-c");
-    args.push(format!("+{}",offset + 1));
-    args.push(path);
-    let result = std::process::run_timeout("/usr/bin/tail",args,"/",1500);
-    if result.code != 0 { return grew; }
-    let lines = result.stdout.split("\n");
+    let read = std::fs::read_range(path,offset,size - offset);
+    if read.is_err() { return grew; }
+    // Split as bytes: the offset counts what is in the file, also where that is not valid UTF-8.
+    let bytes = read.unwrap();
+    let mut start: usize = 0;
     let mut i: usize = 0;
-    while i + 1 < lines.len() {
-        planner_step(&cursor,lines[i].clone());
-        offset = offset + (lines[i].len() as i64) + 1;
+    while i < bytes.len() {
+        if bytes[i] == 10 {
+            planner_step(&cursor,images::bytes_text(&bytes[start..i]));
+            start = i + 1;
+        }
         i = i + 1;
     }
+    offset = offset + (start as i64);
     cursor.set("offset",j::num(offset));
     state.set("cursor",cursor);
     grew
@@ -1256,7 +1262,7 @@ fn track_delivery(bridge: &Json, update: &Json) {
     bridge.remove(key);
     if status == "completed" { bridge.set("delivery_failed",j::flag(false)); return; }
     let reason = format!("{} {} {}",j::dump(&j::field(update,"error")),j::dump(&j::field(update,"content")),j::dump(&j::field(update,"rawOutput"))).to_lower();
-    let transport = names_one(reason.clone(),"connection refused|connect: operation timed out|dial tcp|transport closed|connection reset by peer|failed to connect|bridge unavailable|mcp server disconnected|connection timed out");
+    let transport = names_one(reason.clone(),"connection refused|connect: operation timed out|dial tcp|rejected by transport|transport closed|connection reset by peer|failed to connect|bridge unavailable|mcp server disconnected|connection timed out");
     // A delivered bash error may itself quote a network failure. Do not
     // treat a command diagnostic as a failure of the MCP connection.
     if reason.contains("[exit ") { return; }
@@ -1763,6 +1769,9 @@ fn failure_preview_and_delivery_are_separate() {
     bridge.set("delivered",j::num(1));
     track_delivery(&bridge,&j::parse_json(r#"{"toolCallId":"one","status":"failed","content":"connection refused [exit 7]"}"#));
     assert!(!j::truth(&bridge,"delivery_failed"));
+    track_delivery(&bridge,&j::parse_json(r#"{"toolCallId":"two","name":"mcp__gauss-tools__bash"}"#));
+    track_delivery(&bridge,&j::parse_json(r#"{"toolCallId":"two","status":"failed","error":"rejected by transport: Post http://127.0.0.1:52409/mcp: dial tcp 127.0.0.1:52409: connect: operation timed out"}"#));
+    assert!(j::truth(&bridge,"delivery_failed"));
 }
 
 #[test]
@@ -1841,6 +1850,12 @@ fn unfinished_record_counts_only_when_it_grows() {
     assert!(scan_transcript(&state));
     assert!(!scan_transcript(&state));
     assert_eq!(j::int(&j::field(&state,"cursor"),"output"),7);
+    // A byte that is no UTF-8 counts as one byte, and the line after it is read from its start.
+    assert!(std::process::run_timeout("/bin/sh",vec![String::from("-c"),String::from("printf '\\377\\n' >> \"$0\""),path.clone()],"/",5000).ok);
+    assert!(std::fs::append_str(path.clone(),"{\"type\":\"PLANNER_RESPONSE\",\"output_tokens\":5}\nhalf").is_ok());
+    assert!(scan_transcript(&state));
+    assert_eq!(j::int(&j::field(&state,"cursor"),"offset"),std::fs::file_size(path.clone()) - 4);
+    assert_eq!(j::int(&j::field(&state,"cursor"),"output"),12);
     let _ = std::fs::remove_file(path);
 }
 

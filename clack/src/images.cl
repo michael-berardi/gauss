@@ -87,28 +87,11 @@ fn sides(b: &Vec<u8>) -> Vec<i64> {
     out
 }
 
+// Here and not where it is used: in a file that names from_utf8_lossy, Clack reads std as Rust does.
+pub fn bytes_text(bytes: &[u8]) -> String { String::from_utf8_lossy(bytes).to_string() }
+
 pub fn encode_base64(bytes: &Vec<u8>) -> String {
-    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let n = bytes.len();
-    let mut out = String::new();
-    let mut i: usize = 0;
-    while i < n {
-        let b0 = bytes[i] as i64;
-        let has1 = i + 1 < n;
-        let has2 = i + 2 < n;
-        let b1 = if has1 { bytes[i + 1] as i64 } else { 0 };
-        let b2 = if has2 { bytes[i + 2] as i64 } else { 0 };
-        let c0 = (b0 / 4) as usize;
-        let c1 = (((b0 % 4) * 16) + (b1 / 16)) as usize;
-        let c2 = (((b1 % 16) * 4) + (b2 / 64)) as usize;
-        let c3 = (b2 % 64) as usize;
-        out.push_str(alpha.slice(c0, c0 + 1));
-        out.push_str(alpha.slice(c1, c1 + 1));
-        if has1 { out.push_str(alpha.slice(c2, c2 + 1)); } else { out.push_str("="); }
-        if has2 { out.push_str(alpha.slice(c3, c3 + 1)); } else { out.push_str("="); }
-        i = i + 3;
-    }
-    out
+    std::encoding::base64::encode(bytes)
 }
 
 fn expand_home(path: String) -> String {
@@ -611,6 +594,10 @@ fn base64_and_magic_vectors() {
     let mut raw: Vec<u8> = Vec::new();
     raw.push(67); raw.push(108); raw.push(97); raw.push(99); raw.push(107); raw.push(33);
     assert_eq!(encode_base64(&raw), "Q2xhY2sh");
+
+    for (text, want) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg==")] {
+        assert_eq!(encode_base64(&text.as_bytes().to_vec()), want);
+    }
 
     // 1x1 PNG header bytes with embedded NUL bytes
     let mut png: Vec<u8> = Vec::new();

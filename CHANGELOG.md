@@ -2,6 +2,15 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.20] - 2027-01-02
+
+### Changed
+- **Native Clack-first runtime upgrades (`agy.cl`, `tools.cl`, `images.cl`, `compress.cl`, `models.cl`, `update.cl`, `request.cl`):** replaced external `head`/`tail` subprocess forks with native `std::fs::read_range`, switched image base64 encoding to built-in `std::encoding::base64::encode`, eliminated `/bin/sh` + temp-file stdin wrappers in `compress` and `models` via `std::process::run_timeout_stdin`, replaced `curl` in `update.cl` with native `std::http::send`, and updated the system prompt's `replace_once` reference to `std::fs::replace_once`.
+- **Clack 0.11.0 toolchain:** rebuilt and verified with Clack 0.11.0 (which also doubles loopback TCP listen backlog to 128 and adds `std::gpu` Metal acceleration).
+
+### Fixed
+- **Loopback MCP bridge burst resilience & transport recovery (`agy.cl`):** drained up to 16 queued TCP connections per `bridge_loop` tick instead of 1 (preventing `dial tcp 127.0.0.1:<port>: connect: operation timed out` under heavy parallel tool bursts and CPU load), and recognized `rejected by transport` in `track_delivery` so failed MCP deliveries trigger Gauss's clean single reconnect.
+
 ## [2.3.19] - 2027-01-02
 
 ### Added

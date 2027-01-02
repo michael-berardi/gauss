@@ -31,18 +31,8 @@ pub fn discover() -> String {
 fn external(cfg: &Json, msgs: &Json, limit: i64) -> Json {
     let bin = j::text(cfg,"ultracompress");
     if bin == "" || msgs.len() == 0 { return j::arr(); }
-    // write_atomic creates a private 0600 file. A timeout also bounds hooks
-    // that exit without consuming their stdin (no blocking pipe_write).
-    let file = std::path::join(std::env::temp_dir(),format!("gauss-compress-{}.json",agy::nonce()));
-    if std::fs::write_atomic(file.clone(),j::dump(msgs)).is_err() { return j::arr(); }
-    let mut args: Vec<String> = Vec::new();
-    args.push("-c");
-    args.push("exec \"$1\" compact < \"$2\"");
-    args.push("gauss-compress");
-    args.push(bin);
-    args.push(file.clone());
-    let output = std::process::run_timeout("/bin/sh",args,j::text(cfg,"cwd"),10000);
-    std::fs::remove_file(file);
+    // The timeout also bounds a hook that exits or hangs without reading its stdin.
+    let output = std::process::run_timeout_stdin(bin,vec![String::from("compact")],j::text(cfg,"cwd"),10000,j::dump(msgs));
     if !output.ok { return j::arr(); }
     let parsed = std::json::parse(output.stdout_str);
     if parsed.is_err() { return j::arr(); }

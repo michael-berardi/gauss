@@ -113,21 +113,31 @@ fn save_setting(key: String, value: Json) {
     if !write_object(path.clone(), &file) { j::fatal(format!("update: could not write {}", path)); }
 }
 
+// What the address answers, or why it does not. A file:// address names a file on this machine, which std::http does not open.
+fn fetch(url: String, agent: String, seconds: i64) -> Result<String, String> {
+    if url.starts_with("file://") { return std::fs::read_to_string(url.slice(7, url.len())); }
+    let options = j::obj();
+    options.set("timeout_ms", j::num(seconds * 1000));
+    options.set("redirects", j::num(50));
+    j::put(&options, "user_agent", agent);
+    let res = std::http::send("GET", url, "{}", "", j::dump(&options));
+    if !res.ok { return Err(res.error); }
+    if res.status >= 400 { return Err(format!("the server answered HTTP {}", res.status)); }
+    Ok(res.body)
+}
+
 /// The newest release as { version, notes }, or { error }.
 fn fetch_release(seconds: i64) -> Json {
     let out = j::obj();
     let mut url = j::env("GAUSS_UPDATE_URL");
     if url == "" { url = "https://api.github.com/repos/michael-berardi/gauss/releases/latest"; }
-    let mut args: Vec<String> = Vec::new();
-    args.push(url);
-    args.push(format!("{}", seconds));
-    let res = sh_run("curl -fsSL -m \"$2\" -H 'User-Agent: gauss-update-check' \"$1\"", args, seconds * 1000 + 2000);
-    if !res.ok {
-        let why = tui::sanitize(res.stderr_str.trim());
+    let got = fetch(url, "gauss-update-check", seconds);
+    if got.is_err() {
+        let why = tui::sanitize(got.unwrap_err().trim());
         j::put(&out, "error", if why != "" { why } else { String::from("GitHub did not answer") });
         return out;
     }
-    let parsed = std::json::parse(res.stdout_str);
+    let parsed = std::json::parse(got.unwrap());
     let mut answer = j::obj();
     if parsed.is_ok() { answer = parsed.unwrap(); }
     let version = if answer.is_object() { strip_v(j::text(&answer, "tag_name")) } else { String::new() };
@@ -238,12 +248,9 @@ fn fetch_clack_version(seconds: i64) -> String {
     if given != "" { return if stable(given.clone()) { given } else { String::new() }; }
     let mut url = j::env("GAUSS_CLACK_UPDATE_URL");
     if url == "" { url = "https://api.github.com/repos/michael-berardi/clack/releases/latest"; }
-    let mut args: Vec<String> = Vec::new();
-    args.push(url);
-    args.push(format!("{}", seconds));
-    let res = sh_run("curl -fsSL -m \"$2\" -H 'User-Agent: gauss-clack-setup' \"$1\"", args, seconds * 1000 + 2000);
-    if !res.ok { return ""; }
-    let parsed = std::json::parse(res.stdout_str);
+    let got = fetch(url, "gauss-clack-setup", seconds);
+    if got.is_err() { return ""; }
+    let parsed = std::json::parse(got.unwrap());
     if parsed.is_err() { return ""; }
     let answer = parsed.unwrap();
     let version = if answer.is_object() { strip_v(j::text(&answer, "tag_name")) } else { String::new() };

@@ -284,12 +284,7 @@ pub fn probe_agy_sync(cfg: &Json, timeout_ms: i64) -> Json {
     let limit = if timeout_ms > 0 { timeout_ms } else { 15000 };
     let mut cwd = j::text(cfg, "cwd");
     if cwd == "" || !std::fs::is_dir(cwd.clone()) { cwd = String::from("/"); }
-    let mut args: Vec<String> = Vec::new();
-    args.push(String::from("-c"));
-    args.push(String::from("exec \"$1\" models </dev/null"));
-    args.push(String::from("gauss-agy-models"));
-    args.push(bin);
-    let res = std::process::run_timeout("/bin/sh", args, cwd, limit);
+    let res = std::process::run_timeout_stdin(bin, vec![String::from("models")], cwd, limit, "");
     let parsed = parse_agy_models_output(res.stdout_str.clone());
     if parsed.len() > 0 {
         let _ = save_agy_models(&parsed);

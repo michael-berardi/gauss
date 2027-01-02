@@ -717,8 +717,8 @@ fn utf8_width_bytes(b0: i64, b1: i64, b2: i64, b3: i64, rem: usize) -> usize {
     0
 }
 
-pub fn sanitize_utf8_lossy(raw: String) -> String {
-    let b = raw.as_bytes();
+// The repaired text, or nothing when every byte is fine as it is.
+fn repaired(b: &[u8]) -> Option<String> {
     let n = b.len();
     let mut out = String::new();
     let mut run: usize = 0;
@@ -735,16 +735,38 @@ pub fn sanitize_utf8_lossy(raw: String) -> String {
             if w > 0 {
                 i = i + w;
             } else {
-                if i > run { out.push_str(raw.slice(run, i)); }
+                if i > run { out.push_str(images::bytes_text(&b[run..i])); }
                 out.push_str("�");
                 i = i + 1;
                 run = i;
             }
         }
     }
-    if run == 0 { return raw; }
-    if n > run { out.push_str(raw.slice(run, n)); }
-    out
+    if run == 0 { return None; }
+    if n > run { out.push_str(images::bytes_text(&b[run..n])); }
+    Some(out)
+}
+
+pub fn sanitize_utf8_lossy(raw: String) -> String {
+    let fixed = repaired(raw.as_bytes());
+    if fixed.is_some() { fixed.unwrap() } else { raw }
+}
+
+fn sanitize_bytes_lossy(b: &Vec<u8>) -> String {
+    let fixed = repaired(&b[0..b.len()]);
+    if fixed.is_some() { fixed.unwrap() } else { images::bytes_text(&b[0..b.len()]) }
+}
+
+#[test]
+fn bytes_and_text_are_repaired_alike() {
+    assert_eq!(sanitize_bytes_lossy(&"aé🙂\n".as_bytes().to_vec()), "aé🙂\n");
+    // A byte that is no UTF-8, a NUL, and a character that the limit cut in two: one mark for each byte.
+    let path = std::path::join(std::env::temp_dir(),format!("gauss-lossy-{}",std::time::monotonic_ns()));
+    assert!(std::process::run_timeout("/bin/sh",vec![String::from("-c"),String::from("printf 'a\\377b\\000c\\360\\237\\231\\202' > \"$0\""),path.clone()],"/",5000).ok);
+    let b = std::fs::read_range(path.clone(),0,7).unwrap();
+    assert_eq!(sanitize_bytes_lossy(&b), "a\u{FFFD}b\u{FFFD}c\u{FFFD}\u{FFFD}");
+    assert_eq!(sanitize_utf8_lossy(std::fs::read_to_string(path.clone()).unwrap_or("")), "a\u{FFFD}b\u{FFFD}c🙂");
+    let _ = std::fs::remove_file(path);
 }
 
 // agy gives up on a call after three minutes.
@@ -1013,10 +1035,8 @@ fn run_cancellable_job(cfg: &Json, job: &Json, cancel_file: String) -> String {
     let mut stdout = String::new();
     let first = j::int(job,"first_bytes");
     if first > 0 && std::fs::file_size(out_path.clone()) > first {
-        let mut args: Vec<String> = Vec::new();
-        args.push("-c"); args.push(format!("{}",first)); args.push(out_path.clone());
-        let head = std::process::run_timeout("/usr/bin/head",args,"/",5000);
-        stdout = sanitize_utf8_lossy(head.stdout);
+        let head = std::fs::read_range(out_path.clone(),0,first);
+        if head.is_ok() { stdout = sanitize_bytes_lossy(&head.unwrap()); }
     } else if std::fs::is_file(out_path.clone()) {
         let raw_read = std::fs::read_to_string(out_path);
         if raw_read.is_ok() { stdout = sanitize_utf8_lossy(raw_read.unwrap()); }
