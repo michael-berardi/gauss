@@ -2,6 +2,11 @@
 
 All notable changes to Gauss are documented in this file.
 
+## [2.3.21] - 2027-01-02
+
+### Changed
+- **Clack 0.12.0 toolchain:** rebuilt and bundled with Clack 0.12.0 (bringing `clack-host` fast macOS Apple Silicon in-memory runner, pooled HTTP connections, cached lazy-DFA `std::regex`, arena-backed collections, zero-envelope SSE helpers, and `std::fs::walk`).
+
 ## [2.3.20] - 2027-01-02
 
 ### Changed

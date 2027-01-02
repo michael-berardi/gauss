@@ -124,7 +124,7 @@ def test_g3_sse_header_only_retry_after(bin_path):
         port = server.server_address[1]
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            env = make_env(home, {"GAUSS_WORKER": "1"})
+            env = make_env(home, {"GAUSS_WORKER": "1", "GAUSS_RETRY_MS": "50"})
             t0_ms = int(time.time() * 1000)
             r = run_gauss(
                 bin_path,
